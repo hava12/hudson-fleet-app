@@ -40,6 +40,7 @@ pub use fleet_core::runner::Runner;
 const INDEX: &str = include_str!("../../ui/index.html");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const STYLE: &str = include_str!("../../ui/style.css");
+const FLEET_JS: &str = include_str!("../../ui/fleet.js");
 
 /// 기존 hudson-fleet 대시보드가 8765 를 쓰므로 8770 을 기본으로 한다
 pub const DEFAULT_PORT: u16 = 8770;
@@ -237,6 +238,7 @@ impl Server {
             .route("/", get(|| async { Html(INDEX) }))
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
             .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
+            .route("/fleet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], FLEET_JS) }))
             .route("/api/status", get(status))
             .route("/api/jobs", get(jobs))
             .route("/api/run", post(run))

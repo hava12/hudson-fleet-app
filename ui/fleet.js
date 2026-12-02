@@ -1,0 +1,380 @@
+// 현황·PARA 화면 (기존 hudson-fleet 에서 옮김). app.js 가 만든 window.HF 도구(h, api, toast …)를 부를 때 쓴다.
+// 서버에서 온 값은 모두 글자로만 넣는다 (textContent).
+window.HFViews = (() => {
+  const G = { work: '작업 중', wait: '입력 대기', idle: '쉬는 중' }
+  const grp = (s) => (['busy', 'running'].includes(s) ? 'work' : ['blocked', 'waiting', 'needs_input'].includes(s) ? 'wait' : 'idle')
+  const DEAD = ['stopped', 'completed', 'done', 'failed']
+  const TASK = { todo: '남은 일', done: '완료', stopped: '중단', rejected: '반려' }
+  const TAGS = ['개발', '디자인', '기획', '테스트', '문서', '디버그', '데이터', '운영', '기타']
+  const PST = { pending: '시작 전', active: '진행 중', done: '끝남' }
+  const store = {
+    get: (k, d) => { try { return localStorage.getItem(k) ?? d } catch { return d } },
+    set: (k, v) => { try { localStorage.setItem(k, v) } catch {} },
+  }
+  const tilde = (p, home) => (p && home && p.startsWith(home) ? `~${p.slice(home.length)}` : p || '')
+  const modelName = (m) => (m ? m.replace(/^claude-/, '').replace(/-(\d+)-(\d+).*$/, ' $1.$2').replace(/^./, (c) => c.toUpperCase()) : '')
+  const tok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n))
+  const short = (t, n) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '')
+  const $ = (id) => document.getElementById(id)
+
+  const st = { graph: null, panel: null, projects: [], todoProject: store.get('todoproj', '') }
+  const isLive = (sid) => !!st.graph?.nodes.some((n) => n.type === 'session' && n.sessionId === sid && !DEAD.includes(n.status))
+  const liveSessions = () => (st.graph?.nodes || []).filter((n) => n.type === 'session' && !DEAD.includes(n.status) && n.kind !== 'auto')
+
+  async function loadProjects() {
+    try { st.projects = await HF.api('/api/projects') } catch { /* 그대로 */ }
+  }
+
+  function gpill(g) {
+    return HF.h('span', { class: `pill g-${g}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), G[g])
+  }
+
+  // 흐름도 (작업을 끝낼 때 에이전트가 남긴 그림): 시작 → 단계 → 결과
+  function flowView(f) {
+    const { h } = HF
+    return h('ol', { class: 'tflow' },
+      f.trigger ? h('li', { class: 'ftrig' }, h('b', {}, '시작 '), f.trigger) : null,
+      (f.steps || []).map((s) => h('li', {}, h('b', {}, s.title), s.detail ? ` ${s.detail}` : '', s.branch ? h('span', { class: 'sub' }, ` (${s.branch})`) : null)),
+      (f.outputs || []).length ? h('li', { class: 'fout' }, h('b', {}, '결과 '), f.outputs.join(', ')) : null)
+  }
+
+  // 작업 한 줄: edit 이 'status' 면 분류·프로젝트, 'all' 이면 종류·지우기까지, false 면 읽기만
+  function taskRow(t, { edit = 'status', lead = null, onChange } = {}) {
+    const { h } = HF
+    const upd = async (patch) => {
+      try { await HF.api('/api/task', { id: t.id, ...patch }); onChange?.() } catch (e) { HF.toast(e.message) }
+    }
+    let details = []
+    let flow = null
+    try { details = JSON.parse(t.details || '[]') } catch { /* 빈 것으로 */ }
+    try { flow = t.flow ? JSON.parse(t.flow) : null } catch { /* 없음 */ }
+    const extra = details.length || (t.note && t.status !== 'todo') || flow
+    const status = edit
+      ? h('select', { 'aria-label': '분류', onchange: (e) => upd({ status: e.target.value }) }, Object.entries(TASK).map(([k, v]) => h('option', { value: k, selected: k === t.status }, v)))
+      : h('span', { class: 'pill' }, TASK[t.status] || t.status)
+    const projects = edit && st.projects.length
+      ? h('select', { 'aria-label': '프로젝트', onchange: (e) => upd({ project: Number(e.target.value) }) },
+          h('option', { value: 0 }, '프로젝트 없음'),
+          st.projects.filter((p) => p.status !== 'done' || p.id === t.project_id).map((p) => h('option', { value: p.id, selected: p.id === t.project_id }, p.name)))
+      : null
+    return h('div', { class: `trow s-${t.status}` },
+      lead,
+      h('div', { class: 'grow' },
+        h('span', { class: 'ttext' }, t.text),
+        h('span', { class: 'sub' }, `  #${t.id}${t.tag ? `, ${t.tag}` : ''}`),
+        extra ? h('details', { class: 'tmore' }, h('summary', {}, '자세히'),
+          details.length ? h('ul', {}, details.map((d) => h('li', {}, d))) : null,
+          t.note && t.status !== 'todo' ? h('p', { class: 'sub' }, `결과: ${t.note}`) : null,
+          flow ? flowView(flow) : null) : null),
+      status,
+      edit === 'all' ? h('select', { 'aria-label': '종류', onchange: (e) => upd({ tag: e.target.value }) }, TAGS.map((x) => h('option', { value: x, selected: x === t.tag }, x))) : null,
+      projects,
+      edit === 'all' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm('이 작업 기록을 지울까요?')) upd({ delete: true }) } }, '지우기') : null)
+  }
+
+  // 분류별로 묶기 (남은 일·중단은 펼친 채로)
+  function taskList(tasks, opts) {
+    const { h } = HF
+    const kinds = ['todo', 'stopped', 'done', 'rejected'].filter((k) => tasks.some((t) => t.status === k))
+    if (kinds.length <= 1) return h('div', { class: 'tlist' }, tasks.map((t) => taskRow(t, opts)))
+    return h('div', { class: 'tlist' }, kinds.map((k) => {
+      const list = tasks.filter((t) => t.status === k)
+      return h('details', { class: 'tgroup', open: k === 'todo' || k === 'stopped' }, h('summary', {}, `${TASK[k]} ${list.length}`), list.map((t) => taskRow(t, opts)))
+    }))
+  }
+
+  // ── 현황 ──
+
+  function card(n, agents) {
+    const { h } = HF
+    const g = grp(n.status)
+    const task = n.task ? `${n.task.status !== 'todo' ? `${TASK[n.task.status]}, ` : ''}${n.task.text}` : null
+    const ctx = n.ctx > 0 ? n.ctx / (n.ctxMax || 1000000) : 0
+    return h('button', { type: 'button', class: `scard g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId) },
+      h('div', { class: 'shead' }, gpill(g), h('b', { class: 'stitle' }, n.title || n.label || n.sessionId.slice(0, 8))),
+      task ? h('p', { class: 'stask', title: `최근 작업: ${n.task.text}` }, task) : null,
+      h('dl', { class: 'srows' },
+        n.title && n.label && n.title !== n.label ? h('div', {}, h('dt', {}, '세션 이름'), h('dd', {}, n.label)) : null,
+        h('div', {}, h('dt', {}, '실행 앱'), h('dd', {}, `${n.kind === 'background' ? '백그라운드' : n.app || '?'}${n.model ? `, ${modelName(n.model)}${n.effort ? ` ${n.effort}` : ''}` : ''}`)),
+        h('div', {}, h('dt', {}, '위치'), h('dd', {}, tilde(n.cwd, st.graph.home))),
+        ctx ? h('div', {}, h('dt', {}, '컨텍스트'), h('dd', {},
+          h('span', { class: `cbar${ctx > 0.8 ? ' warn' : ''}`, role: 'img', 'aria-label': `컨텍스트 ${Math.round(ctx * 100)}%` }, h('span', { style: `width:${Math.min(100, ctx * 100)}%` })),
+          ` ${Math.round(ctx * 100)}%, ${tok(n.ctx)} / ${tok(n.ctxMax)}`)) : null,
+        agents ? h('div', {}, h('dt', {}, '서브에이전트'), h('dd', {}, `${agents}개 실행 중`)) : null))
+  }
+
+  function renderLive() {
+    const { h } = HF
+    const g = st.graph
+    const sessions = liveSessions()
+    const autos = {}
+    for (const n of g.nodes) if (n.type === 'session' && n.kind === 'auto' && !DEAD.includes(n.status)) (autos[n.cwd] ||= []).push(n)
+    const agents = {}
+    for (const n of g.nodes) if (n.type === 'agent' && n.status !== 'done') agents[n.sid] = (agents[n.sid] || 0) + 1
+    const count = (k) => sessions.filter((n) => grp(n.status) === k).length
+    $('live-tiles').replaceChildren(
+      ...['work', 'wait', 'idle'].map((k) => h('div', { class: `tile g-${k}` }, h('b', {}, String(count(k))), h('span', {}, G[k]))),
+      h('div', { class: 'tile' }, h('b', {}, String(Object.values(agents).reduce((a, b) => a + b, 0))), h('span', {}, '서브에이전트')))
+    const order = { wait: 0, work: 1, idle: 2 }
+    sessions.sort((a, b) => order[grp(a.status)] - order[grp(b.status)])
+    $('live-cards').replaceChildren(
+      ...(sessions.length ? sessions.map((n) => card(n, agents[n.sessionId])) : [h('p', { class: 'sub' }, '지금 열려 있는 Claude Code 세션이 없어요.')]),
+      ...Object.entries(autos).map(([cwd, list]) => h('p', { class: 'auto' }, `자동 호출 ${list.length}개 실행 중, ${tilde(cwd, g.home)}`)))
+  }
+
+  async function refreshTodo() {
+    const { h } = HF
+    let rows
+    try { rows = await HF.api('/api/todo') } catch { return }
+    if (!HF.changed('todo', [rows, st.projects, st.todoProject, liveSessions().map((n) => n.sessionId)])) return
+    const counts = {}
+    for (const r of rows) counts[r.project_id || 0] = (counts[r.project_id || 0] || 0) + 1
+    const names = Object.fromEntries(st.projects.map((p) => [p.id, p.name]))
+    if (st.todoProject && st.todoProject !== '0' && !names[st.todoProject]) st.todoProject = ''
+    const pick = h('select', { 'aria-label': '프로젝트로 보기', onchange: (e) => { st.todoProject = e.target.value; store.set('todoproj', st.todoProject); refreshTodo() } },
+      h('option', { value: '' }, `전체 ${rows.length}`),
+      counts[0] ? h('option', { value: '0', selected: st.todoProject === '0' }, `프로젝트 없음 ${counts[0]}`) : null,
+      Object.keys(counts).filter((k) => k !== '0' && names[k]).map((k) => h('option', { value: k, selected: st.todoProject === k }, `${names[k]} ${counts[k]}`)))
+    const shown = rows.filter((r) => st.todoProject === '' || String(r.project_id || 0) === st.todoProject)
+    const live = liveSessions()
+    const lead = (r) => {
+      const name = short(r.title || r.name || r.sid.slice(0, 8), 24)
+      if (isLive(r.sid)) return h('button', { class: 'tlead link', type: 'button', onclick: () => openPanel(r.sid) }, `[${name}]`)
+      return h('span', { class: 'tlead' }, h('span', { class: 'sub' }, `[${name}]`),
+        live.length ? h('select', { 'aria-label': '세션으로 옮기기', onchange: async (e) => {
+          if (!e.target.value) return
+          try { await HF.api('/api/task', { id: r.id, to: e.target.value }); HF.changed('todo', null); refreshTodo() } catch (err) { HF.toast(err.message) }
+        } }, h('option', { value: '' }, '세션으로 옮기기'), live.map((n) => h('option', { value: n.sessionId }, short(n.title || n.label, 30)))) : null)
+    }
+    $('todo-head').replaceChildren(h('h2', {}, '남은 작업'), pick)
+    $('todo-list').replaceChildren(...(shown.length ? shown.map((r) => taskRow(r, { lead: lead(r), onChange: () => { HF.changed('todo', null); refreshTodo() } })) : [h('p', { class: 'sub' }, '남은 일이 없어요.')]))
+  }
+
+  function openPanel(sid) {
+    st.panel = st.panel === sid ? null : sid
+    HF.changed('panel', null)
+    renderLive()
+    refreshPanel()
+  }
+
+  async function refreshPanel() {
+    const { h } = HF
+    const box = $('live-panel')
+    if (!st.panel) { box.hidden = true; return }
+    let d
+    try { d = await HF.api(`/api/session?sid=${encodeURIComponent(st.panel)}`) } catch (e) { HF.toast(e.message); return }
+    box.hidden = false
+    const node = liveSessions().find((n) => n.sessionId === st.panel)
+    if (!HF.changed('panel', [d, node?.status])) return
+    const o = d.overview || {}
+    const sid = st.panel
+    const reload = () => { HF.changed('panel', null); refreshPanel(); HF.changed('todo', null); refreshTodo() }
+    box.replaceChildren(
+      h('div', { class: 'dhead' },
+        h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
+        node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+          const t = prompt('화면에서 쓸 세션 제목 (비우면 원래 제목)', o.title || '')
+          if (t === null) return
+          try { await HF.api('/api/title', { sid, title: t }); reload() } catch (e) { HF.toast(e.message) }
+        } }, '제목 바꾸기'),
+        node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+          if (!confirm('이 세션을 끝낼까요? 하던 일이 멈춥니다.')) return
+          try { const r = await HF.api('/api/stop', { sid }); HF.toast(r.text || '종료 신호를 보냈어요') } catch (e) { HF.toast(e.message) }
+        } }, '세션 끝내기') : null),
+      node ? null : h('p', { class: 'sub' }, '이 세션은 끝났어요.'),
+      h('dl', { class: 'meta' },
+        d.proc?.length ? h('div', {}, h('dt', {}, '프로세스'), h('dd', {}, d.proc.map((p) => p.name).join(' ← '))) : null,
+        o.first ? h('div', {}, h('dt', {}, '시작'), h('dd', {}, String(o.first).slice(0, 16).replace('T', ' '))) : null,
+        h('div', {}, h('dt', {}, '세션 id'), h('dd', { class: 'mono' }, sid))),
+      HF.block(`작업 ${d.tasks.length}개`, d.tasks.length ? taskList(d.tasks, { edit: 'all', onChange: reload }) : h('p', { class: 'sub' }, '이 세션은 아직 기록한 작업이 없어요.')),
+      o.prompts?.length ? HF.block('내가 한 말', h('ol', { class: 'prompts' }, o.prompts.slice(-10).reverse().map((p) => h('li', {}, h('span', { class: 'sub' }, String(p.ts || '').slice(11, 16)), ` ${p.text}`)))) : null)
+  }
+
+  const live = {
+    async tick() {
+      await loadProjects()
+      let g
+      try { g = await HF.api('/api/live') } catch { return }
+      st.graph = g
+      if (HF.changed('live', [g, st.panel])) renderLive()
+      await Promise.all([refreshTodo(), refreshPanel()])
+    },
+  }
+
+  // ── PARA ──
+
+  const pst = { tab: store.get('paratab', 'p'), open: new Set(), data: null, flowSel: {} }
+
+  // 프로젝트 흐름: 이 프로젝트 일을 한 세션들을 시간 순서로 놓고, 이어진 곳을 화살표로
+  function flowGraph(pid, f) {
+    const { h, s } = HF
+    const ss = f.sessions
+    if (!ss.length) return h('p', { class: 'sub' }, '이 프로젝트로 기록한 세션이 아직 없어요.')
+    const W = 210, H = 84, GX = 70, P = 24, ARC = 34
+    const longest = f.edges.reduce((m, e) => Math.max(m, Math.abs(ss.findIndex((x) => x.sid === e.to) - ss.findIndex((x) => x.sid === e.from))), 1)
+    const top = P + (longest > 1 ? ARC + 18 : 18)
+    const width = P * 2 + ss.length * W + (ss.length - 1) * GX
+    const height = top + H + P
+    const x = (i) => P + i * (W + GX)
+    const idx = Object.fromEntries(ss.map((x2, i) => [x2.sid, i]))
+    const marker = (id, color) => s('marker', { id, viewBox: '0 0 10 10', refX: 8, refY: 5, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' }, s('path', { d: 'M0 0 L10 5 L0 10 Z', fill: color }))
+    const svg = s('svg', { class: 'edges', width, height, viewBox: `0 0 ${width} ${height}`, 'aria-hidden': 'true' },
+      s('defs', {}, marker('pf-h', '#111214'), marker('pf-s', '#1f5eff'), marker('pf-n', '#a3a8af')))
+    for (const e of f.edges) {
+      const a = idx[e.from], b = idx[e.to]
+      if (a == null || b == null || a === b) continue
+      const cls = e.kind === 'handoff' ? 'pe h' : e.kind === 'switched' ? 'pe s' : 'pe n'
+      const mk = e.kind === 'handoff' ? 'pf-h' : e.kind === 'switched' ? 'pf-s' : 'pf-n'
+      let d, lx, ly
+      if (Math.abs(b - a) === 1 && b > a) {
+        const y = top + H / 2
+        d = `M${x(a) + W} ${y} L${x(b) - 3} ${y}`
+        lx = (x(a) + W + x(b)) / 2; ly = y - 8
+      } else {
+        const x1 = x(a) + W / 2, x2 = x(b) + W / 2, y = top - 2
+        const lift = Math.min(ARC + 10, 18 + Math.abs(b - a) * 10)
+        d = `M${x1} ${y} C${x1} ${y - lift} ${x2} ${y - lift} ${x2} ${y - 2}`
+        lx = (x1 + x2) / 2; ly = y - lift + 4
+      }
+      svg.append(s('path', { d, class: cls, 'marker-end': `url(#${mk})` }))
+      if (e.label) svg.append(s('text', { x: lx, y: ly, class: `pl ${e.kind}`, 'text-anchor': 'middle' }, e.label))
+    }
+    const sel = pst.flowSel[pid]
+    const nodes = ss.map((n, i) => h('button', {
+      type: 'button',
+      class: `pnode${sel === n.sid ? ' sel' : ''}${n.todo ? ' has-todo' : ''}`,
+      style: `left:${x(i)}px;top:${top}px;width:${W}px;height:${H}px`,
+      onclick: () => { pst.flowSel[pid] = sel === n.sid ? null : n.sid; HF.changed('para', null); renderPara() },
+      'aria-label': `${n.title || n.sid.slice(0, 8)} 세션, 작업 ${n.n}개`,
+    },
+      h('b', {}, short(n.title || n.name || n.sid.slice(0, 8), 22)),
+      h('span', { class: 'sub' }, `${String(n.first || '').slice(5, 10).replace('-', '/')}${n.status && n.status !== 'closed' ? `, ${G[n.status] || n.status}` : ''}`),
+      h('span', { class: 'pcounts' }, `완료 ${n.done || 0}${n.todo ? `, 남은 일 ${n.todo}` : ''}${n.stopped ? `, 중단 ${n.stopped}` : ''}`)))
+    const picked = ss.find((n) => n.sid === sel)
+    return h('div', { class: 'pflow' },
+      h('div', { class: 'graph-wrap' }, h('div', { class: 'graph', style: `width:${width}px;height:${height}px` }, svg, ...nodes)),
+      h('p', { class: 'sub legend' }, h('span', { class: 'lg h' }, '— 남은 일을 이어받음'), h('span', { class: 'lg s' }, '— /clear·/resume 으로 이어짐'), h('span', { class: 'lg n' }, '- - 시간 순서')),
+      picked ? HF.block(`${short(picked.title || picked.sid.slice(0, 8), 40)} 세션이 이 프로젝트에서 한 일`, taskList(picked.tasks.map((t) => ({ ...t, project_id: pid })), { edit: false })) : null)
+  }
+
+  async function projectFlow(pid, host) {
+    try {
+      const f = await HF.api(`/api/project-flow?id=${pid}`)
+      pst.flows = pst.flows || {}
+      pst.flows[pid] = f
+      host.replaceChildren(flowGraph(pid, f))
+    } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)) }
+  }
+
+  const post = async (path, body) => {
+    try { await HF.api(path, body); HF.changed('para', null); para.tick() } catch (e) { HF.toast(e.message) }
+  }
+
+  function projectRow(p, areas) {
+    const { h } = HF
+    const tasks = p.tasks || []
+    const todo = tasks.filter((t) => t.status === 'todo').length
+    const sessions = new Set(tasks.map((t) => t.sid)).size
+    const body = { id: p.id, name: p.name, done_when: p.done_when, area_id: p.area_id, status: p.status }
+    const open = pst.open.has(p.id)
+    const row = h('div', { class: `prow${open ? ' open' : ''}` },
+      h('div', { class: 'phead' },
+        h('button', { class: 'pname', type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => { open ? pst.open.delete(p.id) : pst.open.add(p.id); HF.changed('para', null); renderPara() } }, `${open ? '▾' : '▸'} ${p.name}`),
+        h('span', { class: 'sub' }, `#${p.id}`),
+        h('select', { 'aria-label': '영역', onchange: (e) => post('/api/project', { ...body, area_id: Number(e.target.value) || null }) },
+          h('option', { value: '' }, '영역 없음'), areas.filter((a) => !a.archived_at || a.id === p.area_id).map((a) => h('option', { value: a.id, selected: a.id === p.area_id }, a.name))),
+        h('select', { 'aria-label': '상태', onchange: (e) => {
+          const v = e.target.value
+          if (v === 'done' && todo && !confirm(`"${p.name}" 의 남은 일 ${todo}건은 반려(비고: 프로젝트 끝남)로 정리됩니다.\n다른 프로젝트로 옮길 일이 있으면 취소하고, 작업 목록을 펼쳐 프로젝트 칸을 바꾸세요.`)) { e.target.value = p.status; return }
+          post('/api/project', { ...body, status: v })
+        } }, Object.entries(PST).map(([k, v]) => h('option', { value: k, selected: k === p.status }, v))),
+        h('span', { class: 'sub' }, `${p.start || ''}${p.end ? ` ~ ${p.end}` : ''}`),
+        h('span', { class: 'sub' }, `남은 일 ${todo}, 세션 ${sessions}개`),
+        h('span', { class: 'pacts' },
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => {
+            const name = prompt('프로젝트 이름', p.name); if (name === null) return
+            const done = prompt('완료 조건 (한 줄)', p.done_when); if (done === null) return
+            post('/api/project', { ...body, name, done_when: done })
+          } }, '고치기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${p.name}" 을 숨길까요? 그 작업이 화면에서 빠지고, 에이전트는 계속 기록합니다.`)) post('/api/project', { id: p.id, hidden: true }) } }, '숨기기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${p.name}" 을 지울까요? 작업과 자료는 프로젝트 없음으로 남습니다.`)) post('/api/project', { id: p.id, delete: true }) } }, '지우기'))),
+      h('p', { class: 'pdone' }, h('span', { class: 'sub' }, '완료 조건 '), p.done_when),
+      open ? h('div', { class: 'pbody' },
+        h('h3', {}, '프로젝트 흐름'),
+        (() => { const host = h('div', {}, pst.flows?.[p.id] ? flowGraph(p.id, pst.flows[p.id]) : h('p', { class: 'sub' }, '불러오는 중…')); projectFlow(p.id, host); return host })(),
+        h('h3', {}, `작업 ${tasks.length}개`),
+        tasks.length ? taskList(tasks, { edit: 'status', onChange: () => { HF.changed('para', null); para.tick() }, lead: null }) : h('p', { class: 'sub' }, '아직 이 프로젝트로 기록한 작업이 없어요.')) : null)
+    return row
+  }
+
+  function renderPara() {
+    const { h } = HF
+    const d = pst.data
+    if (!d) return
+    const visible = d.projects.filter((p) => !p.hidden_at)
+    const live = visible.filter((p) => p.status !== 'done')
+    const areasLive = d.areas.filter((a) => !a.archived_at)
+    const counts = { a: areasLive.length, p: live.length, r: d.resources.length, x: visible.filter((p) => p.status === 'done').length + d.areas.filter((a) => a.archived_at).length }
+    const TABS = { a: '영역', p: '프로젝트', r: '자료', x: '보관' }
+    $('para-tabs').replaceChildren(...Object.entries(TABS).map(([k, v]) => h('button', { type: 'button', role: 'tab', class: `art-tab${pst.tab === k ? ' on' : ''}`, 'aria-selected': pst.tab === k ? 'true' : 'false', onclick: () => { pst.tab = k; store.set('paratab', k); HF.changed('para', null); renderPara() } }, `${v} ${counts[k]}`)))
+    let body
+    if (pst.tab === 'p') {
+      const f = { name: h('input', { 'aria-label': '이름', placeholder: '프로젝트 이름' }), done: h('input', { 'aria-label': '완료 조건', placeholder: '완료 조건 (한 줄)' }), folder: h('input', { 'aria-label': '코드 폴더', placeholder: '코드 폴더 (선택, 예: ~/dev/이름)' }) }
+      const area = h('select', { 'aria-label': '영역' }, h('option', { value: '' }, '영역 없음'), areasLive.map((a) => h('option', { value: a.id }, a.name)))
+      const hidden = d.projects.filter((p) => p.hidden_at)
+      body = h('div', { class: 'pgroup' },
+        h('form', { class: 'pform', onsubmit: (e) => { e.preventDefault(); post('/api/project', { name: f.name.value, done_when: f.done.value, folder: f.folder.value, area_id: Number(area.value) || null }) } },
+          f.name, f.done, f.folder, area, h('button', { class: 'btn', type: 'submit' }, '만들기')),
+        ['active', 'pending'].map((k) => {
+          const list = live.filter((p) => p.status === k)
+          return list.length ? h('section', {}, h('h3', {}, `${PST[k]} ${list.length}`), list.map((p) => projectRow(p, d.areas))) : null
+        }),
+        live.length ? null : h('p', { class: 'sub' }, '진행 중인 프로젝트가 없어요. 끝나는 때와 완료 조건이 있는 일을 프로젝트로 만들어요.'),
+        hidden.length ? h('details', { class: 'tgroup' }, h('summary', {}, `숨긴 프로젝트 ${hidden.length}`),
+          hidden.map((p) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, p.name), h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/project', { id: p.id, hidden: false }) }, '다시 보이기')))) : null)
+    } else if (pst.tab === 'a') {
+      const name = h('input', { 'aria-label': '영역 이름', placeholder: '영역 이름' })
+      const keep = h('input', { 'aria-label': '유지할 상태', placeholder: '유지할 상태 (한 줄, 선택)' })
+      body = h('div', { class: 'pgroup' },
+        h('form', { class: 'pform', onsubmit: (e) => { e.preventDefault(); post('/api/area', { name: name.value, keep: keep.value }) } }, name, keep, h('button', { class: 'btn', type: 'submit' }, '만들기')),
+        areasLive.length ? areasLive.map((a) => h('div', { class: 'trow' },
+          h('div', { class: 'grow' }, h('b', {}, a.name), a.keep ? h('span', { class: 'sub' }, `  ${a.keep}`) : null,
+            h('div', { class: 'chips' }, d.projects.filter((p) => p.area_id === a.id && p.status !== 'done' && !p.hidden_at).map((p) => h('span', { class: 'pill' }, p.name)))),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { const n = prompt('영역 이름', a.name); if (n === null) return; const k = prompt('유지할 상태', a.keep || ''); if (k === null) return; post('/api/area', { id: a.id, name: n, keep: k }) } }, '고치기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: true }) }, '보관'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${a.name}" 영역을 지울까요?`)) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))) : h('p', { class: 'sub' }, '영역은 끝나지 않고 계속 지킬 책임이에요. 예: 건강, 회사 백엔드'))
+    } else if (pst.tab === 'r') {
+      const q = h('input', { 'aria-label': '자료 찾기', placeholder: '낱말로 찾기', value: pst.q || '', oninput: (e) => { pst.q = e.target.value; HF.changed('para', null); renderPara(); const el = document.querySelector('#para-body input'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) } } })
+      const words = (pst.q || '').toLowerCase().split(/\s+/).filter(Boolean)
+      const list = d.resources.filter((r) => words.every((w) => `${r.title} ${r.summary} ${r.body || ''}`.toLowerCase().includes(w)))
+      body = h('div', { class: 'pgroup' }, q,
+        list.length ? list.map((r) => h('details', { class: 'res' },
+          h('summary', {}, h('b', {}, r.title), h('span', { class: 'sub' }, `  ${r.summary}${r.project ? `, ${r.project}` : ''}${r.area ? `, ${r.area}` : ''}`)),
+          HF.md(r.body || ''),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${r.title}" 자료를 지울까요?`)) post('/api/resource', { id: r.id }) } }, '지우기'))) : h('p', { class: 'sub' }, '자료가 없어요. 에이전트에게 "자료로 남겨 줘"라고 하면 여기에 쌓여요.'))
+    } else {
+      const doneP = visible.filter((p) => p.status === 'done')
+      const archived = d.areas.filter((a) => a.archived_at)
+      body = h('div', { class: 'pgroup' },
+        h('h3', {}, `끝난 프로젝트 ${doneP.length}`), doneP.map((p) => projectRow(p, d.areas)),
+        h('h3', {}, `보관한 영역 ${archived.length}`), archived.map((a) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, a.name),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: false }) }, '되살리기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${a.name}" 영역을 지울까요?`)) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
+    }
+    $('para-body').replaceChildren(body)
+  }
+
+  const para = {
+    async tick(projectId) {
+      if (projectId && !pst.open.has(projectId)) { pst.open.add(projectId); pst.tab = 'p' }
+      await loadProjects()
+      let d
+      try { d = await HF.api('/api/para') } catch { return }
+      pst.data = d
+      if (HF.changed('para', [d, pst.tab, [...pst.open], pst.flowSel])) renderPara()
+    },
+  }
+
+  return { live, para }
+})()

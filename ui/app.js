@@ -1,7 +1,7 @@
 // hudson-fleet 화면: 워크플로우(DAG)와 Job 을 보여 주고, 실행하고, 승인하고, 진행 출력을 본다.
 // 서버에서 온 값은 모두 글자로만 넣는다 (textContent). innerHTML 은 쓰지 않는다.
 //
-// 주소 뒤 # 로 보는 곳을 정한다: #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호>
+// 주소 뒤 # 로 보는 곳을 정한다: #live(현황) · #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호> · #para · #para-<프로젝트 번호>
 {
   const $ = (id) => document.getElementById(id)
 
@@ -221,7 +221,7 @@
 
   // ── 보는 곳 ──
 
-  const sel = { view: 'flows', flowRun: null, step: null, run: null }
+  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null }
   let shownFlow = null // 지금 보이는 워크플로우 실행 (도는 중이면 계속 새로 읽는다)
   let shownStep = null // 지금 보이는 단계의 Job 실행
   let shownRun = null // Job 화면에서 보이는 실행
@@ -232,11 +232,12 @@
     if ((m = hash.match(/^#flow-(\d+)$/))) Object.assign(sel, { view: 'flows', flowRun: Number(m[1]) })
     else if ((m = hash.match(/^#run-(\d+)$/))) Object.assign(sel, { view: 'jobs', run: Number(m[1]) })
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
-    else Object.assign(sel, { view: 'flows', flowRun: null })
+    else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
+    else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
+    else Object.assign(sel, { view: 'live' })
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
-    $('view-flows').hidden = sel.view !== 'flows'
-    $('view-jobs').hidden = sel.view !== 'jobs'
+    for (const v of ['live', 'flows', 'jobs', 'para']) $(`view-${v}`).hidden = sel.view !== v
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
       const on = a.dataset.view === sel.view
       a.classList.toggle('on', on)
@@ -615,15 +616,22 @@
       if (sel.view === 'flows') {
         jobs.push(refreshFlows(), refreshFlowRuns())
         if (sel.flowRun && (!shownFlow || shownFlow.status === 'running')) jobs.push(refreshFlowDetail())
-      } else {
+      } else if (sel.view === 'jobs') {
         jobs.push(refreshJobs(), refreshRuns())
         if (sel.run && (!shownRun || shownRun.status === 'running')) jobs.push(refreshDetail())
+      } else if (sel.view === 'live') {
+        jobs.push(window.HFViews.live.tick())
+      } else if (sel.view === 'para') {
+        jobs.push(window.HFViews.para.tick(sel.paraProject))
       }
       await Promise.all(jobs)
     } finally {
       busy = false
     }
   }
+
+  // 현황·PARA 화면(fleet.js)이 쓰는 도구
+  window.HF = { h, s, api, toast, changed, block, md, go }
 
   route()
   setInterval(tick, 2000)

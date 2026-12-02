@@ -11,7 +11,27 @@
   <main class="main">
     <p id="toast" class="toast" role="status" hidden></p>
 
-    <div id="view-flows" class="view">
+    <div id="view-live" class="view">
+      <header class="head">
+        <h1>현황</h1>
+        <p class="lead">지금 열려 있는 Claude Code 세션과 남은 작업</p>
+      </header>
+      <div id="live-tiles" class="tiles"></div>
+      <div id="live-cards" class="scards"></div>
+      <section id="live-panel" class="card" aria-live="polite" hidden></section>
+      <section class="card"><div id="todo-head" class="todo-head"></div><div id="todo-list" class="list"></div></section>
+    </div>
+
+    <div id="view-para" class="view" hidden>
+      <header class="head">
+        <h1>PARA</h1>
+        <p class="lead">프로젝트(끝나는 일), 영역(계속 지킬 일), 자료, 보관. 프로젝트를 펼치면 세션들이 이어서 한 흐름이 보여요.</p>
+      </header>
+      <div id="para-tabs" class="art-tabs" role="tablist"></div>
+      <section id="para-body" class="card"></section>
+    </div>
+
+    <div id="view-flows" class="view" hidden>
       <header class="head">
         <h1>워크플로우</h1>
         <p class="lead">Flow 파일 폴더 <code class="dir" data-sub="flows"></code></p>
@@ -57,8 +77,10 @@
       <span class="name">hudson-fleet</span>
     </div>
     <div class="menu">
+      <a class="item" href="#live" data-view="live">현황</a>
       <a class="item" href="#flows" data-view="flows">워크플로우</a>
       <a class="item" href="#jobs" data-view="jobs">Job</a>
+      <a class="item" href="#para" data-view="para">PARA</a>
       <span class="item off">서버 <small>곧</small></span>
     </div>
     <div class="side-sec">
@@ -68,6 +90,7 @@
     <div class="side-foot"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span><span id="version" class="mono"></span></div>
   </nav>
 </div>
+<script src="/fleet.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

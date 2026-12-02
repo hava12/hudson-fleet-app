@@ -222,7 +222,15 @@ pub fn norm_flow(v: &Value) -> Result<Value, ()> {
 
 /// 질의 결과를 칸 이름 그대로 JSON 으로
 pub(crate) fn rows_json(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Vec<Value> {
-    let Ok(mut st) = c.prepare(sql) else { return Vec::new() };
+    let mut st = match c.prepare(sql) {
+        Ok(st) => st,
+        Err(e) => {
+            // 잘못된 질의를 조용히 빈 목록으로 넘기지 않도록 남긴다
+            eprintln!("SQL 오류: {e}\n{sql}");
+            debug_assert!(false, "SQL 오류: {e}");
+            return Vec::new();
+        }
+    };
     let names: Vec<String> = st.column_names().into_iter().map(String::from).collect();
     let rows = st.query_map(p, |r| {
         let mut m = Map::new();
@@ -952,7 +960,8 @@ impl Db {
                 "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.project_id, t.flow,
                         coalesce(s.my_title, s.title) AS title, s.name, s.cwd, s.status AS sst
                  FROM session_tasks t JOIN sessions s USING (sid)
-                 WHERE t.status = 'todo' AND s.deleted_at IS NULL AND t.{SHOWN}
+                 WHERE t.status = 'todo' AND s.deleted_at IS NULL
+                   AND (t.project_id IS NULL OR t.project_id NOT IN (SELECT id FROM projects WHERE hidden_at IS NOT NULL))
                  ORDER BY coalesce(s.ended_at, s.last_seen) DESC, t.sort, t.id"
             ),
             [],
@@ -1206,6 +1215,13 @@ mod tests {
         assert!(db.web_task(&json!({ "id": id, "to": to }), &|_| false).is_err());
         db.web_task(&json!({ "id": id, "to": to }), &|_| true).unwrap();
         assert_eq!(db.saved_tasks(to).len(), 1);
+        // 남은 작업: 옮긴 todo 가 보이고, 숨긴 프로젝트의 todo 는 빠진다
+        assert_eq!(db.todo().as_array().unwrap().len(), 1);
+        let p = db.agent_project(&json!({ "name": "숨길 것", "done_when": "x" })).unwrap();
+        db.add_task(to, "숨긴 일", "agent", None, None, Some(p));
+        assert_eq!(db.todo().as_array().unwrap().len(), 2);
+        db.save_project(&json!({ "id": p, "hidden": true })).unwrap();
+        assert_eq!(db.todo().as_array().unwrap().len(), 1);
         db.set_title(to, "  내 제목 ").unwrap();
         assert_eq!(db.my_title(to).as_deref(), Some("내 제목"));
         let _ = std::fs::remove_file(&path);
