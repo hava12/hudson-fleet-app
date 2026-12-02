@@ -9,7 +9,21 @@
 지금 되는 것: Job 파일 읽기, Job 하나 실행(`claude -p`), 확인 명령으로 판정, 다시 시도, 멈추기, 실행 기록과 진행 출력 보기, `claude --resume` 으로 이어서 대화하기.
 아직 없는 것: Job 을 잇는 워크플로우(DAG), 승인 칸, 알림, 여러 서버, Mac 앱.
 
-## 실행
+## Mac 앱
+
+Mac 에서는 앱으로 씁니다. 앱 안에서 서버가 돌고, 폴더 접근·알림 같은 macOS 권한을 "hudson-fleet" 이름으로 받습니다.
+
+```
+cd app && cargo tauri build      # → target/release/bundle/macos/hudson-fleet.app
+```
+
+- 창을 닫아도 메뉴 막대에 남아 Job 이 계속 돕니다. Dock 아이콘이나 메뉴 막대의 [창 열기] 로 다시 엽니다.
+- 끝내기(⌘Q 또는 메뉴 막대)를 하면 도는 claude 도 끕니다.
+- 터미널에서 켠 서버가 이미 8770 에 있으면 그 서버를 그대로 보여 줍니다.
+- 개발 중에는 `cargo run -p hudson-fleet-app` 으로 바로 띄울 수 있습니다 (이때 권한은 터미널 것을 빌려 씁니다).
+- 처음 한 번 `cargo install tauri-cli --version "^2" --locked` 가 필요합니다. 아이콘 원본은 `app/icon-source.png` 이고, 바꾸면 `cd app && cargo tauri icon icon-source.png -o icons` 로 다시 만듭니다 (Mac 에 필요한 것만 남깁니다).
+
+## 서버만 실행 (Linux 서버, 개발)
 
 ```
 cargo run -p hudson-fleet -- serve
@@ -74,10 +88,12 @@ retry = 0                           # 실패하면 다시 해 볼 횟수
 | 폴더 | 하는 일 |
 | --- | --- |
 | `core/` | 실행기·DB·Job 파일 (서버와 Mac 앱이 같이 쓰는 Rust 라이브러리) |
-| `daemon/` | 실행 파일 `hudson-fleet`. 지금은 `serve`, 나중에 `mcp`·`attach` |
-| `ui/` | 화면 (HTML·JS·CSS) |
+| `daemon/` | 서버(`lib.rs`, Mac 앱도 씀)와 실행 파일 `hudson-fleet`. 지금은 `serve`, 나중에 `mcp`·`attach` |
+| `app/` | Mac 앱 (Tauri). 창·메뉴 막대·서버 |
+| `ui/` | 화면 (HTML·JS·CSS). 브라우저와 앱 창이 같이 씀 |
 | `examples/` | 예시 Job |
-| `app/` | Mac 앱 (Tauri, 나중에) |
+
+Job 하나의 claude 는 자기만의 프로세스 그룹에서 돕니다. 멈추거나 끝낼 때 그룹 전체(claude 가 띄운 명령까지)에 SIGTERM, 5초 안에 안 끝나면 SIGKILL 을 보내고, claude 가 끝난 뒤 그룹에 남은 것도 정리합니다.
 
 ## 확인
 

@@ -1,0 +1,245 @@
+//! hudson-fleet 서버. 명령 줄(`hudson-fleet serve`)과 Mac 앱이 같이 쓴다.
+//!
+//! ```ignore
+//! match hudson_fleet::bind(Config::from_env()).await? {
+//!     Start::Ready(server) => server.run(hudson_fleet::shutdown_signal()).await?,
+//!     Start::AlreadyRunning => { /* 다른 hudson-fleet 이 이미 이 포트에서 돈다 */ }
+//! }
+//! ```
+
+use axum::{
+    Json, Router,
+    extract::{Path, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use fleet_core::{
+    Clock,
+    db::{Db, Run},
+    events,
+    job::{self, expand},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::HashMap, future::Future, net::SocketAddr, path::PathBuf, sync::Arc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+pub use fleet_core::runner::Runner;
+
+// 화면 파일은 실행 파일 안에 넣는다. 다른 서버에는 이 파일 하나만 복사하면 된다.
+const INDEX: &str = include_str!("../../ui/index.html");
+const APP_JS: &str = include_str!("../../ui/app.js");
+const STYLE: &str = include_str!("../../ui/style.css");
+
+/// 기존 hudson-fleet 대시보드가 8765 를 쓰므로 8770 을 기본으로 한다
+pub const DEFAULT_PORT: u16 = 8770;
+
+#[derive(Clone)]
+pub struct Config {
+    pub port: u16,
+    /// Job 파일 폴더. 이 안의 jobs/ 아래 *.toml 을 읽는다
+    pub jobs_dir: PathBuf,
+    /// 실행 기록(DB·출력)을 두는 폴더
+    pub data_dir: PathBuf,
+}
+
+impl Config {
+    /// 환경 변수가 있으면 그 값, 없으면 기본값 (Mac 앱이 쓴다. 명령 줄은 옵션으로 덮어쓴다).
+    pub fn from_env() -> Self {
+        let var = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        Self {
+            port: std::env::var("HUDSON_FLEET_APP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
+            jobs_dir: expand(&var("HUDSON_FLEET_JOBS_DIR", "~/hudson-fleet-jobs")),
+            data_dir: expand(&var("HUDSON_FLEET_APP_DATA", "~/.hudson-fleet-app")),
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+struct AppState {
+    clock: Clock,
+    port: u16,
+    jobs_dir: PathBuf,
+    data_dir: PathBuf,
+    db: Arc<Db>,
+    runner: Arc<Runner>,
+}
+
+type S = State<Arc<AppState>>;
+
+/// 포트를 연 서버. `run` 으로 돌린다.
+pub struct Server {
+    listener: TcpListener,
+    state: Arc<AppState>,
+}
+
+pub enum Start {
+    Ready(Server),
+    /// 다른 hudson-fleet 서버가 이미 이 포트에서 돈다 (터미널에서 켠 것 등)
+    AlreadyRunning,
+}
+
+/// DB 를 열고 포트를 잡는다. 포트를 hudson-fleet 이 이미 쓰고 있으면 AlreadyRunning.
+pub async fn bind(cfg: Config) -> Result<Start, String> {
+    std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("{} 를 만들지 못했습니다: {e}", cfg.data_dir.display()))?;
+    // 이 컴퓨터 안에서만 연다. 다른 서버와는 나중에 ssh 터널로 잇는다.
+    let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && is_fleet(cfg.port).await => return Ok(Start::AlreadyRunning),
+        Err(e) => return Err(format!("{addr} 를 열지 못했습니다 ({e}). 다른 프로그램이 쓰고 있으면 포트를 바꿔 주세요.")),
+    };
+    let db = Arc::new(Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("실행 기록 DB 를 열지 못했습니다: {e}"))?);
+    let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.join("logs")));
+    let state = Arc::new(AppState { clock: Clock::start(), port: cfg.port, jobs_dir: cfg.jobs_dir, data_dir: cfg.data_dir, db, runner });
+    Ok(Start::Ready(Server { listener, state }))
+}
+
+/// 그 포트에서 도는 것이 hudson-fleet 인지 상태 주소를 물어 본다.
+async fn is_fleet(port: u16) -> bool {
+    let probe = async {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        let req = format!("GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).await.ok()?;
+        let mut buf = Vec::new();
+        s.take(16 * 1024).read_to_end(&mut buf).await.ok()?;
+        Some(String::from_utf8_lossy(&buf).contains("\"jobs_dir\""))
+    };
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(2), probe).await, Ok(Some(true)))
+}
+
+impl Server {
+    pub fn runner(&self) -> Arc<Runner> {
+        self.state.runner.clone()
+    }
+
+    pub fn jobs_dir(&self) -> &std::path::Path {
+        &self.state.jobs_dir
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.state.data_dir
+    }
+
+    /// `shutdown` 이 끝날 때까지 요청을 받는다. 끝나면 도는 claude 도 끈다.
+    pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
+        let state = self.state;
+        let runner = state.runner.clone();
+        let app = Router::new()
+            .route("/", get(|| async { Html(INDEX) }))
+            .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
+            .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
+            .route("/api/status", get(status))
+            .route("/api/jobs", get(jobs))
+            .route("/api/run", post(run))
+            .route("/api/runs", get(runs))
+            .route("/api/runs/{id}", get(run_detail))
+            .route("/api/runs/{id}/stop", post(stop))
+            .layer(middleware::from_fn_with_state(state.clone(), guard))
+            .with_state(state);
+        let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
+        runner.kill_all();
+        result.map_err(|e| format!("서버가 멈췄습니다: {e}"))
+    }
+}
+
+/// Ctrl-C 나 SIGTERM(launchd 가 끌 때 보냄)을 기다린다.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    tokio::signal::ctrl_c().await.ok();
+}
+
+/// 다른 웹사이트가 이 서버로 실행 요청을 보내는 것(CSRF)과, 다른 주소 이름으로 들어오는 것(DNS rebinding)을 막는다.
+async fn guard(State(st): S, req: Request, next: Next) -> Response {
+    let mine = |h: &str, scheme: &str| {
+        h == format!("{scheme}127.0.0.1:{}", st.port) || h == format!("{scheme}localhost:{}", st.port)
+    };
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !mine(host, "") {
+        return err(StatusCode::FORBIDDEN, "허용하지 않은 주소입니다");
+    }
+    if req.method() != Method::GET {
+        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if !mine(origin, "http://") {
+                return err(StatusCode::FORBIDDEN, "다른 사이트에서 온 요청은 받지 않습니다");
+            }
+        }
+    }
+    next.run(req).await
+}
+
+fn err(code: StatusCode, msg: &str) -> Response {
+    (code, Json(json!({ "error": msg }))).into_response()
+}
+
+async fn status(State(st): S) -> Json<Value> {
+    let s = st.clock.status();
+    Json(json!({
+        "version": s.version,
+        "started_at": s.started_at,
+        "uptime_secs": s.uptime_secs,
+        "jobs_dir": st.jobs_dir,
+        "data_dir": st.data_dir,
+    }))
+}
+
+/// 저장한 Job 과 Job 마다 마지막 실행. 읽지 못한 파일은 problems 로.
+async fn jobs(State(st): S) -> Json<Value> {
+    let (jobs, problems) = job::load_all(&st.jobs_dir);
+    let last: HashMap<String, Run> = st.db.last_per_job().into_iter().map(|r| (r.job_id.clone(), r)).collect();
+    let list: Vec<Value> = jobs.iter().map(|j| json!({ "job": j, "last_run": last.get(&j.id) })).collect();
+    Json(json!({ "jobs": list, "problems": problems, "jobs_dir": st.jobs_dir }))
+}
+
+#[derive(Deserialize)]
+struct RunRequest {
+    job: String,
+}
+
+/// Job 하나를 돌린다. 파일은 누를 때마다 새로 읽는다 (고친 내용이 바로 반영되도록).
+async fn run(State(st): S, Json(req): Json<RunRequest>) -> Response {
+    let (jobs, _) = job::load_all(&st.jobs_dir);
+    let Some(job) = jobs.into_iter().find(|j| j.id == req.job) else {
+        return err(StatusCode::NOT_FOUND, "그런 Job 이 없습니다");
+    };
+    match st.runner.start(job) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, &e),
+    }
+}
+
+async fn runs(State(st): S) -> Json<Value> {
+    Json(json!({ "runs": st.db.recent(50) }))
+}
+
+/// 실행 하나와 그 진행 기록 (마지막 400줄).
+async fn run_detail(State(st): S, Path(id): Path<i64>) -> Response {
+    let Some(run) = st.db.get(id) else {
+        return err(StatusCode::NOT_FOUND, "그런 실행이 없습니다");
+    };
+    let log = std::fs::read_to_string(st.runner.log_path(id)).unwrap_or_default();
+    Json(json!({ "run": run, "events": events::from_log(&log, 400) })).into_response()
+}
+
+async fn stop(State(st): S, Path(id): Path<i64>) -> Response {
+    if st.runner.stop(id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        err(StatusCode::NOT_FOUND, "도는 중인 실행이 아닙니다")
+    }
+}

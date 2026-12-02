@@ -5,6 +5,9 @@
 //!   첫 줄에서 세션 id 를, 마지막 줄에서 답·오류 여부·비용을 꺼낸다.
 //! - Job 의 `tools` 만 묻지 않고 허용한다. 사람이 없으니 그 밖의 도구는 막힌다.
 //! - 시간 제한을 넘기거나 사람이 멈추면 claude 를 끈다. 실패하면 `retry` 만큼 다시 한다.
+//! - claude 는 자기만의 프로세스 그룹에서 돈다. 끌 때는 그룹 전체(claude 가 띄운 명령까지)에
+//!   먼저 끝내 달라고(SIGTERM) 하고, 5초 안에 안 끝나면 강제로(SIGKILL) 끈다.
+//!   claude 가 끝난 뒤 그룹에 남은 것(에이전트가 뒤에 띄워 둔 명령)도 정리한다.
 
 use crate::{
     db::{Db, Finish},
@@ -22,7 +25,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    process::{Child, Command},
     sync::Notify,
 };
 
@@ -46,6 +49,32 @@ const SESSION_VARS: &[&str] = &[
 
 /// 확인 명령에 주는 시간
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// 끝내 달라고 한 뒤 강제로 끄기까지 기다리는 시간
+const GRACE: Duration = Duration::from_secs(5);
+
+/// 프로세스 그룹 전체에 신호를 보낸다 (그룹 번호 = claude 의 pid).
+fn signal_group(pid: u32, sig: i32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(pid as i32), sig);
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, sig);
+}
+
+/// claude 와 그 그룹을 끈다: 먼저 SIGTERM, 안 끝나면 SIGKILL.
+async fn terminate(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        signal_group(pid, libc::SIGTERM);
+        if tokio::time::timeout(GRACE, child.wait()).await.is_ok() {
+            signal_group(pid, libc::SIGKILL); // 그룹에 남은 것까지
+            return;
+        }
+        signal_group(pid, libc::SIGKILL);
+    }
+    let _ = child.kill().await;
+}
 
 type Log = Arc<Mutex<File>>;
 
@@ -84,12 +113,21 @@ pub struct Runner {
     /// 실행할 claude. launchd 처럼 PATH 가 짧은 곳에서는 CLAUDE_BIN 으로 전체 경로를 준다
     claude: String,
     stops: Mutex<HashMap<i64, Arc<Notify>>>,
+    /// 도는 claude 의 pid (실행 번호 → pid). 앱을 끝낼 때 한꺼번에 끈다
+    pids: Mutex<HashMap<i64, u32>>,
 }
 
 impl Runner {
     pub fn new(db: Arc<Db>, logs: PathBuf) -> Self {
         let claude = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-        Self { db, logs, claude, stops: Mutex::new(HashMap::new()) }
+        Self { db, logs, claude, stops: Mutex::new(HashMap::new()), pids: Mutex::new(HashMap::new()) }
+    }
+
+    /// 도는 claude 를 모두 끈다 (앱·서버를 끝낼 때). 기다리지 않고 SIGTERM 만 보낸다.
+    pub fn kill_all(&self) {
+        for pid in self.pids.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            signal_group(*pid, libc::SIGTERM);
+        }
     }
 
     pub fn log_path(&self, id: i64) -> PathBuf {
@@ -192,10 +230,26 @@ impl Runner {
         for k in SESSION_VARS {
             cmd.env_remove(k);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return Outcome::Exited(format!("{} 를 실행하지 못함: {e}", self.claude)),
         };
+        let pid = child.id();
+        if let Some(pid) = pid {
+            self.pids.lock().unwrap_or_else(|e| e.into_inner()).insert(id, pid);
+        }
+        let outcome = self.watch(id, job, log, stop, &mut child).await;
+        if let Some(pid) = pid {
+            signal_group(pid, libc::SIGTERM); // 에이전트가 뒤에 띄워 두고 간 명령 정리
+            self.pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+        outcome
+    }
+
+    /// 띄운 claude 의 출력을 받아 적고, 끝나거나 시간이 넘거나 멈출 때까지 기다린다.
+    async fn watch(&self, id: i64, job: &Job, log: &Log, stop: &Notify, child: &mut Child) -> Outcome {
         if let Some(mut stdin) = child.stdin.take() {
             let prompt = job.prompt.clone();
             tokio::spawn(async move {
@@ -253,11 +307,11 @@ impl Runner {
         };
         match ended {
             Ended::Timeout => {
-                let _ = child.kill().await;
+                terminate(child).await;
                 Outcome::Timeout
             }
             Ended::Stop => {
-                let _ = child.kill().await;
+                terminate(child).await;
                 Outcome::Stopped
             }
             Ended::Exit(status) => match (reader.await.ok().flatten(), status) {
