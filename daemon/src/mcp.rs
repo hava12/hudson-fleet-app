@@ -1,7 +1,7 @@
 //! 작업 기록 도구(MCP). Claude Code 가 세션마다 하나씩 띄우고, 표준 입출력으로 JSON-RPC 를 한 줄씩 주고받는다.
 //!
 //! - 도구 이름·설명·규칙 문구는 기존 hudson-fleet(0.5.73)과 글자까지 같다. `mcp_tools.json` 은 기존 코드에서 뽑은 것이다.
-//!   도구 이름이 `mcp__plugin_hudson-fleet_fleet__*` 로 규칙과 스킬에 박혀 있으므로 플러그인 이름 hudson-fleet, 서버 이름 fleet 을 지킨다.
+//!   다만 도구 이름은 플러그인 없이 MCP 서버 `hudson-fleet` 으로 등록하므로 `mcp__hudson-fleet__*` 다 ([MCP 연결], mcp_link.rs).
 //! - 기존과 달리 앱 서버를 거치지 않고 같은 DB 에 바로 적는다. 앱이 꺼져 있어도 기록된다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).

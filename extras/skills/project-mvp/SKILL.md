@@ -27,7 +27,7 @@ description: 기획명세서를 읽어 첫 판(MVP) 범위를 정하고, 그중 
 
 ## 0단계: 명세서 찾기
 
-1. hudson-fleet 프로젝트면 `project_list`로 프로젝트를 고르고 `project_history(id)`의 `spec_file`을 쓴다. 도구가 지연 로드면 ToolSearch로 `select:mcp__plugin_hudson-fleet_fleet__project_list,mcp__plugin_hudson-fleet_fleet__project_history`
+1. hudson-fleet 프로젝트면 `project_list`로 프로젝트를 고르고 `project_history(id)`의 `spec_file`을 쓴다. 도구가 지연 로드면 ToolSearch로 `select:mcp__hudson-fleet__project_list,mcp__hudson-fleet__project_history`
 2. 없으면 현재 폴더의 `<폴더이름>-기획명세서.html`을 쓴다.
 3. 명세서가 없으면 멈추고 `project-spec` 스킬을 먼저 돌리자고 말한다. 기준 없이 범위를 정하면 근거를 대지 못한다.
 

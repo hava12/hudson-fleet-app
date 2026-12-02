@@ -69,7 +69,7 @@ window.HFViews = (() => {
       status,
       edit === 'all' ? h('select', { 'aria-label': '종류', onchange: (e) => upd({ tag: e.target.value }) }, TAGS.map((x) => h('option', { value: x, selected: x === t.tag }, x))) : null,
       projects,
-      edit === 'all' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm('이 작업 기록을 지울까요?')) upd({ delete: true }) } }, '지우기') : null)
+      edit === 'all' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: '이 작업 기록을 지울까요?', body: t.text, ok: '지우기', danger: true })) upd({ delete: true }) } }, '지우기') : null)
   }
 
   // 분류별로 묶기 (남은 일·중단은 펼친 채로)
@@ -174,12 +174,13 @@ window.HFViews = (() => {
         h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
         node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
         h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
-          const t = prompt('화면에서 쓸 세션 제목 (비우면 원래 제목)', o.title || '')
-          if (t === null) return
+          const r = await HF.ask({ title: '세션 제목 바꾸기', body: '이 앱 화면에서만 쓰는 제목이에요. 비우면 원래 제목으로 돌아가요.', ok: '바꾸기', fields: [{ label: '제목', value: o.title || '' }] })
+          if (!r) return
+          const t = r[0]
           try { await HF.api('/api/title', { sid, title: t }); reload() } catch (e) { HF.toast(e.message) }
         } }, '제목 바꾸기'),
         node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
-          if (!confirm('이 세션을 끝낼까요? 하던 일이 멈춥니다.')) return
+          if (!(await HF.ask({ title: '이 세션을 끝낼까요?', body: '하던 일이 멈춥니다.', ok: '세션 끝내기', danger: true }))) return
           try { const r = await HF.api('/api/stop', { sid }); HF.toast(r.text || '종료 신호를 보냈어요') } catch (e) { HF.toast(e.message) }
         } }, '세션 끝내기') : null),
       node ? null : h('p', { class: 'sub' }, '이 세션은 끝났어요.'),
@@ -284,21 +285,21 @@ window.HFViews = (() => {
         h('span', { class: 'sub' }, `#${p.id}`),
         h('select', { 'aria-label': '영역', onchange: (e) => post('/api/project', { ...body, area_id: Number(e.target.value) || null }) },
           h('option', { value: '' }, '영역 없음'), areas.filter((a) => !a.archived_at || a.id === p.area_id).map((a) => h('option', { value: a.id, selected: a.id === p.area_id }, a.name))),
-        h('select', { 'aria-label': '상태', onchange: (e) => {
+        h('select', { 'aria-label': '상태', onchange: async (e) => {
           const v = e.target.value
-          if (v === 'done' && todo && !confirm(`"${p.name}" 의 남은 일 ${todo}건은 반려(비고: 프로젝트 끝남)로 정리됩니다.\n다른 프로젝트로 옮길 일이 있으면 취소하고, 작업 목록을 펼쳐 프로젝트 칸을 바꾸세요.`)) { e.target.value = p.status; return }
+          if (v === 'done' && todo && !(await HF.ask({ title: `"${p.name}" 을 끝낼까요?`, body: `남은 일 ${todo}건은 반려(비고: 프로젝트 끝남)로 정리돼요. 다른 프로젝트로 옮길 일이 있으면 취소하고, 작업 목록을 펼쳐 프로젝트 칸을 바꾸세요.`, ok: '끝내기' }))) { e.target.value = p.status; return }
           post('/api/project', { ...body, status: v })
         } }, Object.entries(PST).map(([k, v]) => h('option', { value: k, selected: k === p.status }, v))),
         h('span', { class: 'sub' }, `${p.start || ''}${p.end ? ` ~ ${p.end}` : ''}`),
         h('span', { class: 'sub' }, `남은 일 ${todo}, 세션 ${sessions}개`),
         h('span', { class: 'pacts' },
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => {
-            const name = prompt('프로젝트 이름', p.name); if (name === null) return
-            const done = prompt('완료 조건 (한 줄)', p.done_when); if (done === null) return
-            post('/api/project', { ...body, name, done_when: done })
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+            const r = await HF.ask({ title: '프로젝트 고치기', ok: '저장', fields: [{ label: '이름', value: p.name }, { label: '완료 조건 (한 줄)', value: p.done_when }] })
+            if (!r) return
+            post('/api/project', { ...body, name: r[0], done_when: r[1] })
           } }, '고치기'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${p.name}" 을 숨길까요? 그 작업이 화면에서 빠지고, 에이전트는 계속 기록합니다.`)) post('/api/project', { id: p.id, hidden: true }) } }, '숨기기'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${p.name}" 을 지울까요? 작업과 자료는 프로젝트 없음으로 남습니다.`)) post('/api/project', { id: p.id, delete: true }) } }, '지우기'))),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${p.name}" 을 숨길까요?`, body: '그 작업이 화면에서 빠지고, 에이전트는 계속 기록합니다.', ok: '숨기기' })) post('/api/project', { id: p.id, hidden: true }) } }, '숨기기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${p.name}" 을 지울까요?`, body: '작업과 자료는 프로젝트 없음으로 남습니다.', ok: '지우기', danger: true })) post('/api/project', { id: p.id, delete: true }) } }, '지우기'))),
       h('p', { class: 'pdone' }, h('span', { class: 'sub' }, '완료 조건 '), p.done_when),
       open ? h('div', { class: 'pbody' },
         h('h3', {}, '프로젝트 흐름'),
@@ -341,9 +342,9 @@ window.HFViews = (() => {
         areasLive.length ? areasLive.map((a) => h('div', { class: 'trow' },
           h('div', { class: 'grow' }, h('b', {}, a.name), a.keep ? h('span', { class: 'sub' }, `  ${a.keep}`) : null,
             h('div', { class: 'chips' }, d.projects.filter((p) => p.area_id === a.id && p.status !== 'done' && !p.hidden_at).map((p) => h('span', { class: 'pill' }, p.name)))),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { const n = prompt('영역 이름', a.name); if (n === null) return; const k = prompt('유지할 상태', a.keep || ''); if (k === null) return; post('/api/area', { id: a.id, name: n, keep: k }) } }, '고치기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const r = await HF.ask({ title: '영역 고치기', ok: '저장', fields: [{ label: '영역 이름', value: a.name }, { label: '유지할 상태', value: a.keep || '' }] }); if (r) post('/api/area', { id: a.id, name: r[0], keep: r[1] }) } }, '고치기'),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: true }) }, '보관'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${a.name}" 영역을 지울까요?`)) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))) : h('p', { class: 'sub' }, '영역은 끝나지 않고 계속 지킬 책임이에요. 예: 건강, 회사 백엔드'))
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))) : h('p', { class: 'sub' }, '영역은 끝나지 않고 계속 지킬 책임이에요. 예: 건강, 회사 백엔드'))
     } else if (pst.tab === 'r') {
       const q = h('input', { 'aria-label': '자료 찾기', placeholder: '낱말로 찾기', value: pst.q || '', oninput: (e) => { pst.q = e.target.value; HF.changed('para', null); renderPara(); const el = document.querySelector('#para-body input'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) } } })
       const words = (pst.q || '').toLowerCase().split(/\s+/).filter(Boolean)
@@ -352,7 +353,7 @@ window.HFViews = (() => {
         list.length ? list.map((r) => h('details', { class: 'res' },
           h('summary', {}, h('b', {}, r.title), h('span', { class: 'sub' }, `  ${r.summary}${r.project ? `, ${r.project}` : ''}${r.area ? `, ${r.area}` : ''}`)),
           HF.md(r.body || ''),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${r.title}" 자료를 지울까요?`)) post('/api/resource', { id: r.id }) } }, '지우기'))) : h('p', { class: 'sub' }, '자료가 없어요. 에이전트에게 "자료로 남겨 줘"라고 하면 여기에 쌓여요.'))
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${r.title}" 자료를 지울까요?`, ok: '지우기', danger: true })) post('/api/resource', { id: r.id }) } }, '지우기'))) : h('p', { class: 'sub' }, '자료가 없어요. 에이전트에게 "자료로 남겨 줘"라고 하면 여기에 쌓여요.'))
     } else {
       const doneP = visible.filter((p) => p.status === 'done')
       const archived = d.areas.filter((a) => a.archived_at)
@@ -360,7 +361,7 @@ window.HFViews = (() => {
         h('h3', {}, `끝난 프로젝트 ${doneP.length}`), doneP.map((p) => projectRow(p, d.areas)),
         h('h3', {}, `보관한 영역 ${archived.length}`), archived.map((a) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, a.name),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: false }) }, '되살리기'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { if (confirm(`"${a.name}" 영역을 지울까요?`)) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
     }
     $('para-body').replaceChildren(body)
   }
@@ -376,5 +377,121 @@ window.HFViews = (() => {
     },
   }
 
-  return { live, para }
+  // ── 설정 ──
+  // [MCP 연결]: Claude Code 에 이 앱의 작업 기록 도구를 MCP 서버로 등록한다 (claude mcp add / remove).
+  let mcp = null // 마지막으로 읽은 연결 상태
+  let mcpAt = 0
+  let mcpBusy = false
+  const MCP_STATE = {
+    connected: ['on', '연결됨', '새로 여는 Claude Code 세션마다 이 앱의 작업 기록 도구가 함께 떠요.'],
+    elsewhere: ['warn', '다른 곳을 가리킴', '같은 이름(hudson-fleet)이 다른 실행 파일로 등록돼 있어요. 앱을 옮겼거나 개발용으로 등록한 것일 수 있어요. [다시 연결]을 누르면 이 앱으로 바꿔요.'],
+    none: ['off', '연결 안 됨', '연결하면 Claude Code 세션이 일을 시작하고 끝낼 때마다 이 앱에 기록해요. 현황의 최근 작업, 남은 작업, 프로젝트 흐름이 여기서 채워져요.'],
+    no_claude: ['off', 'Claude Code 를 찾지 못함', ''],
+  }
+
+  async function loadMcp(force, maxAge = 30000) {
+    // claude mcp get 은 Claude Code 를 한 번 띄워 0.5초쯤 걸리므로 자주 묻지 않는다 (설정 화면 30초, 그 밖 5분)
+    if (!force && mcp && Date.now() - mcpAt < maxAge) return
+    try { mcp = await HF.api('/api/mcp'); mcpAt = Date.now() } catch { /* 그대로 */ }
+  }
+
+  async function mcpDot() {
+    await loadMcp(false, 300000)
+    const dot = document.getElementById('mcp-dot')
+    if (!dot || !mcp) return
+    // 설정 메뉴 옆 점: 연결 안 됐을 때만 주황
+    dot.hidden = mcp.state === 'connected'
+    dot.title = MCP_STATE[mcp.state]?.[1] || ''
+  }
+
+  async function mcpAction(action) {
+    if (action === 'disconnect') {
+      const yes = await HF.ask({
+        title: 'MCP 연결을 끊을까요?',
+        body: '새로 여는 Claude Code 세션부터 작업 기록 도구가 빠져요. 이미 쌓인 기록은 그대로 남아요.\n실행할 명령: claude mcp remove --scope user hudson-fleet',
+        ok: '연결 끊기', danger: true,
+      })
+      if (!yes) return
+    } else {
+      const yes = await HF.ask({
+        title: 'Claude Code 에 MCP 를 등록할까요?',
+        body: `Claude Code 사용자 설정(~/.claude.json)의 MCP 목록에 한 줄을 더해요. 다른 설정은 바꾸지 않아요.\n실행할 명령: claude mcp add --scope user hudson-fleet -- ${mcp?.command || '<이 앱> mcp'}`,
+        ok: mcp?.state === 'elsewhere' ? '다시 연결' : 'MCP 연결',
+      })
+      if (!yes) return
+    }
+    mcpBusy = true
+    renderSettings()
+    try {
+      mcp = await HF.api('/api/mcp', { action })
+      mcpAt = Date.now()
+      HF.toast(action === 'connect' ? 'MCP 를 연결했어요. 이미 열린 세션은 /mcp 에서 다시 연결하거나 새로 열면 기록돼요.' : 'MCP 연결을 끊었어요')
+    } catch (e) {
+      HF.toast(e.message)
+      await loadMcp(true)
+    }
+    mcpBusy = false
+    renderSettings()
+    mcpDot()
+  }
+
+  let dirs = null
+  function renderSettings() {
+    const { h } = HF
+    const box = document.getElementById('settings-mcp')
+    if (!box) return
+    if (!mcp) {
+      box.replaceChildren(h('h2', { id: 'settings-mcp-title' }, 'Claude Code MCP 연결'), h('p', { class: 'sub' }, '확인 중…'))
+      return
+    }
+    const [tone, label, text] = MCP_STATE[mcp.state] || ['off', mcp.state, '']
+    const btn = (action, name, cls) => h('button', { class: cls, type: 'button', disabled: mcpBusy || mcp.state === 'no_claude', onclick: () => mcpAction(action) }, mcpBusy ? '처리 중…' : name)
+    const acts = mcp.state === 'connected'
+      ? [btn('connect', '다시 연결', 'btn ghost'), btn('disconnect', '연결 끊기', 'btn ghost')]
+      : mcp.state === 'elsewhere'
+        ? [btn('connect', '다시 연결', 'btn'), btn('disconnect', '연결 끊기', 'btn ghost')]
+        : [btn('connect', 'MCP 연결', 'btn')]
+    const sig = JSON.stringify([mcp, mcpBusy])
+    if (!HF.changed('settings-mcp', sig)) return
+    box.replaceChildren(
+      h('div', { class: 'dhead' }, h('h2', { id: 'settings-mcp-title' }, 'Claude Code MCP 연결'), h('span', { class: `pill mcp-${tone}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label)),
+      h('p', { class: 'mcp-text' }, mcp.state === 'no_claude' ? mcp.message : text),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, '등록 이름'), h('dd', { class: 'mono' }, mcp.name)),
+        h('div', {}, h('dt', {}, '이 앱의 명령'), h('dd', { class: 'mono' }, mcp.command)),
+        mcp.current && mcp.current !== mcp.command ? h('div', {}, h('dt', {}, '지금 등록된 명령'), h('dd', { class: 'mono' }, mcp.current)) : null,
+        mcp.check ? h('div', {}, h('dt', {}, 'Claude Code 확인'), h('dd', {}, mcp.healthy ? `실행 확인됨 (${mcp.check})` : mcp.check)) : null,
+        mcp.scope ? h('div', {}, h('dt', {}, '범위'), h('dd', {}, mcp.scope)) : null),
+      h('div', { class: 'acts' }, acts),
+      h('details', { class: 'tmore' }, h('summary', {}, '무엇을 하나요'),
+        h('ul', {},
+          h('li', {}, '연결: claude mcp add --scope user hudson-fleet -- (이 앱) mcp. 같은 이름이 있으면 먼저 지우고 다시 등록해요.'),
+          h('li', {}, '그 뒤 Claude Code 가 세션마다 이 앱을 창 없이 기록 도구로 띄워요 (표준 입출력). 기록은 이 Mac 의 앱 DB 에만 쌓여요.'),
+          h('li', {}, '도구 이름은 mcp__hudson-fleet__task_start 처럼 보여요.'),
+          h('li', {}, '연결 끊기: claude mcp remove --scope user hudson-fleet. 쌓인 기록은 지우지 않아요.'))))
+  }
+
+  function renderDirs() {
+    const { h } = HF
+    const box = document.getElementById('settings-dirs')
+    if (!box || !dirs || !HF.changed('settings-dirs', JSON.stringify(dirs))) return
+    box.replaceChildren(
+      h('h2', { id: 'settings-dirs-title' }, '폴더'),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, 'Job·워크플로우 파일'), h('dd', { class: 'mono' }, dirs.jobs_dir)),
+        h('div', {}, h('dt', {}, '기록·결과물'), h('dd', { class: 'mono' }, dirs.data_dir)),
+        h('div', {}, h('dt', {}, '버전'), h('dd', { class: 'mono' }, dirs.version))))
+  }
+
+  const settings = {
+    async tick() {
+      renderSettings()
+      if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
+      renderDirs()
+      await loadMcp(false)
+      renderSettings()
+    },
+  }
+
+  return { live, para, settings, mcpDot }
 })()

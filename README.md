@@ -23,6 +23,21 @@ cd app && cargo tauri build      # → target/release/bundle/macos/hudson-fleet.
 - 개발 중에는 `cargo run -p hudson-fleet-app` 으로 바로 띄울 수 있습니다 (이때 권한은 터미널 것을 빌려 씁니다).
 - 처음 한 번 `cargo install tauri-cli --version "^2" --locked` 가 필요합니다. 아이콘 원본은 `app/icon-source.png` 이고, 바꾸면 `cd app && cargo tauri icon icon-source.png -o icons` 로 다시 만듭니다 (Mac 에 필요한 것만 남깁니다).
 
+## Claude Code 에 MCP 연결 (작업 기록)
+
+세션 안의 Claude 가 "이 일 시작, 끝"을 이 앱에 적으려면 작업 기록 도구를 Claude Code 에 MCP 서버로 등록해야 합니다.
+앱의 **설정(사이드바 톱니바퀴) → [MCP 연결]** 을 누르면 앱이 아래 명령 하나를 실행합니다. 플러그인은 쓰지 않습니다.
+
+```
+claude mcp add --scope user hudson-fleet -- /Applications/hudson-fleet.app/Contents/MacOS/hudson-fleet-app mcp
+```
+
+- Claude Code 사용자 설정(`~/.claude.json`)의 MCP 목록에 한 줄이 생깁니다. 같은 이름이 있으면 먼저 지우고 다시 등록합니다.
+- 그 뒤 Claude Code 가 세션마다 이 실행 파일을 창 없이 `mcp` 로 띄우고(표준 입출력), 도구는 `mcp__hudson-fleet__task_start` 처럼 보입니다.
+  도구는 앱 서버를 거치지 않고 `~/.hudson-fleet-app/fleet.db` 에 바로 적으므로 앱이 꺼져 있어도 기록됩니다.
+- 상태는 `claude mcp get hudson-fleet` 로 봅니다 (Claude Code 가 한 번 띄워 본 결과까지). [연결 끊기]는 `claude mcp remove --scope user hudson-fleet` 이고, 쌓인 기록은 지우지 않습니다.
+- 이미 열린 세션은 `/mcp` 에서 다시 연결하거나 새로 열어야 도구가 생깁니다.
+
 ## 서버만 실행 (Linux 서버, 개발)
 
 ```
@@ -133,16 +148,19 @@ needs = ["hello", "files"]
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
+| `GET /api/mcp` | Claude Code MCP 연결 상태: `connected` · `elsewhere`(다른 실행 파일을 가리킴) · `none` · `no_claude` |
+| `POST /api/mcp` `{action: "connect" \| "disconnect"}` | MCP 등록·해제 (`claude mcp add` / `remove`) |
 
 ## 폴더
 
 | 폴더 | 하는 일 |
 | --- | --- |
 | `core/` | 실행기·DB·Job 파일 (서버와 Mac 앱이 같이 쓰는 Rust 라이브러리) |
-| `daemon/` | 서버(`lib.rs`, Mac 앱도 씀)와 실행 파일 `hudson-fleet`. 지금은 `serve`, 나중에 `mcp`·`attach` |
+| `daemon/` | 서버(`lib.rs`, Mac 앱도 씀)와 실행 파일 `hudson-fleet`: `serve`, `mcp`(작업 기록 도구), `import-old`(기존 hudson-fleet 데이터 가져오기) |
 | `app/` | Mac 앱 (Tauri). 창·메뉴 막대·서버 |
 | `ui/` | 화면 (HTML·JS·CSS). 브라우저와 앱 창이 같이 씀 |
 | `examples/` | 예시 Job |
+| `extras/` | 기존 hudson-fleet 의 기획 스킬·에이전트 (2단계에서 쓸 예정, 아직 설치하지 않음) |
 
 Job 하나의 claude 는 자기만의 프로세스 그룹에서 돕니다. 멈추거나 끝낼 때 그룹 전체(claude 가 띄운 명령까지)에 SIGTERM, 5초 안에 안 끝나면 SIGKILL 을 보내고, claude 가 끝난 뒤 그룹에 남은 것도 정리합니다.
 

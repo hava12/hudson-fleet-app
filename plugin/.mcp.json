@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "fleet": {
-      "command": "/Applications/hudson-fleet.app/Contents/MacOS/hudson-fleet-app",
-      "args": ["mcp"]
-    }
-  }
-}

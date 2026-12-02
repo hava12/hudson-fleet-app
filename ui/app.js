@@ -70,6 +70,31 @@
     toast.timer = setTimeout(() => (t.hidden = true), 5000)
   }
 
+  // 확인·입력 창. Mac 앱의 웹뷰(wry)는 confirm·prompt 를 띄우지 못해 늘 취소로 끝나므로 화면 안에 직접 그린다.
+  // 칸이 없으면 확인을 누를 때 true, 칸이 있으면 입력한 값들의 배열, 취소하면 null.
+  function ask({ title, body = '', ok = '확인', danger = false, fields = [] }) {
+    const dlg = $('ask')
+    $('ask-title').textContent = title
+    $('ask-body').textContent = body
+    $('ask-body').hidden = !body
+    const inputs = fields.map((f, i) => h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '' }))
+    $('ask-fields').replaceChildren(...fields.map((f, i) => h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), inputs[i])))
+    $('ask-ok').textContent = ok
+    $('ask-ok').classList.toggle('danger', danger)
+    return new Promise((resolve) => {
+      const finish = (v) => {
+        $('ask-form').onsubmit = $('ask-cancel').onclick = dlg.oncancel = null
+        if (dlg.open) dlg.close()
+        resolve(v)
+      }
+      $('ask-form').onsubmit = (e) => { e.preventDefault(); finish(fields.length ? inputs.map((x) => x.value) : true) }
+      $('ask-cancel').onclick = () => finish(null)
+      dlg.oncancel = (e) => { e.preventDefault(); finish(null) } // Esc
+      dlg.showModal()
+      ;(inputs[0] || $('ask-cancel')).focus()
+    })
+  }
+
   async function copy(text, btn) {
     try {
       await navigator.clipboard.writeText(text)
@@ -234,10 +259,11 @@
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
+    else if (hash === '#settings') Object.assign(sel, { view: 'settings' })
     else Object.assign(sel, { view: 'live' })
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
-    for (const v of ['live', 'flows', 'jobs', 'para']) $(`view-${v}`).hidden = sel.view !== v
+    for (const v of ['live', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
       const on = a.dataset.view === sel.view
       a.classList.toggle('on', on)
@@ -623,7 +649,10 @@
         jobs.push(window.HFViews.live.tick())
       } else if (sel.view === 'para') {
         jobs.push(window.HFViews.para.tick(sel.paraProject))
+      } else if (sel.view === 'settings') {
+        jobs.push(window.HFViews.settings.tick())
       }
+      jobs.push(window.HFViews.mcpDot())
       await Promise.all(jobs)
     } finally {
       busy = false
@@ -631,7 +660,7 @@
   }
 
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
-  window.HF = { h, s, api, toast, changed, block, md, go }
+  window.HF = { h, s, api, toast, changed, block, md, go, ask }
 
   route()
   setInterval(tick, 2000)

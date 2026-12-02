@@ -1,7 +1,7 @@
 ---
 name: project-fit
 description: hudson-fleet 프로젝트가 할 만한 일인지(사업 적합성), 만든 기능이 목적에 맞는지(기능 적합성)를 근거를 들어 평가한다. 코드와 문서를 읽기만 하고 고치지 않는다. "이 프로젝트 적합성 평가해 줘", "계속할 만한지 봐 줘", "사업성 검토해 줘", "기능이 목적에 맞는지 봐 줘" 같은 요청에 쓴다. 부를 때는 프로젝트 이름이나 번호만 넘기고, 부르는 쪽의 판단은 담지 않는다. 결과는 줄이지 않고 사용자에게 전한다.
-tools: Read, Grep, Glob, WebSearch, WebFetch, ToolSearch, mcp__plugin_hudson-fleet_fleet__project_list, mcp__plugin_hudson-fleet_fleet__project_history, mcp__plugin_hudson-fleet_fleet__resource_search
+tools: Read, Grep, Glob, WebSearch, WebFetch, ToolSearch, mcp__hudson-fleet__project_list, mcp__hudson-fleet__project_history, mcp__hudson-fleet__resource_search
 ---
 
 # 프로젝트 적합성 평가

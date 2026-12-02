@@ -162,7 +162,7 @@ description: 사람이 정한 것(사전 기획, 대화, 완료 조건)을 기�
 
 1. **사람이 정한 것(두 편 모두, 가장 먼저)**: 명세서의 사전 기획 탭, 이미 있는 명세서에서 근거가 `대화(날짜)`인 항목, fleet 완료 조건, 이 대화에서 정한 범위·정책·결정. 이것이 기준이다. 출처를 `사전 기획 N장`, `대화(날짜)`로 적는다.
 2. **진행 기록(두 편 모두)** — hudson-fleet 기록이 있으면 먼저 쓴다.
-   - `project_list`로 이 프로젝트를 고르고(이름·완료 조건으로 판단, 애매하면 사용자에게 한 번 묻는다) `project_history(id)`를 부른다. 도구가 지연 로드면 ToolSearch로 `select:mcp__plugin_hudson-fleet_fleet__project_list,mcp__plugin_hudson-fleet_fleet__project_history`
+   - `project_list`로 이 프로젝트를 고르고(이름·완료 조건으로 판단, 애매하면 사용자에게 한 번 묻는다) `project_history(id)`를 부른다. 도구가 지연 로드면 ToolSearch로 `select:mcp__hudson-fleet__project_list,mcp__hudson-fleet__project_history`
    - 기획 편에 쓰는 것: 완료 조건 → 기획 1장 목적·성공 기준·범위 / 작업 상태 → 기획 5장 상태 / 작업 흐름도 → 기획 7장 초안 / 자료 → 결정 근거
    - 개발 편에 쓰는 것: 작업(날짜·결과)과 push 커밋(`remote`·`cwd`가 이 저장소인 것만) → 개발 3장
    - 그다음 `git log --date=short --pretty='%ad %s' -n 200`, `CHANGELOG*`로 빈 곳을 채운다. fleet 기록이 없으면 이것만 쓴다.

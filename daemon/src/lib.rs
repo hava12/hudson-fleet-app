@@ -32,6 +32,7 @@ use tokio::{
 };
 
 pub mod mcp;
+pub mod mcp_link;
 
 pub use fleet_core::engine::{ApprovalHook, CountHook, Hooks};
 pub use fleet_core::runner::Runner;
@@ -44,6 +45,9 @@ const FLEET_JS: &str = include_str!("../../ui/fleet.js");
 
 /// 기존 hudson-fleet 대시보드가 8765 를 쓰므로 8770 을 기본으로 한다
 pub const DEFAULT_PORT: u16 = 8770;
+
+/// 실행 기록·작업 기록 DB 를 두는 기본 폴더
+pub const DEFAULT_DATA_DIR: &str = "~/.hudson-fleet-app";
 
 #[derive(Clone)]
 pub struct Config {
@@ -61,7 +65,7 @@ impl Config {
         Self {
             port: std::env::var("HUDSON_FLEET_APP_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
             jobs_dir: expand(&var("HUDSON_FLEET_JOBS_DIR", "~/hudson-fleet-jobs")),
-            data_dir: expand(&var("HUDSON_FLEET_APP_DATA", "~/.hudson-fleet-app")),
+            data_dir: expand(&var("HUDSON_FLEET_APP_DATA", DEFAULT_DATA_DIR)),
         }
     }
 
@@ -83,6 +87,8 @@ struct AppState {
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
+    /// [MCP 연결]: 작업 기록 도구를 Claude Code 에 등록
+    mcp_link: mcp_link::McpLink,
 }
 
 type S = State<Arc<AppState>>;
@@ -172,6 +178,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let on_session = hooks.on_session.clone();
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
+    let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -183,6 +190,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         live: Arc::new(Live::new()),
         watcher,
         on_session,
+        mcp_link,
     });
     Ok(Start::Ready(Server { listener, state }))
 }
@@ -267,6 +275,7 @@ impl Server {
             .route("/api/resource", post(delete_resource))
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
+            .route("/api/mcp", get(mcp_status).post(mcp_change))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
@@ -602,6 +611,30 @@ async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
             Json(json!({ "text": format!("{} 종료 신호 보냄", s["name"].as_str().unwrap_or("세션")) })).into_response()
         }
         _ => err(StatusCode::NOT_FOUND, "실행 중인 세션이 아님"),
+    }
+}
+
+/// [MCP 연결] 상태: Claude Code 에 이 앱의 작업 기록 도구가 등록돼 있나
+async fn mcp_status(State(st): S) -> Json<Value> {
+    Json(blocking(move || st.mcp_link.status()).await)
+}
+
+#[derive(Deserialize)]
+struct McpRequest {
+    /// connect · disconnect
+    action: String,
+}
+
+async fn mcp_change(State(st): S, Json(b): Json<McpRequest>) -> Response {
+    let r = blocking(move || match b.action.as_str() {
+        "connect" => st.mcp_link.connect(),
+        "disconnect" => st.mcp_link.disconnect(),
+        _ => Err("connect 나 disconnect 만 됩니다".into()),
+    })
+    .await;
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
     }
 }
 
