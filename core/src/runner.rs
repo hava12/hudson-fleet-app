@@ -26,7 +26,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
-    sync::Notify,
+    sync::{Notify, broadcast},
 };
 
 /// 이 서버를 띄운 Claude Code 세션의 표시. Job 세션에 물려주면 Job 세션이 그 세션의 일부로 여겨지므로 뺀다.
@@ -115,12 +115,31 @@ pub struct Runner {
     stops: Mutex<HashMap<i64, Arc<Notify>>>,
     /// 도는 claude 의 pid (실행 번호 → pid). 앱을 끝낼 때 한꺼번에 끈다
     pids: Mutex<HashMap<i64, u32>>,
+    /// 실행이 끝날 때마다 그 번호를 알린다 (워크플로우 엔진이 다음 단계로 넘어가려고 듣는다)
+    done: broadcast::Sender<i64>,
 }
 
 impl Runner {
     pub fn new(db: Arc<Db>, logs: PathBuf) -> Self {
         let claude = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-        Self { db, logs, claude, stops: Mutex::new(HashMap::new()), pids: Mutex::new(HashMap::new()) }
+        Self::with_claude(db, logs, claude)
+    }
+
+    /// 실행할 claude 를 직접 준다 (시험에서 가짜 claude 를 쓸 때).
+    pub fn with_claude(db: Arc<Db>, logs: PathBuf, claude: String) -> Self {
+        Self {
+            db,
+            logs,
+            claude,
+            stops: Mutex::new(HashMap::new()),
+            pids: Mutex::new(HashMap::new()),
+            done: broadcast::channel(256).0,
+        }
+    }
+
+    /// 실행이 끝날 때마다 실행 번호를 받는다.
+    pub fn subscribe(&self) -> broadcast::Receiver<i64> {
+        self.done.subscribe()
     }
 
     /// 도는 claude 를 모두 끈다 (앱·서버를 끝낼 때). 기다리지 않고 SIGTERM 만 보낸다.
@@ -176,6 +195,7 @@ impl Runner {
         });
         self.db.finish(id, &finish);
         self.stops.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let _ = self.done.send(id);
     }
 
     async fn attempts(&self, id: i64, job: &Job, log: &Log, stop: &Notify) -> Finish {

@@ -1,0 +1,379 @@
+//! 워크플로우 엔진: Flow 하나를 DAG 순서대로 돌린다.
+//!
+//! - `needs` 가 모두 성공한 단계부터 시작한다. 그런 단계가 여럿이면 동시에 돈다.
+//! - Job 단계는 실행기(runner)에 맡기고, 승인 단계는 '사람을 기다림'으로 두고 알린다.
+//! - 한 단계라도 실패하거나 멈추면 더 시작하지 않는다. 도는 단계가 끝나길 기다린 뒤 실패로 끝낸다.
+//! - 상태의 원본은 DB 다. 실행이 끝나거나 사람이 결정할 때마다 DB 를 다시 읽어 다음 할 일을 정한다.
+
+use crate::{
+    db::{Db, FlowStep},
+    flow::Flow,
+    job,
+    runner::Runner,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, broadcast::error::RecvError};
+
+/// 승인을 기다리기 시작할 때 (제목, 내용). 앱은 macOS 알림을 띄운다.
+pub type ApprovalHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// 기다리는 승인 수가 바뀔 수 있을 때 (지금 수). 앱은 Dock 배지와 메뉴 막대에 보인다.
+pub type CountHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+#[derive(Clone, Default)]
+pub struct Hooks {
+    pub on_approval: Option<ApprovalHook>,
+    pub on_waiting_count: Option<CountHook>,
+}
+
+pub struct Engine {
+    db: Arc<Db>,
+    runner: Arc<Runner>,
+    jobs_dir: PathBuf,
+    hooks: Hooks,
+    /// 도는 워크플로우마다 깨우는 신호 (사람의 결정, 멈추기)
+    wakes: Mutex<HashMap<i64, Arc<Notify>>>,
+    stopping: Mutex<HashSet<i64>>,
+}
+
+enum Advance {
+    /// 끝: (상태, 이유)
+    Done(&'static str, Option<String>),
+    /// 방금 단계를 시작했으니 한 번 더 본다
+    Again,
+    /// 실행이 끝나거나 사람이 결정할 때까지 기다린다
+    Wait,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Engine {
+    pub fn new(db: Arc<Db>, runner: Arc<Runner>, jobs_dir: PathBuf, hooks: Hooks) -> Self {
+        Self { db, runner, jobs_dir, hooks, wakes: Mutex::new(HashMap::new()), stopping: Mutex::new(HashSet::new()) }
+    }
+
+    /// 워크플로우를 뒤에서 돌리기 시작하고 실행 번호를 돌려준다.
+    pub fn start(self: &Arc<Self>, flow: Flow) -> Result<i64, String> {
+        let id = self.db.start_flow(&flow)?;
+        let wake = Arc::new(Notify::new());
+        lock(&self.wakes).insert(id, wake.clone());
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.drive(id, wake).await });
+        Ok(id)
+    }
+
+    /// 승인 칸에 결정을 적고 그 워크플로우를 깨운다.
+    pub fn decide(&self, id: i64, step: &str, ok: bool, note: Option<String>) -> Result<(), String> {
+        self.db.decide(id, step, ok, note.as_deref())?;
+        self.wake(id);
+        self.count_changed();
+        Ok(())
+    }
+
+    /// 워크플로우를 멈춘다. 도는 Job 은 끄고, 기다리던 승인은 멈춤, 남은 단계는 건너뜀.
+    pub fn stop(&self, id: i64) -> bool {
+        if !lock(&self.wakes).contains_key(&id) {
+            return false;
+        }
+        lock(&self.stopping).insert(id);
+        self.wake(id);
+        true
+    }
+
+    fn wake(&self, id: i64) {
+        if let Some(w) = lock(&self.wakes).get(&id) {
+            w.notify_one();
+        }
+    }
+
+    fn count_changed(&self) {
+        if let Some(hook) = &self.hooks.on_waiting_count {
+            hook(self.db.waiting().len());
+        }
+    }
+
+    async fn drive(self: Arc<Self>, id: i64, wake: Arc<Notify>) {
+        // 단계를 시작하기 전에 먼저 듣기 시작해야 끝남 알림을 놓치지 않는다
+        let mut done = self.runner.subscribe();
+        loop {
+            match self.advance(id) {
+                Advance::Again => continue,
+                Advance::Done(status, reason) => {
+                    self.db.finish_flow(id, status, reason.as_deref());
+                    break;
+                }
+                Advance::Wait => tokio::select! {
+                    r = done.recv() => if matches!(r, Err(RecvError::Closed)) { break },
+                    _ = wake.notified() => {}
+                },
+            }
+        }
+        lock(&self.wakes).remove(&id);
+        lock(&self.stopping).remove(&id);
+        self.count_changed();
+    }
+
+    fn advance(&self, id: i64) -> Advance {
+        let mut steps = self.db.flow_steps(id);
+
+        // 1. 도는 Job 단계: 그 실행이 끝났으면 단계에도 결과를 옮긴다
+        let mut synced = false;
+        for s in steps.iter().filter(|s| s.status == "running") {
+            if let Some(run) = s.run_id.and_then(|r| self.db.get(r)) {
+                if run.status != "running" {
+                    self.db.set_step(id, &s.step_id, &run.status, None, run.error.as_deref());
+                    synced = true;
+                }
+            }
+        }
+        if synced {
+            steps = self.db.flow_steps(id);
+        }
+        let running = steps.iter().filter(|s| s.status == "running").count();
+
+        // 2. 멈추라고 했거나 실패한 단계가 있으면 더 시작하지 않고 정리한다
+        let stopping = lock(&self.stopping).contains(&id);
+        let broken = steps.iter().find(|s| matches!(s.status.as_str(), "failed" | "stopped")).cloned();
+        if stopping || broken.is_some() {
+            let mut was_waiting = false;
+            for s in &steps {
+                match s.status.as_str() {
+                    "pending" => self.db.set_step(id, &s.step_id, "skipped", None, None),
+                    "waiting" => {
+                        was_waiting = true;
+                        self.db.set_step(id, &s.step_id, if stopping { "stopped" } else { "skipped" }, None, None);
+                    }
+                    "running" if stopping => {
+                        if let Some(r) = s.run_id {
+                            self.runner.stop(r);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if was_waiting {
+                self.count_changed();
+            }
+            if running > 0 {
+                return Advance::Wait; // 도는 Job 이 끝나길 기다린다
+            }
+            return match broken {
+                _ if stopping => Advance::Done("stopped", Some("사람이 멈춤".into())),
+                Some(b) => Advance::Done("failed", Some(why(&b))),
+                None => Advance::Done("failed", None),
+            };
+        }
+
+        // 3. 앞 단계가 모두 성공한 단계를 시작한다
+        let done: HashSet<&str> = steps.iter().filter(|s| s.status == "success").map(|s| s.step_id.as_str()).collect();
+        let ready: Vec<&FlowStep> = steps
+            .iter()
+            .filter(|s| s.status == "pending" && s.needs.iter().all(|n| done.contains(n.as_str())))
+            .collect();
+        if !ready.is_empty() {
+            let jobs = job::load_all(&self.jobs_dir).0; // 실행할 때마다 파일을 새로 읽는다
+            for s in ready {
+                if s.kind == "approve" {
+                    self.db.set_step(id, &s.step_id, "waiting", None, None);
+                    if let Some(hook) = &self.hooks.on_approval {
+                        let name = self.db.flow_run(id).map(|f| f.flow_name).unwrap_or_default();
+                        hook("승인을 기다려요", &format!("{name}: {}", s.message.as_deref().unwrap_or("다음으로 넘어갈까요?")));
+                    }
+                    self.count_changed();
+                    continue;
+                }
+                let job = jobs.iter().find(|j| Some(&j.id) == s.job_id.as_ref()).cloned();
+                match job.ok_or_else(|| "Job 파일이 없음".to_string()).and_then(|j| self.runner.start(j)) {
+                    Ok(run_id) => self.db.set_step(id, &s.step_id, "running", Some(run_id), None),
+                    Err(e) => self.db.set_step(id, &s.step_id, "failed", None, Some(&e)),
+                }
+            }
+            return Advance::Again;
+        }
+
+        // 4. 다 끝났는지 본다
+        if steps.iter().all(|s| s.status == "success") {
+            return Advance::Done("success", None);
+        }
+        if running == 0 && !steps.iter().any(|s| s.status == "waiting") {
+            return Advance::Done("failed", Some("더 진행할 단계가 없음".into()));
+        }
+        Advance::Wait
+    }
+}
+
+/// 워크플로우가 실패로 끝난 이유 한 줄.
+fn why(s: &FlowStep) -> String {
+    let note = s.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default();
+    match (s.kind.as_str(), s.status.as_str()) {
+        ("approve", "failed") => format!("승인하지 않음{note}"),
+        (_, "stopped") => format!("\"{}\" 단계가 멈춤{note}", s.step_id),
+        _ => format!("\"{}\" 단계가 실패함{note}", s.step_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow;
+    use std::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
+
+    /// 가짜 claude: 지시문을 읽고, 진짜처럼 stream-json 첫 줄과 마지막 줄을 낸다. 지시문에 FAIL 이 있으면 오류로 끝난다.
+    const FAKE: &str = r#"#!/bin/sh
+p=$(cat)
+echo '{"type":"system","subtype":"init","session_id":"fake","model":"fake"}'
+case "$p" in
+  *FAIL*) echo '{"type":"result","subtype":"error","is_error":true,"result":"실패함"}' ;;
+  *) echo '{"type":"result","subtype":"success","is_error":false,"result":"했어요","total_cost_usd":0}' ;;
+esac
+"#;
+
+    struct Bench {
+        dir: PathBuf,
+        db: Arc<Db>,
+        engine: Arc<Engine>,
+        approvals: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn bench(name: &str, flow_toml: &str, fail_job: Option<&str>) -> (Bench, Flow) {
+        let dir = std::env::temp_dir().join(format!("fleet-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("jobs")).unwrap();
+        std::fs::create_dir_all(dir.join("flows")).unwrap();
+        let fake = dir.join("fake-claude");
+        std::fs::write(&fake, FAKE).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for j in ["a", "b", "c"] {
+            let prompt = if Some(j) == fail_job { "FAIL" } else { "해 줘" };
+            std::fs::write(
+                dir.join(format!("jobs/{j}.toml")),
+                format!("name = \"{j} 일\"\nfolder = \"{}\"\nprompt = \"{prompt}\"\ncheck = \"true\"\n", dir.display()),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("flows/f.toml"), flow_toml).unwrap();
+        let db = Arc::new(Db::open(&dir.join("fleet.db")).unwrap());
+        let runner = Arc::new(Runner::with_claude(db.clone(), dir.join("logs"), fake.to_string_lossy().into_owned()));
+        let approvals = Arc::new(AtomicUsize::new(0));
+        let seen = approvals.clone();
+        let hooks = Hooks {
+            on_approval: Some(Arc::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            })),
+            on_waiting_count: None,
+        };
+        let engine = Arc::new(Engine::new(db.clone(), runner, dir.clone(), hooks));
+        let (jobs, _) = job::load_all(&dir);
+        let (mut flows, problems) = flow::load_all(&dir, &jobs);
+        assert!(problems.is_empty(), "{}", problems.iter().map(|p| p.message.as_str()).collect::<Vec<_>>().join(", "));
+        let flow = flows.remove(0);
+        (Bench { dir, db, engine, approvals }, flow)
+    }
+
+    /// 조건이 맞을 때까지 기다린다 (최대 10초).
+    async fn until(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("기다려도 안 됨: {what}");
+    }
+
+    fn statuses(db: &Db, id: i64) -> Vec<(String, String)> {
+        db.flow_steps(id).into_iter().map(|s| (s.step_id, s.status)).collect()
+    }
+
+    const FLOW: &str = r#"
+name = "점검"
+[[steps]]
+job = "a"
+[[steps]]
+job = "b"
+[[steps]]
+approve = "갈까요?"
+needs = ["a", "b"]
+[[steps]]
+job = "c"
+needs = ["approve"]
+"#;
+
+    #[tokio::test]
+    async fn runs_parallel_then_waits_for_approval_then_finishes() {
+        let (b, flow) = bench("ok", FLOW, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        let st = statuses(&b.db, id);
+        assert_eq!(st[0].1, "success");
+        assert_eq!(st[1].1, "success");
+        assert_eq!(st[2].1, "waiting");
+        assert_eq!(st[3].1, "pending");
+        assert_eq!(b.approvals.load(Ordering::SeqCst), 1);
+        assert!(b.engine.decide(id, "approve", true, None).is_ok());
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        assert_eq!(b.db.flow_run(id).unwrap().status, "success");
+        assert!(statuses(&b.db, id).iter().all(|(_, s)| s == "success"));
+        // 끝난 뒤에는 결정할 수 없다
+        assert!(b.engine.decide(id, "approve", true, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejecting_fails_the_flow_and_skips_the_rest() {
+        let (b, flow) = bench("reject", FLOW, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        b.engine.decide(id, "approve", false, Some("아직 아님".into())).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        let run = b.db.flow_run(id).unwrap();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.error.as_deref(), Some("승인하지 않음: 아직 아님"));
+        assert_eq!(statuses(&b.db, id)[3].1, "skipped");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_stops_the_flow() {
+        let (b, flow) = bench("fail", FLOW, Some("a"));
+        let id = b.engine.start(flow).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        let run = b.db.flow_run(id).unwrap();
+        assert_eq!(run.status, "failed");
+        assert!(run.error.unwrap().contains("\"a\" 단계가 실패함"));
+        let st = statuses(&b.db, id);
+        assert_eq!(st[0].1, "failed");
+        assert_eq!(st[1].1, "success"); // 동시에 돌던 b 는 끝까지 돈다
+        assert_eq!(st[2].1, "skipped");
+        assert_eq!(st[3].1, "skipped");
+        assert_eq!(b.approvals.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_while_waiting() {
+        let (b, flow) = bench("stop", FLOW, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        assert!(b.engine.stop(id));
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        assert_eq!(b.db.flow_run(id).unwrap().status, "stopped");
+        let st = statuses(&b.db, id);
+        assert_eq!(st[2].1, "stopped");
+        assert_eq!(st[3].1, "skipped");
+        assert!(b.db.waiting().is_empty());
+        assert!(!b.engine.stop(id));
+    }
+}

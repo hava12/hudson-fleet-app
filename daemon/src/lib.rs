@@ -1,7 +1,7 @@
 //! hudson-fleet 서버. 명령 줄(`hudson-fleet serve`)과 Mac 앱이 같이 쓴다.
 //!
 //! ```ignore
-//! match hudson_fleet::bind(Config::from_env()).await? {
+//! match hudson_fleet::bind(Config::from_env(), Hooks::default()).await? {
 //!     Start::Ready(server) => server.run(hudson_fleet::shutdown_signal()).await?,
 //!     Start::AlreadyRunning => { /* 다른 hudson-fleet 이 이미 이 포트에서 돈다 */ }
 //! }
@@ -17,8 +17,9 @@ use axum::{
 };
 use fleet_core::{
     Clock,
-    db::{Db, Run},
-    events,
+    db::{Db, FlowRun, Run},
+    engine::Engine,
+    events, flow,
     job::{self, expand},
 };
 use serde::Deserialize;
@@ -29,6 +30,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+pub use fleet_core::engine::{ApprovalHook, CountHook, Hooks};
 pub use fleet_core::runner::Runner;
 
 // 화면 파일은 실행 파일 안에 넣는다. 다른 서버에는 이 파일 하나만 복사하면 된다.
@@ -71,9 +73,34 @@ struct AppState {
     data_dir: PathBuf,
     db: Arc<Db>,
     runner: Arc<Runner>,
+    engine: Arc<Engine>,
 }
 
 type S = State<Arc<AppState>>;
+
+/// 명령 줄로 켠 서버의 알림: macOS 의 osascript 로 띄운다 (Mac 앱은 앱 이름으로 띄운다).
+pub fn osascript_hooks() -> Hooks {
+    #[cfg(target_os = "macos")]
+    {
+        let notify: ApprovalHook = Arc::new(|title: &str, body: &str| {
+            let child = std::process::Command::new("osascript")
+                .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"])
+                .args([&format!("hudson-fleet: {title}"), body])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Ok(mut c) = child {
+                std::thread::spawn(move || {
+                    let _ = c.wait();
+                });
+            }
+        });
+        Hooks { on_approval: Some(notify), on_waiting_count: None }
+    }
+    #[cfg(not(target_os = "macos"))]
+    Hooks::default()
+}
 
 /// 포트를 연 서버. `run` 으로 돌린다.
 pub struct Server {
@@ -88,7 +115,8 @@ pub enum Start {
 }
 
 /// DB 를 열고 포트를 잡는다. 포트를 hudson-fleet 이 이미 쓰고 있으면 AlreadyRunning.
-pub async fn bind(cfg: Config) -> Result<Start, String> {
+/// hooks 는 승인을 기다리기 시작할 때·기다리는 수가 바뀔 때 불린다.
+pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("{} 를 만들지 못했습니다: {e}", cfg.data_dir.display()))?;
     // 이 컴퓨터 안에서만 연다. 다른 서버와는 나중에 ssh 터널로 잇는다.
     let addr = SocketAddr::from(([127, 0, 0, 1], cfg.port));
@@ -99,7 +127,16 @@ pub async fn bind(cfg: Config) -> Result<Start, String> {
     };
     let db = Arc::new(Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("실행 기록 DB 를 열지 못했습니다: {e}"))?);
     let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.join("logs")));
-    let state = Arc::new(AppState { clock: Clock::start(), port: cfg.port, jobs_dir: cfg.jobs_dir, data_dir: cfg.data_dir, db, runner });
+    let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
+    let state = Arc::new(AppState {
+        clock: Clock::start(),
+        port: cfg.port,
+        jobs_dir: cfg.jobs_dir,
+        data_dir: cfg.data_dir,
+        db,
+        runner,
+        engine,
+    });
     Ok(Start::Ready(Server { listener, state }))
 }
 
@@ -143,6 +180,13 @@ impl Server {
             .route("/api/runs", get(runs))
             .route("/api/runs/{id}", get(run_detail))
             .route("/api/runs/{id}/stop", post(stop))
+            .route("/api/flows", get(flows))
+            .route("/api/flow-run", post(flow_run))
+            .route("/api/flow-runs", get(flow_runs))
+            .route("/api/flow-runs/{id}", get(flow_run_detail))
+            .route("/api/flow-runs/{id}/stop", post(flow_stop))
+            .route("/api/flow-runs/{id}/decide", post(flow_decide))
+            .route("/api/waiting", get(waiting))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
@@ -242,4 +286,99 @@ async fn stop(State(st): S, Path(id): Path<i64>) -> Response {
     } else {
         err(StatusCode::NOT_FOUND, "도는 중인 실행이 아닙니다")
     }
+}
+
+// ── 워크플로우 ──
+
+/// 저장한 워크플로우와 워크플로우마다 마지막 실행. 읽지 못한 파일은 problems 로.
+async fn flows(State(st): S) -> Json<Value> {
+    let (jobs, _) = job::load_all(&st.jobs_dir);
+    let (flows, problems) = flow::load_all(&st.jobs_dir, &jobs);
+    let last: HashMap<String, FlowRun> =
+        st.db.last_flow_run_per_flow().into_iter().map(|r| (r.flow_id.clone(), r)).collect();
+    let list: Vec<Value> = flows.iter().map(|f| json!({ "flow": f, "last_run": last.get(&f.id) })).collect();
+    Json(json!({ "flows": list, "problems": problems, "jobs_dir": st.jobs_dir }))
+}
+
+#[derive(Deserialize)]
+struct FlowRunRequest {
+    flow: String,
+}
+
+/// 워크플로우 하나를 돌린다. 파일은 누를 때마다 새로 읽는다.
+async fn flow_run(State(st): S, Json(req): Json<FlowRunRequest>) -> Response {
+    let (jobs, _) = job::load_all(&st.jobs_dir);
+    let (flows, problems) = flow::load_all(&st.jobs_dir, &jobs);
+    let Some(f) = flows.into_iter().find(|f| f.id == req.flow) else {
+        let file = format!("flows/{}.toml", req.flow);
+        return match problems.iter().find(|p| p.file == file) {
+            Some(p) => err(StatusCode::UNPROCESSABLE_ENTITY, &format!("워크플로우 파일에 문제가 있습니다: {}", p.message)),
+            None => err(StatusCode::NOT_FOUND, "그런 워크플로우가 없습니다"),
+        };
+    };
+    match st.engine.start(f) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, &e),
+    }
+}
+
+async fn flow_runs(State(st): S) -> Json<Value> {
+    Json(json!({ "runs": st.db.recent_flow_runs(30) }))
+}
+
+/// 워크플로우 실행 하나와 그 단계들. 단계마다 화면에 보일 이름(title)과 Job 실행(run)을 붙인다.
+async fn flow_run_detail(State(st): S, Path(id): Path<i64>) -> Response {
+    let Some(fr) = st.db.flow_run(id) else {
+        return err(StatusCode::NOT_FOUND, "그런 실행이 없습니다");
+    };
+    let (jobs, _) = job::load_all(&st.jobs_dir);
+    let names: HashMap<&str, &str> = jobs.iter().map(|j| (j.id.as_str(), j.name.as_str())).collect();
+    let steps: Vec<Value> = st
+        .db
+        .flow_steps(id)
+        .into_iter()
+        .map(|s| {
+            let title = match (s.kind.as_str(), &s.job_id) {
+                ("approve", _) => "내 승인".to_string(),
+                (_, Some(j)) => names.get(j.as_str()).map_or_else(|| j.clone(), |n| n.to_string()),
+                _ => s.step_id.clone(),
+            };
+            let run = s.run_id.and_then(|r| st.db.get(r));
+            let mut v = serde_json::to_value(&s).unwrap_or(Value::Null);
+            if let Value::Object(m) = &mut v {
+                m.insert("title".into(), json!(title));
+                m.insert("run".into(), json!(run));
+            }
+            v
+        })
+        .collect();
+    Json(json!({ "flow_run": fr, "steps": steps })).into_response()
+}
+
+async fn flow_stop(State(st): S, Path(id): Path<i64>) -> Response {
+    if st.engine.stop(id) {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        err(StatusCode::NOT_FOUND, "도는 중인 워크플로우가 아닙니다")
+    }
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    step: String,
+    ok: bool,
+    note: Option<String>,
+}
+
+/// 승인 칸에 승인(ok: true)이나 거절(ok: false)을 적는다.
+async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>) -> Response {
+    let note = d.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    match st.engine.decide(id, &d.step, d.ok, note) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, &e),
+    }
+}
+
+async fn waiting(State(st): S) -> Json<Value> {
+    Json(json!({ "waiting": st.db.waiting() }))
 }

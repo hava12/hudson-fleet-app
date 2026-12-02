@@ -34,7 +34,7 @@ async fn main() -> ExitCode {
     let Cmd::Serve { port, jobs_dir, data_dir } = Cli::parse().cmd;
     let cfg = Config { port, jobs_dir: expand(&jobs_dir), data_dir: expand(&data_dir) };
     let url = cfg.url();
-    match hudson_fleet::bind(cfg).await {
+    match hudson_fleet::bind(cfg, hudson_fleet::osascript_hooks()).await {
         Ok(Start::Ready(server)) => {
             println!("hudson-fleet {} → {url}", fleet_core::VERSION);
             println!("Job 폴더 {} · 기록 {}", server.jobs_dir().display(), server.data_dir().display());

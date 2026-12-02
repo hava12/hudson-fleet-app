@@ -9,26 +9,46 @@
 <body>
 <div class="shell">
   <main class="main">
-    <header class="head">
-      <div class="head-text">
-        <h1>Job</h1>
-        <p class="lead">Job 파일 폴더 <code id="jobs-dir">…</code></p>
-      </div>
-      <p class="server"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span> <span id="version" class="mono sub"></span></p>
-    </header>
     <p id="toast" class="toast" role="status" hidden></p>
-    <div class="cols">
-      <section class="card" aria-labelledby="jobs-title">
-        <h2 id="jobs-title">저장한 Job</h2>
-        <div id="jobs" class="list"></div>
-      </section>
-      <section class="card" aria-labelledby="runs-title">
-        <h2 id="runs-title">최근 실행</h2>
-        <div id="runs" class="list"></div>
-      </section>
+
+    <div id="view-flows" class="view">
+      <header class="head">
+        <h1>워크플로우</h1>
+        <p class="lead">Flow 파일 폴더 <code class="dir" data-sub="flows"></code></p>
+      </header>
+      <div class="cols">
+        <section class="card" aria-labelledby="flows-title">
+          <h2 id="flows-title">저장한 워크플로우</h2>
+          <div id="flows" class="list"></div>
+        </section>
+        <section class="card" aria-labelledby="flow-runs-title">
+          <h2 id="flow-runs-title">최근 실행</h2>
+          <div id="flow-runs" class="list"></div>
+        </section>
+      </div>
+      <section id="flow-detail" class="card" aria-live="polite" hidden></section>
+      <section id="step-detail" class="card" hidden></section>
     </div>
-    <section id="detail" class="card" aria-live="polite" hidden></section>
+
+    <div id="view-jobs" class="view" hidden>
+      <header class="head">
+        <h1>Job</h1>
+        <p class="lead">Job 파일 폴더 <code class="dir" data-sub="jobs"></code></p>
+      </header>
+      <div class="cols">
+        <section class="card" aria-labelledby="jobs-title">
+          <h2 id="jobs-title">저장한 Job</h2>
+          <div id="jobs" class="list"></div>
+        </section>
+        <section class="card" aria-labelledby="runs-title">
+          <h2 id="runs-title">최근 실행</h2>
+          <div id="runs" class="list"></div>
+        </section>
+      </div>
+      <section id="detail" class="card" aria-live="polite" hidden></section>
+    </div>
   </main>
+
   <nav class="side" aria-label="주 메뉴">
     <div class="brand">
       <span class="mark" aria-hidden="true">
@@ -36,9 +56,16 @@
       </span>
       <span class="name">hudson-fleet</span>
     </div>
-    <span class="item off">워크플로우 <small>곧</small></span>
-    <a class="item on" href="/" aria-current="page">Job</a>
-    <span class="item off">서버 <small>곧</small></span>
+    <div class="menu">
+      <a class="item" href="#flows" data-view="flows">워크플로우</a>
+      <a class="item" href="#jobs" data-view="jobs">Job</a>
+      <span class="item off">서버 <small>곧</small></span>
+    </div>
+    <div class="side-sec">
+      <div class="side-label">나를 기다리는 일 <span id="waiting-count" class="badge" hidden></span></div>
+      <div id="waiting"></div>
+    </div>
+    <div class="side-foot"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span><span id="version" class="mono"></span></div>
   </nav>
 </div>
 <script src="/app.js"></script>

@@ -76,28 +76,34 @@ pub fn parse_duration(s: &str) -> Option<u64> {
 
 /// jobs/ 아래 Job 파일을 모두 읽는다. 폴더가 없으면 빈 목록.
 pub fn load_all(jobs_dir: &Path) -> (Vec<Job>, Vec<Problem>) {
-    let root = jobs_dir.join("jobs");
-    let mut files = Vec::new();
-    collect(&root, &mut files);
-    files.sort();
     let mut jobs = Vec::new();
     let mut problems = Vec::new();
-    for path in files {
-        let id = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .with_extension("")
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (path, id) in toml_files(&jobs_dir.join("jobs")) {
         match load_one(&path, id) {
             Ok(job) => jobs.push(job),
-            Err(message) => problems.push(Problem {
-                file: path.strip_prefix(jobs_dir).unwrap_or(&path).to_string_lossy().into_owned(),
-                message,
-            }),
+            Err(message) => problems.push(Problem { file: shown(jobs_dir, &path), message }),
         }
     }
     (jobs, problems)
+}
+
+/// root 아래 *.toml 을 (경로, id) 로 이름순으로. id 는 root 아래 경로에서 .toml 을 뺀 것.
+pub(crate) fn toml_files(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut files = Vec::new();
+    collect(root, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let id = path.strip_prefix(root).unwrap_or(&path).with_extension("").to_string_lossy().replace('\\', "/");
+            (path, id)
+        })
+        .collect()
+}
+
+/// 화면에 보일 파일 경로 (jobs 폴더 기준)
+pub(crate) fn shown(jobs_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(jobs_dir).unwrap_or(path).to_string_lossy().into_owned()
 }
 
 /// 하위 폴더까지 *.toml 을 모은다. 바로가기(심볼릭 링크)는 따라가지 않는다 (서로 가리키면 끝나지 않으므로).

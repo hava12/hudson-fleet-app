@@ -1,12 +1,16 @@
 //! hudson-fleet-app 의 핵심. 서버(daemon)와 나중의 Mac 앱(app)이 같이 쓴다.
 //!
 //! - `job`: Job 파일(TOML) 읽기
+//! - `flow`: Flow(워크플로우, DAG) 파일 읽기와 검사
 //! - `db`: 실행 기록 (SQLite)
 //! - `runner`: Job 을 `claude -p` 로 돌리고 확인 명령으로 판정
+//! - `engine`: 워크플로우를 DAG 순서대로 돌리고 승인 칸에서 사람을 기다림
 //! - `events`: 실행 출력을 화면에 보일 줄로 줄이기
 
 pub mod db;
+pub mod engine;
 pub mod events;
+pub mod flow;
 pub mod job;
 pub mod runner;
 

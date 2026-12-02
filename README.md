@@ -6,8 +6,8 @@
 - 화면은 빌드 도구 없는 HTML·JS 이고, 실행 파일 안에 들어갑니다.
 - 시안: https://claude.ai/artifact/He2CMgx5bMb8aM7QtPC3DY
 
-지금 되는 것: Job 파일 읽기, Job 하나 실행(`claude -p`), 확인 명령으로 판정, 다시 시도, 멈추기, 실행 기록과 진행 출력 보기, `claude --resume` 으로 이어서 대화하기.
-아직 없는 것: Job 을 잇는 워크플로우(DAG), 승인 칸, 알림, 여러 서버, Mac 앱.
+지금 되는 것: Job 파일 읽기, Job 하나 실행(`claude -p`), 확인 명령으로 판정, 다시 시도, 멈추기, 실행 기록과 진행 출력 보기, `claude --resume` 으로 이어서 대화하기, Job 을 잇는 워크플로우(DAG)와 승인 칸, 승인 알림(앱 이름으로, Dock 배지·메뉴 막대에 기다리는 수), Mac 앱.
+아직 없는 것: 돌려보내기(거절하면 지금은 워크플로우가 실패로 끝남), 브라우저 안 터미널, 여러 서버, 로그인할 때 자동 실행.
 
 ## Mac 앱
 
@@ -61,6 +61,30 @@ retry = 0                           # 실패하면 다시 해 볼 횟수
 
 모르는 이름(오타)이 있거나 형식이 틀리면 그 파일은 실행하지 않고 화면에 이유를 보입니다.
 
+## 워크플로우(Flow) 파일
+
+`<jobs 폴더>/flows/` 아래 TOML 파일 하나가 워크플로우 하나입니다. 단계마다 `job`(jobs/ 의 Job id) 이나 `approve`(승인 칸에 보일 질문) 중 하나를 적고, `needs` 에 먼저 끝나야 할 단계 id 를 적습니다. `id` 를 안 적으면 Job id 가 단계 id 이고, 승인 칸은 `approve` 입니다.
+
+```toml
+name = "README 요약과 파일 세기, 그리고 승인"
+
+[[steps]]
+job = "hello"
+
+[[steps]]
+job = "files"            # hello 와 동시에 돈다
+
+[[steps]]
+approve = "요약과 파일 수가 맞나요?"
+needs = ["hello", "files"]
+```
+
+- `needs` 가 모두 성공한 단계부터 시작합니다. 그런 단계가 여럿이면 동시에 돕니다.
+- 승인 칸에서는 멈춰서 기다립니다. 앱이 알림을 띄우고, 화면 왼쪽 "나를 기다리는 일"에 보입니다. 승인하면 다음으로, 거절하면(메모가 이유로 남음) 워크플로우가 실패로 끝납니다.
+- 한 단계라도 실패하거나 멈추면 더 시작하지 않고, 도는 단계가 끝나면 실패로 끝냅니다. 남은 단계는 건너뜀입니다.
+- 없는 Job, 없는 needs, 같은 id 두 번, 서로를 기다리는 단계(순환)가 있으면 그 파일은 실행하지 않고 화면에 이유를 보입니다.
+- 같은 워크플로우는 한 번에 하나만 돕니다. 같은 Job 을 두 워크플로우가 동시에 쓰면 뒤의 것은 그 단계가 실패합니다.
+
 ## 실행 한 번에 일어나는 일
 
 1. 지시문을 표준 입력으로 넘겨 `claude -p --output-format stream-json --verbose` 를 Job 폴더에서 실행합니다.
@@ -82,6 +106,13 @@ retry = 0                           # 실패하면 다시 해 볼 횟수
 | `GET /api/runs` | 최근 실행 50개 |
 | `GET /api/runs/{id}` | 실행 하나와 진행 기록 `{run, events}` (마지막 400줄) |
 | `POST /api/runs/{id}/stop` | 멈추기 |
+| `GET /api/flows` | 워크플로우 목록과 마지막 실행 `{flows: [{flow, last_run}], problems}` |
+| `POST /api/flow-run` `{flow}` | 워크플로우 실행 → `{id}`. 도는 중이면 409, 파일에 문제가 있으면 422 |
+| `GET /api/flow-runs` | 최근 워크플로우 실행 30개 (`waiting` 은 승인을 기다리는 단계 수) |
+| `GET /api/flow-runs/{id}` | 실행 하나와 단계들 `{flow_run, steps: [{step_id, kind, needs, status, title, run, note, …}]}` |
+| `POST /api/flow-runs/{id}/stop` | 워크플로우 멈추기 (도는 Job 은 끄고, 기다리던 승인은 멈춤, 남은 단계는 건너뜀) |
+| `POST /api/flow-runs/{id}/decide` `{step, ok, note?}` | 승인(ok: true)·거절(ok: false) |
+| `GET /api/waiting` | 승인을 기다리는 단계 전부 |
 
 ## 폴더
 

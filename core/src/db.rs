@@ -1,7 +1,8 @@
-//! 실행 기록 (SQLite). Job 을 한 번 돌릴 때마다 runs 에 한 줄.
-//! 출력 전체는 DB 가 아니라 `<data>/logs/<실행 번호>.jsonl` 에 있다.
+//! 실행 기록 (SQLite).
+//! - runs: Job 을 한 번 돌릴 때마다 한 줄. 출력 전체는 `<data>/logs/<실행 번호>.jsonl` 에 있다.
+//! - flow_runs · flow_steps: 워크플로우를 한 번 돌릴 때마다 한 줄, 그 단계마다 한 줄.
 
-use crate::now;
+use crate::{flow::Flow, now};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::{
@@ -56,8 +57,91 @@ impl Finish {
     }
 }
 
+/// 워크플로우 실행 하나.
+#[derive(Clone, Serialize)]
+pub struct FlowRun {
+    pub id: i64,
+    pub flow_id: String,
+    pub flow_name: String,
+    /// running · success · failed · stopped
+    pub status: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub error: Option<String>,
+    /// 승인을 기다리는 단계 수
+    pub waiting: i64,
+}
+
+/// 워크플로우 실행의 단계 하나.
+#[derive(Clone, Serialize)]
+pub struct FlowStep {
+    pub step_id: String,
+    pub ord: i64,
+    /// job · approve
+    pub kind: String,
+    pub job_id: Option<String>,
+    pub message: Option<String>,
+    pub needs: Vec<String>,
+    /// pending(앞 단계를 기다림) · running · waiting(사람을 기다림) · success · failed · stopped · skipped
+    pub status: String,
+    pub run_id: Option<i64>,
+    /// 실패 이유나 승인·거절 메모
+    pub note: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+}
+
+/// 사람의 승인을 기다리는 단계 (사이드바의 "나를 기다리는 일").
+#[derive(Serialize)]
+pub struct Waiting {
+    pub flow_run_id: i64,
+    pub flow_name: String,
+    pub step_id: String,
+    pub message: Option<String>,
+    pub since: Option<i64>,
+}
+
+fn e2s(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
 const COLS: &str = "id, job_id, job_name, status, attempt, started_at, ended_at, session_id, folder, \
                     result, check_ok, check_output, error, cost_usd";
+
+const FLOW_COLS: &str = "id, flow_id, flow_name, status, started_at, ended_at, error, \
+     (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting')";
+
+fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
+    Ok(FlowRun {
+        id: r.get(0)?,
+        flow_id: r.get(1)?,
+        flow_name: r.get(2)?,
+        status: r.get(3)?,
+        started_at: r.get(4)?,
+        ended_at: r.get(5)?,
+        error: r.get(6)?,
+        waiting: r.get(7)?,
+    })
+}
+
+const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at";
+
+fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
+    let needs: String = r.get(5)?;
+    Ok(FlowStep {
+        step_id: r.get(0)?,
+        ord: r.get(1)?,
+        kind: r.get(2)?,
+        job_id: r.get(3)?,
+        message: r.get(4)?,
+        needs: serde_json::from_str(&needs).unwrap_or_default(),
+        status: r.get(6)?,
+        run_id: r.get(7)?,
+        note: r.get(8)?,
+        started_at: r.get(9)?,
+        ended_at: r.get(10)?,
+    })
+}
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -99,13 +183,50 @@ impl Db {
                error TEXT,
                cost_usd REAL
              );
-             CREATE INDEX IF NOT EXISTS runs_job ON runs (job_id, id);",
+             CREATE INDEX IF NOT EXISTS runs_job ON runs (job_id, id);
+             CREATE TABLE IF NOT EXISTS flow_runs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               flow_id TEXT NOT NULL,
+               flow_name TEXT NOT NULL,
+               status TEXT NOT NULL,
+               started_at INTEGER NOT NULL,
+               ended_at INTEGER,
+               error TEXT
+             );
+             CREATE INDEX IF NOT EXISTS flow_runs_flow ON flow_runs (flow_id, id);
+             CREATE TABLE IF NOT EXISTS flow_steps (
+               flow_run_id INTEGER NOT NULL,
+               step_id TEXT NOT NULL,
+               ord INTEGER NOT NULL,
+               kind TEXT NOT NULL,
+               job_id TEXT,
+               message TEXT,
+               needs TEXT NOT NULL,
+               status TEXT NOT NULL,
+               run_id INTEGER,
+               note TEXT,
+               started_at INTEGER,
+               ended_at INTEGER,
+               PRIMARY KEY (flow_run_id, step_id)
+             );",
         )?;
         // 서버가 꺼질 때 claude 도 같이 꺼지므로, 도는 중으로 남은 실행은 멈춤으로 정리한다
+        let t = now();
         c.execute(
             "UPDATE runs SET status = 'stopped', ended_at = ?1, error = coalesce(error, '서버가 꺼져서 멈춤')
              WHERE status = 'running'",
-            params![now()],
+            params![t],
+        )?;
+        c.execute(
+            "UPDATE flow_steps SET status = CASE WHEN status = 'pending' THEN 'skipped' ELSE 'stopped' END, ended_at = ?1
+             WHERE status IN ('pending', 'running', 'waiting')
+               AND flow_run_id IN (SELECT id FROM flow_runs WHERE status = 'running')",
+            params![t],
+        )?;
+        c.execute(
+            "UPDATE flow_runs SET status = 'stopped', ended_at = ?1, error = coalesce(error, '서버가 꺼져서 멈춤')
+             WHERE status = 'running'",
+            params![t],
         )?;
         Ok(Self(Mutex::new(c)))
     }
@@ -168,13 +289,127 @@ impl Db {
     }
 
     fn select(&self, sql: &str) -> Vec<Run> {
+        self.query(sql, [], row)
+    }
+
+    fn query<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnMut(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> Vec<T> {
         let c = self.conn();
         let Ok(mut stmt) = c.prepare(sql) else { return Vec::new() };
-        let rows: Vec<Run> = match stmt.query_map([], row) {
+        let rows: Vec<T> = match stmt.query_map(p, f) {
             Ok(it) => it.flatten().collect(),
             Err(_) => Vec::new(),
         };
         rows
+    }
+
+    // ── 워크플로우 ──
+
+    /// 워크플로우 실행을 열고 단계를 모두 '앞 단계를 기다림'으로 적는다. 같은 워크플로우가 도는 중이면 열지 않는다.
+    pub fn start_flow(&self, flow: &Flow) -> Result<i64, String> {
+        let mut c = self.conn();
+        let busy: i64 = c
+            .query_row("SELECT count(*) FROM flow_runs WHERE flow_id = ?1 AND status = 'running'", params![flow.id], |r| r.get(0))
+            .map_err(e2s)?;
+        if busy > 0 {
+            return Err("이 워크플로우는 이미 도는 중입니다".into());
+        }
+        let tx = c.transaction().map_err(e2s)?;
+        tx.execute(
+            "INSERT INTO flow_runs (flow_id, flow_name, status, started_at) VALUES (?1, ?2, 'running', ?3)",
+            params![flow.id, flow.name, now()],
+        )
+        .map_err(e2s)?;
+        let id = tx.last_insert_rowid();
+        for (i, s) in flow.steps.iter().enumerate() {
+            let needs = serde_json::to_string(&s.needs).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
+                params![id, s.id, i as i64, s.kind, s.job, s.message, needs],
+            )
+            .map_err(e2s)?;
+        }
+        tx.commit().map_err(e2s)?;
+        Ok(id)
+    }
+
+    /// 단계 상태를 바꾼다. 시작·끝 시각은 상태에 맞춰 저절로 적는다.
+    pub fn set_step(&self, flow_run_id: i64, step_id: &str, status: &str, run_id: Option<i64>, note: Option<&str>) {
+        let terminal = matches!(status, "success" | "failed" | "stopped" | "skipped");
+        let _ = self.conn().execute(
+            "UPDATE flow_steps SET status = ?1,
+                run_id = coalesce(?2, run_id),
+                note = coalesce(?3, note),
+                started_at = CASE WHEN ?1 IN ('running', 'waiting') THEN coalesce(started_at, ?4) ELSE started_at END,
+                ended_at = CASE WHEN ?5 THEN ?4 ELSE ended_at END
+             WHERE flow_run_id = ?6 AND step_id = ?7",
+            params![status, run_id, note, now(), terminal, flow_run_id, step_id],
+        );
+    }
+
+    /// 승인 칸에 사람의 결정을 적는다. 승인을 기다리는 단계가 아니면 오류.
+    pub fn decide(&self, flow_run_id: i64, step_id: &str, ok: bool, note: Option<&str>) -> Result<(), String> {
+        let n = self
+            .conn()
+            .execute(
+                "UPDATE flow_steps SET status = ?1, note = ?2, ended_at = ?3
+                 WHERE flow_run_id = ?4 AND step_id = ?5 AND status = 'waiting'",
+                params![if ok { "success" } else { "failed" }, note, now(), flow_run_id, step_id],
+            )
+            .map_err(e2s)?;
+        if n == 0 {
+            return Err("승인을 기다리는 단계가 아닙니다".into());
+        }
+        Ok(())
+    }
+
+    pub fn finish_flow(&self, id: i64, status: &str, error: Option<&str>) {
+        let _ = self.conn().execute(
+            "UPDATE flow_runs SET status = ?1, ended_at = ?2, error = ?3 WHERE id = ?4",
+            params![status, now(), error, id],
+        );
+    }
+
+    pub fn flow_run(&self, id: i64) -> Option<FlowRun> {
+        self.query(&format!("SELECT {FLOW_COLS} FROM flow_runs WHERE id = ?1"), params![id], flow_row).pop()
+    }
+
+    pub fn recent_flow_runs(&self, limit: i64) -> Vec<FlowRun> {
+        self.query(&format!("SELECT {FLOW_COLS} FROM flow_runs ORDER BY id DESC LIMIT ?1"), params![limit], flow_row)
+    }
+
+    /// 워크플로우마다 마지막 실행 하나씩.
+    pub fn last_flow_run_per_flow(&self) -> Vec<FlowRun> {
+        self.query(
+            &format!("SELECT {FLOW_COLS} FROM flow_runs WHERE id IN (SELECT max(id) FROM flow_runs GROUP BY flow_id)"),
+            [],
+            flow_row,
+        )
+    }
+
+    pub fn flow_steps(&self, flow_run_id: i64) -> Vec<FlowStep> {
+        self.query(
+            &format!("SELECT {STEP_COLS} FROM flow_steps WHERE flow_run_id = ?1 ORDER BY ord"),
+            params![flow_run_id],
+            step_row,
+        )
+    }
+
+    /// 도는 워크플로우에서 승인을 기다리는 단계, 오래된 것부터.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.query(
+            "SELECT s.flow_run_id, r.flow_name, s.step_id, s.message, s.started_at
+             FROM flow_steps s JOIN flow_runs r ON r.id = s.flow_run_id
+             WHERE s.status = 'waiting' AND r.status = 'running'
+             ORDER BY s.started_at, s.flow_run_id",
+            [],
+            |r| Ok(Waiting { flow_run_id: r.get(0)?, flow_name: r.get(1)?, step_id: r.get(2)?, message: r.get(3)?, since: r.get(4)? }),
+        )
     }
 }
 

@@ -4,14 +4,16 @@
 //! - 창을 닫아도 앱은 메뉴 막대에 남아 Job 이 계속 돈다. Dock 아이콘이나 메뉴 막대의 "창 열기"로 다시 연다.
 //! - 끝내기(⌘Q 또는 메뉴 막대)를 하면 도는 claude 도 끈다.
 //! - 터미널에서 켠 hudson-fleet 서버가 이미 있으면 그 서버를 그대로 보여 준다.
+//! - 워크플로우가 승인을 기다리면 macOS 알림을 띄우고, 기다리는 수를 Dock 배지와 메뉴 막대에 보인다.
 
-use hudson_fleet::{Config, Runner, Start};
+use hudson_fleet::{ApprovalHook, Config, CountHook, Hooks, Runner, Start};
 use std::sync::Arc;
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
 };
+use tauri_plugin_notification::NotificationExt;
 
 /// 앱이 직접 돌리는 서버의 실행기. 다른 서버를 빌려 쓰면 None.
 struct Owned(Option<Arc<Runner>>);
@@ -24,13 +26,34 @@ fn show(app: &AppHandle) {
     }
 }
 
+/// 승인 알림과 기다리는 수 표시를 앱에 잇는다.
+fn hooks(app: &AppHandle) -> Hooks {
+    let handle = app.clone();
+    let on_approval: ApprovalHook = Arc::new(move |title: &str, body: &str| {
+        let _ = handle.notification().builder().title(title).body(body).show();
+    });
+    let handle = app.clone();
+    let on_waiting_count: CountHook = Arc::new(move |n: usize| {
+        if let Some(w) = handle.get_webview_window("main") {
+            let _ = w.set_badge_count((n > 0).then_some(n as i64));
+        }
+        if let Some(tray) = handle.tray_by_id("main") {
+            let title = (n > 0).then(|| n.to_string());
+            let _ = tray.set_title(title.as_deref());
+        }
+    });
+    Hooks { on_approval: Some(on_approval), on_waiting_count: Some(on_waiting_count) }
+}
+
 fn main() {
     let cfg = Config::from_env();
     let url = cfg.url();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
-            let runner = match tauri::async_runtime::block_on(hudson_fleet::bind(cfg.clone())) {
+            let started = tauri::async_runtime::block_on(hudson_fleet::bind(cfg.clone(), hooks(app.handle())));
+            let runner = match started {
                 Ok(Start::Ready(server)) => {
                     let runner = server.runner();
                     tauri::async_runtime::spawn(async move {

@@ -1,0 +1,8 @@
+# 예시 Job: 이 저장소의 Rust 파일 수를 센다. 파일은 고치지 않는다.
+name = "Rust 파일 세기"
+folder = "~/dev/hudson-fleet-app"
+prompt = "이 폴더에 있는 .rs 파일이 모두 몇 개인지 세어서 '.rs 파일 N개' 한 줄로만 답해 줘. 파일은 고치지 마."
+check = "test -d core"
+tools = ["Glob"]
+model = "haiku"
+timeout = "5m"

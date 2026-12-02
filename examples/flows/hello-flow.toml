@@ -1,0 +1,12 @@
+# 예시 워크플로우: Job 두 개를 동시에 돌리고, 둘 다 끝나면 내 승인을 기다린다.
+name = "README 요약과 파일 세기, 그리고 승인"
+
+[[steps]]
+job = "hello"          # jobs/hello.toml
+
+[[steps]]
+job = "files"          # jobs/files.toml (hello 와 동시에 돈다)
+
+[[steps]]
+approve = "요약과 파일 수가 맞나요? 승인하면 끝나요."
+needs = ["hello", "files"]

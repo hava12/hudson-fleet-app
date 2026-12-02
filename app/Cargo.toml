@@ -13,3 +13,4 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 hudson-fleet = { path = "../daemon" }
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2.8.1"
