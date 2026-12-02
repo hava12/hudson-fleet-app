@@ -205,8 +205,13 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
 }
 
 impl Db {
+    /// DB 를 열고 표를 만든다. 여러 프로그램(앱 서버, 세션마다 뜨는 기록 도구)이 같은 파일을 같이 연다.
+    /// 앱 서버만 `recover` 로 꺼질 때 도는 중이던 것을 정리한다.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let c = Connection::open(path)?;
+        // 다른 프로그램이 쓰는 중이면 5초까지 기다린다
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute_batch(crate::records::SCHEMA)?;
         c.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS runs (
@@ -267,7 +272,12 @@ impl Db {
         for sql in ["ALTER TABLE runs ADD COLUMN resumed_from TEXT", "ALTER TABLE flow_steps ADD COLUMN context TEXT"] {
             let _ = c.execute(sql, []);
         }
-        // 서버가 꺼질 때 claude 도 같이 꺼지므로, 도는 중으로 남은 실행은 멈춤으로 정리한다
+        Ok(Self(Mutex::new(c)))
+    }
+
+    /// 앱 서버가 켜질 때만 부른다: 서버가 꺼질 때 claude 도 같이 꺼지므로, 도는 중으로 남은 실행은 멈춤으로 정리한다.
+    pub fn recover(&self) -> rusqlite::Result<()> {
+        let c = self.conn();
         let t = now();
         c.execute(
             "UPDATE runs SET status = 'stopped', ended_at = ?1, error = coalesce(error, '서버가 꺼져서 멈춤')
@@ -285,10 +295,10 @@ impl Db {
              WHERE status = 'running'",
             params![t],
         )?;
-        Ok(Self(Mutex::new(c)))
+        Ok(())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -349,7 +359,7 @@ impl Db {
         self.query(sql, [], row)
     }
 
-    fn query<T>(
+    pub(crate) fn query<T>(
         &self,
         sql: &str,
         p: impl rusqlite::Params,
@@ -520,8 +530,10 @@ mod tests {
         assert_eq!(db.recent(10).len(), 2);
         assert_eq!(db.last_per_job().len(), 1);
         drop(db);
-        // 다시 열면 도는 중이던 실행은 멈춤으로 정리된다
+        // 다시 열기만 하면 그대로이고, 앱 서버가 recover 해야 멈춤으로 정리된다
         let db = Db::open(&path).unwrap();
+        assert_eq!(db.recent(1)[0].status, "running");
+        db.recover().unwrap();
         assert_eq!(db.recent(1)[0].status, "stopped");
         let _ = std::fs::remove_file(&path);
     }

@@ -21,6 +21,7 @@ use fleet_core::{
     engine::Engine,
     events, flow,
     job::{self, expand},
+    live::{Live, Watcher},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +30,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+
+pub mod mcp;
 
 pub use fleet_core::engine::{ApprovalHook, CountHook, Hooks};
 pub use fleet_core::runner::Runner;
@@ -74,9 +77,46 @@ struct AppState {
     db: Arc<Db>,
     runner: Arc<Runner>,
     engine: Arc<Engine>,
+    /// 현황: 살아 있는 Claude Code 세션
+    live: Arc<Live>,
+    watcher: std::sync::Mutex<Watcher>,
+    /// 세션이 입력을 기다리거나 끝났을 때 알림
+    on_session: Option<ApprovalHook>,
 }
 
 type S = State<Arc<AppState>>;
+
+/// Finder·Dock 에서 연 앱은 PATH 가 짧아 claude·npm 같은 명령을 못 찾는다 (Homebrew 폴더가 빠짐).
+/// 로그인 셸이 쓰는 PATH 와 자주 쓰는 폴더를 앞에 붙인다. 앱이 켜질 때 다른 스레드가 생기기 전에 한 번 부른다.
+pub fn adopt_login_path() {
+    let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(shell)
+            .args(["-l", "-c", "printf '%s' \"$PATH\""])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let _ = tx.send(out.ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned()));
+    });
+    // 셸 설정이 멈춰 있어도 앱이 뜨도록 5초까지만 기다린다
+    let login = rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten().unwrap_or_default();
+    let home = fleet_core::job::home();
+    let extra = ["/opt/homebrew/bin", "/usr/local/bin"].map(String::from).into_iter().chain(
+        [".local/bin", ".claude/local", ".cargo/bin"].map(|p| home.join(p).to_string_lossy().into_owned()),
+    );
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let merged: Vec<String> = login
+        .split(':')
+        .map(String::from)
+        .chain(extra)
+        .chain(current.split(':').map(String::from))
+        .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+        .collect();
+    // 다른 스레드가 환경 변수를 읽기 전, 앱 시작 맨 처음에만 부른다
+    unsafe { std::env::set_var("PATH", merged.join(":")) };
+}
 
 /// 명령 줄로 켠 서버의 알림: macOS 의 osascript 로 띄운다 (Mac 앱은 앱 이름으로 띄운다).
 pub fn osascript_hooks() -> Hooks {
@@ -96,7 +136,7 @@ pub fn osascript_hooks() -> Hooks {
                 });
             }
         });
-        Hooks { on_approval: Some(notify), on_waiting_count: None }
+        Hooks { on_approval: Some(notify.clone()), on_waiting_count: None, on_session: Some(notify) }
     }
     #[cfg(not(target_os = "macos"))]
     Hooks::default()
@@ -126,8 +166,11 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         Err(e) => return Err(format!("{addr} 를 열지 못했습니다 ({e}). 다른 프로그램이 쓰고 있으면 포트를 바꿔 주세요.")),
     };
     let db = Arc::new(Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("실행 기록 DB 를 열지 못했습니다: {e}"))?);
+    db.recover().map_err(|e| format!("실행 기록 DB 를 정리하지 못했습니다: {e}"))?;
     let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.clone()));
+    let on_session = hooks.on_session.clone();
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
+    let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -136,6 +179,9 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         db,
         runner,
         engine,
+        live: Arc::new(Live::new()),
+        watcher,
+        on_session,
     });
     Ok(Start::Ready(Server { listener, state }))
 }
@@ -170,6 +216,23 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
         let state = self.state;
         let runner = state.runner.clone();
+        // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
+        let watch_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let st = watch_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let notify = |title: &str, body: &str| {
+                        if let Some(h) = &st.on_session {
+                            h(title, body);
+                        }
+                    };
+                    st.watcher.lock().unwrap_or_else(|e| e.into_inner()).tick(&st.live, &st.db, &notify);
+                })
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
         let app = Router::new()
             .route("/", get(|| async { Html(INDEX) }))
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -190,6 +253,18 @@ impl Server {
             .route("/api/flow-runs/{id}/stop", post(flow_stop))
             .route("/api/flow-runs/{id}/decide", post(flow_decide))
             .route("/api/waiting", get(waiting))
+            .route("/api/live", get(live_graph))
+            .route("/api/session", get(session_detail))
+            .route("/api/title", post(set_title))
+            .route("/api/stop", post(stop_session))
+            .route("/api/todo", get(todo))
+            .route("/api/projects", get(projects))
+            .route("/api/para", get(para))
+            .route("/api/project", post(save_project))
+            .route("/api/area", post(save_area))
+            .route("/api/resource", post(delete_resource))
+            .route("/api/task", post(edit_task))
+            .route("/api/project-flow", get(project_flow))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
@@ -463,4 +538,111 @@ async fn artifact_open(State(st): S, Path(id): Path<i64>, Json(req): Json<OpenRe
         let _ = req;
         err(StatusCode::NOT_IMPLEMENTED, &format!("이 컴퓨터에서는 직접 열어 주세요: {}", file.display()))
     }
+}
+
+// ── 현황·작업 기록·PARA (기존 hudson-fleet 에서 옮김) ──
+
+/// 오래 걸릴 수 있는 일(claude agents, 대화 기록 읽기)은 따로 돌린다
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("작업이 멈췄습니다")
+}
+
+fn done(r: Result<(), String>) -> Response {
+    match r {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+/// 현황 그림: 프로젝트(폴더) → 세션 → 서브에이전트
+async fn live_graph(State(st): S) -> Json<Value> {
+    Json(blocking(move || st.live.graph(&st.db)).await)
+}
+
+#[derive(Deserialize)]
+struct SidQuery {
+    sid: String,
+}
+
+/// 세션 옆 칸: 프로세스 줄기, 대화 요약, 작업 목록
+async fn session_detail(State(st): S, axum::extract::Query(q): axum::extract::Query<SidQuery>) -> Json<Value> {
+    Json(blocking(move || st.live.session_detail(&st.db, &q.sid)).await)
+}
+
+#[derive(Deserialize)]
+struct TitleRequest {
+    sid: String,
+    title: String,
+}
+
+async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
+    done(st.db.set_title(&b.sid, &b.title))
+}
+
+/// 세션 끝내기: 백그라운드는 claude stop, 나머지는 SIGTERM
+async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    let found = {
+        let st = st.clone();
+        let sid = b.sid.clone();
+        blocking(move || st.live.agent_list().into_iter().find(|s| s["sessionId"] == sid.as_str())).await
+    };
+    let Some(s) = found else { return err(StatusCode::NOT_FOUND, "실행 중인 세션이 아님") };
+    if s["kind"] == "background" {
+        let id = s["id"].as_str().unwrap_or("").to_string();
+        let out = blocking(move || std::process::Command::new("claude").args(["stop", &id]).output()).await;
+        let text = out.map(|o| String::from_utf8_lossy(if o.stdout.is_empty() { &o.stderr } else { &o.stdout }).trim().to_string()).unwrap_or_default();
+        return Json(json!({ "text": text })).into_response();
+    }
+    match s["pid"].as_i64() {
+        #[cfg(unix)]
+        Some(pid) => {
+            let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            Json(json!({ "text": format!("{} 종료 신호 보냄", s["name"].as_str().unwrap_or("세션")) })).into_response()
+        }
+        _ => err(StatusCode::NOT_FOUND, "실행 중인 세션이 아님"),
+    }
+}
+
+async fn todo(State(st): S) -> Json<Value> {
+    Json(st.db.todo())
+}
+
+async fn projects(State(st): S) -> Json<Value> {
+    Json(st.db.project_picker())
+}
+
+async fn para(State(st): S) -> Json<Value> {
+    Json(st.db.para())
+}
+
+async fn save_project(State(st): S, Json(b): Json<Value>) -> Response {
+    done(st.db.save_project(&b))
+}
+
+async fn save_area(State(st): S, Json(b): Json<Value>) -> Response {
+    done(st.db.save_area(&b))
+}
+
+async fn delete_resource(State(st): S, Json(b): Json<Value>) -> Response {
+    let id = b["id"].as_i64().unwrap_or(-1);
+    if st.db.delete_resource(id) { Json(json!({ "ok": true })).into_response() } else { err(StatusCode::NOT_FOUND, "자료를 찾지 못했습니다") }
+}
+
+/// 작업 고치기 {id, status?, tag?, sort?, project?, delete?} · 옮기기 {id, to}
+async fn edit_task(State(st): S, Json(b): Json<Value>) -> Response {
+    blocking(move || {
+        let live = st.live.clone();
+        done(st.db.web_task(&b, &|sid| live.is_live(sid)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct IdQuery {
+    id: i64,
+}
+
+/// 프로젝트 흐름: 이 프로젝트 일을 한 세션들과 그 사이의 이어짐
+async fn project_flow(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
+    Json(st.db.project_flow(q.id))
 }

@@ -1,0 +1,534 @@
+//! 현황: 지금 살아 있는 Claude Code 세션 (기존 hudson-fleet 의 /api/graph 와 같은 모양으로 옮김).
+//!
+//! - 목록: `claude agents --json --all` (5초 동안 다시 쓰고, 읽지 못하면 지난 목록을 그대로 둔다)
+//! - `~/.claude/sessions/<pid>.json` 의 entrypoint 가 sdk-cli(= claude -p)면 "자동 호출"(kind auto),
+//!   파일이 없으면 방금 끝난 세션이라 뺀다
+//! - 제목·모델·컨텍스트: 대화 기록 `~/.claude/projects/*/<sid>.jsonl`, 서브에이전트: `<sid>/subagents/agent-*.jsonl`
+//! - 상태는 claude 가 알려 준 글자를 그대로 쓴다 (busy·running 작업 중, blocked·waiting·needs_input 입력 대기, 나머지 쉬는 중)
+
+use crate::{db::Db, job::home};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// 끝난 상태
+pub const DEAD: [&str; 4] = ["stopped", "completed", "done", "failed"];
+
+/// claude 가 알려 준 상태 → work(작업 중) · wait(입력 대기) · idle(쉬는 중)
+pub fn group(status: &str) -> &'static str {
+    match status {
+        "busy" | "running" => "work",
+        "blocked" | "waiting" | "needs_input" => "wait",
+        _ => "idle",
+    }
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
+}
+
+/// `claude --resume` 이나 Job 이 아닌, 이 앱이 띄운 claude 를 목록에서 빼려고 붙이는 이름
+pub const INTERNAL: &str = "hudson-fleet-internal";
+
+pub struct Live {
+    list: Mutex<(Option<Instant>, Vec<Value>)>,
+    titles: Mutex<HashMap<PathBuf, (u64, String, String)>>,
+    apps: Mutex<HashMap<i64, Option<String>>>,
+    paths: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default() }
+    }
+
+    fn sessions_dir() -> PathBuf {
+        home().join(".claude/sessions")
+    }
+
+    fn projects_dir() -> PathBuf {
+        home().join(".claude/projects")
+    }
+
+    /// `claude agents --json --all` 날것 (5초 캐시). 읽지 못하면 지난 목록.
+    pub fn agent_list(&self) -> Vec<Value> {
+        let mut g = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return g.1.clone();
+        }
+        let claude = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+        let mut cmd = Command::new(claude);
+        cmd.args(["agents", "--json", "--all"]).current_dir(home());
+        for k in crate::runner::SESSION_VARS {
+            cmd.env_remove(k);
+        }
+        if let Ok(out) = cmd.output() {
+            if let Ok(Value::Array(a)) = serde_json::from_slice::<Value>(&out.stdout) {
+                g.1 = a;
+            }
+        }
+        g.0 = Some(Instant::now());
+        g.1.clone()
+    }
+
+    /// 화면에 보일 세션: 끝나서 파일이 없는 것과 이 앱이 띄운 claude 는 빼고, 다른 프로그램의 claude -p 는 auto
+    pub fn agents(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for s in self.agent_list() {
+            let Some(pid) = s.get("pid").and_then(Value::as_i64) else {
+                out.push(s);
+                continue;
+            };
+            let file = Self::sessions_dir().join(format!("{pid}.json"));
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let info: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+            if info["entrypoint"] == "sdk-cli" {
+                if info["name"] == INTERNAL {
+                    continue;
+                }
+                let mut s = s;
+                s["kind"] = json!("auto");
+                out.push(s);
+            } else {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// 대화 기록 파일 (~/.claude/projects/*/<sid>.jsonl)
+    pub fn transcript(&self, sid: &str) -> Option<PathBuf> {
+        if !crate::records::valid_sid(sid) {
+            return None;
+        }
+        if let Some(p) = self.paths.lock().unwrap_or_else(|e| e.into_inner()).get(sid) {
+            if p.is_file() {
+                return Some(p.clone());
+            }
+        }
+        let name = format!("{sid}.jsonl");
+        for dir in std::fs::read_dir(Self::projects_dir()).ok()?.flatten() {
+            let p = dir.path().join(&name);
+            if p.is_file() {
+                self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), p.clone());
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// 제목: customTitle 이 있으면 그것, 없으면 aiTitle. 파일을 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에).
+    pub fn title_of(&self, sid: &str) -> String {
+        let Some(path) = self.transcript(sid) else { return String::new() };
+        let mut g = self.titles.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.entry(path.clone()).or_insert((0, String::new(), String::new()));
+        let Ok(mut f) = std::fs::File::open(&path) else { return String::new() };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < entry.0 {
+            *entry = (0, String::new(), String::new());
+        }
+        if f.seek(SeekFrom::Start(entry.0)).is_ok() {
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            let mut pos = 0usize;
+            while let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') {
+                let line = &buf[pos..pos + nl];
+                if line.windows(6).any(|w| w == b"Title\"") {
+                    if let Ok(rec) = serde_json::from_slice::<Value>(line) {
+                        if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
+                            entry.1 = t.to_string();
+                        }
+                        if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
+                            entry.2 = t.to_string();
+                        }
+                    }
+                }
+                pos += nl + 1;
+            }
+            entry.0 += pos as u64;
+        }
+        if entry.1.is_empty() { entry.2.clone() } else { entry.1.clone() }
+    }
+
+    /// 모델·생각 깊이·컨텍스트: 대화 기록 끝 256KB 에서 마지막 assistant 줄
+    pub fn model_of(&self, sid: &str) -> Option<Value> {
+        let path = self.transcript(sid)?;
+        let mut f = std::fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(262_144))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines().rev() {
+            if !line.contains("\"type\":\"assistant\"") {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+            let model = rec["message"]["model"].as_str().unwrap_or("").to_string();
+            let u = &rec["message"]["usage"];
+            let n = |k: &str| u[k].as_i64().unwrap_or(0);
+            let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+            let small = model.contains("claude-3") || old_four(&model);
+            let ctx_max = if small && ctx <= 200_000 { 200_000 } else { 1_000_000 };
+            return Some(json!({ "model": model, "effort": rec.get("effort").cloned().unwrap_or(Value::Null), "ctx": ctx, "ctxMax": ctx_max }));
+        }
+        None
+    }
+
+    /// 서브에이전트: (id, 설명, 끝났는지)
+    pub fn subagents(&self, sid: &str) -> Vec<(String, String, bool)> {
+        let Some(path) = self.transcript(sid) else { return Vec::new() };
+        let dir = path.with_extension("").join("subagents");
+        let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                n.starts_with("agent-") && n.ends_with(".jsonl")
+            })
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|p| {
+                let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").trim_start_matches("agent-").to_string();
+                let meta = read_json(&p.with_extension("meta.json")).unwrap_or(Value::Null);
+                let desc = meta["description"].as_str().unwrap_or("").to_string();
+                let done = meta["finished"].as_bool().unwrap_or(false) || meta["finished"].is_number();
+                (id, desc, done)
+            })
+            .collect()
+    }
+
+    /// 프로세스 줄기: 이 pid 부터 부모를 따라 올라간다 (pid, 이름, 경로)
+    pub fn proc_chain(pid: i64) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut pid = pid;
+        while pid > 1 && out.len() < 32 {
+            let Ok(o) = Command::new("ps").args(["-o", "ppid=,comm=", "-p", &pid.to_string()]).output() else { break };
+            let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let Some((ppid, comm)) = line.split_once(char::is_whitespace) else { break };
+            let comm = comm.trim();
+            let name = match comm.find(".app/") {
+                Some(i) => Path::new(&comm[..i]).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
+                None => Path::new(comm).file_name().and_then(|n| n.to_str()).unwrap_or(comm).trim_start_matches('-').to_string(),
+            };
+            out.push(json!({ "pid": pid, "name": name, "path": comm }));
+            pid = ppid.trim().parse().unwrap_or(0);
+        }
+        out
+    }
+
+    /// 이 세션을 띄운 앱 (Ghostty, Terminal 등). pid 마다 한 번만 찾는다.
+    pub fn host_app(&self, pid: i64) -> Option<String> {
+        if let Some(v) = self.apps.lock().unwrap_or_else(|e| e.into_inner()).get(&pid) {
+            return v.clone();
+        }
+        let app = Self::proc_chain(pid).into_iter().find_map(|p| {
+            let path = p["path"].as_str()?;
+            let i = path.find(".app/")?;
+            Path::new(&path[..i]).file_name().and_then(|n| n.to_str()).map(String::from)
+        });
+        let mut g = self.apps.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(pid, app.clone());
+        app
+    }
+
+    /// 현황 그림: 프로젝트(폴더) → 세션 → 서브에이전트
+    pub fn graph(&self, db: &Db) -> Value {
+        let mut nodes: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut edges: Vec<Value> = Vec::new();
+        for s in self.agents() {
+            let sid = s["sessionId"].as_str().unwrap_or("").to_string();
+            let cwd = s["cwd"].as_str().unwrap_or("").to_string();
+            let pkey = format!("p:{cwd}");
+            if seen.insert(pkey.clone()) {
+                let label = Path::new(&cwd).file_name().and_then(|n| n.to_str()).unwrap_or(&cwd).to_string();
+                nodes.push(json!({ "type": "project", "label": label, "bgId": null, "id": pkey }));
+            }
+            let mut node = s.clone();
+            if let Some(pid) = s["pid"].as_i64() {
+                if let Some(app) = self.host_app(pid) {
+                    node["app"] = json!(app);
+                }
+            }
+            if let Some(m) = self.model_of(&sid) {
+                for (k, v) in m.as_object().cloned().unwrap_or_default() {
+                    node[k] = v;
+                }
+            }
+            let status = s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()).unwrap_or("").to_string();
+            let title = db.my_title(&sid).unwrap_or_else(|| self.title_of(&sid));
+            node["type"] = json!("session");
+            node["label"] = s.get("name").filter(|n| !n.is_null()).cloned().unwrap_or_else(|| s["id"].clone());
+            node["title"] = json!(title);
+            node["task"] = db.last_task(&sid).unwrap_or(Value::Null);
+            node["status"] = json!(status);
+            node["bgId"] = s.get("id").cloned().unwrap_or(Value::Null);
+            node["id"] = json!(format!("s:{sid}"));
+            nodes.push(node);
+            edges.push(json!({ "source": pkey, "target": format!("s:{sid}") }));
+            for (aid, desc, done) in self.subagents(&sid) {
+                let akey = format!("a:{aid}");
+                nodes.push(json!({ "type": "agent", "label": if desc.is_empty() { aid.clone() } else { desc }, "sid": sid,
+                                   "status": if done { "done" } else { "running" }, "bgId": null, "id": akey }));
+                edges.push(json!({ "source": format!("s:{sid}"), "target": akey }));
+            }
+        }
+        json!({ "home": home(), "nodes": nodes, "edges": edges })
+    }
+
+    /// 세션 옆 칸: 프로세스 줄기, 대화 요약(제목·내가 한 말·처음·마지막 시각), 작업 목록
+    pub fn session_detail(&self, db: &Db, sid: &str) -> Value {
+        let raw = self.agent_list().into_iter().find(|s| s["sessionId"] == sid);
+        let proc_ = raw.and_then(|s| s["pid"].as_i64()).map(Self::proc_chain).unwrap_or_default();
+        let mut overview = self.transcript(sid).map(|p| overview(&p)).unwrap_or_else(|| json!({}));
+        if let Some(t) = db.my_title(sid) {
+            overview["title"] = json!(t);
+        }
+        json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid) })
+    }
+
+    /// 살아 있는(목록에 있는) 세션인지
+    pub fn is_live(&self, sid: &str) -> bool {
+        self.agent_list().iter().any(|s| s["sessionId"] == sid)
+    }
+}
+
+/// 이 pid 의 프로세스가 살아 있나
+fn alive(pid: i64) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// 5초마다 도는 확인: 알림, 세션 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐 기록
+pub struct Watcher {
+    /// 지난번 살아 있던 세션 (자동 호출 포함): sid → 칸
+    prev: HashMap<String, Value>,
+    /// 지난번 사람이 쓰는 세션의 상태 (알림용): sid → 칸
+    shown: HashMap<String, Value>,
+    /// pid → 지난번 그 pid 의 세션 (세션이 바뀌면 이어짐)
+    pids: HashMap<i64, String>,
+    primed: bool,
+}
+
+impl Watcher {
+    /// 앱이 꺼져 있는 동안 끝난 세션도 닫도록, DB 에 열려 있는 세션부터 지켜본다
+    pub fn new(db: &Db) -> Self {
+        let prev = db.unclosed_sessions().into_iter().filter_map(|n| Some((n["sessionId"].as_str()?.to_string(), n))).collect();
+        Self { prev, shown: HashMap::new(), pids: HashMap::new(), primed: false }
+    }
+
+    /// 한 번 확인한다. notify(제목, 내용) 은 입력 대기로 바뀌거나 끝난 세션을 알릴 때 불린다.
+    pub fn tick(&mut self, live: &Live, db: &Db, notify: &dyn Fn(&str, &str)) {
+        let g = live.graph(db);
+        let home_dir = home().to_string_lossy().into_owned();
+        let sessions: Vec<&Value> = g["nodes"].as_array().map(|a| a.iter().filter(|n| n["type"] == "session").collect()).unwrap_or_default();
+        let listed: HashMap<String, String> =
+            sessions.iter().map(|n| (n["sessionId"].as_str().unwrap_or("").to_string(), n["status"].as_str().unwrap_or("").to_string())).collect();
+        let alive_now: HashMap<String, Value> = sessions
+            .iter()
+            .filter(|n| !DEAD.contains(&n["status"].as_str().unwrap_or("")))
+            .map(|n| (n["sessionId"].as_str().unwrap_or("").to_string(), (*n).clone()))
+            .collect();
+
+        // 알림: 사람이 쓰는 세션(자동 호출 빼고)이 입력 대기로 바뀌거나 사라지면
+        let shown: HashMap<String, Value> = alive_now.iter().filter(|(_, n)| n["kind"] != "auto").map(|(k, v)| (k.clone(), v.clone())).collect();
+        if self.primed {
+            for (sid, p) in &self.shown {
+                let name = p["title"].as_str().filter(|t| !t.is_empty()).or_else(|| p["label"].as_str()).unwrap_or("세션");
+                let cwd = p["cwd"].as_str().unwrap_or("").replacen(&home_dir, "~", 1);
+                match shown.get(sid) {
+                    None => notify(&format!("{name} 끝났습니다"), &cwd),
+                    Some(n) if group(n["status"].as_str().unwrap_or("")) == "wait" && group(p["status"].as_str().unwrap_or("")) != "wait" => {
+                        notify(&format!("{name} 입력을 기다립니다"), &cwd)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.shown = shown;
+        self.primed = true;
+
+        // 같은 프로세스에서 세션이 바뀌면(/clear·/resume) 이어짐으로 적는다
+        for (sid, n) in &alive_now {
+            if let Some(pid) = n["pid"].as_i64() {
+                if let Some(old) = self.pids.insert(pid, sid.clone()) {
+                    if &old != sid {
+                        db.link_sessions(&old, sid, "switched");
+                    }
+                }
+            }
+        }
+
+        // 끝난 세션 닫기 (목록에서 잠깐 빠졌지만 프로세스가 같은 세션으로 살아 있으면 기다린다)
+        let mut kept = HashMap::new();
+        for (sid, n) in std::mem::take(&mut self.prev) {
+            if alive_now.contains_key(&sid) {
+                continue;
+            }
+            if !listed.contains_key(&sid) && still_running(&n) {
+                kept.insert(sid, n);
+                continue;
+            }
+            let status = listed.get(&sid).map(String::as_str).unwrap_or("gone");
+            archive(live, db, &n, status);
+        }
+        for (sid, n) in &alive_now {
+            db.track_session(n, group(n["status"].as_str().unwrap_or("")));
+            kept.insert(sid.clone(), n.clone());
+        }
+        self.prev = kept;
+    }
+}
+
+/// 목록에서 빠졌지만 그 프로세스가 아직 같은 세션으로 살아 있나 (잠깐 빠진 것)
+fn still_running(n: &Value) -> bool {
+    let Some(pid) = n["pid"].as_i64() else { return false };
+    if !alive(pid) {
+        return false;
+    }
+    match read_json(&Live::sessions_dir().join(format!("{pid}.json"))) {
+        Some(info) => info["sessionId"] == n["sessionId"],
+        None => true,
+    }
+}
+
+/// 끝난 세션을 닫는다: 끝난 이유(switched 세션 전환 · exited 프로세스 종료 · gone 사라짐 · 백그라운드는 그 상태)와 제목
+fn archive(live: &Live, db: &Db, n: &Value, status: &str) {
+    let reason = if n["kind"] == "background" {
+        status.to_string()
+    } else {
+        match n["pid"].as_i64() {
+            None => "gone".into(),
+            Some(pid) if alive(pid) => "switched".into(),
+            Some(_) => "exited".into(),
+        }
+    };
+    let sid = n["sessionId"].as_str().unwrap_or("");
+    match live.transcript(sid) {
+        Some(p) => {
+            let ov = overview(&p);
+            db.close_session(n, ov["title"].as_str(), ov["first"].as_str(), ov["last"].as_str(), &reason);
+        }
+        None => db.close_session(n, None, None, None, &reason),
+    }
+}
+
+/// 모델 이름에 -4-0 ~ -4-5 (뒤에 숫자가 더 붙지 않음)가 있나 (200K 컨텍스트 모델)
+fn old_four(model: &str) -> bool {
+    let b = model.as_bytes();
+    model.match_indices("-4-").any(|(i, _)| {
+        let d = b.get(i + 3).copied();
+        let next = b.get(i + 4).copied();
+        matches!(d, Some(b'0'..=b'5')) && !next.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// 대화 기록 요약: 제목, 내가 한 말(300자씩), 처음·마지막 시각
+pub fn overview(path: &Path) -> Value {
+    let Ok(text) = std::fs::read_to_string(path) else { return json!({}) };
+    let (mut custom, mut ai, mut first, mut last) = (String::new(), String::new(), Value::Null, Value::Null);
+    let mut prompts = Vec::new();
+    for line in text.lines() {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+        if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
+            custom = t.into();
+        }
+        if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
+            ai = t.into();
+        }
+        if let Some(ts) = rec.get("timestamp").filter(|t| t.is_string()) {
+            if first.is_null() {
+                first = ts.clone();
+            }
+            last = ts.clone();
+        }
+        if let Some(p) = prompt_text(&rec) {
+            prompts.push(json!({ "ts": rec["timestamp"], "text": p.chars().take(300).collect::<String>() }));
+        }
+    }
+    json!({ "title": if custom.is_empty() { ai } else { custom }, "prompts": prompts, "first": first, "last": last })
+}
+
+/// 사람이 친 말 (메타·압축 요약·<로 시작하는 명령 출력은 뺀다)
+fn prompt_text(rec: &Value) -> Option<String> {
+    if rec["type"] != "user" || rec["isMeta"].as_bool() == Some(true) || rec["isCompactSummary"].as_bool() == Some(true) {
+        return None;
+    }
+    let c = &rec["message"]["content"];
+    let t = match c {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "),
+        _ => return None,
+    };
+    let t = t.trim().to_string();
+    (!t.is_empty() && !t.starts_with('<')).then_some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_and_context() {
+        assert_eq!(group("busy"), "work");
+        assert_eq!(group("needs_input"), "wait");
+        assert_eq!(group("idle"), "idle");
+        assert_eq!(group(""), "idle");
+        assert!(old_four("claude-sonnet-4-5"));
+        assert!(!old_four("claude-sonnet-4-50"));
+        assert!(!old_four("claude-opus-5-5"));
+        assert!(!old_four("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn reads_overview_and_prompts() {
+        let dir = std::env::temp_dir().join(format!("fleet-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.jsonl");
+        std::fs::write(
+            &p,
+            [
+                r#"{"type":"user","timestamp":"2026-12-01T01:00:00Z","message":{"content":"옥상고 고쳐 줘"}}"#,
+                r#"{"type":"ai-title","aiTitle":"옥상고 수정"}"#,
+                r#"{"type":"user","isMeta":true,"timestamp":"2026-12-01T01:01:00Z","message":{"content":"메타"}}"#,
+                r#"{"type":"user","timestamp":"2026-12-01T01:02:00Z","message":{"content":[{"type":"text","text":"<command>x</command>"}]}}"#,
+                r#"{"type":"custom-title","customTitle":"내 제목"}"#,
+                r#"{"type":"assistant","timestamp":"2026-12-01T01:03:00Z","message":{"model":"claude-opus-5-5"}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let o = overview(&p);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(o["title"], "내 제목");
+        assert_eq!(o["prompts"].as_array().unwrap().len(), 1);
+        assert_eq!(o["first"], "2026-12-01T01:00:00Z");
+        assert_eq!(o["last"], "2026-12-01T01:03:00Z");
+    }
+}

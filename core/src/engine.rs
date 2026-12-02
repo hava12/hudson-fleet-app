@@ -32,6 +32,8 @@ pub type CountHook = Arc<dyn Fn(usize) + Send + Sync>;
 pub struct Hooks {
     pub on_approval: Option<ApprovalHook>,
     pub on_waiting_count: Option<CountHook>,
+    /// Claude Code 세션이 입력을 기다리거나 끝났을 때 (제목, 내용)
+    pub on_session: Option<ApprovalHook>,
 }
 
 pub struct Engine {
@@ -331,6 +333,7 @@ esac
                 seen.fetch_add(1, Ordering::SeqCst);
             })),
             on_waiting_count: None,
+            on_session: None,
         };
         let engine = Arc::new(Engine::new(db.clone(), runner, dir.clone(), hooks));
         let (jobs, _) = job::load_all(&dir);

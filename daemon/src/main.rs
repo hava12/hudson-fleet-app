@@ -1,5 +1,5 @@
 //! hudson-fleet: 실행 파일 하나로 서버·MCP·터미널 붙기를 한다.
-//! 지금은 `serve` 만 있다. `mcp`, `attach` 는 뒤에 더한다. 서버 코드는 lib.rs (Mac 앱과 같이 씀).
+//! `serve` (서버), `mcp` (Claude Code 가 세션마다 띄우는 작업 기록 도구). 서버 코드는 lib.rs (Mac 앱과 같이 씀).
 
 use clap::{Parser, Subcommand};
 use fleet_core::job::expand;
@@ -27,11 +27,16 @@ enum Cmd {
         #[arg(long, default_value = "~/.hudson-fleet-app", env = "HUDSON_FLEET_APP_DATA")]
         data_dir: String,
     },
+    /// 작업 기록 도구(MCP). Claude Code 가 세션마다 띄운다 (표준 입출력)
+    Mcp,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let Cmd::Serve { port, jobs_dir, data_dir } = Cli::parse().cmd;
+    let (port, jobs_dir, data_dir) = match Cli::parse().cmd {
+        Cmd::Mcp => return hudson_fleet::mcp::run(&Config::from_env()),
+        Cmd::Serve { port, jobs_dir, data_dir } => (port, jobs_dir, data_dir),
+    };
     let cfg = Config { port, jobs_dir: expand(&jobs_dir), data_dir: expand(&data_dir) };
     let url = cfg.url();
     match hudson_fleet::bind(cfg, hudson_fleet::osascript_hooks()).await {

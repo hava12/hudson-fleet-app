@@ -7,6 +7,8 @@
 //! - `engine`: 워크플로우를 DAG 순서대로 돌리고 승인 칸에서 사람을 기다림
 //! - `events`: 실행 출력을 화면에 보일 줄로 줄이기
 //! - `artifact`: Job 이 남긴 결과물 파일 모으기
+//! - `records`: 작업 기록과 PARA (기존 hudson-fleet 에서 옮김)
+//! - `live`: 현황 — 지금 살아 있는 Claude Code 세션
 
 pub mod artifact;
 pub mod db;
@@ -14,6 +16,8 @@ pub mod engine;
 pub mod events;
 pub mod flow;
 pub mod job;
+pub mod live;
+pub mod records;
 pub mod runner;
 
 use serde::Serialize;

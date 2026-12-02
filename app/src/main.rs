@@ -42,10 +42,19 @@ fn hooks(app: &AppHandle) -> Hooks {
             let _ = tray.set_title(title.as_deref());
         }
     });
-    Hooks { on_approval: Some(on_approval), on_waiting_count: Some(on_waiting_count) }
+    Hooks { on_approval: Some(on_approval.clone()), on_waiting_count: Some(on_waiting_count), on_session: Some(on_approval) }
 }
 
 fn main() {
+    // 플러그인이 이 실행 파일을 `mcp` 로 띄우면 창 없이 작업 기록 도구로만 돈다
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        std::process::exit(match hudson_fleet::mcp::run(&Config::from_env()) {
+            c if c == std::process::ExitCode::SUCCESS => 0,
+            _ => 1,
+        });
+    }
+    // Finder·Dock 에서 열어도 claude·npm 같은 명령을 찾도록 로그인 셸의 PATH 를 쓴다
+    hudson_fleet::adopt_login_path();
     let cfg = Config::from_env();
     let url = cfg.url();
 
