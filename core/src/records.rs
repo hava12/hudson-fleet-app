@@ -881,6 +881,62 @@ impl Db {
         )
     }
 
+    /// 기존 hudson-fleet DB(metrics.db)의 작업 기록·PARA 를 번호 그대로 가져온다.
+    /// 기존 파일은 읽기 전용으로 열고, 새 DB 에 이미 같은 번호가 있으면 건너뛴다 (여러 번 돌려도 같다).
+    /// 표마다 (가져온 수, 건너뛴 수).
+    pub fn import_old(&self, old: &std::path::Path) -> Result<Value, String> {
+        if !old.is_file() {
+            return Err(format!("기존 DB 가 없습니다: {}", old.display()));
+        }
+        let uri = format!("file:{}?mode=ro", old.to_string_lossy().replace('?', "%3f").replace('#', "%23"));
+        let c = self.conn();
+        c.execute("ATTACH DATABASE ?1 AS old", params![uri]).map_err(e2s)?;
+        let tables: [(&str, &str); 6] = [
+            ("areas", "id, name, keep, created_at, archived_at"),
+            ("projects", "id, name, area_id, done_when, status, start, end, hidden_at, folder"),
+            ("sessions", "sid, name, title, cwd, kind, app, status, status_since, started_at, last_seen, ended_at, end_reason, tokens, tasks_mtime, my_title, deleted_at"),
+            ("session_tasks", "id, sid, sort, status, text, source, created_at, updated_at, tag, details, note, flow, project_id"),
+            ("resources", "id, title, summary, body, project_id, area_id, sid, created_at"),
+            ("pushes", "id, ts, sid, cwd, remote, ref, old, new, commits"),
+        ];
+        let mut out = Map::new();
+        let mut result = Ok(());
+        for (table, cols) in tables {
+            let has: bool = c
+                .query_row("SELECT count(*) FROM old.sqlite_master WHERE type = 'table' AND name = ?1", params![table], |r| r.get::<_, i64>(0))
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            if !has {
+                continue;
+            }
+            // 기존 표에 없는 칸(예전 판)은 NULL 로
+            let old_cols: Vec<String> = rows_json(&c, &format!("PRAGMA old.table_info({table})"), [])
+                .into_iter()
+                .filter_map(|r| r["name"].as_str().map(String::from))
+                .collect();
+            let select: Vec<String> =
+                cols.split(", ").map(|col| if old_cols.iter().any(|o| o == col) { col.to_string() } else { format!("NULL AS {col}") }).collect();
+            let total: i64 = c.query_row(&format!("SELECT count(*) FROM old.{table}"), [], |r| r.get(0)).unwrap_or(0);
+            match c.execute(&format!("INSERT OR IGNORE INTO main.{table} ({cols}) SELECT {} FROM old.{table}", select.join(", ")), []) {
+                Ok(n) => {
+                    out.insert(table.into(), json!({ "imported": n, "skipped": total - n as i64 }));
+                }
+                Err(e) => {
+                    result = Err(format!("{table} 를 가져오지 못했습니다: {e}"));
+                    break;
+                }
+            }
+        }
+        let _ = c.execute("DETACH DATABASE old", []);
+        result?;
+        let _ = c.execute(
+            "INSERT INTO settings (name, value) VALUES ('imported_from_hudson_fleet', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![now_iso()],
+        );
+        Ok(Value::Object(out))
+    }
+
     /// 같은 프로세스에서 세션이 바뀐 것(/clear·/resume)을 적는다: from → to
     pub fn link_sessions(&self, from: &str, to: &str, kind: &str) {
         let _ = self.conn().execute(
@@ -1168,6 +1224,46 @@ mod tests {
         // 지우면 작업은 프로젝트 없음으로 남는다
         db.save_project(&json!({ "id": 1, "delete": true })).unwrap();
         assert!(db.saved_tasks(SID)[0]["project_id"].is_null());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn imports_old_hudson_fleet_db() {
+        // 기존 hudson-fleet 모양의 DB (예전 판의 쓰지 않는 칸 kind·epic 이 섞여 있고, my_title 칸은 없음)
+        let old = std::env::temp_dir().join(format!("fleet-old-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&old);
+        {
+            let o = Connection::open(&old).unwrap();
+            o.execute_batch(
+                "CREATE TABLE areas (id INTEGER PRIMARY KEY, name TEXT UNIQUE, keep TEXT, created_at TEXT, archived_at TEXT);
+                 CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT, area_id INT, done_when TEXT, status TEXT, start TEXT, end TEXT,
+                   kind TEXT, epic TEXT UNIQUE, hidden_at TEXT, folder TEXT);
+                 CREATE TABLE sessions (sid TEXT PRIMARY KEY, name TEXT, title TEXT, cwd TEXT, kind TEXT, app TEXT, status TEXT,
+                   status_since TEXT, started_at TEXT, last_seen TEXT, ended_at TEXT, end_reason TEXT, tokens INT, tasks_mtime REAL);
+                 CREATE TABLE session_tasks (id INTEGER PRIMARY KEY, sid TEXT, sort REAL, status TEXT, text TEXT, source TEXT,
+                   created_at TEXT, updated_at TEXT, tag TEXT, details TEXT, note TEXT, flow TEXT, project_id INT);
+                 INSERT INTO areas VALUES (1, '게임', '주 1회', '2026-11-01', NULL);
+                 INSERT INTO projects VALUES (7, '옥상고', 1, '배포', 'active', '2026-11-01', NULL, NULL, NULL, NULL, '/tmp');
+                 INSERT INTO sessions (sid, name, status) VALUES ('11111111-2222-3333-4444-555555555555', 'old', 'closed');
+                 INSERT INTO session_tasks VALUES (41, '11111111-2222-3333-4444-555555555555', 1, 'todo', '남은 일', 'agent',
+                   '2026-11-02', '2026-11-02', '개발', NULL, NULL, NULL, 7);",
+            )
+            .unwrap();
+        }
+        let (db, path) = db("import");
+        let r = db.import_old(&old).unwrap();
+        assert_eq!(r["projects"], json!({ "imported": 1, "skipped": 0 }));
+        assert_eq!(r["session_tasks"]["imported"], 1);
+        assert!(r.get("resources").is_none(), "기존에 없던 표는 건너뜀");
+        // 번호가 그대로라 에이전트가 쓰던 프로젝트 id·작업 id 가 이어진다
+        assert_eq!(db.agent_view()["projects"][0]["id"], 7);
+        assert_eq!(db.open_tasks(7, 0)[0]["id"], 41);
+        // 다음 번호는 가져온 번호 뒤부터
+        assert_eq!(db.add_task(SID, "새 일", "agent", None, None, None), 42);
+        // 다시 돌려도 같다
+        let again = db.import_old(&old).unwrap();
+        assert_eq!(again["projects"], json!({ "imported": 0, "skipped": 1 }));
+        let _ = std::fs::remove_file(&old);
         let _ = std::fs::remove_file(&path);
     }
 

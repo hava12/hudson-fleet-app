@@ -29,12 +29,35 @@ enum Cmd {
     },
     /// 작업 기록 도구(MCP). Claude Code 가 세션마다 띄운다 (표준 입출력)
     Mcp,
+    /// 기존 hudson-fleet 의 작업 기록·PARA 를 번호 그대로 가져온다 (기존 파일은 읽기만)
+    ImportOld {
+        /// 기존 DB 파일
+        #[arg(long, default_value = "~/.local/share/hudson-fleet/metrics.db")]
+        from: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let (port, jobs_dir, data_dir) = match Cli::parse().cmd {
         Cmd::Mcp => return hudson_fleet::mcp::run(&Config::from_env()),
+        Cmd::ImportOld { from } => {
+            let cfg = Config::from_env();
+            let _ = std::fs::create_dir_all(&cfg.data_dir);
+            let result = fleet_core::db::Db::open(&cfg.data_dir.join("fleet.db"))
+                .map_err(|e| e.to_string())
+                .and_then(|db| db.import_old(&expand(&from)));
+            return match result {
+                Ok(r) => {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Cmd::Serve { port, jobs_dir, data_dir } => (port, jobs_dir, data_dir),
     };
     let cfg = Config { port, jobs_dir: expand(&jobs_dir), data_dir: expand(&data_dir) };

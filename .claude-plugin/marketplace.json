@@ -1,0 +1,14 @@
+{
+  "name": "hudson-fleet-app",
+  "owner": {
+    "name": "hava12"
+  },
+  "description": "hudson-fleet Mac 앱의 Claude Code 플러그인 (작업 기록 도구와 기획 스킬)",
+  "plugins": [
+    {
+      "name": "hudson-fleet",
+      "source": "./plugin",
+      "description": "작업 기록 도구(MCP)를 hudson-fleet 앱에 연결하고, 사전 기획·기획명세서·MVP 스킬과 적합성 평가 에이전트를 넣는다"
+    }
+  ]
+}

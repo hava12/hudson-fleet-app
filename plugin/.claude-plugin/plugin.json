@@ -1,0 +1,8 @@
+{
+  "name": "hudson-fleet",
+  "version": "0.1.0",
+  "description": "hudson-fleet 앱 — 작업 기록(MCP)은 앱의 DB 에 바로 적고, 사전 기획·기획명세서·MVP 스킬과 적합성 평가 에이전트를 함께 둔다",
+  "author": {
+    "name": "hava12"
+  }
+}
