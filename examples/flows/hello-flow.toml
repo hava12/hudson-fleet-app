@@ -1,5 +1,5 @@
-# 예시 워크플로우: Job 두 개를 동시에 돌리고, 둘 다 끝나면 내 승인을 기다린다.
-name = "README 요약과 파일 세기, 그리고 승인"
+# 예시 워크플로우: Job 두 개를 동시에 돌리고, 둘 다 끝나면 내 승인을 기다린 뒤, 앞 대화를 이어 정리한다.
+name = "README 요약과 파일 세기, 승인 뒤 소개 페이지"
 
 [[steps]]
 job = "hello"          # jobs/hello.toml
@@ -8,5 +8,9 @@ job = "hello"          # jobs/hello.toml
 job = "files"          # jobs/files.toml (hello 와 동시에 돈다)
 
 [[steps]]
-approve = "요약과 파일 수가 맞나요? 승인하면 끝나요."
+approve = "요약(결과물)과 파일 수가 맞나요? 승인하면 소개 페이지를 만들어요."
 needs = ["hello", "files"]
+
+[[steps]]
+job = "report"         # hello 의 대화를 이어 받아 소개 페이지(결과물)를 만든다. files 의 답과 승인 메모는 지시문 앞에 붙는다
+needs = ["approve"]

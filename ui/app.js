@@ -43,6 +43,16 @@
   }
   const shq = (t) => (/^[\w@%+=:,./~-]+$/.test(t) ? t : `'${t.replace(/'/g, `'\\''`)}'`)
   const cut = (t, n) => (t && t.length > n ? `${t.slice(0, n)}…` : t)
+  const fileName = (p) => p.split('/').pop()
+  const bytes = (n) => (n < 1024 ? `${n}B` : n < 1048576 ? `${(n / 1024).toFixed(1)}KB` : `${(n / 1048576).toFixed(1)}MB`)
+  // 받은 데이터가 지난번과 같으면 다시 그리지 않는다 (열어 둔 결과물 페이지가 깜빡이지 않게)
+  const lastSig = {}
+  function changed(key, data) {
+    const sig = JSON.stringify(data)
+    if (lastSig[key] === sig) return false
+    lastSig[key] = sig
+    return true
+  }
 
   async function api(path, body) {
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
@@ -72,6 +82,142 @@
 
   const item = (k, v) => h('div', {}, h('dt', {}, k), h('dd', {}, v))
   const block = (title, ...kids) => h('div', { class: 'block' }, h('h3', {}, title), ...kids)
+
+  // ── 결과물 보기 ──
+
+  // 마크다운을 화면 요소로 (제목, 목록, 코드, 인용, 표, 굵게·기울임·코드·링크). 글자는 모두 textContent 로 넣는다.
+  function md(text) {
+    const inline = (s) => {
+      const out = []
+      const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*|\[[^\]]+\]\([^)\s]+\))/
+      let rest = s
+      while (rest) {
+        const m = rest.match(re)
+        if (!m) { out.push(rest); break }
+        if (m.index) out.push(rest.slice(0, m.index))
+        const t = m[0]
+        if (t[0] === '`') out.push(h('code', {}, t.slice(1, -1)))
+        else if (t.startsWith('**')) out.push(h('b', {}, t.slice(2, -2)))
+        else if (t[0] === '*') out.push(h('i', {}, t.slice(1, -1)))
+        else {
+          const [, label, href] = t.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/)
+          out.push(/^https?:\/\//.test(href) ? h('a', { href, target: '_blank', rel: 'noopener' }, label) : label)
+        }
+        rest = rest.slice(m.index + t.length)
+      }
+      return out
+    }
+    const root = h('div', { class: 'md' })
+    const lines = text.replace(/\r/g, '').split('\n')
+    const isBlock = (l) => /^(#{1,4}\s|```|\s*[-*+]\s|\s*\d+[.)]\s|>|\|)/.test(l)
+    let i = 0
+    while (i < lines.length) {
+      const l = lines[i]
+      if (/^```/.test(l)) {
+        const buf = []
+        for (i++; i < lines.length && !/^```/.test(lines[i]); i++) buf.push(lines[i])
+        i++
+        root.append(h('pre', {}, buf.join('\n')))
+      } else if (/^#{1,4}\s/.test(l)) {
+        const [, marks, body] = l.match(/^(#{1,4})\s+(.*)/)
+        root.append(h(`h${marks.length + 1}`, {}, inline(body)))
+        i++
+      } else if (/^\s*[-*+]\s/.test(l) || /^\s*\d+[.)]\s/.test(l)) {
+        const ordered = /^\s*\d/.test(l)
+        const list = h(ordered ? 'ol' : 'ul')
+        for (; i < lines.length && (ordered ? /^\s*\d+[.)]\s/ : /^\s*[-*+]\s/).test(lines[i]); i++) list.append(h('li', {}, inline(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''))))
+        root.append(list)
+      } else if (/^>/.test(l)) {
+        const buf = []
+        for (; i < lines.length && /^>/.test(lines[i]); i++) buf.push(lines[i].replace(/^>\s?/, ''))
+        root.append(h('blockquote', {}, inline(buf.join(' '))))
+      } else if (/^\|/.test(l) && /^\|?\s*:?-{2,}/.test(lines[i + 1] || '')) {
+        const cells = (row) => row.replace(/^\||\|\s*$/g, '').split('|').map((c) => c.trim())
+        const head = cells(l)
+        const body = []
+        for (i += 2; i < lines.length && /^\|/.test(lines[i]); i++) body.push(cells(lines[i]))
+        root.append(h('div', { class: 'tbl' }, h('table', {}, h('thead', {}, h('tr', {}, head.map((c) => h('th', {}, inline(c))))),
+          h('tbody', {}, body.map((r) => h('tr', {}, r.map((c) => h('td', {}, inline(c)))))))))
+      } else if (!l.trim()) {
+        i++
+      } else {
+        const buf = []
+        for (; i < lines.length && lines[i].trim() && !isBlock(lines[i]); i++) buf.push(lines[i])
+        root.append(h('p', {}, inline(buf.join(' '))))
+      }
+    }
+    return root
+  }
+
+  // CSV 를 표로 (따옴표 안의 쉼표·줄바꿈 처리). 200줄까지.
+  function csvTable(text) {
+    const rows = []
+    let row = [], cell = '', quoted = false
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i]
+      if (quoted) {
+        if (c === '"' && text[i + 1] === '"') { cell += '"'; i++ }
+        else if (c === '"') quoted = false
+        else cell += c
+      } else if (c === '"') quoted = true
+      else if (c === ',') { row.push(cell); cell = '' }
+      else if (c === '\n') { row.push(cell); rows.push(row); row = []; cell = '' }
+      else if (c !== '\r') cell += c
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row) }
+    const [head = [], ...body] = rows
+    return h('div', { class: 'tbl' },
+      h('table', {}, h('thead', {}, h('tr', {}, head.map((c) => h('th', {}, c)))), h('tbody', {}, body.slice(0, 200).map((r) => h('tr', {}, r.map((c) => h('td', {}, c)))))),
+      body.length > 200 ? h('p', { class: 'sub' }, `${body.length}줄 중 200줄만 보여요`) : null)
+  }
+
+  async function openArtifact(id, how) {
+    try { await api(`/api/artifacts/${id}/open`, { how }) } catch (e) { toast(e.message) }
+  }
+
+  // 결과물 칸: 파일마다 탭, 버전 고르기, 미리 보기. key 는 화면의 자리 (지금 보는 파일과 버전을 기억한다)
+  const artView = new Map()
+  function artifactsBlock(key, list) {
+    if (!list?.length) return null
+    const cur = artView.get(key)
+    const base = list.find((a) => a.id === cur?.base) || list[0]
+    const viewId = cur?.base === base.id ? cur.id : base.id
+    const pick = (a, id) => {
+      artView.set(key, { base: a.id, id })
+      box.replaceWith(artifactsBlock(key, list))
+    }
+    const versions = base.versions || []
+    const tabs = list.length > 1
+      ? h('div', { class: 'art-tabs', role: 'tablist' }, list.map((a) =>
+          h('button', { type: 'button', role: 'tab', class: `art-tab${a.id === base.id ? ' on' : ''}`, 'aria-selected': a.id === base.id ? 'true' : 'false', onclick: () => pick(a, a.id) }, fileName(a.path))))
+      : null
+    const select = versions.length > 1
+      ? h('select', { 'aria-label': '버전', onchange: (e) => pick(base, Number(e.target.value)) },
+          versions.map((v, i) => h('option', { value: v.id, selected: v.id === viewId }, `버전 ${versions.length - i} · ${when(v.created_at)}${v.run_id === base.run_id ? ' (이 실행)' : ''}`)))
+      : null
+    const raw = `/api/artifacts/${viewId}/raw`
+    const body = h('div', { class: 'art-body' })
+    if (base.kind === 'html') body.append(h('iframe', { src: raw, sandbox: 'allow-scripts', title: base.path }))
+    else if (base.kind === 'image') body.append(h('img', { src: raw, alt: base.path }))
+    else if (base.kind === 'file') body.append(h('p', { class: 'sub' }, '여기서 미리 볼 수 없는 파일이에요. 기본 앱으로 열어 보세요.'))
+    else {
+      body.append(h('p', { class: 'sub' }, '불러오는 중…'))
+      fetch(raw, { cache: 'no-store' }).then((r) => r.text()).then((t) => {
+        body.replaceChildren(base.kind === 'markdown' ? md(t) : base.kind === 'csv' ? csvTable(t) : h('pre', {}, t.length > 200000 ? `${t.slice(0, 200000)}\n…` : t))
+      }).catch(() => body.replaceChildren(h('p', { class: 'sub' }, '읽지 못했어요.')))
+    }
+    const box = h('div', { class: 'art' },
+      tabs,
+      h('div', { class: 'art-head' },
+        h('code', {}, base.path),
+        h('span', { class: 'sub' }, bytes(base.size)),
+        select,
+        h('span', { class: 'art-actions' },
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openArtifact(viewId, 'app') }, '기본 앱으로 열기'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openArtifact(viewId, 'finder') }, 'Finder 에서 보기'))),
+      body)
+    return box
+  }
 
   // ── 보는 곳 ──
 
@@ -203,7 +349,9 @@
   function nodeSub(st) {
     if (st.kind === 'approve') return { waiting: '나를 기다림', success: '승인함', failed: '거절함', pending: '앞 단계를 기다림', skipped: '건너뜀', stopped: '멈춤' }[st.status] || st.status
     const t = st.run ? took(st.run.started_at, st.run.ended_at) : ''
-    return st.status === 'pending' ? '앞 단계를 기다림' : `${STATUS[st.status] || st.status}${t ? ` ${t}` : ''}`
+    if (st.status === 'pending') return st.context === 'fresh' ? '앞 단계를 기다림, 새 대화' : '앞 단계를 기다림'
+    const extra = [st.run?.resumed_from ? '대화 이어 감' : '', st.artifacts?.length ? `결과물 ${st.artifacts.length}` : ''].filter(Boolean).join(', ')
+    return `${STATUS[st.status] || st.status}${t ? ` ${t}` : ''}${extra ? `, ${extra}` : ''}`
   }
 
   // DAG 그리기: 앞 단계가 없는 단계를 왼쪽에, needs 를 따라 오른쪽으로. 같은 줄의 단계는 동시에 돈다.
@@ -271,6 +419,8 @@
       h('h3', {}, st.message || '다음으로 넘어갈까요?'),
       before.length ? h('ul', { class: 'before' }, before.map((b) =>
         h('li', {}, icon(b.status, 18), h('span', {}, h('b', {}, b.title), h('span', { class: 'sub' }, cut(b.run?.result || b.note || nodeSub(b), 220)))))) : null,
+      ...before.filter((b) => b.artifacts?.length).map((b) =>
+        h('details', { class: 'preview', open: true }, h('summary', {}, `${b.title} 결과물 미리 보기`), artifactsBlock(`approve-${st.step_id}-${b.step_id}`, b.artifacts))),
       h('label', { for: noteId, class: 'sub' }, '메모'),
       note,
       h('div', { class: 'actions' },
@@ -300,8 +450,10 @@
     const fr = data.flow_run
     const steps = data.steps
     shownFlow = fr
-    const waiting = steps.filter((st) => st.status === 'waiting')
     const box = $('flow-detail')
+    box.hidden = false
+    if (!changed('flow', [data, sel.step])) return
+    const waiting = steps.filter((st) => st.status === 'waiting')
     // 다시 그려도 쓰던 메모가 지워지지 않게
     const kept = {}
     for (const t of box.querySelectorAll('textarea[data-step]')) kept[t.dataset.step] = { v: t.value, f: document.activeElement === t }
@@ -337,12 +489,13 @@
   }
 
   async function refreshStepDetail(st) {
-    let data
-    try { data = await api(`/api/runs/${st.run_id}`) } catch { return }
+    let data, arts
+    try { [data, arts] = await Promise.all([api(`/api/runs/${st.run_id}`), api(`/api/runs/${st.run_id}/artifacts`)]) } catch { return }
     shownStep = data.run
     const box = $('step-detail')
     box.hidden = false
-    box.replaceChildren(...runView(data, { title: `${st.title} 단계`, jobLink: true }))
+    if (!changed('step', [data, arts])) return
+    box.replaceChildren(...runView(data, { title: `${st.title} 단계`, jobLink: true, artifacts: arts.artifacts }))
     scrollEvents(box, data.run)
   }
 
@@ -365,7 +518,8 @@
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, job.name),
-          h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder}`)),
+          h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder}`),
+          job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null),
         last
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
@@ -405,7 +559,7 @@
   const KIND = { start: '시작', text: '에이전트', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류 출력' }
 
   // Job 실행 하나의 내용 (Job 화면과 워크플로우의 단계 아래에 같이 쓴다)
-  function runView(data, { title, jobLink } = {}) {
+  function runView(data, { title, jobLink, artifacts } = {}) {
     const r = data.run
     const resume = r.session_id ? `cd ${shq(r.folder)} && claude --resume ${r.session_id}` : null
     const events = h('ol', { class: 'events' }, data.events.map((e) =>
@@ -421,9 +575,11 @@
         item('시작', when(r.started_at)),
         item('걸린 시간', took(r.started_at, r.ended_at)),
         item('시도', `${r.attempt}번째`),
+        item('대화', r.resumed_from ? '앞 단계에서 이어 감' : '새로 시작'),
         r.cost_usd != null ? item('비용', `$${r.cost_usd.toFixed(4)}`) : null),
       r.error ? h('p', { class: 'error' }, r.error) : null,
       r.result ? block('에이전트의 마지막 답', h('p', { class: 'result' }, r.result)) : null,
+      artifacts?.length ? block(`결과물 ${artifacts.length}개`, artifactsBlock(`run-${r.id}`, artifacts)) : null,
       r.check_ok != null ? block(r.check_ok ? '확인 명령 통과' : '확인 명령 실패', r.check_output ? h('pre', {}, r.check_output) : null) : null,
       resume ? block('이어서 대화하기', h('div', { class: 'copy' }, h('code', {}, resume), h('button', { class: 'btn ghost', type: 'button', onclick: (ev) => copy(resume, ev.currentTarget) }, '복사'))) : null,
       block('진행 기록', events),
@@ -438,12 +594,13 @@
 
   async function refreshDetail() {
     if (!sel.run) return
-    let data
-    try { data = await api(`/api/runs/${sel.run}`) } catch (e) { toast(e.message); return }
+    let data, arts
+    try { [data, arts] = await Promise.all([api(`/api/runs/${sel.run}`), api(`/api/runs/${sel.run}/artifacts`)]) } catch (e) { toast(e.message); return }
     shownRun = data.run
     const box = $('detail')
     box.hidden = false
-    box.replaceChildren(...runView(data))
+    if (!changed('run', [data, arts])) return
+    box.replaceChildren(...runView(data, { artifacts: arts.artifacts }))
     scrollEvents(box, data.run)
   }
 

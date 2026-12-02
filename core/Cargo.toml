@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+glob = "0.3.4"
 libc = "0.2.191"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde.workspace = true

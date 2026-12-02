@@ -4,12 +4,17 @@
 //! - Job 단계는 실행기(runner)에 맡기고, 승인 단계는 '사람을 기다림'으로 두고 알린다.
 //! - 한 단계라도 실패하거나 멈추면 더 시작하지 않는다. 도는 단계가 끝나길 기다린 뒤 실패로 끝낸다.
 //! - 상태의 원본은 DB 다. 실행이 끝나거나 사람이 결정할 때마다 DB 를 다시 읽어 다음 할 일을 정한다.
+//!
+//! 대화 이어 가기: Job 단계는 앞 Job 단계의 세션을 복사해 이어서 시작한다 (승인 칸은 건너서 그 앞을 본다).
+//! 앞 단계가 여럿이면 첫 번째 것의 세션을 잇고, 나머지의 마지막 답과 승인 메모는 지시문 앞에 붙인다.
+//! 폴더가 다르면 세션을 이을 수 없어(세션은 폴더별로 저장됨) 새 대화로 시작하고 앞 단계의 답만 붙인다.
+//! `context = "fresh"` 인 단계는 늘 새 대화로 시작한다.
 
 use crate::{
     db::{Db, FlowStep},
     flow::Flow,
-    job,
-    runner::Runner,
+    job::{self, Job},
+    runner::{Launch, Runner},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -188,7 +193,11 @@ impl Engine {
                     continue;
                 }
                 let job = jobs.iter().find(|j| Some(&j.id) == s.job_id.as_ref()).cloned();
-                match job.ok_or_else(|| "Job 파일이 없음".to_string()).and_then(|j| self.runner.start(j)) {
+                let started = job.ok_or_else(|| "Job 파일이 없음".to_string()).and_then(|j| {
+                    let launch = self.launch_for(s, &steps, &j);
+                    self.runner.start_with(j, launch)
+                });
+                match started {
                     Ok(run_id) => self.db.set_step(id, &s.step_id, "running", Some(run_id), None),
                     Err(e) => self.db.set_step(id, &s.step_id, "failed", None, Some(&e)),
                 }
@@ -204,6 +213,49 @@ impl Engine {
             return Advance::Done("failed", Some("더 진행할 단계가 없음".into()));
         }
         Advance::Wait
+    }
+
+    /// 이 단계를 어떻게 시작할지: 어느 세션을 이을지, 지시문 앞에 무엇을 붙일지.
+    fn launch_for(&self, step: &FlowStep, steps: &[FlowStep], job: &Job) -> Launch {
+        let by_id: HashMap<&str, &FlowStep> = steps.iter().map(|s| (s.step_id.as_str(), s)).collect();
+        // 앞 Job 단계들 (needs 순서대로, 승인 칸은 건너서 그 앞으로) 과 지나온 승인 메모
+        let mut parents: Vec<&FlowStep> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = step.needs.iter().map(String::as_str).collect();
+        while !queue.is_empty() {
+            let id = queue.remove(0);
+            let Some(s) = by_id.get(id).copied() else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            if s.kind == "approve" {
+                if let Some(n) = &s.note {
+                    notes.push(n.clone());
+                }
+                queue.extend(s.needs.iter().map(String::as_str));
+            } else {
+                parents.push(s);
+            }
+        }
+        let runs: Vec<_> = parents.iter().filter_map(|p| p.run_id.and_then(|r| self.db.get(r))).collect();
+        let fresh = step.context.as_deref() == Some("fresh");
+        let pick = if fresh { None } else { runs.iter().position(|r| r.session_id.is_some() && r.folder == job.folder) };
+        let mut lines: Vec<String> = Vec::new();
+        for (i, r) in runs.iter().enumerate() {
+            if Some(i) != pick {
+                if let Some(result) = &r.result {
+                    lines.push(format!("- {}: {}", r.job_name, result.trim()));
+                }
+            }
+        }
+        for n in notes {
+            lines.push(format!("- 사람 메모: {}", n.trim()));
+        }
+        Launch {
+            resume: pick.and_then(|i| runs[i].session_id.clone()),
+            preface: (!lines.is_empty()).then(|| format!("[앞 단계에서 넘어온 것]\n{}\n\n[이번 일]\n", lines.join("\n"))),
+        }
     }
 }
 
@@ -224,9 +276,12 @@ mod tests {
     use std::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
 
     /// 가짜 claude: 지시문을 읽고, 진짜처럼 stream-json 첫 줄과 마지막 줄을 낸다. 지시문에 FAIL 이 있으면 오류로 끝난다.
+    /// 부를 때마다 받은 옵션과 지시문을 calls/<pid>.log 에 적고, 세션 id 는 부를 때마다 다르다 (s<pid>).
     const FAKE: &str = r#"#!/bin/sh
 p=$(cat)
-echo '{"type":"system","subtype":"init","session_id":"fake","model":"fake"}'
+mkdir -p "$(dirname "$0")/calls"
+printf 'ARGS %s\nSID s%s\n%s\n' "$*" "$$" "$p" > "$(dirname "$0")/calls/$$.log"
+echo '{"type":"system","subtype":"init","session_id":"s'$$'","model":"fake"}'
 case "$p" in
   *FAIL*) echo '{"type":"result","subtype":"error","is_error":true,"result":"실패함"}' ;;
   *) echo '{"type":"result","subtype":"success","is_error":false,"result":"했어요","total_cost_usd":0}' ;;
@@ -259,7 +314,7 @@ esac
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         for j in ["a", "b", "c"] {
-            let prompt = if Some(j) == fail_job { "FAIL" } else { "해 줘" };
+            let prompt = if Some(j) == fail_job { "FAIL".to_string() } else { format!("{j} 해 줘") };
             std::fs::write(
                 dir.join(format!("jobs/{j}.toml")),
                 format!("name = \"{j} 일\"\nfolder = \"{}\"\nprompt = \"{prompt}\"\ncheck = \"true\"\n", dir.display()),
@@ -268,7 +323,7 @@ esac
         }
         std::fs::write(dir.join("flows/f.toml"), flow_toml).unwrap();
         let db = Arc::new(Db::open(&dir.join("fleet.db")).unwrap());
-        let runner = Arc::new(Runner::with_claude(db.clone(), dir.join("logs"), fake.to_string_lossy().into_owned()));
+        let runner = Arc::new(Runner::with_claude(db.clone(), dir.clone(), fake.to_string_lossy().into_owned()));
         let approvals = Arc::new(AtomicUsize::new(0));
         let seen = approvals.clone();
         let hooks = Hooks {
@@ -360,6 +415,58 @@ needs = ["approve"]
         assert_eq!(st[2].1, "skipped");
         assert_eq!(st[3].1, "skipped");
         assert_eq!(b.approvals.load(Ordering::SeqCst), 0);
+    }
+
+    /// 지시문에 `marker` 가 든 호출 하나: (옵션, 그 호출의 세션 id, 지시문).
+    /// 동시에 도는 단계끼리 줄이 섞이지 않게 호출마다 calls/<pid>.log 파일 하나다.
+    fn call(dir: &std::path::Path, marker: &str) -> (String, String, String) {
+        for entry in std::fs::read_dir(dir.join("calls")).unwrap().flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            if text.contains(marker) {
+                let mut lines = text.lines();
+                let args = lines.next().unwrap_or("").trim_start_matches("ARGS ").to_string();
+                let sid = lines.next().unwrap_or("").trim_start_matches("SID ").to_string();
+                return (args, sid, lines.collect::<Vec<_>>().join("\n"));
+            }
+        }
+        panic!("{marker} 호출이 없음");
+    }
+
+    #[tokio::test]
+    async fn continues_the_first_parent_session_and_passes_the_rest() {
+        let (b, flow) = bench("session", FLOW, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        b.engine.decide(id, "approve", true, Some("좋아요".into())).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        assert_eq!(b.db.flow_run(id).unwrap().status, "success");
+        let (a_args, a_sid, _) = call(&b.dir, "a 해 줘");
+        assert!(!a_args.contains("--resume"), "첫 단계는 새 대화: {a_args}");
+        let (c_args, _, c_prompt) = call(&b.dir, "c 해 줘");
+        // c 는 승인 칸을 건너 첫 번째 앞 단계 a 의 대화를 복사해 잇는다
+        assert!(c_args.contains(&format!("--resume {a_sid} --fork-session")), "{c_args}");
+        // b 의 답과 승인 메모는 지시문 앞에 붙는다
+        assert!(c_prompt.starts_with("[앞 단계에서 넘어온 것]"), "{c_prompt}");
+        assert!(c_prompt.contains("- b 일: 했어요"), "{c_prompt}");
+        assert!(c_prompt.contains("- 사람 메모: 좋아요"), "{c_prompt}");
+        assert!(!c_prompt.contains("- a 일:"), "이어 간 대화의 답은 다시 붙이지 않음: {c_prompt}");
+        assert!(c_prompt.ends_with("c 해 줘"), "{c_prompt}");
+        let steps = b.db.flow_steps(id);
+        let c_run = b.db.get(steps[3].run_id.unwrap()).unwrap();
+        assert_eq!(c_run.resumed_from.as_deref(), Some(a_sid.as_str()));
+    }
+
+    #[tokio::test]
+    async fn fresh_context_starts_a_new_conversation() {
+        let flow = FLOW.replace("job = \"c\"", "job = \"c\"\ncontext = \"fresh\"");
+        let (b, flow) = bench("fresh", &flow, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        b.engine.decide(id, "approve", true, None).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        let (c_args, _, c_prompt) = call(&b.dir, "c 해 줘");
+        assert!(!c_args.contains("--resume"), "{c_args}");
+        assert!(c_prompt.contains("- a 일: 했어요") && c_prompt.contains("- b 일: 했어요"), "{c_prompt}");
     }
 
     #[tokio::test]

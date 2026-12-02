@@ -31,6 +31,8 @@ pub struct Run {
     pub check_output: Option<String>,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,
+    /// 이어 간 앞 단계의 세션 id (워크플로우에서 대화를 이어 시작했을 때)
+    pub resumed_from: Option<String>,
 }
 
 /// 실행을 끝낼 때 남길 것.
@@ -89,6 +91,8 @@ pub struct FlowStep {
     pub note: Option<String>,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
+    /// None 이면 앞 단계 대화를 이어 감, "fresh" 면 새 대화
+    pub context: Option<String>,
 }
 
 /// 사람의 승인을 기다리는 단계 (사이드바의 "나를 기다리는 일").
@@ -101,12 +105,48 @@ pub struct Waiting {
     pub since: Option<i64>,
 }
 
+/// Job 실행이 남긴 결과물 파일 하나.
+#[derive(Clone, Serialize)]
+pub struct Artifact {
+    pub id: i64,
+    pub run_id: i64,
+    pub job_id: String,
+    /// Job 폴더 기준 경로
+    pub path: String,
+    /// html · markdown · image · csv · text · file
+    pub kind: String,
+    pub size: i64,
+    pub created_at: i64,
+}
+
+/// 같은 Job·같은 경로의 다른 실행에서 나온 결과물 (버전)
+#[derive(Clone, Serialize)]
+pub struct Version {
+    pub id: i64,
+    pub run_id: i64,
+    pub created_at: i64,
+}
+
+const ART_COLS: &str = "id, run_id, job_id, path, kind, size, created_at";
+
+fn art_row(r: &rusqlite::Row) -> rusqlite::Result<Artifact> {
+    Ok(Artifact {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        job_id: r.get(2)?,
+        path: r.get(3)?,
+        kind: r.get(4)?,
+        size: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
 fn e2s(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
 const COLS: &str = "id, job_id, job_name, status, attempt, started_at, ended_at, session_id, folder, \
-                    result, check_ok, check_output, error, cost_usd";
+                    result, check_ok, check_output, error, cost_usd, resumed_from";
 
 const FLOW_COLS: &str = "id, flow_id, flow_name, status, started_at, ended_at, error, \
      (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting')";
@@ -124,7 +164,7 @@ fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
     })
 }
 
-const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at";
+const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at, context";
 
 fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
     let needs: String = r.get(5)?;
@@ -140,6 +180,7 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
         note: r.get(8)?,
         started_at: r.get(9)?,
         ended_at: r.get(10)?,
+        context: r.get(11)?,
     })
 }
 
@@ -159,6 +200,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         check_output: r.get(11)?,
         error: r.get(12)?,
         cost_usd: r.get(13)?,
+        resumed_from: r.get(14)?,
     })
 }
 
@@ -208,8 +250,23 @@ impl Db {
                started_at INTEGER,
                ended_at INTEGER,
                PRIMARY KEY (flow_run_id, step_id)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS artifacts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               run_id INTEGER NOT NULL,
+               job_id TEXT NOT NULL,
+               path TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               size INTEGER NOT NULL,
+               created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts (run_id);
+             CREATE INDEX IF NOT EXISTS artifacts_versions ON artifacts (job_id, path, run_id);",
         )?;
+        // 예전 DB 에 나중에 생긴 칸을 더한다 (이미 있으면 오류가 나므로 무시)
+        for sql in ["ALTER TABLE runs ADD COLUMN resumed_from TEXT", "ALTER TABLE flow_steps ADD COLUMN context TEXT"] {
+            let _ = c.execute(sql, []);
+        }
         // 서버가 꺼질 때 claude 도 같이 꺼지므로, 도는 중으로 남은 실행은 멈춤으로 정리한다
         let t = now();
         c.execute(
@@ -236,7 +293,7 @@ impl Db {
     }
 
     /// 새 실행을 연다. 같은 Job 이 이미 도는 중이면 열지 않는다.
-    pub fn start(&self, job_id: &str, job_name: &str, folder: &str) -> Result<i64, String> {
+    pub fn start(&self, job_id: &str, job_name: &str, folder: &str, resumed_from: Option<&str>) -> Result<i64, String> {
         let c = self.conn();
         let busy: i64 = c
             .query_row("SELECT count(*) FROM runs WHERE job_id = ?1 AND status = 'running'", params![job_id], |r| r.get(0))
@@ -245,8 +302,8 @@ impl Db {
             return Err("이 Job 은 이미 도는 중입니다".into());
         }
         c.execute(
-            "INSERT INTO runs (job_id, job_name, status, started_at, folder) VALUES (?1, ?2, 'running', ?3, ?4)",
-            params![job_id, job_name, now(), folder],
+            "INSERT INTO runs (job_id, job_name, status, started_at, folder, resumed_from) VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
+            params![job_id, job_name, now(), folder, resumed_from],
         )
         .map_err(|e| e.to_string())?;
         Ok(c.last_insert_rowid())
@@ -307,6 +364,36 @@ impl Db {
         rows
     }
 
+    // ── 결과물 ──
+
+    pub fn add_artifact(&self, run_id: i64, job_id: &str, path: &str, kind: &str, size: u64) -> Result<i64, String> {
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO artifacts (run_id, job_id, path, kind, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![run_id, job_id, path, kind, size as i64, now()],
+        )
+        .map_err(e2s)?;
+        Ok(c.last_insert_rowid())
+    }
+
+    /// 실행 하나가 남긴 결과물, 경로 이름순.
+    pub fn artifacts_for_run(&self, run_id: i64) -> Vec<Artifact> {
+        self.query(&format!("SELECT {ART_COLS} FROM artifacts WHERE run_id = ?1 ORDER BY path"), params![run_id], art_row)
+    }
+
+    pub fn artifact(&self, id: i64) -> Option<Artifact> {
+        self.query(&format!("SELECT {ART_COLS} FROM artifacts WHERE id = ?1"), params![id], art_row).pop()
+    }
+
+    /// 같은 Job·같은 경로의 결과물들, 새것부터 (최근 30개).
+    pub fn versions(&self, job_id: &str, path: &str) -> Vec<Version> {
+        self.query(
+            "SELECT id, run_id, created_at FROM artifacts WHERE job_id = ?1 AND path = ?2 ORDER BY run_id DESC LIMIT 30",
+            params![job_id, path],
+            |r| Ok(Version { id: r.get(0)?, run_id: r.get(1)?, created_at: r.get(2)? }),
+        )
+    }
+
     // ── 워크플로우 ──
 
     /// 워크플로우 실행을 열고 단계를 모두 '앞 단계를 기다림'으로 적는다. 같은 워크플로우가 도는 중이면 열지 않는다.
@@ -328,9 +415,9 @@ impl Db {
         for (i, s) in flow.steps.iter().enumerate() {
             let needs = serde_json::to_string(&s.needs).unwrap_or_else(|_| "[]".into());
             tx.execute(
-                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending')",
-                params![id, s.id, i as i64, s.kind, s.job, s.message, needs],
+                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status, context)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+                params![id, s.id, i as i64, s.kind, s.job, s.message, needs, s.context],
             )
             .map_err(e2s)?;
         }
@@ -422,14 +509,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fleet-db-test-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::open(&path).unwrap();
-        let id = db.start("hello", "인사", "/tmp").unwrap();
-        assert!(db.start("hello", "인사", "/tmp").is_err());
+        let id = db.start("hello", "인사", "/tmp", None).unwrap();
+        assert!(db.start("hello", "인사", "/tmp", None).is_err());
         db.set_session(id, "abc");
         db.finish(id, &Finish::success(Some("끝".into()), Some(0.01)));
         let run = db.get(id).unwrap();
         assert_eq!(run.status, "success");
         assert_eq!(run.session_id.as_deref(), Some("abc"));
-        assert!(db.start("hello", "인사", "/tmp").is_ok());
+        assert!(db.start("hello", "인사", "/tmp", None).is_ok());
         assert_eq!(db.recent(10).len(), 2);
         assert_eq!(db.last_per_job().len(), 1);
         drop(db);

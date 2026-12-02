@@ -10,7 +10,8 @@
 //!   claude 가 끝난 뒤 그룹에 남은 것(에이전트가 뒤에 띄워 둔 명령)도 정리한다.
 
 use crate::{
-    db::{Db, Finish},
+    artifact,
+    db::{Artifact, Db, Finish},
     job::Job,
 };
 use serde_json::{Value, json};
@@ -98,6 +99,15 @@ fn tail(text: &str, n: usize) -> String {
     format!("…{}", &text[start..])
 }
 
+/// Job 을 어떻게 시작할지 (워크플로우가 정한다).
+#[derive(Clone, Default)]
+pub struct Launch {
+    /// 이 세션의 대화를 이어서 시작한다 (원래 세션은 그대로 두고 복사해서 이어 감)
+    pub resume: Option<String>,
+    /// 지시문 앞에 붙일 글 (앞 단계 결과, 사람 메모)
+    pub preface: Option<String>,
+}
+
 enum Outcome {
     /// claude 가 마지막 결과를 내고 끝남
     Done { result: Option<String>, is_error: bool, cost: Option<f64> },
@@ -109,7 +119,8 @@ enum Outcome {
 
 pub struct Runner {
     db: Arc<Db>,
-    logs: PathBuf,
+    /// 기록 폴더: logs/ (출력) 와 artifacts/ (결과물) 가 이 안에 있다
+    data: PathBuf,
     /// 실행할 claude. launchd 처럼 PATH 가 짧은 곳에서는 CLAUDE_BIN 으로 전체 경로를 준다
     claude: String,
     stops: Mutex<HashMap<i64, Arc<Notify>>>,
@@ -120,16 +131,16 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn new(db: Arc<Db>, logs: PathBuf) -> Self {
+    pub fn new(db: Arc<Db>, data: PathBuf) -> Self {
         let claude = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
-        Self::with_claude(db, logs, claude)
+        Self::with_claude(db, data, claude)
     }
 
     /// 실행할 claude 를 직접 준다 (시험에서 가짜 claude 를 쓸 때).
-    pub fn with_claude(db: Arc<Db>, logs: PathBuf, claude: String) -> Self {
+    pub fn with_claude(db: Arc<Db>, data: PathBuf, claude: String) -> Self {
         Self {
             db,
-            logs,
+            data,
             claude,
             stops: Mutex::new(HashMap::new()),
             pids: Mutex::new(HashMap::new()),
@@ -150,16 +161,27 @@ impl Runner {
     }
 
     pub fn log_path(&self, id: i64) -> PathBuf {
-        self.logs.join(format!("{id}.jsonl"))
+        self.data.join("logs").join(format!("{id}.jsonl"))
     }
 
-    /// Job 을 뒤에서 돌리기 시작하고 실행 번호를 돌려준다.
+    /// 모아 둔 결과물 파일의 위치: <data>/artifacts/<번호>/<파일 이름>
+    pub fn artifact_file(&self, a: &Artifact) -> PathBuf {
+        let name = Path::new(&a.path).file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "file".into());
+        self.data.join("artifacts").join(a.id.to_string()).join(name)
+    }
+
+    /// Job 을 새 대화로 뒤에서 돌리기 시작하고 실행 번호를 돌려준다.
     pub fn start(self: &Arc<Self>, job: Job) -> Result<i64, String> {
+        self.start_with(job, Launch::default())
+    }
+
+    /// Job 을 정한 방식(앞 대화 이어 가기, 붙일 글)으로 돌리기 시작한다.
+    pub fn start_with(self: &Arc<Self>, job: Job, launch: Launch) -> Result<i64, String> {
         if !Path::new(&job.folder).is_dir() {
             return Err(format!("폴더가 없습니다: {}", job.folder));
         }
-        std::fs::create_dir_all(&self.logs).map_err(|e| format!("기록 폴더를 만들지 못함: {e}"))?;
-        let id = self.db.start(&job.id, &job.name, &job.folder)?;
+        std::fs::create_dir_all(self.data.join("logs")).map_err(|e| format!("기록 폴더를 만들지 못함: {e}"))?;
+        let id = self.db.start(&job.id, &job.name, &job.folder, launch.resume.as_deref())?;
         let file = match OpenOptions::new().create(true).append(true).open(self.log_path(id)) {
             Ok(f) => f,
             Err(e) => {
@@ -171,7 +193,7 @@ impl Runner {
         let stop = Arc::new(Notify::new());
         self.stops.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop.clone());
         let me = Arc::clone(self);
-        tokio::spawn(async move { me.run(id, job, Arc::new(Mutex::new(file)), stop).await });
+        tokio::spawn(async move { me.run(id, job, launch, Arc::new(Mutex::new(file)), stop).await });
         Ok(id)
     }
 
@@ -186,8 +208,12 @@ impl Runner {
         }
     }
 
-    async fn run(self: Arc<Self>, id: i64, job: Job, log: Log, stop: Arc<Notify>) {
-        let finish = self.attempts(id, &job, &log, &stop).await;
+    async fn run(self: Arc<Self>, id: i64, job: Job, launch: Launch, log: Log, stop: Arc<Notify>) {
+        let began = std::time::SystemTime::now();
+        let finish = self.attempts(id, &job, &launch, &log, &stop).await;
+        if finish.status != "stopped" && !job.artifacts.is_empty() {
+            self.collect_artifacts(id, &job, began, &log);
+        }
         note(&log, match finish.status {
             "success" => "끝: 성공",
             "stopped" => "끝: 멈춤",
@@ -198,13 +224,46 @@ impl Runner {
         let _ = self.done.send(id);
     }
 
-    async fn attempts(&self, id: i64, job: &Job, log: &Log, stop: &Notify) -> Finish {
+    /// 이번 실행에서 바뀐 결과물 파일을 모아 복사해 두고 DB 에 적는다.
+    fn collect_artifacts(&self, id: i64, job: &Job, began: std::time::SystemTime, log: &Log) {
+        let (found, notes) = artifact::collect(Path::new(&job.folder), &job.artifacts, began);
+        for n in notes {
+            note(log, format!("결과물: {n}"));
+        }
+        let mut kept = Vec::new();
+        for f in found {
+            let kind = artifact::kind_of(&f.rel);
+            let saved = self.db.add_artifact(id, &job.id, &f.rel, kind, f.size).and_then(|aid| {
+                let a = self.db.artifact(aid).ok_or("방금 적은 결과물을 찾지 못함")?;
+                let dest = self.artifact_file(&a);
+                if let Some(dir) = dest.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                std::fs::copy(&f.abs, &dest).map_err(|e| e.to_string())
+            });
+            match saved {
+                Ok(_) => kept.push(f.rel),
+                Err(e) => note(log, format!("결과물을 복사하지 못함: {} ({e})", f.rel)),
+            }
+        }
+        if !kept.is_empty() {
+            note(log, format!("결과물 {}개를 모음: {}", kept.len(), kept.join(", ")));
+        }
+    }
+
+    async fn attempts(&self, id: i64, job: &Job, launch: &Launch, log: &Log, stop: &Notify) -> Finish {
         let tries = job.retry + 1;
         let mut last = Finish::failed("시작하지 못함");
         for n in 1..=tries {
             self.db.set_attempt(id, n);
             note(log, format!("시도 {n}/{tries}: {} 에서 claude -p 시작", job.folder));
-            last = match self.claude(id, job, log, stop).await {
+            if let Some(sid) = &launch.resume {
+                note(log, format!("앞 단계 대화를 이어서 시작 (세션 {sid})"));
+            }
+            if let Some(preface) = &launch.preface {
+                note(log, format!("지시문 앞에 붙인 글:\n{}", preface.trim_end()));
+            }
+            last = match self.claude(id, job, launch, log, stop).await {
                 Outcome::Stopped => return Finish::stopped(),
                 Outcome::Timeout => Finish::failed(format!("시간 제한 {}분을 넘김", job.timeout_secs / 60)),
                 Outcome::Exited(e) => Finish::failed(e),
@@ -232,15 +291,22 @@ impl Runner {
         last
     }
 
-    async fn claude(&self, id: i64, job: &Job, log: &Log, stop: &Notify) -> Outcome {
+    async fn claude(&self, id: i64, job: &Job, launch: &Launch, log: &Log, stop: &Notify) -> Outcome {
         let mut cmd = Command::new(&self.claude);
         cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
+        if let Some(sid) = &launch.resume {
+            // 원래 세션은 그대로 두고 복사해서 이어 간다 (갈래가 여럿이어도 서로 섞이지 않도록)
+            cmd.args(["--resume", sid, "--fork-session"]);
+        }
         if let Some(model) = &job.model {
             cmd.args(["--model", model]);
         }
-        if !job.tools.is_empty() {
+        // 결과물 경로에는 쓸 수 있게 허락한다 (Edit 규칙은 Write 에도 적용되고, 경로는 Job 폴더 기준)
+        let mut allowed = job.tools.clone();
+        allowed.extend(job.artifacts.iter().map(|p| format!("Edit({p})")));
+        if !allowed.is_empty() {
             // 여러 값을 받는 옵션이라 맨 뒤에 둔다
-            cmd.arg("--allowedTools").args(&job.tools);
+            cmd.arg("--allowedTools").args(&allowed);
         }
         cmd.current_dir(&job.folder)
             .stdin(Stdio::piped())
@@ -260,7 +326,15 @@ impl Runner {
         if let Some(pid) = pid {
             self.pids.lock().unwrap_or_else(|e| e.into_inner()).insert(id, pid);
         }
-        let outcome = self.watch(id, job, log, stop, &mut child).await;
+        let mut prompt = format!("{}{}", launch.preface.as_deref().unwrap_or(""), job.prompt);
+        if !job.artifacts.is_empty() {
+            let list: Vec<String> = job.artifacts.iter().map(|p| format!("- {p}")).collect();
+            prompt.push_str(&format!(
+                "\n\n[결과물]\n이 일의 결과물은 아래 경로(지금 폴더 기준)에 파일로 저장해 주세요. 앱이 이 파일을 모아 보여 줍니다.\n{}",
+                list.join("\n")
+            ));
+        }
+        let outcome = self.watch(id, job, &prompt, log, stop, &mut child).await;
         if let Some(pid) = pid {
             signal_group(pid, libc::SIGTERM); // 에이전트가 뒤에 띄워 두고 간 명령 정리
             self.pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
@@ -269,9 +343,9 @@ impl Runner {
     }
 
     /// 띄운 claude 의 출력을 받아 적고, 끝나거나 시간이 넘거나 멈출 때까지 기다린다.
-    async fn watch(&self, id: i64, job: &Job, log: &Log, stop: &Notify, child: &mut Child) -> Outcome {
+    async fn watch(&self, id: i64, job: &Job, prompt: &str, log: &Log, stop: &Notify, child: &mut Child) -> Outcome {
         if let Some(mut stdin) = child.stdin.take() {
-            let prompt = job.prompt.clone();
+            let prompt = prompt.to_string();
             tokio::spawn(async move {
                 let _ = stdin.write_all(prompt.as_bytes()).await;
                 // stdin 을 닫아야 claude 가 지시문이 끝난 줄 안다
@@ -373,5 +447,74 @@ mod tests {
         assert_eq!(tail("abc", 5), "abc");
         assert_eq!(tail("가나다라마", 2), "…라마");
         assert_eq!(tail("가나", 2), "가나");
+    }
+
+    /// 가짜 claude: 받은 옵션과 지시문을 call.log 에 적고, out/report.html 을 만든 뒤 성공으로 끝난다.
+    const FAKE: &str = r#"#!/bin/sh
+p=$(cat)
+printf 'ARGS %s\n%s\n' "$*" "$p" > call.log
+mkdir -p out && echo '<h1>보고서</h1>' > out/report.html
+echo '{"type":"system","subtype":"init","session_id":"s1","model":"fake"}'
+echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었어요"}'
+"#;
+
+    #[tokio::test]
+    async fn collects_artifacts_and_lets_the_agent_write_them() {
+        let dir = std::env::temp_dir().join(format!("fleet-runner-art-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("out")).unwrap();
+        std::fs::write(work.join("out/stale.html"), "예전").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(work.join("out/stale.html"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let fake = dir.join("fake-claude");
+        std::fs::write(&fake, FAKE).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let db = Arc::new(Db::open(&dir.join("fleet.db")).unwrap());
+        let runner = Arc::new(Runner::with_claude(db.clone(), dir.clone(), fake.to_string_lossy().into_owned()));
+        let job = Job {
+            id: "report".into(),
+            file: String::new(),
+            name: "보고서".into(),
+            folder: work.to_string_lossy().into_owned(),
+            prompt: "보고서 만들어 줘".into(),
+            check: None,
+            tools: vec!["Read".into()],
+            model: None,
+            timeout_secs: 60,
+            retry: 0,
+            artifacts: vec!["out/*.html".into()],
+        };
+        let id = runner.start(job).unwrap();
+        for _ in 0..200 {
+            if db.get(id).map(|r| r.status != "running").unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(db.get(id).unwrap().status, "success");
+        // 결과물 경로에 쓸 수 있게 허락하고, 지시문에 저장할 경로를 알린다
+        let call = std::fs::read_to_string(work.join("call.log")).unwrap();
+        assert!(call.contains("--allowedTools Read Edit(out/*.html)"), "{call}");
+        assert!(call.contains("[결과물]") && call.contains("- out/*.html"), "{call}");
+        // 이번에 만든 파일만 모으고, 예전 파일은 모으지 않는다
+        let arts = db.artifacts_for_run(id);
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].path, "out/report.html");
+        assert_eq!(arts[0].kind, "html");
+        let saved = std::fs::read_to_string(runner.artifact_file(&arts[0])).unwrap();
+        assert!(saved.contains("보고서"));
+        assert_eq!(db.versions("report", "out/report.html").len(), 1);
+        let log = std::fs::read_to_string(runner.log_path(id)).unwrap();
+        assert!(log.contains("바뀌지 않아 모으지 않음: out/stale.html"), "{log}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

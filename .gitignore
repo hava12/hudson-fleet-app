@@ -1,3 +1,4 @@
 /target
 /app/gen
 .DS_Store
+/out

@@ -13,6 +13,8 @@
 //! ```
 //!
 //! 단계마다 `job` 이나 `approve` 중 하나를 적고, `needs` 에 먼저 끝나야 할 단계 id 를 적는다.
+//!
+//! Job 단계는 앞 단계의 대화(세션)를 이어서 시작한다. 새 대화로 시작하려면 `context = "fresh"`.
 
 use crate::job::{Job, Problem, shown, toml_files};
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,7 @@ struct StepFile {
     approve: Option<String>,
     #[serde(default)]
     needs: Vec<String>,
+    context: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -56,6 +59,8 @@ pub struct Step {
     /// 승인 칸에 보일 질문
     pub message: Option<String>,
     pub needs: Vec<String>,
+    /// None 이면 앞 단계 대화를 이어 감, "fresh" 면 새 대화
+    pub context: Option<String>,
 }
 
 /// flows/ 아래 Flow 파일을 모두 읽는다. Job 이름은 jobs 에서 찾는다.
@@ -93,7 +98,13 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<(String, Vec<Step>), Strin
                 return Err(format!("{n}번째 단계: Job \"{job}\" 이 jobs/ 에 없음"));
             }
         }
-        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs });
+        let context = match s.context.as_deref() {
+            None | Some("session") => None,
+            Some("fresh") if kind == "job" => Some("fresh".to_string()),
+            Some("fresh") => return Err(format!("{n}번째 단계: context 는 Job 단계에만 적어요")),
+            Some(other) => return Err(format!("{n}번째 단계: context \"{other}\" 은 모름. \"session\" 이나 \"fresh\" 로 적어요")),
+        };
+        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context });
     }
     let mut seen = HashSet::new();
     for s in &steps {
@@ -184,6 +195,8 @@ needs = ["approve"]
             ("name = \"x\"\n[[steps]]\njob = \"a\"\nneeds = [\"a\"]\n", "자기 자신"),
             ("name = \"x\"\n[[steps]]\njob = \"a\"\nneeds = [\"b\"]\n[[steps]]\njob = \"b\"\nneeds = [\"a\"]\n", "서로를 기다려"),
             ("name = \"x\"\n[[steps]]\njob = \"a\"\nneed = [\"b\"]\n", "unknown field"),
+            ("name = \"x\"\n[[steps]]\njob = \"a\"\ncontext = \"keep\"\n", "모름"),
+            ("name = \"x\"\n[[steps]]\napprove = \"?\"\ncontext = \"fresh\"\n", "Job 단계에만"),
         ];
         for (text, want) in bad {
             let err = parse(text, &known()).err().unwrap_or_default();

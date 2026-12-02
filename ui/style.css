@@ -162,6 +162,36 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .approve textarea { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 16px; resize: vertical; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
+/* ── 결과물 ── */
+.art { display: flex; flex-direction: column; gap: 10px; }
+.art-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.art-tab { min-height: 34px; padding: 0 12px; border-radius: 8px; border: 1px solid #c4c8ce; background: #fff; font: inherit; font-size: 14px; cursor: pointer; }
+.art-tab.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+.art-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.art-head code { overflow-wrap: anywhere; }
+.art-head select { min-height: 34px; border-radius: 8px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 14px; padding: 0 8px; }
+.art-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.btn.sm { min-height: 34px; padding: 0 12px; font-size: 14px; }
+.art-body { border: 1px solid var(--line2); border-radius: 12px; overflow: hidden; background: #fff; }
+.art-body iframe { display: block; width: 100%; height: 560px; border: 0; background: #fff; }
+.art-body img { display: block; max-width: 100%; margin: 0 auto; }
+.art-body > p { padding: 16px; }
+.art-body > pre { margin: 0; padding: 14px; max-height: 560px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preview { border-top: 1px solid #f3c9b3; padding-top: 10px; }
+.preview > summary { cursor: pointer; font-weight: 600; margin-bottom: 10px; }
+.md { padding: 16px 20px; max-height: 640px; overflow: auto; line-height: 1.65; }
+.md > * + * { margin-top: 10px; }
+.md h2 { font-size: 22px; } .md h3 { font-size: 18px; } .md h4, .md h5 { font-size: 16px; }
+.md ul, .md ol { margin: 0; padding-left: 22px; }
+.md pre { margin: 0; padding: 12px; border-radius: 8px; background: var(--soft); overflow-x: auto; }
+.md code { background: var(--soft); padding: 1px 5px; border-radius: 5px; }
+.md blockquote { margin: 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--ink2); }
+.tbl { overflow-x: auto; }
+.tbl table { border-collapse: collapse; font-size: 14px; }
+.tbl th, .tbl td { padding: 6px 10px; border: 1px solid var(--line2); text-align: left; vertical-align: top; }
+.tbl th { background: var(--soft); font-weight: 600; }
+.art-body > .tbl { padding: 12px; max-height: 560px; overflow: auto; }
+
 @media (prefers-reduced-motion: reduce) {
   .pill.running .pdot, .spin { animation: none; }
 }

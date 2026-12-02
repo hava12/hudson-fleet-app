@@ -6,7 +6,9 @@
 //! - `runner`: Job 을 `claude -p` 로 돌리고 확인 명령으로 판정
 //! - `engine`: 워크플로우를 DAG 순서대로 돌리고 승인 칸에서 사람을 기다림
 //! - `events`: 실행 출력을 화면에 보일 줄로 줄이기
+//! - `artifact`: Job 이 남긴 결과물 파일 모으기
 
+pub mod artifact;
 pub mod db;
 pub mod engine;
 pub mod events;

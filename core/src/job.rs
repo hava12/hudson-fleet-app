@@ -18,6 +18,8 @@ struct JobFile {
     timeout: Option<String>,
     #[serde(default)]
     retry: u32,
+    #[serde(default)]
+    artifacts: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -36,6 +38,8 @@ pub struct Job {
     pub timeout_secs: u64,
     /// 실패하면 다시 해 볼 횟수
     pub retry: u32,
+    /// 결과물로 모을 파일 (Job 폴더 기준 경로, * ** 사용)
+    pub artifacts: Vec<String>,
 }
 
 /// 읽지 못한 Job 파일. 화면에 이유와 함께 보인다.
@@ -131,6 +135,9 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
     if f.prompt.trim().is_empty() {
         return Err("prompt 가 비어 있음".into());
     }
+    for p in &f.artifacts {
+        crate::artifact::check_pattern(p)?;
+    }
     Ok(Job {
         id,
         file: path.to_string_lossy().into_owned(),
@@ -142,6 +149,7 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
         model: f.model,
         timeout_secs,
         retry: f.retry,
+        artifacts: f.artifacts.into_iter().map(|a| a.trim().to_string()).collect(),
     })
 }
 

@@ -126,7 +126,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         Err(e) => return Err(format!("{addr} 를 열지 못했습니다 ({e}). 다른 프로그램이 쓰고 있으면 포트를 바꿔 주세요.")),
     };
     let db = Arc::new(Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("실행 기록 DB 를 열지 못했습니다: {e}"))?);
-    let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.join("logs")));
+    let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.clone()));
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     let state = Arc::new(AppState {
         clock: Clock::start(),
@@ -180,6 +180,9 @@ impl Server {
             .route("/api/runs", get(runs))
             .route("/api/runs/{id}", get(run_detail))
             .route("/api/runs/{id}/stop", post(stop))
+            .route("/api/runs/{id}/artifacts", get(run_artifacts))
+            .route("/api/artifacts/{id}/raw", get(artifact_raw))
+            .route("/api/artifacts/{id}/open", post(artifact_open))
             .route("/api/flows", get(flows))
             .route("/api/flow-run", post(flow_run))
             .route("/api/flow-runs", get(flow_runs))
@@ -344,10 +347,12 @@ async fn flow_run_detail(State(st): S, Path(id): Path<i64>) -> Response {
                 _ => s.step_id.clone(),
             };
             let run = s.run_id.and_then(|r| st.db.get(r));
+            let artifacts = s.run_id.map(|r| artifacts_with_versions(&st, r)).unwrap_or_default();
             let mut v = serde_json::to_value(&s).unwrap_or(Value::Null);
             if let Value::Object(m) = &mut v {
                 m.insert("title".into(), json!(title));
                 m.insert("run".into(), json!(run));
+                m.insert("artifacts".into(), json!(artifacts));
             }
             v
         })
@@ -381,4 +386,81 @@ async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>)
 
 async fn waiting(State(st): S) -> Json<Value> {
     Json(json!({ "waiting": st.db.waiting() }))
+}
+
+// ── 결과물 ──
+
+/// 실행 하나의 결과물들. 결과물마다 같은 Job·같은 경로의 다른 버전 목록을 붙인다.
+fn artifacts_with_versions(st: &AppState, run_id: i64) -> Vec<Value> {
+    st.db
+        .artifacts_for_run(run_id)
+        .into_iter()
+        .map(|a| {
+            let versions = st.db.versions(&a.job_id, &a.path);
+            let mut v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            if let Value::Object(m) = &mut v {
+                m.insert("versions".into(), json!(versions));
+            }
+            v
+        })
+        .collect()
+}
+
+async fn run_artifacts(State(st): S, Path(id): Path<i64>) -> Json<Value> {
+    Json(json!({ "artifacts": artifacts_with_versions(&st, id) }))
+}
+
+/// 결과물 파일 그대로. HTML 은 앱과 다른 출처(opaque origin)로 떼어 띄우도록 sandbox 를 건다:
+/// 일꾼이 만든 페이지가 이 서버의 API 를 부르거나 앱 화면을 건드리지 못한다.
+async fn artifact_raw(State(st): S, Path(id): Path<i64>) -> Response {
+    let Some(a) = st.db.artifact(id) else {
+        return err(StatusCode::NOT_FOUND, "그런 결과물이 없습니다");
+    };
+    match std::fs::read(st.runner.artifact_file(&a)) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, fleet_core::artifact::content_type(&a.path)),
+                (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => err(StatusCode::NOT_FOUND, &format!("결과물 파일을 읽지 못했습니다: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenRequest {
+    /// app: 기본 앱으로 열기 · finder: Finder 에서 보기
+    how: String,
+}
+
+/// 결과물을 이 Mac 의 기본 앱으로 열거나 Finder 에서 보여 준다 (모아 둔 복사본).
+async fn artifact_open(State(st): S, Path(id): Path<i64>, Json(req): Json<OpenRequest>) -> Response {
+    let Some(a) = st.db.artifact(id) else {
+        return err(StatusCode::NOT_FOUND, "그런 결과물이 없습니다");
+    };
+    let file = st.runner.artifact_file(&a);
+    if !file.is_file() {
+        return err(StatusCode::NOT_FOUND, "결과물 파일이 없습니다");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if req.how == "finder" {
+            cmd.arg("-R");
+        }
+        match cmd.arg(&file).status() {
+            Ok(s) if s.success() => Json(json!({ "ok": true })).into_response(),
+            Ok(s) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("열지 못했습니다 ({s})")),
+            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("열지 못했습니다: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = req;
+        err(StatusCode::NOT_IMPLEMENTED, &format!("이 컴퓨터에서는 직접 열어 주세요: {}", file.display()))
+    }
 }
