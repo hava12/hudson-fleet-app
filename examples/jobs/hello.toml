@@ -1,0 +1,10 @@
+# 예시 Job: 이 저장소의 README 를 읽고 한 문장으로 요약한다. 파일은 고치지 않는다.
+# 써 보려면 ~/hudson-fleet-jobs/jobs/ 에 복사하고 folder 를 내 폴더로 바꾼다.
+name = "README 한 줄 요약"
+folder = "~/dev/hudson-fleet-app"
+prompt = "README.md 를 읽고 이 프로젝트가 무엇인지 한국어 한 문장으로 요약해 줘. 파일은 고치지 마."
+check = "test -f README.md"
+tools = ["Read"]
+model = "haiku"
+timeout = "5m"
+retry = 0
