@@ -212,8 +212,8 @@ job = "summarize"
 
 - 세션에 요청한 일, 열린 세션이 하는 일: 그 세션의 대화 기록 끝부분에서 요청·Claude 의 말·쓴 도구·결과를 시각과 함께 보여 줍니다. 상태(작업 중·입력 대기·쉬는 중·끝남)와 폴더도 보입니다.
 - 맡긴 일: Job 실행 기록의 끝부분 ([진행 기록 전체]는 Job 화면).
-- **[앱에서 보기]**: 세션이 돌고 있는 앱(Ghostty, iTerm, VS Code, Claude 앱 등)을 앞으로 띄웁니다. 앱 없이 뒤에서만 도는 세션이면 **[터미널에서 열기]** 로 Terminal 에서 `claude attach <번호>` 를 엽니다.
-- 현황의 세션 옆 칸에도 같은 최근 활동과 [앱에서 보기]가 있습니다.
+- **[대화 열기]**: Sessions 화면에서 그 세션의 대화를 보고 이어서 말합니다.
+- 현황의 세션 옆 칸에도 같은 최근 활동(접혀 있음)과 [대화 열기]가 있습니다.
 
 ## Sessions (대화 보기·이어서 말하기)
 
@@ -252,7 +252,6 @@ job = "summarize"
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
 | `POST /api/session/say` `{sid, text}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`) |
 | `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
-| `POST /api/session/show` `{sid}` | 세션이 돌고 있는 앱을 앞으로 띄움. 뒤에서만 도는 세션이면 Terminal 에서 `claude attach` |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
 | `POST /api/request` `{task_id, sid?, message?}` | 세션에 요청 (`claude --bg [--resume sid]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |
 | `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |

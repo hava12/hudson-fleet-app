@@ -357,7 +357,6 @@ window.HFViews = (() => {
           const t = r[0]
           try { await HF.api('/api/title', { sid, title: t }); reload() } catch (e) { HF.toast(e.message) }
         } }, '제목 바꾸기'),
-        node && (node.app || node.kind === 'background') ? showAppBtn(sid, node.app) : null,
         h('a', { class: 'btn ghost sm linkbtn', href: `#session-${sid}` }, '대화 열기'),
         node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 세션을 끝낼까요?', body: '하던 일이 멈춥니다.', ok: '세션 끝내기', danger: true }))) return
@@ -593,15 +592,6 @@ window.HFViews = (() => {
       h('span', { class: 'kind' }, EVK[e.kind] || e.kind, e.at ? h('small', {}, hm(e.at)) : null), h('span', { class: 'etext' }, e.text))))
   }
   const act = { key: null, el: null, sig: '' }
-  // 세션이 돌고 있는 앱을 앞으로 띄운다. 앱 없이 뒤에서만 도는 세션이면 Terminal 에서 claude attach 로 연다
-  function showAppBtn(sid, app) {
-    return HF.h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
-      try {
-        const r = await HF.api('/api/session/show', { sid })
-        HF.toast(r.attach ? `Terminal 에서 ${r.attach} 로 열었어요` : `${r.app} 을 앞으로 띄웠어요`)
-      } catch (e) { HF.toast(e.message) }
-    } }, app ? `${app}에서 보기` : '터미널에서 열기')
-  }
   // 진행을 어디서 읽나: 맡긴 일은 Job 실행 기록, 세션에 요청한 일은 그 세션, 열린 세션이 하는 일은 그 세션의 대화 기록
   function actSource(t) {
     if (!t) return null
@@ -647,9 +637,8 @@ window.HFViews = (() => {
       const where = d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? '터미널에 열린 세션' : '끝난 세션'
       head = [h('span', { class: `pill ${cls}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label),
         h('span', { class: 'sub' }, `${where}${d.cwd ? `, ${tilde(d.cwd, st.graph?.home)}` : ''}`),
-        d.live && (d.app || d.bg_id) ? showAppBtn(src.sid, d.app) : null,
         h('a', { class: 'btn ghost sm linkbtn', href: `#session-${src.sid}` }, '대화 열기')]
-      if (d.group === 'wait') note = h('p', { class: 'actnote' }, `이 세션이 입력(권한 허락이나 답)을 기다려요. [${d.app ? `${d.app}에서 보기` : '터미널에서 열기'}]로 열어 답해 주세요.`)
+      if (d.group === 'wait') note = h('p', { class: 'actnote' }, `이 세션이 입력(권한 허락이나 답)을 기다려요. ${d.app ? `${d.app} 창` : '그 세션이 열린 창'}에서 답해 주세요.`)
     }
     HF.fill(act.el, h('div', { class: 'bbhead' }, h('h3', {}, '진행'), head), note, eventList(d.events))
     const list = act.el.querySelector('ol.events')
@@ -1160,8 +1149,7 @@ window.HFViews = (() => {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
-        h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
-        d.live && (d.app || d.bg_id) ? showAppBtn(sst.sid, d.app) : null)
+        h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`))
     }
     // 앱에서 보낸 말이 대화 기록에 나타나면 기다리던 말풍선은 지운다
     const pend = (sst.pending[sst.sid] || []).filter((p) => {

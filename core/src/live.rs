@@ -250,17 +250,6 @@ impl Live {
         app
     }
 
-    /// 이 세션을 띄운 앱의 이름과 앱 폴더 (/Applications/iTerm.app 같은). 앱 없이 뒤에서 도는 세션이면 None
-    pub fn host_bundle(pid: i64) -> Option<(String, String)> {
-        Self::proc_chain(pid).into_iter().find_map(|p| {
-            let path = p["path"].as_str()?;
-            let i = path.find(".app/")?;
-            let bundle = &path[..i + 4];
-            let name = Path::new(bundle).file_stem().and_then(|n| n.to_str())?.to_string();
-            Some((name, bundle.to_string()))
-        })
-    }
-
     /// 현황 그림: 프로젝트(폴더) → 세션 → 서브에이전트
     pub fn graph(&self, db: &Db) -> Value {
         let mut nodes: Vec<Value> = Vec::new();
