@@ -1060,7 +1060,7 @@ impl Db {
     }
 
     /// Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 `days` 일. 칸(col)까지 정해 준다.
-    /// col: todo 남은 일 · doing 하는 중 (맡겨서 도는 중이거나, 살아 있는 세션의 가장 최근 작업) ·
+    /// col: todo 남은 일 · doing 하는 중 (맡겨서 도는 중이거나, 살아 있는 세션의 가장 최근 작업. 남은 일 형식을 적어 둔 일은 빼고) ·
     /// review 맡긴 일 확인 대기 · stopped 중단 · done 완료·반려. 세션에 요청한 일은 그 세션이 살아 있으면 하는 중
     pub fn board(&self, days: i64, is_live: &dyn Fn(&str) -> bool) -> Value {
         let days = days.clamp(1, 365);
@@ -1090,10 +1090,12 @@ impl Db {
             let live = is_live(r["sid"].as_str().unwrap_or(""));
             // 세션에 요청한 일: 그 세션이 살아 있는 동안은 하는 중
             let req_live = r["req_sid"].as_str().is_some_and(is_live);
+            // 남은 일 형식(brief)을 적어 둔 일은 나중에 하려고 남긴 일이라, 열린 세션의 최근 작업이어도 하는 중으로 보지 않는다
+            let left_for_later = r["brief"].as_str().is_some_and(|b| !b.trim().is_empty());
             let col = match (r["asg_state"].as_str(), r["status"].as_str().unwrap_or("")) {
                 (Some("running"), _) => "doing",
                 (Some("review"), _) => "review",
-                (_, "todo") if req_live || (live && r["last"].as_i64() == Some(1)) => "doing",
+                (_, "todo") if req_live || (live && !left_for_later && r["last"].as_i64() == Some(1)) => "doing",
                 (_, "todo") => "todo",
                 (_, "stopped") => "stopped",
                 _ => "done",
@@ -1432,6 +1434,10 @@ mod tests {
         let col = |id: i64| b["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).map(|t| t["col"].as_str().unwrap().to_string());
         assert_eq!(col(old).as_deref(), Some("todo"));
         assert_eq!(col(now).as_deref(), Some("doing"));
+        // 남은 일 형식을 적어 두면 나중에 할 일이라 남은 일 칸
+        db.web_task(&json!({ "id": now, "brief": "## 왜\n나중에" }), &|_| false).unwrap();
+        let b2 = db.board(7, &|sid| sid == SID);
+        assert_eq!(b2["tasks"].as_array().unwrap().iter().find(|t| t["id"] == now).unwrap()["col"], "todo");
         assert_eq!(col(left).as_deref(), Some("todo"));
         assert_eq!(col(stop).as_deref(), Some("stopped"));
         assert_eq!(col(fin).as_deref(), Some("done"));
