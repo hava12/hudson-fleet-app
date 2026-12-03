@@ -7,15 +7,20 @@
 #   scripts/install-mac-app.sh             빌드하고 설치
 #   scripts/install-mac-app.sh --no-build  이미 빌드한 것을 설치
 #   scripts/install-mac-app.sh --after 8   8초 기다렸다가 설치 (앱 터미널 안의 세션이 스스로 설치할 때, 말을 마칠 시간)
+#   scripts/install-mac-app.sh --wait-idle 60
+#                                          앱 터미널 세션이 모두 쉬는 중(일하는 중·답 기다림이 아님)이 될 때까지 길어야 60분 기다렸다가 설치.
+#                                          그 안에 쉬지 않으면 설치하지 않고 끝낸다 (하던 일이 끊기지 않게)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 build=1
 after=0
+idle=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build) build=0 ;;
     --after) after="$2"; shift ;;
+    --wait-idle) idle="$2"; shift ;;
     *) echo "모르는 옵션: $1" >&2; exit 2 ;;
   esac
   shift
@@ -31,6 +36,25 @@ if [ "$build" = 1 ]; then
 fi
 [ -d "$NEW" ] || { echo "빌드한 앱이 없어요: $NEW" >&2; exit 1; }
 sleep "$after"
+
+# 앱 터미널 세션이 모두 쉬는 중일 때만 (10초 동안 이어서 쉬면) 설치한다
+if [ "$idle" != 0 ]; then
+  deadline=$(( $(date +%s) + idle * 60 ))
+  calm=0
+  while :; do
+    busy=$(curl -s -m 5 "http://127.0.0.1:$PORT/api/sessions" | python3 -c 'import json,sys
+try: l = json.load(sys.stdin)
+except Exception: l = []
+print(" ".join((x.get("title") or x["sid"][:8]) for x in l if x.get("term") and x.get("group") in ("work", "wait")))' || true)
+    if [ -z "$busy" ]; then calm=$((calm + 1)); else calm=0; fi
+    [ "$calm" -ge 2 ] && break
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "앱 터미널 세션이 아직 일하는 중이라 설치하지 않았어요: $busy" >&2
+      exit 3
+    fi
+    sleep 5
+  done
+fi
 
 # 지금 앱 터미널에서 도는 세션을 terms.json 에 더한다 (이미 적힌 것은 그대로)
 mkdir -p "$DATA"
