@@ -1074,7 +1074,7 @@ window.HFViews = (() => {
 
   // ── Sessions: 세션 대화를 보고 이어서 말한다 ──
   // 열린 세션에는 세션 간 메시지로(전달용 작은 Claude 가 몇 초 걸려 보냄), 끝난 세션은 같은 번호로 뒤에서 다시 띄워 이어서.
-  const sst = { list: [], q: store.get('sessq', ''), sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
+  const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
   const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
@@ -1104,9 +1104,16 @@ window.HFViews = (() => {
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     const live = list.filter((x) => x.live)
     const closed = list.filter((x) => !x.live)
+    // 최근 끝난 세션은 처음에 접어 둔다 (펼친 것은 기억). 찾는 중이면 펼쳐 보이고, 접혀 있어도 지금 고른 세션은 보인다
+    const open = sst.closedOpen || words.length > 0
+    const shown = open ? closed : closed.filter((x) => x.sid === sst.sid)
     HF.fill($('sess-list'),
       live.length ? h('p', { class: 'slabel' }, `열린 세션 ${live.length}`) : null, live.map(item),
-      closed.length ? h('p', { class: 'slabel' }, `최근 끝난 세션 ${closed.length}`) : null, closed.map(item),
+      closed.length ? h('button', { class: 'slabel stog', type: 'button', 'aria-expanded': String(open), disabled: words.length > 0 || null,
+        title: open ? '최근 끝난 세션 접기' : '최근 끝난 세션 펼치기',
+        onclick: () => { sst.closedOpen = !sst.closedOpen; store.set('sclosed', sst.closedOpen ? '1' : ''); renderSessList() } },
+        h('span', { class: 'stog-arrow', 'aria-hidden': 'true' }, open ? '▾' : '▸'), `최근 끝난 세션 ${closed.length}`) : null,
+      shown.map(item),
       list.length ? null : h('p', { class: 'sub' }, sst.list.length ? '찾는 세션이 없어요.' : '대화 기록이 있는 세션이 없어요.'))
   }
 
