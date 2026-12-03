@@ -317,20 +317,29 @@ impl Live {
         json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid), "activity": self.activity(sid, 30) })
     }
 
-    /// 세션의 최근 활동: 대화 기록 끝부분(최대 400KB)에서 사람이 한 말, 에이전트의 말, 쓴 도구, 도구 결과
+    /// 세션의 최근 활동: 대화 기록 끝부분에서 사람이 한 말, 에이전트의 말, 쓴 도구, 도구 결과.
+    /// 끝에서 400KB 부터 읽고, 그림처럼 큰 줄 때문에 `max` 줄이 안 나오면 더 앞에서부터 (최대 8MB) 다시 읽는다.
     pub fn activity(&self, sid: &str, max: usize) -> Vec<crate::events::Event> {
         use std::io::{Read, Seek, SeekFrom};
         let Some(path) = self.transcript(sid) else { return Vec::new() };
         let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let from = len.saturating_sub(400_000);
-        let _ = f.seek(SeekFrom::Start(from));
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
-        let text = String::from_utf8_lossy(&buf);
-        // 중간부터 읽었으면 잘린 첫 줄은 버린다
-        let text = if from > 0 { text.split_once('\n').map(|(_, r)| r).unwrap_or("") } else { &text };
-        crate::events::from_log(text, max)
+        let mut out = Vec::new();
+        for size in [400_000u64, 2_000_000, 8_000_000] {
+            let from = len.saturating_sub(size);
+            let mut buf = Vec::new();
+            if f.seek(SeekFrom::Start(from)).is_err() || f.read_to_end(&mut buf).is_err() {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            // 중간부터 읽었으면 잘린 첫 줄은 버린다
+            let text = if from > 0 { text.split_once('\n').map(|(_, r)| r).unwrap_or("") } else { &text };
+            out = crate::events::from_log(text, max);
+            if out.len() >= max || from == 0 {
+                break;
+            }
+        }
+        out
     }
 
     /// 살아 있는(목록에 있는) 세션인지
