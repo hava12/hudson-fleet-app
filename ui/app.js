@@ -75,7 +75,8 @@
 
   // 확인·입력 창. Mac 앱의 웹뷰(wry)는 confirm·prompt 를 띄우지 못해 늘 취소로 끝나므로 화면 안에 직접 그린다.
   // 칸이 없으면 확인을 누를 때 true, 칸이 있으면 입력한 값들의 배열, 취소하면 null.
-  // 글 칸에 suggest: [{value, label}] 를 주면 고를 수 있는 후보가 뜨고, pick: {label, run: async (지금 값) => 새 값} 을 주면 옆에 버튼이 생긴다
+  // 글 칸에 suggest: [{value, label}] 를 주면 고를 수 있는 후보가 뜨고, pick: {label, run: async (지금 값) => 새 값} 을 주면 옆에 버튼이 생긴다.
+  // 고르기 칸에 onchange: (값, f) => … 를 주면 바꿀 때 불린다. f.value(i) 로 다른 칸 값을, f.options(i, [{value, label}], 고른 값) 으로 다른 고르기 칸의 목록을 바꾼다
   function ask({ title, body = '', ok = '확인', danger = false, fields = [], wide = false }) {
     const dlg = $('ask')
     dlg.classList.toggle('wide', wide)
@@ -101,6 +102,18 @@
       const more = f.options || f.multiline ? [] : extra(f, i)
       return h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), ...(more.length && f.pick ? more : [inputs[i], ...more]))
     }))
+    // 한 칸을 바꾸면 다른 고르기 칸의 목록이 따라 바뀌게 (예: 에이전트 → 모델·effort)
+    const helper = {
+      value: (j) => inputs[j]?.value,
+      options: (j, list, value = '') => {
+        const sel = inputs[j]
+        if (!sel || sel.tagName !== 'SELECT') return
+        sel.replaceChildren(...list.map((o) => h('option', { value: o.value, disabled: !!o.disabled }, o.label)))
+        sel.value = list.some((o) => o.value === value) ? value : list[0]?.value ?? ''
+        sel.dispatchEvent(new Event('change'))
+      },
+    }
+    fields.forEach((f, i) => { if (f.onchange && f.options) inputs[i].addEventListener('change', () => f.onchange(inputs[i].value, helper)) })
     $('ask-ok').textContent = ok
     $('ask-ok').classList.toggle('danger', danger)
     return new Promise((resolve) => {

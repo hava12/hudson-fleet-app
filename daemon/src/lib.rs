@@ -925,17 +925,91 @@ fn which(name: &str) -> Option<String> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// 새 세션 창에서 고를 에이전트: Claude Code 는 늘, Codex 는 깔려 있을 때
+/// Codex 모델 목록: Codex 에 들어 있는 목록(`codex debug models --bundled`)에서 고르기 칸에 보이는 것만, 차례대로.
+/// [{id, name, desc, efforts, default_effort}]. 한 번 읽어 둔다 (Codex 를 새로 깔면 앱을 다시 켤 때 다시 읽음)
+fn codex_models() -> Vec<Value> {
+    static CACHE: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let Some(codex) = which("codex") else { return Vec::new() };
+            let Ok(out) = std::process::Command::new(codex).args(["debug", "models", "--bundled"]).output() else { return Vec::new() };
+            let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return Vec::new() };
+            let mut list: Vec<&Value> = v["models"].as_array().map(|a| a.iter().filter(|m| m["visibility"] == "list").collect()).unwrap_or_default();
+            list.sort_by_key(|m| m["priority"].as_i64().unwrap_or(999));
+            list.into_iter()
+                .filter_map(|m| {
+                    let efforts: Vec<&str> = m["supported_reasoning_levels"].as_array()?.iter().filter_map(|e| e["effort"].as_str()).collect();
+                    Some(json!({
+                        "id": m["slug"].as_str()?, "name": m["display_name"].as_str().unwrap_or(m["slug"].as_str()?),
+                        "desc": m["description"], "efforts": efforts, "default_effort": m["default_reasoning_level"],
+                    }))
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// 새 세션 창에서 고를 에이전트와 그 에이전트의 모델·effort: Claude Code 는 늘, Codex 는 깔려 있을 때
 async fn agents_list(State(st): S) -> Json<Value> {
     let claude = st.runner.claude_bin().to_string();
+    let codex_ok = which("codex").is_some();
+    let codex_models = if codex_ok { blocking(codex_models).await } else { Vec::new() };
     Json(json!([
-        { "id": "claude", "name": "Claude Code", "ok": true, "path": claude },
-        { "id": "codex", "name": "Codex", "ok": which("codex").is_some(), "path": which("codex"), "install": "brew install codex" },
+        {
+            "id": "claude", "name": "Claude Code", "ok": true, "path": claude,
+            "models": [
+                { "id": "opus", "name": "Opus" }, { "id": "sonnet", "name": "Sonnet" },
+                { "id": "haiku", "name": "Haiku" }, { "id": "fable", "name": "Fable" },
+            ],
+            "efforts": fleet_core::talk::EFFORTS,
+        },
+        {
+            "id": "codex", "name": "Codex", "ok": codex_ok, "path": which("codex"), "install": "brew install codex",
+            "models": codex_models,
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+        },
     ]))
+}
+
+/// Codex 모델·effort → codex 인자 (`-m 모델`, `-c model_reasoning_effort="…"`). 모델이 목록에 있으면 그 모델이 받는 effort 만
+fn codex_args(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let effort = effort.map(str::trim).filter(|e| !e.is_empty());
+    if let Some(m) = model {
+        if m.len() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) {
+            return Err(format!("모델 이름 \"{m}\" 은 쓸 수 없어요"));
+        }
+        out.extend(["-m".to_string(), m.to_string()]);
+    }
+    if let Some(e) = effort {
+        let known = codex_models();
+        let allowed: Vec<String> = match model.and_then(|m| known.iter().find(|x| x["id"] == m)) {
+            Some(x) => x["efforts"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default(),
+            None => ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].iter().map(|s| s.to_string()).collect(),
+        };
+        if !allowed.iter().any(|a| a == e) {
+            return Err(format!("effort \"{e}\" 은 이 모델에 없어요 ({})", allowed.join(", ")));
+        }
+        out.extend(["-c".to_string(), format!("model_reasoning_effort=\"{e}\"")]);
+    }
+    Ok(out)
 }
 
 /// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
 const TERM_APP: &str = "앱 터미널";
+
+#[cfg(test)]
+mod codex_tests {
+    #[test]
+    fn makes_codex_model_and_effort_args() {
+        assert!(super::codex_args(None, None).unwrap().is_empty());
+        assert_eq!(super::codex_args(Some("some-model"), None).unwrap(), ["-m", "some-model"]);
+        assert_eq!(super::codex_args(Some("not-in-catalog"), Some("high")).unwrap(), ["-m", "not-in-catalog", "-c", "model_reasoning_effort=\"high\""]);
+        assert!(super::codex_args(Some("bad model"), None).is_err());
+        assert!(super::codex_args(None, Some("turbo")).unwrap_err().contains("없어요"));
+    }
+}
 
 #[cfg(test)]
 mod menu_tests {
@@ -1263,7 +1337,7 @@ async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
     reply(blocking(move || open_term(&st, &b)).await)
 }
 
-/// 앱 터미널에서 Codex 띄우기: `codex -C <폴더> [첫 마디]`. 세션 번호는 이 앱이 붙이는 것(Codex 의 세션 id 와 다름).
+/// 앱 터미널에서 Codex 띄우기: `codex -C <폴더> [-m 모델] [-c model_reasoning_effort=…] [첫 마디]`. 세션 번호는 이 앱이 붙이는 것(Codex 의 세션 id 와 다름).
 /// 앱이 다시 켜지면 그 폴더의 마지막 Codex 세션으로 이어 연다 (`codex resume --last`). 끝난 Codex 세션 이어 열기는 아직 없다
 fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     let codex = which("codex").ok_or("Codex 가 없어요. 터미널에서 brew install codex 로 설치해요")?;
@@ -1275,7 +1349,9 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
         return Err("폴더를 골라 주세요".into());
     }
     let folder = expand(f).to_string_lossy().into_owned();
+    let extra = codex_args(b.model.as_deref(), b.effort.as_deref())?;
     let mut args = vec!["-C".to_string(), folder.clone()];
+    args.extend(extra.iter().cloned());
     if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
     }
@@ -1288,7 +1364,8 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
         sid: Some(&sid),
         cols: b.cols.unwrap_or(100),
         rows: b.rows.unwrap_or(30),
-        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra: Vec::new(), agent: "codex".into() }),
+        // 다시 켤 때 같은 모델·effort 로 (`codex resume --last -m … -c …`)
+        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "codex".into() }),
         agent: "codex",
     })?;
     Ok(json!({ "id": id, "sid": sid }))

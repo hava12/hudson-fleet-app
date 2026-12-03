@@ -1233,22 +1233,32 @@ window.HFViews = (() => {
   async function newSession() {
     let folders = []
     try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
-    let agents = [{ id: 'claude', name: 'Claude Code', ok: true }]
+    let agents = [{ id: 'claude', name: 'Claude Code', ok: true, models: MODELS.filter(([v]) => v).map(([id, name]) => ({ id, name })), efforts: EFFORTS.filter(([v]) => v).map(([v]) => v) }]
     try { agents = await HF.api('/api/agents') } catch { /* Claude 만 */ }
+    const ag = Object.fromEntries(agents.map((a) => [a.id, a]))
+    // 에이전트마다 모델 목록, 모델마다 effort (모델이 받는 것만, 기본값은 그 모델의 기본)
+    const modelOpts = (id) => [{ value: '', label: '기본값' }, ...(ag[id]?.models || []).map((m) => ({ value: m.id, label: m.desc ? `${m.name} — ${short(m.desc, 48)}` : m.name }))]
+    const EFFORT_NOTE = { low: '가볍게', max: '가장 깊게', ultra: '가장 깊게 + 일을 나눠 맡김', minimal: '가장 가볍게' }
+    const effortOpts = (id, model) => {
+      const m = (ag[id]?.models || []).find((x) => x.id === model)
+      const list = m?.efforts || ag[id]?.efforts || []
+      return [{ value: '', label: m?.default_effort ? `기본값 (${m.default_effort})` : '기본값' }, ...list.map((e) => ({ value: e, label: EFFORT_NOTE[e] ? `${e} (${EFFORT_NOTE[e]})` : e }))]
+    }
     const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
     const suggest = folders.map((f) => ({ value: tilde(f, home) }))
     const r = await HF.ask({
       title: '새 세션',
-      body: '앱 안 터미널에 에이전트를 화면 그대로 띄워요. Claude Code 는 대화 위쪽의 [대화]로 말풍선으로도 봐요. 모델·effort 는 Claude Code 에만 써요 (Codex 는 Codex 설정대로).\n앱을 끄면 세션도 끝나고, 다시 켜면 이어서 열어요.',
+      body: '앱 안 터미널에 에이전트를 화면 그대로 띄워요. 모델·effort 는 고른 에이전트의 것이 보여요 (비우면 그 에이전트의 기본값). Claude Code 는 대화 위쪽의 [대화]로 말풍선으로도 봐요.\n앱을 끄면 세션도 끝나고, 다시 켜면 같은 모델·effort 로 이어서 열어요.',
       ok: '시작', wide: true,
       fields: [
-        { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨: ${a.install || ''})`, disabled: !a.ok })), value: 'claude' },
+        { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨: ${a.install || ''})`, disabled: !a.ok })), value: 'claude',
+          onchange: (v, f) => { f.options(2, modelOpts(v), ''); f.options(3, effortOpts(v, ''), '') } },
         {
           label: '폴더', value: suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
           pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await HF.api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { HF.toast(e.message); return '' } } },
         },
-        { label: '모델', options: optList(MODELS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
-        { label: 'effort', options: optList(EFFORTS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
+        { label: '모델', options: modelOpts('claude'), value: '', onchange: (v, f) => f.options(3, effortOpts(f.value(0), v), '') },
+        { label: 'effort', options: effortOpts('claude', ''), value: '' },
         { label: '첫 마디 (선택)', value: '', multiline: true, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' },
       ],
     })
@@ -1256,8 +1266,7 @@ window.HFViews = (() => {
     const [agent, folder, model, effort, text] = r
     if (!folder.trim()) { HF.toast('폴더를 골라 주세요'); return }
     try {
-      const codex = agent === 'codex'
-      const q = await HF.api('/api/term/start', { agent, folder: folder.trim(), model: (!codex && model) || undefined, effort: (!codex && effort) || undefined, text: text?.trim() || undefined })
+      const q = await HF.api('/api/term/start', { agent, folder: folder.trim(), model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
       sst.view[q.sid] = 'term'
       HF.go(`#session-${q.sid}`)
     } catch (e) { HF.toast(e.message) }
