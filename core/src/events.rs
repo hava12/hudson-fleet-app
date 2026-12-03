@@ -31,6 +31,14 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
         match v["type"].as_str().unwrap_or("") {
             "fleet" => push(&mut out, "fleet", s(&v["text"]), None),
             "stderr" | "stdout" => push(&mut out, "stderr", s(&v["text"]), None),
+            // / 명령의 결과 (Claude 에게 보내지 않고 Claude Code 가 바로 처리한 것)
+            "system" if v["subtype"] == "local_command" => {
+                let raw = s(&v["content"]);
+                let body = between(&raw, "<local-command-stdout>", "</local-command-stdout>")
+                    .or_else(|| between(&raw, "<local-command-stderr>", "</local-command-stderr>"))
+                    .unwrap_or(&raw);
+                push(&mut out, "cmdout", cut(body.trim(), 4000), None)
+            }
             "system" if v["subtype"] == "init" => push(
                 &mut out,
                 "start",
@@ -55,8 +63,18 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
                     }
                     continue;
                 }
-                // 사람이 한 말 (메타·압축 요약·<로 시작하는 명령 출력은 뺀다)
+                // 사람이 친 / 명령: <command-name>/context</command-name> … <command-args>…</command-args>
                 let meta = v["isMeta"].as_bool() == Some(true) || v["isCompactSummary"].as_bool() == Some(true);
+                if let Some(t) = v["message"]["content"].as_str().filter(|_| !meta)
+                    && let Some(name) = between(t, "<command-name>", "</command-name>")
+                {
+                    let args = between(t, "<command-args>", "</command-args>").unwrap_or("").trim();
+                    let name = name.trim();
+                    let name = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+                    push(&mut out, "command", if args.is_empty() { name } else { format!("{name} {}", cut(args, 400)) }, None);
+                    continue;
+                }
+                // 사람이 한 말 (메타·압축 요약·<로 시작하는 명령 출력은 뺀다)
                 if let Some(t) = v["message"]["content"].as_str().filter(|t| !meta && !t.trim_start().starts_with('<')) {
                     push(&mut out, "user", cut(t.trim(), 600), None);
                 }
@@ -102,6 +120,13 @@ fn peer_message(v: &Value) -> Option<(String, String)> {
     let body = &rest[open_end + 1..];
     let body = body.split("</cross-session-message>").next().unwrap_or(body);
     Some((from, body.trim().to_string()))
+}
+
+/// a 와 b 사이의 글
+fn between<'a>(text: &'a str, a: &str, b: &str) -> Option<&'a str> {
+    let i = text.find(a)? + a.len();
+    let j = text[i..].find(b)? + i;
+    Some(&text[i..j])
 }
 
 fn s(v: &Value) -> String {
@@ -166,15 +191,19 @@ mod tests {
             r#"{"type":"user","timestamp":"2026-12-03T01:00:00Z","message":{"content":"[hudson-fleet 요청] #9 를 해 주세요"}}"#,
             r#"{"type":"user","isMeta":true,"message":{"content":"메타"}}"#,
             r#"{"type":"user","message":{"content":"<command-name>/mcp</command-name>"}}"#,
+            r#"{"type":"user","message":{"content":"<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>sonnet</command-args>"}}"#,
+            r#"{"type":"system","subtype":"local_command","content":"<local-command-stdout>Set model to Sonnet 5.5</local-command-stdout>"}"#,
             r#"{"type":"assistant","timestamp":"2026-12-03T01:00:05Z","message":{"content":[{"type":"thinking","thinking":"..."}]}}"#,
             r#"{"type":"assistant","timestamp":"2026-12-03T01:00:06Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git status"}}]}}"#,
         ]
         .join("\n");
         let ev = from_log(&log, 100);
         let kinds: Vec<_> = ev.iter().map(|e| e.kind).collect();
-        assert_eq!(kinds, ["user", "tool"]);
+        assert_eq!(kinds, ["user", "command", "command", "cmdout", "tool"]);
         assert_eq!(ev[0].at.as_deref(), Some("2026-12-03T01:00:00Z"));
-        assert_eq!(ev[1].text, "Bash git status");
+        // / 명령과 그 결과
+        assert_eq!((ev[1].text.as_str(), ev[2].text.as_str(), ev[3].text.as_str()), ("/mcp", "/model sonnet", "Set model to Sonnet 5.5"));
+        assert_eq!(ev[4].text, "Bash git status");
         // 다른 세션의 메시지: 이 앱에서 보낸 것과 다른 세션이 보낸 것
         let peer = [
             r#"{"type":"user","isMeta":true,"message":{"content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/x\" from-name=\"hudson-fleet 앱\" from-mode=\"prompting\">\n[hudson-fleet 앱에서 사용자가 보낸 말]\n왜 그렇게 했어?\n</cross-session-message>\n\nThis came from another"}}"#,

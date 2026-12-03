@@ -22,6 +22,7 @@ use fleet_core::{
     engine::Engine,
     events, flow,
     job::{self, expand},
+    host::{Host, Start as HostStart},
     live::{Live, Watcher},
 };
 use serde::Deserialize;
@@ -87,6 +88,8 @@ struct AppState {
     assigner: Arc<Assigner>,
     /// 현황: 살아 있는 Claude Code 세션
     live: Arc<Live>,
+    /// 앱 세션: 이 앱이 띄워 붙잡고 있는 Claude Code
+    host: Arc<Host>,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -187,6 +190,8 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
+    let live = Arc::new(Live::new());
+    let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -196,7 +201,8 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         runner,
         engine,
         assigner,
-        live: Arc::new(Live::new()),
+        live,
+        host,
         watcher,
         on_session,
         mcp_link,
@@ -288,6 +294,11 @@ impl Server {
             .route("/api/session", get(session_detail))
             .route("/api/session/activity", get(session_activity))
             .route("/api/session/say", post(session_say))
+            .route("/api/host/start", post(host_start))
+            .route("/api/host/interrupt", post(host_interrupt))
+            .route("/api/host/stop", post(host_stop))
+            .route("/api/host/commands", get(host_commands))
+            .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
             .route("/api/title", post(set_title))
             .route("/api/stop", post(stop_session))
@@ -700,6 +711,20 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
             let m = st.live.model_of(&q.sid).unwrap_or_default();
+            // 앱 세션: 이 앱이 붙잡고 있는 상태가 가장 정확하다 (목록에 아직 안 나타났어도)
+            if let Some(h) = st.host.state(&q.sid).filter(|h| h.alive) {
+                return json!({
+                    "sid": q.sid, "live": true, "status": if h.busy { "busy" } else { "idle" },
+                    "group": if h.busy { "work" } else { "idle" }, "bg_id": null, "app": null, "kind": "app",
+                    "cwd": h.folder, "folder": h.folder,
+                    "title": Some(st.live.title_of(&q.sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into()),
+                    "model": h.model.clone().map(Value::from).unwrap_or(m["model"].clone()),
+                    "effort": m["effort"],
+                    "host": h,
+                    "events": st.live.activity(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
+                });
+            }
+            let ended = st.host.state(&q.sid).and_then(|h| h.error);
             let status = agent
                 .as_ref()
                 .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
@@ -720,6 +745,8 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 // 마지막 답의 모델·effort (claude-opus-5-5, xhigh 같은)
                 "model": m["model"],
                 "effort": m["effort"],
+                // 앱 세션이 오류로 끝났으면 그 까닭
+                "host_error": ended,
                 "events": st.live.activity(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
             })
         })
@@ -733,6 +760,17 @@ async fn sessions_list(State(st): S) -> Json<Value> {
         blocking(move || {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
+            for h in st.host.list() {
+                seen.insert(h.sid.clone());
+                let mut title = st.live.title_of(&h.sid);
+                if title.is_empty() {
+                    title = h.first.clone().unwrap_or_else(|| "새 앱 세션".into());
+                }
+                out.push(json!({
+                    "sid": h.sid, "title": title, "name": null, "cwd": h.folder,
+                    "live": true, "group": if h.busy { "work" } else { "idle" }, "kind": "app", "app": null, "last": null,
+                }));
+            }
             for a in live_agents(&st.live).into_iter().filter(|s| s["kind"] != "auto") {
                 let sid = a["sessionId"].as_str().unwrap_or("").to_string();
                 if sid.is_empty() || !seen.insert(sid.clone()) {
@@ -779,7 +817,7 @@ struct SayRequest {
     effort: Option<String>,
 }
 
-/// Sessions 탭의 [보내기]: 열린 세션에는 세션 간 메시지로, 끝난 세션은 같은 번호로 뒤에서 이어서 → {via: message·resume, bg_id?}
+/// Sessions 탭의 [보내기]: 앱 세션에는 사람의 말로, 다른 열린 세션에는 세션 간 메시지로, 끝난 세션은 같은 번호를 앱 세션으로 이어서 → {via: app·message}
 async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
     let r = blocking(move || -> Result<Value, String> {
         let text = b.text.trim();
@@ -789,6 +827,14 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         let text = fleet_core::records::cut(text, 8000);
         let claude = st.runner.claude_bin().to_string();
         let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+        // 앱 세션: 사람의 말(/ 명령 포함)로 그대로 보낸다
+        if st.host.is_hosted(&b.sid) {
+            if !extra.is_empty() {
+                return Err("앱 세션은 입력창에서 /model, /effort 로 바꿔요".into());
+            }
+            st.host.send(&b.sid, &text)?;
+            return Ok(json!({ "via": "app" }));
+        }
         if let Some(a) = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str()) {
             if !extra.is_empty() {
                 return Err("열린 세션의 모델·effort 는 밖에서 바꿀 수 없어요. 그 세션 창에서 /model, /effort 로 바꿔요".into());
@@ -799,14 +845,86 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             fleet_core::talk::relay(&claude, a["name"].as_str().unwrap_or(""), a["kind"].as_str().unwrap_or(""), &text)?;
             return Ok(json!({ "via": "message" }));
         }
+        // 끝난 세션: 같은 번호를 앱 세션으로 이어서 열고 그 말을 보낸다
         let folder = st.live.cwd_of(&b.sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
-        let r = fleet_core::talk::resume(&claude, &b.sid, &folder, &text, &extra)?;
-        // 복사본으로 이어졌으면 그 세션 id 도 알려 준다 (화면이 그 세션으로 옮겨 간다)
-        let copy_sid = if r.copy { st.assigner.find_session(&r.bg_id) } else { None };
-        Ok(json!({ "via": "resume", "bg_id": r.bg_id, "copy": r.copy, "copy_sid": copy_sid }))
+        let sid = st.host.start(HostStart { folder: &folder, resume: Some(&b.sid), extra: &extra, text: Some(&text) })?;
+        Ok(json!({ "via": "app", "sid": sid, "started": true }))
     })
     .await;
     reply(r)
+}
+
+#[derive(Deserialize)]
+struct HostStartBody {
+    folder: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    /// 첫 마디 (선택)
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// [새 세션]: 그 폴더에서 앱 세션을 띄운다 → {sid}
+async fn host_start(State(st): S, Json(b): Json<HostStartBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+            let folder = expand(b.folder.trim()).to_string_lossy().into_owned();
+            let sid = st.host.start(HostStart { folder: &folder, resume: None, extra: &extra, text: b.text.as_deref() })?;
+            Ok(json!({ "sid": sid }))
+        })
+        .await,
+    )
+}
+
+/// [멈추기]: 앱 세션이 하던 일을 멈춘다
+async fn host_interrupt(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    reply(blocking(move || st.host.interrupt(&b.sid).map(|_| json!({ "ok": true }))).await)
+}
+
+/// [세션 닫기]: 앱 세션을 끝낸다 (대화는 남아 이어 갈 수 있다)
+async fn host_stop(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    reply(blocking(move || st.host.stop(&b.sid).map(|_| json!({ "ok": true }))).await)
+}
+
+#[derive(Deserialize)]
+struct MaybeSid {
+    sid: Option<String>,
+}
+
+/// 입력창 / 자동완성: 그 세션에서 쓸 수 있는 명령 {commands: [{name, description, argumentHint, aliases}], terminal_only}
+async fn host_commands(State(st): S, axum::extract::Query(q): axum::extract::Query<MaybeSid>) -> Json<Value> {
+    Json(json!(st.host.commands(q.sid.as_deref())))
+}
+
+/// [새 세션] 창의 폴더 고르기: 앱 세션·열린 세션·최근 세션의 폴더 (있는 것만, 겹치면 하나)
+async fn folders(State(st): S) -> Json<Value> {
+    Json(
+        blocking(move || {
+            let mut out: Vec<String> = Vec::new();
+            let mut add = |f: Option<&str>| {
+                if let Some(f) = f.filter(|f| !f.is_empty() && std::path::Path::new(f).is_dir())
+                    && !out.iter().any(|x| x == f)
+                {
+                    out.push(f.to_string());
+                }
+            };
+            for h in st.host.list() {
+                add(Some(&h.folder));
+            }
+            for a in live_agents(&st.live) {
+                add(a["cwd"].as_str());
+            }
+            for r in st.db.recent_sessions(80) {
+                add(r["cwd"].as_str());
+            }
+            out.truncate(30);
+            json!(out)
+        })
+        .await,
+    )
 }
 
 /// 세션에 요청 창: 고를 수 있는 세션들과 새 세션
@@ -989,6 +1107,9 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
 
 /// 세션 끝내기: 백그라운드는 claude stop, 나머지는 SIGTERM
 async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    if st.host.is_hosted(&b.sid) {
+        return reply(st.host.stop(&b.sid).map(|_| json!({ "text": "앱 세션을 닫았어요" })));
+    }
     let found = {
         let st = st.clone();
         let sid = b.sid.clone();

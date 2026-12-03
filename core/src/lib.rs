@@ -16,6 +16,7 @@ pub mod db;
 pub mod engine;
 pub mod events;
 pub mod flow;
+pub mod host;
 pub mod job;
 pub mod live;
 pub mod records;

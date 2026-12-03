@@ -579,7 +579,7 @@ window.HFViews = (() => {
   const sessName = (t) => short(t.title || t.name || (t.sid || '').slice(0, 8), 26)
 
   // ── 진행: 세션에 요청한 일·맡긴 일·세션이 하는 일이 어디서 어떻게 도는지 ──
-  const EVK = { start: '시작', user: '요청', text: 'Claude', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류' }
+  const EVK = { start: '시작', user: '요청', command: '명령', cmdout: '명령 결과', text: 'Claude', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류' }
   const hm = (iso) => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '' }
   function eventList(events) {
     const { h } = HF
@@ -1074,7 +1074,7 @@ window.HFViews = (() => {
 
   // ── Sessions: 세션 대화를 보고 이어서 말한다 ──
   // 열린 세션에는 세션 간 메시지로(전달용 작은 Claude 가 몇 초 걸려 보냄), 끝난 세션은 같은 번호로 뒤에서 다시 띄워 이어서.
-  const sst = { list: [], q: store.get('sessq', ''), sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null }
+  const sst = { list: [], q: store.get('sessq', ''), sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 } }
   const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
@@ -1084,7 +1084,7 @@ window.HFViews = (() => {
     if (!sst.qInput) {
       sst.qInput = h('input', { id: 'sess-q', type: 'search', 'aria-label': '세션 찾기', placeholder: '제목·폴더로 찾기', value: sst.q,
         oninput: (e) => { sst.q = e.target.value; store.set('sessq', sst.q); renderSessList() } })
-      $('sess-filter').replaceChildren(sst.qInput)
+      $('sess-filter').replaceChildren(h('button', { class: 'btn snew', type: 'button', onclick: newSession }, '+ 새 세션'), sst.qInput)
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
@@ -1092,7 +1092,7 @@ window.HFViews = (() => {
       h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live
-        ? [GL[x.group]?.[1], x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
+        ? [GL[x.group]?.[1], x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     const live = list.filter((x) => x.live)
     const closed = list.filter((x) => !x.live)
@@ -1102,13 +1102,89 @@ window.HFViews = (() => {
       list.length ? null : h('p', { class: 'sub' }, sst.list.length ? '찾는 세션이 없어요.' : '대화 기록이 있는 세션이 없어요.'))
   }
 
+  // [새 세션]: 고른 폴더에서 앱 세션을 띄운다. 이 앱이 붙잡고 있어 말과 / 명령을 사람으로서 보낸다
+  async function newSession() {
+    let folders = []
+    try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
+    const home = st.graph?.home
+    const opts = folders.map((f) => ({ value: f, label: tilde(f, home) }))
+    const r = await HF.ask({
+      title: '새 앱 세션',
+      body: '이 앱이 Claude Code 를 띄워 붙잡고 있는 세션이에요. 말과 / 명령(/model, /compact 등)을 입력창에 친 것처럼 보내요.\n앱을 끄면 세션도 끝나요 (대화는 남아 이어 갈 수 있어요). 권한이 필요한 일은 지금은 Claude Code 설정대로만 돼요.',
+      ok: '시작', wide: true,
+      fields: [
+        opts.length ? { label: '폴더', options: opts, value: opts[0].value } : { label: '폴더', value: '', placeholder: '~/dev/my-project' },
+        ...(opts.length ? [{ label: '다른 폴더 (적으면 이걸로)', value: '', placeholder: '~/dev/my-project' }] : []),
+        { label: '모델', options: optList(MODELS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
+        { label: 'effort', options: optList(EFFORTS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
+        { label: '첫 마디 (선택)', value: '', multiline: true, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' },
+      ],
+    })
+    if (!r) return
+    const [folder, other, model, effort, text] = opts.length ? r : [r[0], '', r[1], r[2], r[3]]
+    const where = (other || '').trim() || folder
+    if (!where) { HF.toast('폴더를 골라 주세요'); return }
+    HF.toast('앱 세션을 띄우는 중… (몇 초)')
+    try {
+      const q = await HF.api('/api/host/start', { folder: where, model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
+      HF.toast('앱 세션을 시작했어요')
+      HF.go(`#session-${q.sid}`)
+    } catch (e) { HF.toast(e.message) }
+  }
+
+  // / 자동완성: 입력창 첫 낱말이 / 로 시작하면 쓸 수 있는 명령을 보여 준다
+  async function loadCmds(sid) {
+    if (sst.cmdsFor === sid && sst.cmds?.commands?.length) return
+    try { sst.cmds = await HF.api(`/api/host/commands?sid=${encodeURIComponent(sid)}`); sst.cmdsFor = sid } catch { /* 다음에 */ }
+  }
+  function acCan() { const d = sst.data; return !!d && d.kind !== 'auto' && (d.kind === 'app' || !d.live) }
+  function updateAc() {
+    const el = sst.el
+    if (!el) return
+    const v = el.ta.value
+    const m = /^\/(\S*)$/.exec(v)
+    const list = sst.cmds?.commands || []
+    if (!m || !acCan() || !list.length) { el.ac.hidden = true; sst.ac.items = []; return }
+    const q = m[1].toLowerCase()
+    const term = new Set(sst.cmds.terminal_only || [])
+    const score = (c) => { const names = [c.name, ...(c.aliases || [])].map((x) => x.toLowerCase()); return names.some((x) => x.startsWith(q)) ? 0 : names.some((x) => x.includes(q)) ? 1 : 9 }
+    const items = list.map((c) => ({ c, sc: score(c) })).filter((x) => x.sc < 9).sort((a, b) => a.sc - b.sc || a.c.name.localeCompare(b.c.name)).slice(0, 40).map((x) => x.c)
+    sst.ac.items = items
+    sst.ac.i = Math.min(sst.ac.i, Math.max(0, items.length - 1))
+    if (!items.length) { el.ac.hidden = true; return }
+    const { h } = HF
+    HF.fill(el.ac, items.map((c, i) => h('button', { type: 'button', class: `acitem${i === sst.ac.i ? ' on' : ''}${term.has(c.name) ? ' off' : ''}`, role: 'option', 'aria-selected': i === sst.ac.i ? 'true' : 'false',
+      onmousedown: (e) => { e.preventDefault(); pickAc(i) } },
+      h('span', { class: 'acname' }, `/${c.name}`, c.argumentHint ? h('small', {}, ` ${short(String(c.argumentHint), 28)}`) : null),
+      h('span', { class: 'acdesc' }, term.has(c.name) ? '터미널에서만 돼요' : short(String(c.description || '').replace(/\s+/g, ' '), 90)))))
+    el.ac.hidden = false
+    el.ac.querySelector('.acitem.on')?.scrollIntoView({ block: 'nearest' })
+  }
+  function pickAc(i) {
+    const c = sst.ac.items[i]
+    if (!c || !sst.el) return
+    sst.el.ta.value = `/${c.name} `
+    sst.drafts[sst.sid] = sst.el.ta.value
+    sst.el.ac.hidden = true
+    sst.el.ta.focus()
+  }
+
   // 대화 칸의 뼈대 (머리, 말 목록, 입력창). 입력창은 다시 그리지 않아 쓰던 글이 남는다
   function chatShell() {
     if (sst.el) return sst.el
     const { h } = HF
     const ta = h('textarea', { id: 'sess-input', rows: 2, 'aria-label': '이 세션에 할 말', placeholder: '이 세션에 할 말 (Enter 보내기, Shift+Enter 줄바꿈)',
-      oninput: () => { sst.drafts[sst.sid] = ta.value },
-      onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendSay() } } })
+      'aria-autocomplete': 'list', 'aria-controls': 'sess-ac',
+      oninput: () => { sst.drafts[sst.sid] = ta.value; sst.ac.i = 0; updateAc() },
+      onblur: () => { setTimeout(() => { if (sst.el) sst.el.ac.hidden = true }, 150) },
+      onkeydown: (e) => {
+        const open = !sst.el.ac.hidden && sst.ac.items.length
+        if (open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); sst.ac.i = (sst.ac.i + (e.key === 'ArrowDown' ? 1 : -1) + sst.ac.items.length) % sst.ac.items.length; updateAc(); return }
+        if (open && (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229))) { e.preventDefault(); pickAc(sst.ac.i); return }
+        if (open && e.key === 'Escape') { e.preventDefault(); sst.el.ac.hidden = true; return }
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); sendSay() }
+      } })
+    const ac = h('div', { id: 'sess-ac', class: 'sac', role: 'listbox', 'aria-label': '/ 명령', hidden: true })
     const btn = h('button', { class: 'btn', type: 'submit' }, '보내기')
     const hint = h('p', { class: 'sub shint' })
     // 끝난 세션을 다시 띄울 때 쓸 모델·effort
@@ -1116,10 +1192,10 @@ window.HFViews = (() => {
     const [model, mBox] = pick('sess-model', '모델', MODELS)
     const [effort, eBox] = pick('sess-effort', 'effort', EFFORTS)
     const opts = h('div', { class: 'sopts' }, mBox, eBox)
-    const form = h('form', { class: 'scomp', onsubmit: (e) => { e.preventDefault(); sendSay() } }, h('div', { class: 'srow' }, ta, btn), opts, hint)
+    const form = h('form', { class: 'scomp', onsubmit: (e) => { e.preventDefault(); sendSay() } }, ac, h('div', { class: 'srow' }, ta, btn), opts, hint)
     const head = h('div', { class: 'chead' })
     const msgs = h('div', { class: 'smsgs', onscroll: () => { sst.stick = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 } })
-    sst.el = { head, msgs, form, ta, btn, hint, opts, model, effort }
+    sst.el = { head, msgs, form, ta, btn, hint, opts, model, effort, ac }
     return sst.el
   }
 
@@ -1128,7 +1204,7 @@ window.HFViews = (() => {
     HF.fill($('sess-chat'), HF.h('p', { class: 'sempty' }, '왼쪽에서 세션을 고르면 대화가 보이고, 아래 입력창으로 이어서 말할 수 있어요.'))
   }
 
-  function msgRows(events, pending) {
+  function msgRows(events, pending, app) {
     const { h } = HF
     const out = []
     let tools = null
@@ -1145,14 +1221,16 @@ window.HFViews = (() => {
       if (tools) { out.push(toolBox(tools)); tools = null }
       if (e.kind === 'text' || e.kind === 'result') out.push(bubble('ai', 'Claude', HF.md(e.text), e.at))
       else if (e.kind === 'app') out.push(bubble('me', '나 (앱에서)', e.text, e.at))
-      else if (e.kind === 'user') out.push(bubble('me term', '사용자', e.text, e.at))
+      else if (e.kind === 'user') out.push(bubble(app ? 'me' : 'me term', app ? '나' : '사용자', e.text, e.at))
+      else if (e.kind === 'command') out.push(bubble(`me cmd${app ? '' : ' term'}`, app ? '나 · 명령' : '사용자 · 명령', e.text, e.at))
+      else if (e.kind === 'cmdout') out.push(bubble('ai out', '명령 결과', HF.md(e.text), e.at))
       else if (e.kind === 'peer') out.push(bubble('peer', '다른 세션의 메시지', e.text, e.at))
       else out.push(h('p', { class: 'sys' }, e.text))
     }
     if (tools) out.push(toolBox(tools))
     for (const p of pending) {
-      const state = p.state === 'sending' ? '보내는 중… (몇 초 걸려요)' : p.state === 'failed' ? p.error : p.via === 'resume' ? '끝난 세션을 다시 띄워 보냈어요' : '전달했어요. 답을 기다려요'
-      out.push(h('div', { class: `msg me pend${p.state === 'failed' ? ' fail' : ''}` }, h('span', { class: 'who' }, '나 (앱에서)'), h('div', { class: 'bub' }, p.text), h('span', { class: 'who' }, state)))
+      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : '전달했어요. 답을 기다려요'
+      out.push(h('div', { class: `msg me pend${p.state === 'failed' ? ' fail' : ''}` }, h('span', { class: 'who' }, app ? '나' : '나 (앱에서)'), h('div', { class: 'bub' }, p.text), h('span', { class: 'who' }, state)))
     }
     return out
   }
@@ -1165,38 +1243,51 @@ window.HFViews = (() => {
     if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.form)
     if (!d) { el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
-    const where = d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
+    const app = d.kind === 'app'
+    const where = app ? '앱 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, d.model, d.effort])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
-        h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`))
+        h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
+        app && d.group === 'work' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
+        app ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+          if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
+          hostAct('stop', '세션을 닫았어요')
+        } }, '세션 닫기') : null)
     }
     // 앱에서 보낸 말이 대화 기록에 나타나면 기다리던 말풍선은 지운다
     const pend = (sst.pending[sst.sid] || []).filter((p) => {
       if (p.state === 'failed') return Date.now() - p.at < 60000
-      const shown = d.events.some((e) => (e.kind === 'app' || e.kind === 'user') && e.text.trim() === p.text.trim())
+      const shown = d.events.some((e) => (e.kind === 'app' || e.kind === 'user' || e.kind === 'command') && e.text.trim() === p.text.trim())
       return !shown && Date.now() - p.at < 180000
     })
     sst.pending[sst.sid] = pend
-    const sig = JSON.stringify([d.events, pend])
+    const sig = JSON.stringify([d.events, pend, app])
     if (sig !== sst.sig) {
       sst.sig = sig
       const stick = sst.stick
-      el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend) : [h('p', { class: 'sempty' }, '아직 대화가 없어요.')]))
+      el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app) : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : '아직 대화가 없어요.')]))
       if (stick) el.msgs.scrollTop = el.msgs.scrollHeight
     }
     const can = d.kind !== 'auto'
     el.ta.disabled = !can
     el.btn.disabled = !can
     el.opts.hidden = !can || d.live
+    if (acCan()) loadCmds(sst.sid)
     el.model.options[0].textContent = d.model ? `그대로 (${modelName(d.model)})` : '그대로'
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
+    const err = d.host?.error || d.host_error
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
+      : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
-        : '끝난 세션이에요. 보내면 같은 번호로 뒤에서 다시 띄워 이어서 말해요. 모델·effort 를 고르면 그걸로 띄워요 (한 번 뒤에서 돌았던 세션은 복사본으로 이어져요).'
+        : `끝난 세션이에요. 보내면 같은 번호를 앱 세션으로 이어서 열어요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
+  }
+
+  async function hostAct(what, done) {
+    try { await HF.api(`/api/host/${what}`, { sid: sst.sid }); HF.toast(done); HF.changed('sess-head', null) } catch (e) { HF.toast(e.message) }
   }
 
   async function sendSay() {
@@ -1207,22 +1298,19 @@ window.HFViews = (() => {
     const p = { text, state: 'sending', at: Date.now() }
     ;(sst.pending[sid] ||= []).push(p)
     el.ta.value = ''
+    el.ac.hidden = true
     sst.drafts[sid] = ''
     sst.stick = true
     sst.sig = ''
     renderChat()
     try {
-      // 모델·effort 는 끝난 세션을 다시 띄울 때만 쓴다
+      // 모델·effort 는 끝난 세션을 다시 열 때만 쓴다 (앱 세션은 /model·/effort)
       const closed = sst.data && !sst.data.live
       const r = await HF.api('/api/session/say', { sid, text, model: (closed && el.model.value) || undefined, effort: (closed && el.effort.value) || undefined })
       p.state = 'sent'
       p.via = r.via
-      if (r.copy) {
-        // 뒤에서 돌던 세션은 자기 설정을 지켜서, 모델·effort 를 바꾸면 복사본(새 세션)으로 이어진다
-        sst.pending[sid] = (sst.pending[sid] || []).filter((x) => x !== p)
-        HF.toast('뒤에서 돌던 세션이라 고른 모델·effort 로는 복사본(새 세션)으로 이어졌어요. 그 세션으로 옮겨요')
-        if (r.copy_sid && sst.sid === sid) { HF.go(`#session-${r.copy_sid}`); return }
-      } else if (r.via === 'resume') HF.toast(`끝난 세션을 뒤에서 다시 띄웠어요. 터미널에서 claude attach ${r.bg_id} 로도 열 수 있어요`)
+      p.started = !!r.started
+      if (r.started) HF.toast('끝난 세션을 앱 세션으로 이어서 열었어요')
     } catch (e) {
       p.state = 'failed'
       p.error = e.message

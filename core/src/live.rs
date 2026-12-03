@@ -41,6 +41,8 @@ pub struct Live {
     titles: Mutex<HashMap<PathBuf, (u64, String, String)>>,
     apps: Mutex<HashMap<i64, Option<String>>>,
     paths: Mutex<HashMap<String, PathBuf>>,
+    /// 이 앱이 띄워 붙잡고 있는 세션 id (host 가 고친다)
+    hosted: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Default for Live {
@@ -51,7 +53,21 @@ impl Default for Live {
 
 impl Live {
     pub fn new() -> Self {
-        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default() }
+        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default() }
+    }
+
+    /// 이 앱이 띄워 붙잡고 있는 세션(앱 세션)으로 표시하거나 지운다 (host 가 부른다)
+    pub fn set_hosted(&self, sid: &str, on: bool) {
+        let mut g = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            g.insert(sid.to_string());
+        } else {
+            g.remove(sid);
+        }
+    }
+
+    pub fn is_hosted(&self, sid: &str) -> bool {
+        self.hosted.lock().unwrap_or_else(|e| e.into_inner()).contains(sid)
     }
 
     fn sessions_dir() -> PathBuf {
@@ -83,7 +99,7 @@ impl Live {
         g.1.clone()
     }
 
-    /// 화면에 보일 세션: 끝나서 파일이 없는 것과 이 앱이 띄운 claude 는 빼고, 다른 프로그램의 claude -p 는 auto
+    /// 화면에 보일 세션: 끝나서 파일이 없는 것과 이 앱이 띄운 Job 용 claude 는 빼고, 앱 세션은 app, 다른 프로그램의 claude -p 는 auto
     pub fn agents(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for s in self.agent_list() {
@@ -98,8 +114,10 @@ impl Live {
                 if info["name"] == INTERNAL {
                     continue;
                 }
+                // 이 앱이 띄운 앱 세션은 app, 다른 프로그램의 claude -p 는 auto
                 let mut s = s;
-                s["kind"] = json!("auto");
+                let hosted = s["sessionId"].as_str().is_some_and(|sid| self.is_hosted(sid));
+                s["kind"] = json!(if hosted { "app" } else { "auto" });
                 out.push(s);
             } else {
                 out.push(s);

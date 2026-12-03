@@ -218,13 +218,28 @@ job = "summarize"
 
 ## Sessions (대화 보기·이어서 말하기)
 
-메뉴의 **Sessions** 에서 세션을 고르면 그 세션의 대화(요청, Claude 의 말, 쓴 도구와 결과)가 2초마다 새로 읽혀 보이고, 아래 입력창으로 이어서 말할 수 있습니다. 열린 세션이 먼저, 그 아래 대화 기록이 남은 최근 세션이 나옵니다.
+메뉴의 **Sessions** 에서 세션을 고르면 그 세션의 대화(요청, Claude 의 말, 쓴 도구와 결과, `/` 명령과 그 결과)가 2초마다 새로 읽혀 보이고, 아래 입력창으로 이어서 말할 수 있습니다. 열린 세션이 먼저, 그 아래 대화 기록이 남은 최근 세션이 나옵니다.
 
-- **열린 세션 (Ghostty·VS Code·Claude 앱·뒤에서 도는 세션):** Claude Code 의 세션 간 메시지로 보냅니다. 이 앱은 Claude 세션이 아니라 직접 보낼 수 없으므로, 전달만 하는 작은 claude(haiku, 이름 "hudson-fleet 앱")를 몇 초 띄워 `SendMessage` 로 보냅니다 (`--no-session-persistence`, 도구는 SendMessage·ListAgents 만).
+### 앱 세션
+
+이 앱이 Claude Code 를 "프로그램이 조종하는 모드"(`claude -p --input-format stream-json --output-format stream-json`)로 띄워 붙잡고 있는 세션입니다. Claude 데스크톱 앱·VS Code 가 Claude Code 를 돌리는 것과 같은 방식입니다 (`core/src/host.rs`).
+
+- **[+ 새 세션]** (세션 목록 위): 폴더·모델·effort·첫 마디를 골라 시작합니다. 새 세션 번호는 앱이 정해 `--session-id` 로 넘깁니다.
+- 입력창의 말과 `/` 명령은 입력창에 친 것처럼 **사람의 말**로 갑니다 (동료 메시지가 아님). 터미널 전용 4개(`/doctor` `/color` `/focus` `/reload-plugins`)를 빼고 `/model` `/effort` `/compact` `/context` `/clear` `/usage` 와 스킬·플러그인 명령이 다 됩니다.
+- **`/` 자동완성:** 입력창에 `/` 를 치면 그 세션에서 쓸 수 있는 명령이 설명과 함께 뜹니다 (위아래 화살표로 고르고 Enter·Tab, Esc 로 닫기). 목록은 세션을 띄울 때 Claude Code 에 시작 인사(`initialize`)를 보내 받습니다.
+- 상태(작업 중·쉬는 중)와 모델은 출력 통로로 바로 받고, 대화는 Claude Code 가 평소처럼 대화 기록 파일에 남겨 화면이 그 파일을 읽습니다.
+- **[멈추기]** 는 하던 일을 멈추고(Esc 와 같음), **[세션 닫기]** 는 세션을 끝냅니다. 대화는 남아서 다시 보내면 같은 번호로 이어서 엽니다.
+- 앱을 끄면 앱 세션도 끝납니다 (입력 통로가 닫힘). 대화는 남습니다.
+- 권한은 아직 Claude Code 설정(권한 모드)대로만 돕니다. 사람에게 물어야 하는 일은 거절됩니다 (허락 버튼은 다음 단계).
+
+### 다른 세션
+
+- **열린 터미널 세션 (Ghostty·VS Code·Claude 앱·뒤에서 도는 세션):** Claude Code 의 세션 간 메시지로 보냅니다. 이 앱은 Claude 세션이 아니라 직접 보낼 수 없으므로, 전달만 하는 작은 claude(haiku, 이름 "hudson-fleet 앱")를 몇 초 띄워 `SendMessage` 로 보냅니다 (`--no-session-persistence`, 도구는 SendMessage·ListAgents 만).
   받는 세션은 "다른 세션이 보낸 메시지"로 받아 동료의 요청처럼 자기 권한 안에서 처리합니다. 일하는 중이면 지금 일을 마친 뒤 받습니다. 권한 모드가 다른 세션은 그 세션 사용자의 허락을 기다릴 수 있습니다.
-- **끝난 세션:** `claude --bg --resume <세션 id> "<말>"` 로 같은 번호를 뒤에서 다시 띄워 이어서 말합니다.
+- **끝난 세션:** 보내면 같은 번호를 앱 세션으로 이어서 열고(`--resume <세션 id>`) 그 말을 보냅니다. 첫 말이 `/` 명령이어도 됩니다.
 - 앱에서 보낸 말은 대화에 "나 (앱에서)", 터미널에서 친 말은 "사용자", 다른 세션의 메시지는 노란 칸으로 보입니다.
-- **모델·effort:** 대화 위쪽에 그 세션의 마지막 답을 쓴 모델·effort 가 보입니다 (현황 옆 칸, Tasks 진행 칸에도). 끝난 세션은 입력창 아래에서 모델(Opus·Sonnet·Haiku·Fable)과 effort(low~max)를 고르면 그걸로 다시 띄웁니다 (`--model`·`--effort`). 한 번 뒤에서 돌았던 세션은 자기 설정을 지켜서, 바꿔 띄우면 Claude Code 가 복사본(새 세션)을 띄우고 화면도 그 세션으로 옮겨 갑니다. 열린 세션은 밖에서 바꿀 수 없어 그 세션 창에서 `/model`·`/effort` 로 바꿉니다.
+- **모델·effort:** 대화 위쪽에 그 세션의 마지막 답을 쓴 모델·effort 가 보입니다 (현황 옆 칸, Tasks 진행 칸에도). 끝난 세션은 입력창 아래에서 모델(Opus·Sonnet·Haiku·Fable)과 effort(low~max)를 고르면 그걸로 앱 세션을 엽니다 (`--model`·`--effort`, 같은 번호로 이어짐). 앱 세션은 입력창에서 `/model`·`/effort` 로 바꿉니다. 다른 열린 세션은 밖에서 바꿀 수 없어 그 세션 창에서 바꿉니다.
+- 세션에 요청(Tasks)은 아직 `claude --bg` 로 띄웁니다. 한 번 뒤에서 돌았던 세션을 모델·effort 를 바꿔 요청하면 Claude Code 가 복사본을 띄웁니다.
 - **이름 바꾸기:** 이름은 Claude Code 의 세션 이름 하나를 앱·터미널 제목·`/resume` 목록이 같이 씁니다. 끝난 세션은 대화 위쪽이나 현황 옆 칸의 [이름 바꾸기]로 바꿉니다 (대화 기록에 `/rename` 과 같은 줄을 덧붙임, 다음에 열면 그 이름). 열린 세션은 밖에서 바꿀 수 없어 그 창에서 `/rename 새 이름` 을 치면 앱에도 바로 바뀝니다.
 - Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
 
@@ -253,7 +268,11 @@ job = "summarize"
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
-| `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`). model·effort 는 끝난 세션을 다시 띄울 때만 (열린 세션에 주면 오류). 복사본으로 이어졌으면 `copy: true`, `copy_sid` |
+| `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 앱 세션은 사람의 말로(`via: app`), 다른 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 같은 번호를 앱 세션으로 열고 보냄(`via: app, started: true`). model·effort 는 끝난 세션을 열 때만 |
+| `POST /api/host/start` `{folder, model?, effort?, text?}` | 새 앱 세션 → `{sid}` |
+| `POST /api/host/interrupt` `{sid}` · `POST /api/host/stop` `{sid}` | 앱 세션의 하던 일 멈추기 · 세션 닫기 |
+| `GET /api/host/commands?sid=` | 그 세션에서 쓸 수 있는 `/` 명령 `{commands: [{name, description, argumentHint, aliases}], terminal_only}` (앱 세션이 아니면 가장 최근에 받은 목록) |
+| `GET /api/folders` | 새 세션 창의 폴더 후보 (앱 세션·열린 세션·최근 세션의 폴더) |
 | `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |
 | `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, model, effort, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |

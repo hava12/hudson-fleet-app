@@ -413,7 +413,7 @@ impl Assigner {
     }
 
     /// 방금 띄운 뒤의 세션(짧은 번호)의 세션 id. claude agents 목록에 나타날 때까지 잠깐 기다린다
-    pub fn find_session(&self, bg: &str) -> Option<String> {
+    fn find_session(&self, bg: &str) -> Option<String> {
         for _ in 0..8 {
             let mut cmd = Command::new(self.runner.claude_bin());
             cmd.args(["agents", "--json", "--all"]).current_dir(home()).stdin(Stdio::null());
