@@ -153,7 +153,7 @@ window.HFEdit = (() => {
   async function loadLists() {
     const { api } = HF()
     try { ed.jobs = (await api('/api/jobs')).jobs.map((x) => x.job) } catch { /* 그대로 */ }
-    try { ed.flows = (await api('/api/flows')).flows.map((x) => ({ id: x.flow.id, name: x.flow.name })) } catch { /* 그대로 */ }
+    try { ed.flows = (await api("/api/flows")).flows.map((x) => ({ id: x.flow.id, name: x.flow.name, after: x.flow.after })) } catch { /* 그대로 */ }
   }
 
   // 편집기 열기: id 가 없으면 새 워크플로우. 같은 것을 다시 열면 저장하지 않은 편집이 남아 있다
@@ -535,17 +535,28 @@ window.HFEdit = (() => {
     try { const { id } = await api('/api/flow-run', { flow: ed.id }); go(`#flow-${id}`) } catch (e) { toast(e.message) }
   }
 
-  async function deleteFlow() {
-    const { api, ask, toast, go } = HF()
-    if (!ed.id) return
-    if (!(await ask({ title: '워크플로우를 지울까요?', body: `"${ed.name || ed.id}" 파일(flows/${ed.id}.toml)을 지워요. 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return
+  // 워크플로우 지우기 (목록의 [지우기] 와 편집기의 [지우기]). next: 이 워크플로우가 끝나면 이어서 시작하는 것들 [{name}]
+  async function removeFlow(id, name, next = []) {
+    const { api, ask, toast } = HF()
+    if (next.length) {
+      await ask({ title: '아직 지울 수 없어요', body: `"${next.map((d) => d.name).join('", "')}" 이(가) 이 워크플로우가 끝나면 이어서 시작해요. 그 워크플로우를 열어 [이어서 시작] 을 먼저 풀어 주세요.`, ok: '확인' })
+      return false
+    }
+    if (!(await ask({ title: '워크플로우를 지울까요?', body: `"${name || id}" 파일(flows/${id}.toml)을 지워요. 단계로 쓰던 Job 과 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
     try {
-      await api('/api/flow/delete', { id: ed.id })
+      await api('/api/flow/delete', { id })
       toast('워크플로우를 지웠어요')
-      ed = null
-      go('#flows')
-    } catch (e) { toast(e.message) }
+      return true
+    } catch (e) { toast(e.message); return false }
   }
 
-  return { editJob, deleteJob, openFlow, close, isOpen, isDirty }
+  async function deleteFlow() {
+    if (!ed.id) return
+    const next = (ed.flows || []).filter((f) => f.after?.flow === ed.id).map((f) => ({ name: f.name }))
+    if (!(await removeFlow(ed.id, ed.name, next))) return
+    ed = null
+    HF().go('#flows')
+  }
+
+  return { editJob, deleteJob, removeFlow, openFlow, close, isOpen, isDirty }
 })()

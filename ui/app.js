@@ -478,6 +478,7 @@
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
           h('a', { class: 'btn quiet linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${flow.name} 지우기`, onclick: async () => { if (await window.HFEdit.removeFlow(flow.id, flow.name, downstream)) refreshFlows() } }, '지우기'),
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
