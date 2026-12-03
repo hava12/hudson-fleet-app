@@ -84,6 +84,12 @@ impl Live {
         v["entrypoint"].as_str().map(String::from)
     }
 
+    /// 이 pid 의 세션 상태(작업 중·쉬는 중·입력 대기)가 바뀐 때 (유닉스 초, 세션 기록 파일의 statusUpdatedAt)
+    pub fn status_since(&self, pid: i64) -> Option<i64> {
+        let v = read_json(&Self::sessions_dir().join(format!("{pid}.json")))?;
+        v["statusUpdatedAt"].as_i64().or_else(|| v["updatedAt"].as_i64()).map(|ms| ms / 1000)
+    }
+
     /// 열린 세션 목록을 다음에 부를 때 새로 읽게 한다 (세션을 끝내거나 옮긴 뒤)
     pub fn refresh(&self) {
         self.list.lock().unwrap_or_else(|e| e.into_inner()).0 = None;

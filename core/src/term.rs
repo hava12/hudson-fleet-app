@@ -29,6 +29,8 @@ pub enum Out {
     Data(Arc<Vec<u8>>),
     /// 프로그램이 끝남 (끝난 코드)
     Exit(Option<i32>),
+    /// 화면 크기가 바뀜 (열, 줄). 크기를 정하지 않는 화면(대화 보기의 거울)이 따라 맞춘다
+    Size(u16, u16),
 }
 
 /// 터미널 하나의 상태 (화면·목록에 보낸다)
@@ -75,6 +77,8 @@ struct Term {
     keep: Mutex<Option<Keep>>,
     /// 연 순서 (다시 열 때도 이 순서로)
     seq: u64,
+    /// 지금 화면 (출력을 해석해 둔 것). 화면에 무엇이 떠 있는지(고르기 메뉴 등) 서버가 알 때 쓴다
+    screen: Mutex<vt100::Parser>,
 }
 
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -122,6 +126,10 @@ fn now() -> i64 {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn nz(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n.max(1)).unwrap_or(std::num::NonZeroU16::MIN)
 }
 
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
@@ -236,6 +244,7 @@ impl Terms {
             child: Mutex::new(child),
             keep: Mutex::new(o.keep),
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            screen: Mutex::new(vt100::Parser::new(nz(ws.ws_row), nz(ws.ws_col), 0)),
         });
         lock(&self.map).insert(id.clone(), t.clone());
         self.save();
@@ -285,10 +294,21 @@ impl Terms {
         if unsafe { libc::ioctl(w.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } == -1 {
             return Err(format!("터미널 크기를 바꾸지 못했어요: {}", std::io::Error::last_os_error()));
         }
+        lock(&t.screen).set_size(nz(ws.ws_row), nz(ws.ws_col));
         let mut i = lock(&t.info);
+        let changed = (i.cols, i.rows) != (ws.ws_col, ws.ws_row);
         i.cols = ws.ws_col;
         i.rows = ws.ws_row;
+        drop(i);
+        if changed {
+            let _ = t.tx.send(Out::Size(ws.ws_col, ws.ws_row));
+        }
         Ok(())
+    }
+
+    /// 지금 화면에 보이는 글자 (서버가 들고 있는 터미널 해석기 vt100 의 화면, 줄마다)
+    pub fn screen_text(&self, id: &str) -> String {
+        self.get(id).map(|t| lock(&t.screen).screen().contents()).unwrap_or_default()
     }
 
     /// 그 안의 프로그램에게 화면을 다시 그리게 한다 (붙은 뒤 지난 출력이 어긋나 보일 때)
@@ -378,6 +398,7 @@ fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>) {
             Ok(n) => {
                 let mut buf = lock(&t.buf);
                 buf.extend_from_slice(&chunk[..n]);
+                lock(&t.screen).process(&chunk[..n]);
                 if buf.len() > KEEP {
                     let cut = buf.len() - KEEP;
                     buf.drain(..cut);
@@ -448,16 +469,21 @@ mod tests {
         let out = text(&terms);
         assert!(out.contains("got2:bye") && out.contains("40 120"), "{out}");
         assert_eq!(terms.info(&id).unwrap().code, Some(3));
+        // 서버의 화면 해석: 지금 화면에 보이는 글자
+        assert!(terms.screen_text(&id).contains("got2:bye"), "{}", terms.screen_text(&id));
         let mut got = String::new();
         let mut exit = None;
+        let mut sizes = 0;
         while let Ok(m) = rx.try_recv() {
             match m {
                 Out::Data(d) => got.push_str(&String::from_utf8_lossy(&d)),
                 Out::Exit(c) => exit = Some(c),
+                Out::Size(..) => sizes += 1,
             }
         }
         assert!(got.contains("got:안녕 터미널"), "{got}");
         assert_eq!(exit, Some(Some(3)));
+        assert_eq!(sizes, 1, "크기가 바뀌면 붙은 화면에 알린다");
         assert!(terms.write(&id, b"x").unwrap_err().contains("끝났어요"));
         assert!(terms.by_pid(i64::from(info.pid)).is_none());
         assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24, keep: None }).is_err());

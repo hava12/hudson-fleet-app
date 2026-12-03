@@ -87,6 +87,9 @@ a.item:hover { background: #1f2024; }
 .wait:hover { border-color: var(--orange); }
 .wait b { display: block; font-weight: 600; }
 .wdot { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 4px; background: var(--orange); }
+/* 일을 마친 세션: 꼭 답할 일은 아니라 주황 대신 밝은 회색 점 */
+.wait.calm .wdot { background: var(--side-ink2); }
+.wait.calm:hover { border-color: var(--side-ink2); }
 .wsub { font-size: 13px; color: var(--side-ink2); }
 .wnone { padding: 0 10px; font-size: 13px; color: #8d9299; }
 .side-foot { margin-top: auto; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border-radius: 10px; background: #1f2024; border: 1px solid #34363c; font-size: 13px; }
@@ -783,3 +786,21 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 }
 .ask-field textarea { min-height: 72px; }
 .ask-acts { gap: 6px; }
+
+/* ── 대화 보기의 지금 상태 (터미널 화면에서 읽음): 작업 중 한 줄, 고르기 메뉴 카드 ── */
+.slive { padding: 8px 18px; background: #f6f7f8; border-top: 1px solid var(--line2); max-height: 50vh; overflow-y: auto; }
+.pchat .slive { padding: 8px 12px; }
+.tbusy { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--ink2); }
+.tspin { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 2px solid #c9d6ff; border-top-color: var(--blue); animation: tspin .8s linear infinite; }
+@keyframes tspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .tspin { animation: none; } }
+.tmenu { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; box-shadow: 0 1px 2px rgba(17, 18, 20, .06); }
+.tmhead { font-weight: 600; font-size: 14px; }
+.tmctx { margin: 0; padding: 8px 10px; background: var(--soft); border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.tmopts { display: flex; flex-direction: column; gap: 4px; }
+.tmopt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 10px; border: 1px solid var(--c-line); border-radius: var(--c-r); background: #fff; font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; color: var(--ink); }
+.tmopt span { font-size: 12.5px; color: var(--ink3); }
+.tmopt:hover { background: #f4f5f6; border-color: #bfc4ca; }
+.tmopt.on { border-color: var(--ink); }
+.tmopt:focus-visible { outline: none; box-shadow: var(--ring); }
+.tmacts { display: flex; gap: 4px; }

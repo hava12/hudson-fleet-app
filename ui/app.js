@@ -351,12 +351,21 @@
     const list = data.waiting
     const reviews = data.reviews || []
     const failures = data.failures || []
-    const n = list.length + reviews.length + failures.length
+    // 세션: 허락·답을 기다리면 늘, 일을 마쳤으면 그 뒤로 이 앱에서 아직 안 봤을 때만 (12시간 안)
+    let seen = {}
+    try { seen = JSON.parse(localStorage.getItem('hfseen') || '{}') } catch { /* 처음 */ }
+    const now = Date.now() / 1000
+    const sessions = (data.sessions || []).filter((x) => x.group === 'wait' || (x.group === 'idle' && x.since && now - x.since < 12 * 3600 && x.since > (seen[x.sid] || 0)))
+    sessions.sort((a, b) => (a.group === 'wait' ? 0 : 1) - (b.group === 'wait' ? 0 : 1) || (b.since || 0) - (a.since || 0))
+    const n = list.length + reviews.length + failures.length + sessions.length
     const badge = $('waiting-count')
     badge.hidden = n === 0
     badge.textContent = String(n)
     $('waiting').replaceChildren(...(n
       ? [
+          ...sessions.map((x) => h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
+            h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+            h('span', {}, h('b', {}, x.group === 'wait' ? '세션이 답을 기다려요' : '세션이 일을 마쳤어요'), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40))))),
           ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
             h('span', {}, h('b', {}, '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),

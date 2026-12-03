@@ -764,7 +764,37 @@ async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>)
 async fn waiting(State(st): S) -> Json<Value> {
     let reviews: Vec<Value> = st.assigner.active().into_iter().filter(|a| a["state"] == "review").collect();
     let failures: Vec<Value> = st.db.failures().into_iter().map(|r| with_trigger(&st, r)).collect();
-    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews, "failures": failures }))
+    // 나를 기다리는 세션: 허락·답을 기다리는 것(wait), 일을 마치고 쉬는 것(idle, 언제부터인지와 함께 — 아직 안 본 것만 화면이 고른다)
+    let sessions = {
+        let st = st.clone();
+        blocking(move || {
+            live_agents(&st.live)
+                .into_iter()
+                .filter(|a| a["kind"] != "auto")
+                .filter_map(|a| {
+                    let sid = a["sessionId"].as_str()?.to_string();
+                    let status = a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str()).unwrap_or("").to_string();
+                    let group = fleet_core::live::group(&status);
+                    if group == "work" {
+                        return None;
+                    }
+                    let pid = a["pid"].as_i64();
+                    // 앱 터미널 세션: Claude Code 가 보기 질문·허락 메뉴를 띄워도 상태는 쉬는 중으로 남으므로, 터미널 화면 끝에 메뉴 안내가 있으면 답을 기다리는 것으로 본다
+                    let group = match term_for(&st.terms, &sid, Some(&a)) {
+                        Some(t) if group == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) => "wait",
+                        _ => group,
+                    };
+                    let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
+                    if title.is_empty() {
+                        title = a["name"].as_str().unwrap_or("").to_string();
+                    }
+                    Some(json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)) }))
+                })
+                .collect::<Vec<Value>>()
+        })
+        .await
+    };
+    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews, "failures": failures, "sessions": sessions }))
 }
 
 // ── 남은 일 맡기기 ──
@@ -819,6 +849,13 @@ fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo>
     }
 }
 
+/// 지금 터미널 화면 아래쪽에 고르기 메뉴 안내 줄(보기 질문·허락·폴더 믿기)이 떠 있는지
+fn menu_on_screen(screen: &str) -> bool {
+    // 대화 글에 같은 말이 있을 수 있어 화면 아래쪽 몇 줄만 본다
+    let bottom: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
+    bottom.iter().any(|l| ["Enter to select", "Enter to confirm", "Esc to cancel", "to navigate"].iter().any(|k| l.contains(k)))
+}
+
 /// 앱이 켜질 때: terms.json 에 남은 세션(앱이 꺼져서 끝난 앱 터미널 세션)을 `claude --resume` 으로 다시 연다.
 /// 대화 기록이 없거나 이미 다른 곳에서 열린 세션은 건너뛴다
 fn restore_terms(st: &AppState) {
@@ -868,6 +905,16 @@ fn closable(st: &AppState, sid: &str, a: Option<&Value>) -> bool {
 /// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
 const TERM_APP: &str = "앱 터미널";
 
+#[cfg(test)]
+mod menu_tests {
+    #[test]
+    fn sees_a_menu_at_the_bottom_of_the_screen() {
+        assert!(super::menu_on_screen("Which fruit?\n❯ 1. Apple\n  2. Pear\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"));
+        assert!(!super::menu_on_screen("⏺ (press Esc to cancel in menus)\n\n\n1\n2\n3\n4\n5\n6\n❯ Try \"fix lint\"\n⏵⏵ auto mode on (shift+tab to cycle)"));
+        assert!(!super::menu_on_screen("❯ \n⏵⏵ auto mode on (shift+tab to cycle)"));
+    }
+}
+
 #[derive(Deserialize)]
 struct ActivityQuery {
     sid: String,
@@ -903,11 +950,16 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 .unwrap_or("")
                 .to_string();
             let live = agent.is_some() || term.is_some();
+            let mut group = if live { fleet_core::live::group(&status) } else { "closed" };
+            // 앱 터미널에 고르기 메뉴(허락·보기 질문)가 떠 있으면 입력 대기
+            if group == "idle" && term.as_ref().is_some_and(|t| menu_on_screen(&st.terms.screen_text(&t.id))) {
+                group = "wait";
+            }
             json!({
                 "sid": q.sid,
                 "live": live,
                 "status": status,
-                "group": if live { fleet_core::live::group(&status) } else { "closed" },
+                "group": group,
                 // 앱 안 터미널에서 도는 세션이면 그 터미널 id (화면이 터미널을 붙인다)
                 "term": term.as_ref().map(|t| t.id.clone()),
                 "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
@@ -964,9 +1016,13 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 if title.is_empty() {
                     title = a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string();
                 }
+                let mut group = fleet_core::live::group(&status);
+                if group == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) {
+                    group = "wait";
+                }
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
-                    "group": fleet_core::live::group(&status), "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true,
+                    "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true,
                 }));
             }
             for a in agents.into_iter().filter(|s| s["kind"] != "auto") {
@@ -1321,7 +1377,7 @@ async fn term_close(State(st): S, Json(b): Json<TermIdBody>) -> Response {
     reply(st.terms.close(&b.id).map(|_| json!({ "ok": true })))
 }
 
-/// 터미널 화면을 붙인다 (웹소켓). 서버 → 화면: 바이너리 = 터미널 출력, 글 = {"t":"exit","code"} · {"t":"gone"} ·
+/// 터미널 화면을 붙인다 (웹소켓). 서버 → 화면: 바이너리 = 터미널 출력, 글 = {"t":"exit","code"} · {"t":"gone"} · {"t":"size","c","r"} (지금 크기, 바뀔 때마다) ·
 /// {"t":"replay"} … {"t":"live"} (그 사이의 바이너리는 지난 출력을 다시 트는 것: 화면은 그 안의 터미널 질문에 답하지 않는다.
 /// 답하면 프로그램이 기다리지 않던 답을 Esc 키 등으로 받아 버린다).
 /// 화면 → 서버: {"t":"i","d":"키 입력"} · {"t":"r","c":열,"r":줄}
@@ -1333,10 +1389,15 @@ async fn term_socket(st: Arc<AppState>, id: String, mut socket: axum::extract::w
     use axum::extract::ws::Message;
     use tokio::sync::broadcast::error::RecvError;
     let exit_msg = |code: Option<i32>| Message::Text(json!({ "t": "exit", "code": code }).to_string().into());
+    let size_msg = |c: u16, r: u16| Message::Text(json!({ "t": "size", "c": c, "r": r }).to_string().into());
     let Some((buf, mut rx, info)) = st.terms.attach(&id) else {
         let _ = socket.send(Message::Text(json!({ "t": "gone" }).to_string().into())).await;
         return;
     };
+    // 지금 크기 먼저 (대화 보기의 거울이 같은 크기로 그려야 화면 글자를 바르게 읽는다)
+    if socket.send(size_msg(info.cols, info.rows)).await.is_err() {
+        return;
+    }
     let replay = |buf: Vec<u8>| [Message::Text(json!({ "t": "replay" }).to_string().into()), Message::Binary(buf.into()), Message::Text(json!({ "t": "live" }).to_string().into())];
     if !buf.is_empty() {
         for m in replay(buf) {
@@ -1359,6 +1420,11 @@ async fn term_socket(st: Arc<AppState>, id: String, mut socket: axum::extract::w
                 }
                 Ok(TermOut::Exit(code)) => {
                     let _ = socket.send(exit_msg(code)).await;
+                }
+                Ok(TermOut::Size(c, r)) => {
+                    if socket.send(size_msg(c, r)).await.is_err() {
+                        break;
+                    }
                 }
                 // 화면이 너무 늦게 받아 출력이 밀렸다: 화면을 지우고 지난 출력부터 다시
                 Err(RecvError::Lagged(_)) => {
