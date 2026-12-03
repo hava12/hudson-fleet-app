@@ -52,6 +52,8 @@ pub struct TermInfo {
     pub rows: u16,
     /// 어떤 에이전트인지: claude · codex (테두리 색과 이어 열기 방법이 다르다)
     pub agent: String,
+    /// Codex 가 지금 쓰는 대화 id (Codex 의 세션 id. 첫 마디를 하기 전에는 없다)
+    pub thread: Option<String>,
 }
 
 /// 앱이 다시 켜질 때 이어 열 세션
@@ -65,6 +67,9 @@ pub struct Keep {
     /// claude · codex (예전 기록에는 없어서 기본 claude)
     #[serde(default = "claude_agent")]
     pub agent: String,
+    /// Codex 대화 id: 있으면 그 대화로 이어 연다 (`codex resume <id>`), 없으면 그 폴더의 마지막 대화로
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
 }
 
 fn claude_agent() -> String {
@@ -99,6 +104,8 @@ pub struct Terms {
     map: Map,
     /// 이어 열 세션을 적어 두는 파일 (없으면 적지 않음)
     keep_file: Option<PathBuf>,
+    /// 앱이 꺼지는 중: 이때 끝난 프로그램은 끝난 코드와 관계없이 다시 켤 때 이어 연다
+    ending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 터미널 띄우기
@@ -154,7 +161,7 @@ impl Terms {
 
     /// 이어 열 세션을 이 파일에 적어 두는 터미널 모음
     pub fn with_keep_file(file: PathBuf) -> Self {
-        Self { map: Map::default(), keep_file: Some(file) }
+        Self { keep_file: Some(file), ..Self::default() }
     }
 
     /// 지난번에 적어 둔 이어 열 세션 (앱이 켜질 때 한 번 읽는다)
@@ -176,6 +183,25 @@ impl Terms {
             match k.as_mut() {
                 Some(k) if k.sid != sid => {
                     k.sid = sid.to_string();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.save();
+        }
+    }
+
+    /// 터미널 안의 Codex 가 쓰는 대화가 정해지거나 바뀜 (/new 등). 다시 켤 때 그 대화로 이어 연다
+    pub fn set_thread(&self, id: &str, thread: &str) {
+        let Some(t) = self.get(id) else { return };
+        lock(&t.info).thread = Some(thread.to_string());
+        let changed = {
+            let mut k = lock(&t.keep);
+            match k.as_mut() {
+                Some(k) if k.thread.as_deref() != Some(thread) => {
+                    k.thread = Some(thread.to_string());
                     true
                 }
                 _ => false,
@@ -250,6 +276,7 @@ impl Terms {
                 cols: ws.ws_col,
                 rows: ws.ws_row,
                 agent: o.agent.to_string(),
+                thread: o.keep.as_ref().and_then(|k| k.thread.clone()),
             }),
             buf: Mutex::default(),
             tx,
@@ -260,8 +287,8 @@ impl Terms {
         });
         lock(&self.map).insert(id.clone(), t.clone());
         self.save();
-        let (map, file) = (self.map.clone(), self.keep_file.clone());
-        std::thread::spawn(move || read_loop(t, reader, map, file));
+        let (map, file, ending) = (self.map.clone(), self.keep_file.clone(), self.ending.clone());
+        std::thread::spawn(move || read_loop(t, reader, map, file, ending));
         Ok(id)
     }
 
@@ -352,6 +379,32 @@ impl Terms {
         Ok(())
     }
 
+    /// 앱이 꺼질 때: 모든 터미널에 SIGHUP (Claude Code 는 대화를 저장하고 끝난다).
+    /// SIGHUP 을 무시하는 프로그램(Codex)은 SIGTERM, 그래도 남으면 끈다 — 터미널 없이 뒤에 남지 않게.
+    /// 다시 켤 때 이어 열 기록은 그대로 둔다. 길어야 6초쯤 걸린다
+    pub fn end_all(&self) {
+        self.ending.store(true, std::sync::atomic::Ordering::SeqCst);
+        let terms: Vec<Arc<Term>> = lock(&self.map).values().filter(|t| lock(&t.info).alive).cloned().collect();
+        let alive = || terms.iter().filter(|t| lock(&t.info).alive).map(|t| lock(&t.info).pid).collect::<Vec<i32>>();
+        let wait = |d: Duration| {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < d && !alive().is_empty() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        for (sig, d) in [(libc::SIGHUP, 3000), (libc::SIGTERM, 2000), (libc::SIGKILL, 500)] {
+            let pids = alive();
+            if pids.is_empty() {
+                break;
+            }
+            for pid in pids {
+                // SAFETY: 이 터미널의 프로세스 묶음에 신호
+                unsafe { libc::kill(-pid, sig) };
+            }
+            wait(Duration::from_millis(d));
+        }
+    }
+
     pub fn info(&self, id: &str) -> Option<TermInfo> {
         self.get(id).map(|t| lock(&t.info).clone())
     }
@@ -402,7 +455,7 @@ pub fn end_process(pid: i32, wait: Duration) -> bool {
 }
 
 /// 출력을 읽어 지난 출력에 더하고 붙은 화면들에 보낸다. 끝나면 끝난 코드를 알린다
-fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>) {
+fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>, ending: Arc<std::sync::atomic::AtomicBool>) {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match r.read(&mut chunk) {
@@ -423,8 +476,8 @@ fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>) {
         }
     }
     let code = lock(&t.child).wait().ok().and_then(|s| s.code());
-    // 스스로 끝냈으면(/exit 등) 다시 켤 때 이어 열지 않는다. 터미널이 끊겨 끝난 것(SIGHUP: 코드 129 나 신호)은 남긴다
-    if code.is_some_and(|c| c != 129) {
+    // 스스로 끝냈으면(/exit 등) 다시 켤 때 이어 열지 않는다. 터미널이 끊겨 끝난 것(SIGHUP: 코드 129 나 신호)과 앱이 꺼지며 끝낸 것은 남긴다
+    if code.is_some_and(|c| c != 129) && !ending.load(std::sync::atomic::Ordering::SeqCst) {
         lock(&t.keep).take();
     }
     {
@@ -509,7 +562,7 @@ mod tests {
         let file = dir.join("terms.json");
         let terms = Terms::with_keep_file(file.clone());
         let folder = dir.to_string_lossy().into_owned();
-        let keep = |sid: &str| Some(Keep { sid: sid.into(), folder: folder.clone(), extra: vec!["--model".into(), "haiku".into()], agent: "claude".into() });
+        let keep = |sid: &str| Some(Keep { sid: sid.into(), folder: folder.clone(), extra: vec!["--model".into(), "haiku".into()], agent: "claude".into(), thread: None });
         let sleep = ["-c".to_string(), "sleep 30".to_string()];
         let quit = ["-c".to_string(), "read x; exit 0".to_string()];
         let start = |args: &[String], k| terms.start(TermStart { folder: &folder, program: "/bin/sh", args, title: "sh", sid: None, cols: 80, rows: 24, keep: k, agent: "claude" }).unwrap();

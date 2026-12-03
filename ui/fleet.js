@@ -717,7 +717,7 @@ window.HFViews = (() => {
   const MODELS = [['', '그대로'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['fable', 'Fable']]
   const EFFORTS = [['', '그대로'], ['low', 'low (가볍게)'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max (가장 깊게)']]
   const optList = (list) => list.map(([value, label]) => ({ value, label }))
-  const modelLine = (d) => (d?.model ? `${modelName(d.model)}${d.effort ? ` · ${d.effort}` : ''}` : '')
+  const modelLine = (d) => (d?.model ? `${d.model_name || modelName(d.model)}${d.effort ? ` · ${d.effort}` : ''}` : '')
 
   async function requestTask(t) {
     let pv
@@ -1280,7 +1280,7 @@ window.HFViews = (() => {
     if (c.cmdsFor === sid && c.cmds?.commands?.length) return
     try { c.cmds = await HF.api(`/api/host/commands?sid=${encodeURIComponent(sid)}`); c.cmdsFor = sid } catch { /* 다음에 */ }
   }
-  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && (d.kind === 'app' || !!d.term || !d.live) }
+  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && d.agent !== 'codex' && (d.kind === 'app' || !!d.term || !d.live) }
   function updateAc(c) {
     const el = c.el
     if (!el) return
@@ -1352,7 +1352,7 @@ window.HFViews = (() => {
     HF.fill($('sess-chat'), HF.h('p', { class: 'sempty' }, '왼쪽에서 세션을 고르면 대화가 보이고, 아래 입력창으로 이어서 말할 수 있어요.'))
   }
 
-  function msgRows(events, pending, app) {
+  function msgRows(events, pending, app, who = 'Claude') {
     const { h } = HF
     const out = []
     let tools = null
@@ -1367,7 +1367,7 @@ window.HFViews = (() => {
     for (const e of events) {
       if (e.kind === 'tool' || e.kind === 'tool_result') { (tools ||= []).push(e); continue }
       if (tools) { out.push(toolBox(tools)); tools = null }
-      if (e.kind === 'text' || e.kind === 'result') out.push(bubble('ai', 'Claude', HF.md(e.text), e.at))
+      if (e.kind === 'text' || e.kind === 'result') out.push(bubble('ai', who, HF.md(e.text), e.at))
       else if (e.kind === 'app') out.push(bubble('me', '나 (앱에서)', e.text, e.at))
       else if (e.kind === 'user') out.push(bubble(app ? 'me' : 'me term', app ? '나' : '사용자', e.text, e.at))
       else if (e.kind === 'command') out.push(bubble(`me cmd${app ? '' : ' term'}`, app ? '나 · 명령' : '사용자 · 명령', e.text, e.at))
@@ -1393,9 +1393,9 @@ window.HFViews = (() => {
     const app = d.kind === 'app'
     // 앱 안 터미널에서 도는 세션: 터미널 화면(기본)과 대화(말풍선) 중 고른다
     const termId = d.term || null
-    // Codex 는 터미널 보기만 (Codex 대화 기록 읽기는 아직)
+    // Codex 도 대화 보기가 된다 (서버가 Codex 대화 기록을 같은 모양으로 준다)
     const codex = d.agent === 'codex'
-    const view = termId ? (codex ? 'term' : sst.view[sst.sid] || 'term') : 'chat'
+    const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
     box.classList.toggle('ag-codex', codex)
     box.classList.toggle('ag-claude', !codex)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
@@ -1416,10 +1416,10 @@ window.HFViews = (() => {
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
-        termId && !codex ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
+        termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
           ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
-          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
+          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
@@ -1460,7 +1460,7 @@ window.HFViews = (() => {
     if (sig !== c.sig) {
       c.sig = sig
       const stick = c.stick
-      el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app) : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : '아직 대화가 없어요.')]))
+      el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
       if (stick) el.msgs.scrollTop = el.msgs.scrollHeight
     }
     renderAsks(c, d)
@@ -1704,7 +1704,10 @@ window.HFViews = (() => {
   }
 
   // 터미널 화면 글자 읽기 → { busy: "작업 중 글" | null, menu: { ctx: [질문 줄], opts: [{text, desc, on}] } | null }
-  const MENU_FOOT = /Enter to (select|confirm)|Esc to (cancel|exit|go back)|to navigate/i
+  const MENU_FOOT = /Enter to (select|confirm)|Esc to (cancel|exit|go back)|to navigate|enter continue/i
+  // 고른 보기 표시: Claude Code 는 ❯, Codex 는 ›
+  const SEL = /^\s*[❯›]/
+  const NUMOPT = /^\s*[❯›]?\s*\d+\.\s/
   function readScreen(T) {
     const b = T.buffer.active
     const lines = []
@@ -1716,29 +1719,33 @@ window.HFViews = (() => {
     if (lines.some((l) => /esc to interrupt/i.test(l))) {
       // 진행 글: 돌아가는 별 표시 뒤의 "Symbioting…" 같은 줄 (괄호 안 시간·토큰은 뺀다)
       const spin = lines.map((l) => /^\s*[✻✶✳✢✽✺*·⋆+]\s*(\S[^(]*?…)/.exec(l)?.[1]).filter(Boolean).pop()
+        // Codex: "• Working (3s • esc to interrupt)"
+        || lines.filter((l) => /esc to interrupt/i.test(l)).map((l) => /^\s*[•◦]\s*([^(•]+?)\s*\(/.exec(l)?.[1]).filter(Boolean).pop()
       out.busy = spin ? spin.trim() : '일하는 중'
     }
     // 메뉴의 끝: 안내 줄, 없으면 번호 보기들의 마지막 줄 다음
     let foot = -1
     for (let i = lines.length - 1; i >= 0; i--) if (MENU_FOOT.test(lines[i])) { foot = i; break }
     let sel = -1
-    for (let i = (foot < 0 ? lines.length : foot) - 1; i >= 0; i--) if (/^\s*❯/.test(lines[i])) { sel = i; break }
+    for (let i = (foot < 0 ? lines.length : foot) - 1; i >= 0; i--) if (SEL.test(lines[i])) { sel = i; break }
     if (sel < 0) return out
     if (foot < 0) {
       // 안내 줄이 없으면 번호 보기("❯ 1. 예")일 때만 메뉴로 본다 (입력창의 ❯ 와 가르려고)
-      if (!/^\s*❯\s*\d+\.\s/.test(lines[sel]) || sel < lines.length - 16) return out
+      if (!/^\s*[❯›]\s*\d+\.\s/.test(lines[sel]) || sel < lines.length - 16) return out
       foot = sel + 1
       while (foot < lines.length && (/^\s*\d+\.\s/.test(lines[foot]) || (lines[foot].trim() && lines[foot].search(/\S/) > 4))) foot++
     }
-    const col = /^(\s*❯\s*)/.exec(lines[sel])[1].length // 고른 보기의 글이 시작하는 칸
+    const col = /^(\s*[❯›]\s*)/.exec(lines[sel])[1].length // 고른 보기의 글이 시작하는 칸
     const ind = (l) => l.search(/\S/)
-    const isOpt = (l) => /^\s*❯/.test(l) || (!!l.trim() && ind(l) === col)
+    // 번호 보기("❯ 1. 예", Codex "› 1. Yes, proceed")면 번호 줄만 보기로 (Codex 는 질문 줄도 보기와 같은 칸에서 시작한다)
+    const numbered = NUMOPT.test(lines[sel])
+    const isOpt = (l) => SEL.test(l) || (numbered ? NUMOPT.test(l) && ind(l) <= col : !!l.trim() && ind(l) === col)
     let top = sel
     for (let i = sel - 1; i >= 0; i--) { const l = lines[i]; if (!l.trim() || isOpt(l) || ind(l) > col) top = i; else break }
     const opts = []
     for (let i = top; i < foot; i++) {
       const l = lines[i]
-      if (isOpt(l)) opts.push({ text: l.replace(/^\s*❯\s*/, '').trim(), desc: '', on: /^\s*❯/.test(l) })
+      if (isOpt(l)) opts.push({ text: l.replace(/^\s*[❯›]\s*/, '').trim(), desc: '', on: SEL.test(l) })
       else if (opts.length && l.trim() && ind(l) > col) { const o = opts[opts.length - 1]; o.desc = o.desc ? `${o.desc} ${l.trim()}` : l.trim() }
     }
     if (opts.length < 2) return out
@@ -2101,7 +2108,7 @@ window.HFViews = (() => {
     // 이 칸에 보일 것: 앱 터미널 세션은 고른 보기(터미널·대화), 나머지는 대화
     const termId = x?.live && x.term ? x.term : null
     const codex = x?.agent === 'codex'
-    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? (codex ? 'term' : sst.view[sid] || 'term') : 'chat'
+    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? sst.view[sid] || 'term' : 'chat'
     p.root.classList.toggle('ag-codex', !!x && codex)
     p.root.classList.toggle('ag-claude', !!x && !codex)
     const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent])
@@ -2118,7 +2125,7 @@ window.HFViews = (() => {
           opts.live.length ? h('optgroup', { label: '열린 세션' }, opts.live.map(opt)) : null,
           opts.closed.length ? h('optgroup', { label: '최근 끝난 세션' }, opts.closed.map(opt)) : null),
         h('span', { class: 'pmeta' }, x ? [where, lastDir(x.cwd)].filter(Boolean).join(' · ') : ''),
-        termId && !codex ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
+        termId ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
           ['term', 'chat'].map((v) => h('button', { type: 'button', class: mode === v ? 'on' : null, 'aria-pressed': String(mode === v),
             onclick: () => { sst.view[sid] = v; renderPane(p, i); if (v === 'chat') gridTick(null) } }, v === 'term' ? '터미널' : '대화'))) : null,
         sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,

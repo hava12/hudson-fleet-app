@@ -23,7 +23,7 @@ use fleet_core::{
     events, flow,
     job::{self, expand},
     host::{Host, Reply as HostReply, Start as HostStart},
-    term::{Keep as TermKeep, Out as TermOut, TermInfo, TermStart, Terms},
+    term::{Keep as TermKeep, Out as TermOut, TermInfo, TermStart},
     live::{Live, Watcher},
 };
 use serde::Deserialize;
@@ -39,6 +39,7 @@ pub mod mcp_link;
 
 pub use fleet_core::engine::{ApprovalHook, CountHook, Hooks};
 pub use fleet_core::runner::Runner;
+pub use fleet_core::term::Terms;
 
 // 화면 파일은 실행 파일 안에 넣는다. 다른 서버에는 이 파일 하나만 복사하면 된다.
 const INDEX: &str = include_str!("../../ui/index.html");
@@ -98,6 +99,8 @@ struct AppState {
     host: Arc<Host>,
     /// 앱 안 터미널: 화면 그대로 띄운 Claude Code 등
     terms: Arc<Terms>,
+    /// Codex 대화 기록 읽기 (codex app-server 통로)
+    codex: fleet_core::codex::Codex,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -214,6 +217,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         live,
         host,
         terms,
+        codex: Default::default(),
         watcher,
         on_session,
         mcp_link,
@@ -247,10 +251,16 @@ impl Server {
         &self.state.data_dir
     }
 
+    /// 앱 터미널들 (앱이 꺼질 때 안의 프로그램을 끝내려고: `Terms::end_all`)
+    pub fn terms(&self) -> Arc<Terms> {
+        self.state.terms.clone()
+    }
+
     /// `shutdown` 이 끝날 때까지 요청을 받는다. 끝나면 도는 claude 도 끈다.
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
         let state = self.state;
         let runner = state.runner.clone();
+        let terms = state.terms.clone();
         // 맡긴 일의 실행이 끝나면 확인 대기로 옮긴다
         tokio::spawn(state.assigner.clone().listen());
         // 20초마다 예약 확인: 예약 시각이 지난 Job·워크플로우를 돌린다
@@ -279,6 +289,8 @@ impl Server {
                         }
                     };
                     st.watcher.lock().unwrap_or_else(|e| e.into_inner()).tick(&st.live, &st.db, &notify);
+                    // 앱 터미널 Codex 가 쓰는 대화와 그 이름을 읽어 둔다 (목록 제목·다시 켤 때 이어 열 대화)
+                    refresh_codex(&st);
                 })
                 .await;
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -356,6 +368,8 @@ impl Server {
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
+        // 앱 터미널 안의 프로그램도 끝낸다 (Codex 처럼 SIGHUP 을 무시해 뒤에 남는 것까지). 다시 켤 때 이어 연다
+        let _ = tokio::task::spawn_blocking(move || terms.end_all()).await;
         runner.kill_all();
         result.map_err(|e| format!("서버가 멈췄습니다: {e}"))
     }
@@ -782,8 +796,8 @@ async fn waiting(State(st): S) -> Json<Value> {
                     let pid = a["pid"].as_i64();
                     // 앱 터미널 세션: Claude Code 가 보기 질문·허락 메뉴를 띄워도 상태는 쉬는 중으로 남으므로, 터미널 화면 끝에 메뉴 안내가 있으면 답을 기다리는 것으로 본다
                     let group = match term_for(&st.terms, &sid, Some(&a)) {
-                        Some(t) if group == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) => "wait",
-                        _ => group,
+                        Some(t) => screen_group(&st, &t, group),
+                        None => group,
                     };
                     let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
                     if title.is_empty() {
@@ -791,6 +805,16 @@ async fn waiting(State(st): S) -> Json<Value> {
                     }
                     Some(json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)) }))
                 })
+                // 앱 터미널의 Codex: 화면으로 칸을 정하고, 마지막으로 대화가 바뀐 때부터 기다린 것으로
+                .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").filter_map(|t| {
+                    let sid = t.sid.clone()?;
+                    let group = screen_group(&st, &t, "idle");
+                    if group == "work" {
+                        return None;
+                    }
+                    let since = t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["updatedAt"].as_i64()).unwrap_or(t.started_at);
+                    Some(json!({ "sid": sid, "title": codex_title(&st, &sid, &t), "group": group, "since": since, "agent": "codex" }))
+                }))
                 .collect::<Vec<Value>>()
         })
         .await
@@ -854,7 +878,121 @@ fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo>
 fn menu_on_screen(screen: &str) -> bool {
     // 대화 글에 같은 말이 있을 수 있어 화면 아래쪽 몇 줄만 본다
     let bottom: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
-    bottom.iter().any(|l| ["Enter to select", "Enter to confirm", "Esc to cancel", "to navigate"].iter().any(|k| l.contains(k)))
+    // Claude Code: "Enter to select · Esc to cancel", Codex: "Press enter to confirm or esc to cancel", Codex 폴더 믿기: "enter continue · esc back"
+    bottom.iter().any(|l| {
+        let l = l.to_lowercase();
+        ["enter to select", "enter to confirm", "esc to cancel", "to navigate", "enter continue"].iter().any(|k| l.contains(k))
+    })
+}
+
+/// 터미널 화면 아래쪽에 "esc to interrupt"(일하는 중 줄)가 있는지. Codex 는 Claude Code 처럼 상태를 알려 주지 않아 화면으로 본다
+fn busy_on_screen(screen: &str) -> bool {
+    screen.lines().filter(|l| !l.trim().is_empty()).rev().take(10).any(|l| l.to_lowercase().contains("esc to interrupt"))
+}
+
+/// 앱 터미널 세션의 칸: 에이전트가 알려 준 칸(base)에 화면을 더한다. 메뉴가 떠 있으면 입력 대기, Codex 는 일하는 중 줄이 있으면 일하는 중
+fn screen_group(st: &AppState, t: &TermInfo, base: &'static str) -> &'static str {
+    if base != "idle" {
+        return base;
+    }
+    let screen = st.terms.screen_text(&t.id);
+    if menu_on_screen(&screen) {
+        "wait"
+    } else if t.agent == "codex" && busy_on_screen(&screen) {
+        "work"
+    } else {
+        "idle"
+    }
+}
+
+/// 앱 터미널의 Codex 가 지금 쓰는 대화. 정해지거나 바뀌면(/new 등) 터미널 기록에도 적는다.
+/// 아직 잠금을 잡지 않았으면(첫 마디 전, 이어 연 직후) 적어 둔 대화
+fn codex_thread(st: &AppState, t: &TermInfo) -> Option<String> {
+    let program = which("codex")?;
+    let others: Vec<String> = st
+        .terms
+        .list()
+        .into_iter()
+        .filter(|o| o.alive && o.agent == "codex" && o.id != t.id && o.folder == t.folder)
+        .filter_map(|o| o.thread)
+        .collect();
+    match st.codex.thread_of(&program, t.pid, &t.folder, t.started_at, &others) {
+        Some(th) => {
+            if t.thread.as_deref() != Some(th.as_str()) {
+                st.terms.set_thread(&t.id, &th);
+            }
+            Some(th)
+        }
+        None => t.thread.clone(),
+    }
+}
+
+/// 5초마다: 살아 있는 Codex 터미널의 대화와 그 정보(이름·모델)를 읽어 둔다
+fn refresh_codex(st: &AppState) {
+    let terms: Vec<TermInfo> = st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").collect();
+    if terms.is_empty() {
+        return;
+    }
+    let Some(program) = which("codex") else { return };
+    for t in terms {
+        if let Some(th) = codex_thread(st, &t) {
+            st.codex.info(&program, &th);
+        }
+    }
+}
+
+/// Codex 터미널의 제목: 사람이 붙인 이름 → Codex 가 붙인 대화 이름 → "Codex · 폴더"
+fn codex_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
+    st.db
+        .my_title(sid)
+        .filter(|x| !x.is_empty())
+        .or_else(|| t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["name"].as_str().or(i["preview"].as_str()).map(|n| fleet_core::records::cut(n, 80))))
+        .filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| format!("Codex · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or("")))
+}
+
+/// Codex 터미널 세션의 대화 보기: Codex 대화 기록(app-server)을 Claude Code 대화 기록과 같은 줄 모양으로
+fn codex_activity(st: &AppState, t: &TermInfo, sid: &str, max: usize) -> Value {
+    let program = which("codex");
+    let thread = codex_thread(st, t);
+    let (info, mut events, busy, error) = match (&program, &thread) {
+        (Some(p), Some(th)) => {
+            let info = st.codex.info(p, th);
+            match st.codex.events(p, th, max) {
+                Ok((e, b)) => (info, e, b, None),
+                Err(e) => (info, Vec::new(), false, Some(e)),
+            }
+        }
+        _ => (None, Vec::new(), false, None),
+    };
+    let screen = st.terms.screen_text(&t.id);
+    let group = if menu_on_screen(&screen) {
+        "wait"
+    } else if busy || busy_on_screen(&screen) {
+        "work"
+    } else {
+        "idle"
+    };
+    // 다른 프로세스(이 앱의 통로)가 읽으면 아직 도는 차례도 "멈춤"으로 보인다: 화면이 일하는 중·묻는 중이면 그 줄은 뺀다
+    if group != "idle" && events.last().is_some_and(|e| e.kind == "fleet" && e.text == "멈춤") {
+        events.pop();
+    }
+    let info = info.unwrap_or(Value::Null);
+    // 고르기 칸에 보이는 Codex 모델 이름 (GPT-6.2-Sol 같은)
+    let model_name = info["model"].as_str().and_then(|m| codex_models().into_iter().find(|x| x["id"] == m)).map(|x| x["name"].clone());
+    json!({
+        "sid": sid, "live": true,
+        "status": match group { "wait" => "waiting", "work" => "busy", _ => "idle" },
+        "group": group, "term": t.id, "agent": "codex",
+        "bg_id": null, "app": TERM_APP, "kind": "interactive",
+        "cwd": t.folder, "folder": t.folder,
+        "title": codex_title(st, sid, t),
+        "model": info["model"], "model_name": model_name, "effort": info["reasoningEffort"],
+        // Codex 의 대화 id (아직 한 마디도 안 했으면 없음)
+        "thread": thread,
+        "codex_error": error,
+        "events": events,
+    })
 }
 
 /// 앱이 켜질 때: terms.json 에 남은 세션(앱이 꺼져서 끝난 앱 터미널 세션)을 `claude --resume` 으로 다시 연다.
@@ -867,12 +1005,19 @@ fn restore_terms(st: &AppState) {
     let agents = live_agents(&st.live);
     for k in kept {
         if k.agent == "codex" {
-            // Codex: 그 폴더의 마지막 세션으로 (Codex 대화 기록은 Codex 가 들고 있다)
+            // Codex: 적어 둔 Codex 대화로 (Codex 대화 기록은 Codex 가 들고 있다)
             let Some(codex) = which("codex") else { continue };
             if !std::path::Path::new(&k.folder).is_dir() || st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
                 continue;
             }
-            let mut args = vec!["resume".to_string(), "--last".to_string()];
+            // 앱이 갑자기 꺼져 터미널 없이 남은 Codex 가 그 대화를 잡고 있으면 먼저 끝낸다 (둘이 한 대화에 쓰지 않게)
+            if let Some(th) = &k.thread {
+                for pid in fleet_core::codex::end_orphans(th) {
+                    eprintln!("터미널 없이 남은 Codex 를 끝냄: pid {pid}");
+                }
+            }
+            // 적어 둔 대화가 있으면 그 대화로, 없으면 (예전 기록) 그 폴더의 마지막 대화로
+            let mut args = vec!["resume".to_string(), k.thread.clone().unwrap_or_else(|| "--last".to_string())];
             args.extend(k.extra.iter().cloned());
             let r = st.terms.start(TermStart { folder: &k.folder, program: &codex, args: &args, title: "Codex", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "codex" });
             match r {
@@ -1018,6 +1163,16 @@ mod menu_tests {
         assert!(super::menu_on_screen("Which fruit?\n❯ 1. Apple\n  2. Pear\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n"));
         assert!(!super::menu_on_screen("⏺ (press Esc to cancel in menus)\n\n\n1\n2\n3\n4\n5\n6\n❯ Try \"fix lint\"\n⏵⏵ auto mode on (shift+tab to cycle)"));
         assert!(!super::menu_on_screen("❯ \n⏵⏵ auto mode on (shift+tab to cycle)"));
+        // Codex 허락 메뉴와 폴더 믿기
+        assert!(super::menu_on_screen("  $ mkdir /x\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n"));
+        assert!(super::menu_on_screen("› 1. Trust and continue\n  2. Back\n\n  enter continue · esc back\n"));
+        assert!(!super::menu_on_screen("› Ask Codex to do anything\n  GPT-6-Luna low · ~/w\n  ← for agents · ? for shortcuts\n"));
+    }
+
+    #[test]
+    fn sees_codex_working_line() {
+        assert!(super::busy_on_screen("› hi\n\n• Working (3s • esc to interrupt)\n\n› Ask Codex to do anything\n  ? for shortcuts\n"));
+        assert!(!super::busy_on_screen("• pong\n  Worked for 1s\n› Ask Codex to do anything\n"));
     }
 }
 
@@ -1050,6 +1205,9 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
             }
             let ended = st.host.state(&q.sid).and_then(|h| h.error);
             let term = term_for(&st.terms, &q.sid, agent.as_ref());
+            if let Some(t) = term.as_ref().filter(|t| t.agent == "codex") {
+                return codex_activity(&st, t, &q.sid, q.max.unwrap_or(40).clamp(1, 300));
+            }
             let status = agent
                 .as_ref()
                 .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
@@ -1068,7 +1226,7 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 "group": group,
                 // 앱 안 터미널에서 도는 세션이면 그 터미널 id (화면이 터미널을 붙인다)
                 "term": term.as_ref().map(|t| t.id.clone()),
-                // claude · codex (테두리 색, Codex 는 터미널 보기만)
+                // claude · codex (테두리 색)
                 "agent": term.as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| "claude".into()),
                 "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
                 // 이 세션이 돌고 있는 앱 (Ghostty, iTerm2 등). "Ghostty에 열린 세션" 처럼 보여 준다
@@ -1120,18 +1278,13 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     continue;
                 }
                 let status = a.and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
-                let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
-                if title.is_empty() {
-                    title = if t.agent == "codex" {
-                        format!("Codex · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(""))
-                    } else {
-                        a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string()
-                    };
-                }
-                let mut group = fleet_core::live::group(&status);
-                if group == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) {
-                    group = "wait";
-                }
+                let title = if t.agent == "codex" {
+                    codex_title(&st, &sid, &t)
+                } else {
+                    let title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
+                    if title.is_empty() { a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string() } else { title }
+                };
+                let group = screen_group(&st, &t, fleet_core::live::group(&status));
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
                     "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true, "agent": t.agent,
@@ -1338,7 +1491,7 @@ async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
 }
 
 /// 앱 터미널에서 Codex 띄우기: `codex -C <폴더> [-m 모델] [-c model_reasoning_effort=…] [첫 마디]`. 세션 번호는 이 앱이 붙이는 것(Codex 의 세션 id 와 다름).
-/// 앱이 다시 켜지면 그 폴더의 마지막 Codex 세션으로 이어 연다 (`codex resume --last`). 끝난 Codex 세션 이어 열기는 아직 없다
+/// 앱이 다시 켜지면 그 터미널이 쓰던 Codex 대화로 이어 연다 (`codex resume <대화 id>`). 끝난 Codex 세션 이어 열기는 아직 없다
 fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     let codex = which("codex").ok_or("Codex 가 없어요. 터미널에서 brew install codex 로 설치해요")?;
     if b.resume.as_deref().is_some_and(|r| !r.trim().is_empty()) {
@@ -1365,7 +1518,7 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
         cols: b.cols.unwrap_or(100),
         rows: b.rows.unwrap_or(30),
         // 다시 켤 때 같은 모델·effort 로 (`codex resume --last -m … -c …`)
-        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "codex".into() }),
+        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "codex".into(), thread: None }),
         agent: "codex",
     })?;
     Ok(json!({ "id": id, "sid": sid }))
@@ -1419,7 +1572,7 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                 cols: b.cols.unwrap_or(100),
                 rows: b.rows.unwrap_or(30),
                 // 앱이 다시 켜지면 같은 세션(같은 모델·effort)으로 이어 연다
-                keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "claude".into() }),
+                keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "claude".into(), thread: None }),
                 agent: "claude",
             })?;
             Ok(json!({ "id": id, "sid": sid }))
@@ -1833,9 +1986,12 @@ async fn live_graph(State(st): S) -> Json<Value> {
                         let label = std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(&t.folder).to_string();
                         nodes.push(json!({ "type": "project", "label": label, "bgId": null, "id": pkey }));
                     }
+                    let sid = t.sid.clone().unwrap_or_default();
+                    let title = codex_title(&st, &sid, &t);
+                    let status = match screen_group(&st, &t, "idle") { "wait" => "waiting", "work" => "busy", _ => "idle" };
                     nodes.push(json!({
-                        "type": "session", "id": format!("s:{}", t.sid.clone().unwrap_or_default()), "sessionId": t.sid, "kind": "interactive",
-                        "status": "idle", "cwd": t.folder, "app": TERM_APP, "title": "Codex", "label": "Codex", "agent": "codex",
+                        "type": "session", "id": format!("s:{sid}"), "sessionId": t.sid, "kind": "interactive",
+                        "status": status, "cwd": t.folder, "app": TERM_APP, "title": title, "label": title, "agent": "codex",
                     }));
                 }
             }

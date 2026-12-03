@@ -1,6 +1,6 @@
 #!/bin/bash
 # Mac 앱을 새로 빌드해 /Applications 에 설치한다.
-# 앱 터미널에서 돌던 세션은 앱이 다시 켜질 때 같은 세션(claude --resume)으로 다시 열린다:
+# 앱 터미널에서 돌던 세션은 앱이 다시 켜질 때 같은 세션(claude --resume, codex resume <대화 id>)으로 다시 열린다:
 #   새 앱은 스스로 기록 폴더의 terms.json 에 적어 두고, 이 스크립트도 끄기 직전에 지금 도는 앱 터미널 목록을 한 번 더 적는다
 #   (그 기능이 없던 예전 앱에서 바꿀 때도 이어지게).
 #
@@ -75,18 +75,24 @@ for t in terms:
     if not t.get("alive") or not t.get("sid") or t["sid"] in have:
         continue
     cmd = t.get("cmd") or []
+    agent = t.get("agent") or "claude"
+    # 이어 열 때 붙일 모델·effort: Claude Code 는 --model/--effort, Codex 는 -m/-c model_reasoning_effort=…
     extra = []
-    for flag in ("--model", "--effort"):
+    for flag in (("-m", "-c") if agent == "codex" else ("--model", "--effort")):
         if flag in cmd and cmd.index(flag) + 1 < len(cmd):
             extra += [flag, cmd[cmd.index(flag) + 1]]
-    old.append({"sid": t["sid"], "folder": t.get("folder", ""), "extra": extra})
+    keep = {"sid": t["sid"], "folder": t.get("folder", ""), "extra": extra, "agent": agent}
+    # Codex 는 쓰던 대화로 (codex resume <대화 id>)
+    if t.get("thread"):
+        keep["thread"] = t["thread"]
+    old.append(keep)
     have.add(t["sid"])
 json.dump(old, open(path, "w"), ensure_ascii=False, indent=2)
 print("다시 열 세션:", len(old))
 PY
 fi
 
-# 앱을 끄고 (앱 터미널 안의 Claude Code 는 대화를 저장하고 끝난다) 바꿔 끼운 뒤 다시 켠다
+# 앱을 끄고 (앱 터미널 안의 Claude Code 는 대화를 저장하고 끝나고, SIGHUP 을 무시하는 Codex 는 앱이 끝까지 끈다) 바꿔 끼운 뒤 다시 켠다
 osascript -e 'quit app "hudson-fleet"' >/dev/null 2>&1 || true
 for _ in $(seq 1 20); do
   # -a: 앱 터미널 안에서 돌린 경우 앱이 이 스크립트의 조상이라 -a 없이는 보이지 않는다 (macOS pgrep)

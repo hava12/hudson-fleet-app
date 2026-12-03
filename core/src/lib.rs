@@ -12,6 +12,7 @@
 
 pub mod artifact;
 pub mod assign;
+pub mod codex;
 pub mod db;
 pub mod edit;
 pub mod engine;

@@ -21,7 +21,8 @@ use tauri::{
 use tauri_plugin_notification::NotificationExt;
 
 /// 앱이 직접 돌리는 서버의 실행기. 다른 서버를 빌려 쓰면 None.
-struct Owned(Option<Arc<Runner>>);
+/// 이 앱이 띄운 서버의 실행기와 앱 터미널 (앱이 꺼질 때 끝내려고)
+struct Owned(Option<(Arc<Runner>, Arc<Terms>)>);
 
 fn show(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -111,7 +112,7 @@ fn main() {
             let started = tauri::async_runtime::block_on(hudson_fleet::bind(cfg.clone(), hooks(app.handle())));
             let runner = match started {
                 Ok(Start::Ready(server)) => {
-                    let runner = server.runner();
+                    let runner = (server.runner(), server.terms());
                     tauri::async_runtime::spawn(async move {
                         if let Err(e) = server.run(std::future::pending()).await {
                             eprintln!("{e}");
@@ -170,7 +171,9 @@ fn main() {
         RunEvent::Reopen { .. } => show(app),
         RunEvent::Exit => {
             if let Some(owned) = app.try_state::<Owned>() {
-                if let Some(runner) = &owned.0 {
+                if let Some((runner, terms)) = &owned.0 {
+                    // 앱 터미널 안의 Claude Code·Codex 를 끝낸다 (Codex 는 SIGHUP 을 무시해 그냥 두면 뒤에 남는다). 다시 켤 때 이어 연다
+                    terms.end_all();
                     runner.kill_all();
                 }
             }
