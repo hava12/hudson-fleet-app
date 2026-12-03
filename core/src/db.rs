@@ -286,10 +286,25 @@ impl Db {
                updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS assignments_task ON assignments (task_id);
-             CREATE INDEX IF NOT EXISTS assignments_run ON assignments (run_id);",
+             CREATE INDEX IF NOT EXISTS assignments_run ON assignments (run_id);
+             CREATE TABLE IF NOT EXISTS requests (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               task_id INTEGER NOT NULL,
+               sid TEXT,
+               bg_id TEXT,
+               folder TEXT NOT NULL,
+               kind TEXT NOT NULL,
+               message TEXT,
+               created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS requests_task ON requests (task_id);",
         )?;
         // 예전 DB 에 나중에 생긴 칸을 더한다 (이미 있으면 오류가 나므로 무시)
-        for sql in ["ALTER TABLE runs ADD COLUMN resumed_from TEXT", "ALTER TABLE flow_steps ADD COLUMN context TEXT"] {
+        for sql in [
+            "ALTER TABLE runs ADD COLUMN resumed_from TEXT",
+            "ALTER TABLE flow_steps ADD COLUMN context TEXT",
+            "ALTER TABLE session_tasks ADD COLUMN brief TEXT",
+        ] {
             let _ = c.execute(sql, []);
         }
         Ok(Self(Mutex::new(c)))

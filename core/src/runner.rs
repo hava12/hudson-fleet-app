@@ -137,6 +137,11 @@ impl Runner {
     }
 
     /// 실행할 claude 를 직접 준다 (시험에서 가짜 claude 를 쓸 때).
+    /// 실행할 claude 명령 (맡기기의 세션에 요청도 같은 것을 쓴다)
+    pub fn claude_bin(&self) -> &str {
+        &self.claude
+    }
+
     pub fn with_claude(db: Arc<Db>, data: PathBuf, claude: String) -> Self {
         Self {
             db,

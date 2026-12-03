@@ -290,6 +290,8 @@ impl Server {
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/assign", post(assign))
             .route("/api/assign/preview", get(assign_preview))
+            .route("/api/request", post(request_session))
+            .route("/api/request/preview", get(request_preview))
             .route("/api/assignments", get(assignments))
             .route("/api/assignments/{id}", get(assignment_detail))
             .route("/api/assignments/{id}/decide", post(assignment_decide))
@@ -524,6 +526,44 @@ async fn assign(State(st): S, Json(b): Json<AssignRequest>) -> Response {
     reply(blocking(move || st.assigner.assign(b.task_id, &b.mode, &b.power)).await)
 }
 
+/// 지금 열려 있는 세션들 (claude agents 목록에서 끝난 것을 뺀다)
+fn live_agents(live: &Live) -> Vec<Value> {
+    const DEAD: [&str; 4] = ["stopped", "completed", "done", "failed"];
+    live.agents()
+        .into_iter()
+        .filter(|s| {
+            let status = s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()).unwrap_or("");
+            !DEAD.contains(&status)
+        })
+        .collect()
+}
+
+/// 세션에 요청 창: 고를 수 있는 세션들과 새 세션
+async fn request_preview(State(st): S, axum::extract::Query(q): axum::extract::Query<TaskQuery>) -> Response {
+    reply(blocking(move || st.assigner.request_preview(q.task_id, &live_agents(&st.live))).await)
+}
+
+#[derive(Deserialize)]
+struct SessionRequest {
+    task_id: i64,
+    /// 요청할 세션. 없으면 새 세션
+    sid: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+/// 세션에 요청: `claude --bg --resume <sid> "요청"`
+async fn request_session(State(st): S, Json(b): Json<SessionRequest>) -> Response {
+    reply(
+        blocking(move || {
+            let live: std::collections::HashSet<String> =
+                live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
+            st.assigner.request(b.task_id, b.sid.as_deref(), &b.message, &|sid| live.contains(sid))
+        })
+        .await,
+    )
+}
+
 async fn assignments(State(st): S) -> Json<Value> {
     Json(json!(blocking(move || st.assigner.active()).await))
 }
@@ -719,17 +759,8 @@ struct BoardQuery {
 /// Tasks 칸반 {days, since, tasks: [{…, col, live, asg_id, asg_state}]}
 async fn board(State(st): S, axum::extract::Query(q): axum::extract::Query<BoardQuery>) -> Json<Value> {
     blocking(move || {
-        const DEAD: [&str; 4] = ["stopped", "completed", "done", "failed"];
-        let live: std::collections::HashSet<String> = st
-            .live
-            .agents()
-            .iter()
-            .filter(|s| {
-                let status = s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()).unwrap_or("");
-                !DEAD.contains(&status)
-            })
-            .filter_map(|s| s["sessionId"].as_str().map(String::from))
-            .collect();
+        let live: std::collections::HashSet<String> =
+            live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
         Json(st.db.board(q.days.unwrap_or(7), &|sid| live.contains(sid)))
     })
     .await
@@ -756,7 +787,7 @@ async fn delete_resource(State(st): S, Json(b): Json<Value>) -> Response {
     if st.db.delete_resource(id) { Json(json!({ "ok": true })).into_response() } else { err(StatusCode::NOT_FOUND, "자료를 찾지 못했습니다") }
 }
 
-/// 작업 고치기 {id, status?, tag?, sort?, project?, note?, delete?} · 옮기기 {id, to}
+/// 작업 고치기 {id, status?, tag?, sort?, project?, note?, brief?, delete?} · 옮기기 {id, to}
 async fn edit_task(State(st): S, Json(b): Json<Value>) -> Response {
     blocking(move || {
         let live = st.live.clone();

@@ -7,6 +7,10 @@
 //!   [돌려보내기]하면 의견을 붙여 그 실행의 대화를 이어 다시 돌리고, [그만두기]하면 작업은 그대로 둔다.
 //! - 맡긴 claude 는 커밋·push 를 못 하게 막는다. 바뀐 내용은 맡길 때의 git 상태(`git stash create`, 없으면 HEAD)와 비교해 보여 준다.
 //! - 작업 기록은 이 앱이 한다. 맡긴 claude 에게는 기록 도구를 쓰지 말고, 마지막 답을 `결과:`·`한 일:` 형식으로 끝내라고 한다.
+//!
+//! 세션에 요청: 맡기기와 달리 고른 세션이 직접 이어서 한다 (`claude --bg --resume <sid> "요청"`).
+//! 그 세션이 끝나 있으면 같은 세션 번호로 뒤에서 이어지고, 열려 있으면 Claude Code 가 복사본을 띄운다.
+//! 뒤에서 도는 진짜 세션이라 `claude attach <번호>` 로 열어 대화할 수 있고, 끝나면 세션이 스스로 작업 기록(task_update)을 한다.
 
 use crate::{
     db::Db,
@@ -14,14 +18,15 @@ use crate::{
     job::{Job, home},
     now,
     records::{cut, rows_json},
-    runner::{Launch, Runner},
+    runner::{Launch, Runner, SESSION_VARS},
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -80,6 +85,9 @@ struct Task {
     project_folder: Option<String>,
     session_cwd: Option<String>,
     session_title: Option<String>,
+    project_id: Option<i64>,
+    /// 남은 일 형식 (## 왜 · ## 할 일 · ## 완료 조건 · ## 지금 상태 · ## 참고)
+    brief: Option<String>,
 }
 
 /// 어디서 어떻게 돌릴지
@@ -104,7 +112,7 @@ impl Assigner {
         let c = self.db.conn();
         c.query_row(
             "SELECT t.id, t.sid, t.text, t.details, t.note, t.status, p.name, p.done_when, p.folder, s.cwd,
-                    coalesce(nullif(s.my_title, ''), s.title)
+                    coalesce(nullif(s.my_title, ''), s.title), t.project_id, t.brief
              FROM session_tasks t
              LEFT JOIN projects p ON p.id = t.project_id
              LEFT JOIN sessions s ON s.sid = t.sid
@@ -126,6 +134,8 @@ impl Assigner {
                     project_folder: r.get(8)?,
                     session_cwd: r.get(9)?,
                     session_title: r.get(10)?,
+                    project_id: r.get(11)?,
+                    brief: r.get(12)?,
                 })
             },
         )
@@ -220,10 +230,19 @@ impl Assigner {
         }
     }
 
-    fn prompt(t: &Task, power: &str) -> String {
-        let mut p = format!("[맡긴 일] 작업 #{}: {}\n", t.id, t.text);
-        for d in &t.details {
-            p.push_str(&format!("- {d}\n"));
+    /// 작업 내용: 남은 일 형식이 있으면 그것, 없으면 설명 줄들. 멈춘 이유, 프로젝트와 완료 조건
+    fn describe(t: &Task) -> String {
+        let mut p = String::new();
+        match t.brief.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(b) => {
+                p.push_str(b);
+                p.push('\n');
+            }
+            None => {
+                for d in &t.details {
+                    p.push_str(&format!("- {d}\n"));
+                }
+            }
         }
         if t.status == "stopped" {
             if let Some(n) = t.note.as_deref().filter(|n| !n.trim().is_empty()) {
@@ -237,6 +256,12 @@ impl Assigner {
             }
             p.push('\n');
         }
+        p
+    }
+
+    fn prompt(t: &Task, power: &str) -> String {
+        let mut p = format!("[맡긴 일] 작업 #{}: {}\n", t.id, t.text);
+        p.push_str(&Self::describe(t));
         p.push_str("\n지킬 것:\n- 이 일만 하고 끝나면 멈추세요. 사람이 결과를 확인한 뒤 승인합니다.\n");
         p.push_str("- 커밋·push·되돌리기는 하지 마세요. 바꾼 내용은 사람이 확인하고 커밋합니다.\n");
         p.push_str("- 작업 기록 도구(mcp__hudson-fleet__*)는 쓰지 마세요. 이 앱이 대신 기록합니다.\n");
@@ -246,6 +271,162 @@ impl Assigner {
         p.push_str("- 사람이 정해야 할 것이 있으면 추측해서 진행하지 말고, 무엇을 정해야 하는지 적고 멈추세요.\n");
         p.push_str(FORMAT);
         p
+    }
+
+    // ── 세션에 요청 ──
+
+    /// 세션에 보낼 요청 글
+    fn request_prompt(t: &Task, message: &str) -> String {
+        let mut p = format!("[hudson-fleet 요청] 작업 기록에 남은 일 #{} 를 해 주세요.\n\n# {}\n", t.id, t.text);
+        p.push_str(&Self::describe(t));
+        if !message.trim().is_empty() {
+            p.push_str(&format!("\n요청한 사람이 덧붙인 말:\n{}\n", message.trim()));
+        }
+        p.push_str(&format!(
+            "\n기록 (작업 기록 도구 mcp__hudson-fleet__*):\n\
+             - 이 일은 이미 작업 #{id} 로 있으니 task_start 로 새로 만들지 마세요.\n\
+             - 끝나면 task_update(id={id}, status=\"done\") 로 닫으세요. note 에 결과를, 코드를 바꿨으면 flow 도 남깁니다.\n\
+             - 끝내지 못하면 task_update(id={id}, status=\"stopped\") 에 멈춘 이유를 적고, brief 의 완료 조건 체크와 ## 지금 상태를 고쳐 주세요.\n\
+             - 사람이 정해야 할 것이 있으면 추측하지 말고 물어보세요.\n",
+            id = t.id
+        ));
+        p
+    }
+
+    /// 세션에 요청 창: 고를 수 있는 세션(그 일을 남긴 세션, 같은 프로젝트의 세션, 같은 폴더의 열린 세션)과 새 세션.
+    /// live: 지금 열려 있는 세션들 (claude agents 목록)
+    pub fn request_preview(&self, task_id: i64, live: &[Value]) -> Result<Value, String> {
+        let t = self.task(task_id)?;
+        let is_dir = |p: &String| Path::new(p).is_dir();
+        let live_ids: HashSet<&str> = live.iter().filter_map(|s| s["sessionId"].as_str()).collect();
+        let mut cands: Vec<(String, &str)> = vec![(t.sid.clone(), "left")];
+        if let Some(pid) = t.project_id {
+            let rows = rows_json(
+                &self.db.conn(),
+                "SELECT t.sid, max(t.updated_at) AS m FROM session_tasks t LEFT JOIN sessions s ON s.sid = t.sid
+                 WHERE t.project_id = ?1 AND s.deleted_at IS NULL GROUP BY t.sid ORDER BY m DESC LIMIT 8",
+                params![pid],
+            );
+            cands.extend(rows.iter().map(|r| (r["sid"].as_str().unwrap_or("").to_string(), "project")));
+        }
+        let home_folder = t.project_folder.clone().filter(is_dir).or(t.session_cwd.clone());
+        for s in live {
+            if s["kind"] != "auto" && s["cwd"].as_str().is_some_and(|c| Some(c) == home_folder.as_deref()) {
+                cands.push((s["sessionId"].as_str().unwrap_or("").to_string(), "live"));
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut sessions = Vec::new();
+        for (sid, why) in cands {
+            if sid.is_empty() || !seen.insert(sid.clone()) {
+                continue;
+            }
+            // 화면에 보일 이름: 내가 붙인 제목 → 세션 제목 → 세션 이름 (열린 세션은 목록의 이름)
+            let title: Option<String> = self
+                .db
+                .conn()
+                .query_row(
+                    "SELECT coalesce(nullif(my_title, ''), nullif(title, ''), nullif(name, '')) FROM sessions WHERE sid = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .flatten()
+                .or_else(|| live.iter().find(|s| s["sessionId"] == sid.as_str()).and_then(|s| s["name"].as_str().map(String::from)));
+            let Some(folder) = self.transcript(&sid).as_deref().and_then(Self::cwd_of).filter(is_dir) else { continue };
+            let live = live_ids.contains(sid.as_str());
+            sessions.push(json!({
+                "sid": sid, "title": title, "why": why, "folder": folder, "live": live,
+                "how": if live { "copy" } else { "continue" },
+            }));
+        }
+        let fresh = match self.plan(&t, "fresh") {
+            Ok(p) => json!({ "ok": true, "folder": p.folder }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        };
+        let last = rows_json(&self.db.conn(), "SELECT * FROM requests WHERE task_id = ?1 ORDER BY id DESC LIMIT 1", params![task_id]).pop();
+        Ok(json!({
+            "task": { "id": t.id, "text": t.text, "status": t.status, "project": t.project },
+            "sessions": sessions,
+            "fresh": fresh,
+            "last": last,
+            "active": self.active_for(task_id),
+        }))
+    }
+
+    /// 고른 세션(sid, 없으면 새 세션)에 작업 하나를 요청한다. `claude --bg [--resume <sid>] "요청"` 을 그 세션의 폴더에서 돌린다.
+    pub fn request(&self, task_id: i64, sid: Option<&str>, message: &str, is_live: &dyn Fn(&str) -> bool) -> Result<Value, String> {
+        let _g = self.lock();
+        let t = self.task(task_id)?;
+        if !["todo", "stopped"].contains(&t.status.as_str()) {
+            return Err("남은 일(할 일·중단)만 요청할 수 있어요".into());
+        }
+        if self.active_for(task_id).is_some() {
+            return Err("맡겨서 도는 중이에요. 맡긴 일을 그만둔 뒤 요청하세요".into());
+        }
+        let (folder, resume, mut kind) = match sid.filter(|s| !s.is_empty()) {
+            Some(sid) => {
+                let tr = self.transcript(sid).ok_or("그 세션의 대화 기록을 찾지 못했어요")?;
+                let folder = Self::cwd_of(&tr).filter(|p| Path::new(p).is_dir()).ok_or("그 세션의 폴더를 찾지 못했어요")?;
+                (folder, Some(sid.to_string()), if is_live(sid) { "copy" } else { "continue" })
+            }
+            None => (self.plan(&t, "fresh")?.folder, None, "new"),
+        };
+        let mut cmd = Command::new(self.runner.claude_bin());
+        cmd.arg("--bg");
+        if let Some(r) = &resume {
+            cmd.args(["--resume", r]);
+        }
+        cmd.arg(Self::request_prompt(&t, message)).current_dir(&folder).stdin(Stdio::null());
+        // 이 앱이 Claude Code 세션 안에서 떴어도 바깥 세션으로 띄운다
+        for v in SESSION_VARS {
+            cmd.env_remove(v);
+        }
+        let out = cmd.output().map_err(|e| format!("claude 를 실행하지 못했어요: {e}"))?;
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if text.contains("not trusted") {
+            return Err(format!(
+                "이 폴더는 아직 Claude Code 가 신뢰하지 않아요: {folder}\n터미널에서 그 폴더로 가 claude 를 한 번 열고 신뢰를 허락한 뒤 다시 요청하세요"
+            ));
+        }
+        let bg = parse_bg_id(&text).ok_or_else(|| format!("세션을 띄우지 못했어요: {}", cut(text.trim(), 300)))?;
+        if kind == "continue" && text.to_lowercase().contains("copy") {
+            kind = "copy";
+        }
+        let target = if kind == "continue" { resume.clone() } else { self.find_session(&bg) };
+        let c = self.db.conn();
+        c.execute(
+            "INSERT INTO requests (task_id, sid, bg_id, folder, kind, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task_id, target, bg, folder, kind, (!message.trim().is_empty()).then(|| cut(message.trim(), 2000)), now()],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = c.last_insert_rowid();
+        drop(c);
+        if t.status == "stopped" {
+            self.db.set_task(task_id, "human", Some("todo"), None, None, None, None, None, None, None, false);
+        }
+        Ok(json!({ "id": id, "bg_id": bg, "sid": target, "kind": kind, "folder": folder, "attach": format!("claude attach {bg}") }))
+    }
+
+    /// 방금 띄운 뒤의 세션(짧은 번호)의 세션 id. claude agents 목록에 나타날 때까지 잠깐 기다린다
+    fn find_session(&self, bg: &str) -> Option<String> {
+        for _ in 0..8 {
+            let mut cmd = Command::new(self.runner.claude_bin());
+            cmd.args(["agents", "--json", "--all"]).current_dir(home()).stdin(Stdio::null());
+            for v in SESSION_VARS {
+                cmd.env_remove(v);
+            }
+            if let Ok(o) = cmd.output()
+                && let Ok(Value::Array(a)) = serde_json::from_slice::<Value>(&o.stdout)
+                && let Some(s) = a.iter().find(|s| s["id"] == bg).and_then(|s| s["sessionId"].as_str())
+            {
+                return Some(s.to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        None
     }
 
     /// 작업 하나를 맡긴다. mode: continue(그 일을 남긴 세션 이어서) · fresh, power: edit(고치기) · read(조사만)
@@ -378,7 +559,7 @@ impl Assigner {
                 let note = a["result"].as_str().filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| "맡긴 일을 확인하고 승인함".into());
                 let note = format!("{note} (맡긴 일 #{id} 승인)");
                 let details = (!details.is_empty()).then(|| json!(details));
-                if !self.db.set_task(task_id, "human", Some("done"), None, None, details.as_ref(), Some(&note), None, None, false) {
+                if !self.db.set_task(task_id, "human", Some("done"), None, None, details.as_ref(), Some(&note), None, None, None, false) {
                     return Err(format!("작업 #{task_id} 을 닫지 못했어요 (지운 작업일 수 있어요)"));
                 }
                 self.set_state(id, "done", t0)?;
@@ -487,6 +668,15 @@ impl Assigner {
 /// 맡긴 claude 의 마지막 답 형식
 const FORMAT: &str = "\n마지막 답은 이렇게 끝내세요:\n결과: (한 줄. 무엇을 했는지, 못 했으면 왜인지)\n한 일:\n- (한 일 1~3줄)\n";
 
+/// `claude --bg` 출력에서 뒤의 세션 짧은 번호 ("backgrounded · a3ecd4b0", 없으면 "claude attach a3ecd4b0")
+fn parse_bg_id(text: &str) -> Option<String> {
+    let token = |rest: &str| rest.split_whitespace().next().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-').to_string());
+    text.lines()
+        .find_map(|l| l.split_once("backgrounded · ").and_then(|(_, r)| token(r)))
+        .or_else(|| text.lines().find_map(|l| l.split_once("claude attach ").and_then(|(_, r)| token(r))))
+        .filter(|t| !t.is_empty())
+}
+
 fn decode_details(r: &mut Value) {
     let d = r["details"].as_str().and_then(|d| serde_json::from_str::<Value>(d).ok()).unwrap_or(json!([]));
     r["details"] = d;
@@ -579,8 +769,18 @@ mod tests {
 
     /// 가짜 claude: 받은 옵션과 지시문을 calls/<pid>.log 에 적고, 지시문에 따라 파일을 고치고, 형식에 맞춘 마지막 답을 낸다.
     const FAKE: &str = r#"#!/bin/sh
-p=$(cat)
 d="$(dirname "$0")"
+case "$1" in
+  --bg)
+    printf 'ARGS %s\nCWD %s\n' "$*" "$(pwd)" > "$d/bg.log"
+    [ -f "$d/untrusted" ] && { echo "Workspace not trusted. Run \`claude\` in $(pwd) once and accept the trust prompt, then retry."; exit 0; }
+    printf 'Starting background service…\nbackgrounded · fakebg01\n  claude attach fakebg01    open in this terminal\n'
+    exit 0 ;;
+  agents)
+    echo '[{"id":"fakebg01","sessionId":"99999999-2222-3333-4444-555555555555","kind":"background","status":"idle"}]'
+    exit 0 ;;
+esac
+p=$(cat)
 mkdir -p "$d/calls"
 printf 'ARGS %s\nCWD %s\n%s\n' "$*" "$(pwd)" "$p" > "$d/calls/$$.log"
 echo '{"type":"system","subtype":"init","session_id":"run'$$'","model":"fake"}'
@@ -645,6 +845,53 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         let asg = Arc::new(asg);
         tokio::spawn(asg.clone().listen());
         Bench { dir, db, asg, alerts }
+    }
+
+    #[tokio::test]
+    async fn request_to_a_session() {
+        let b = bench("request");
+        let task = b.db.add_task(SID, "보고서를 고친다", "agent", None, None, None);
+        b.db.web_task(
+            &json!({ "id": task, "status": "stopped", "note": "결정 필요", "brief": "## 왜\n틀린 숫자\n## 할 일\n1. 고친다\n## 완료 조건\n- [ ] 숫자가 맞다" }),
+            &|_| false,
+        )
+        .unwrap();
+        let work = b.dir.join("work").to_string_lossy().into_owned();
+        let pv = b.asg.request_preview(task, &[]).unwrap();
+        assert_eq!((pv["sessions"][0]["sid"].as_str(), pv["sessions"][0]["how"].as_str()), (Some(SID), Some("continue")));
+        assert_eq!(pv["sessions"][0]["folder"], work);
+        assert_eq!(pv["fresh"]["ok"], true);
+        // 끝난 세션: 같은 세션 번호로 이어서
+        let r = b.asg.request(task, Some(SID), "표 2 도 봐 줘", &|_| false).unwrap();
+        assert_eq!((r["kind"].as_str(), r["bg_id"].as_str(), r["sid"].as_str()), (Some("continue"), Some("fakebg01"), Some(SID)));
+        assert_eq!(r["attach"], "claude attach fakebg01");
+        let log = std::fs::read_to_string(b.dir.join("bg.log")).unwrap();
+        assert!(log.starts_with(&format!("ARGS --bg --resume {SID} [hudson-fleet 요청] 작업 기록에 남은 일 #{task} ")), "{log}");
+        for want in ["# 보고서를 고친다", "## 완료 조건\n- [ ] 숫자가 맞다", "지난번에 멈춘 이유: 결정 필요", "표 2 도 봐 줘", "task_start 로 새로 만들지 마세요"] {
+            assert!(log.contains(want), "{want} 없음: {log}");
+        }
+        assert!(log.contains(&format!("task_update(id={task}, status=\"done\")")));
+        assert!(log.contains(&format!("CWD {work}")) || log.contains(&format!("CWD /private{work}")), "{log}");
+        // 멈춘 일은 요청하면 남은 일로 돌아온다
+        assert_eq!(b.db.saved_tasks(SID)[0]["status"], "todo");
+        // 열려 있는 세션: 복사본, 세션 id 는 claude agents 목록에서 찾는다
+        let r = b.asg.request(task, Some(SID), "", &|_| true).unwrap();
+        assert_eq!((r["kind"].as_str(), r["sid"].as_str()), (Some("copy"), Some("99999999-2222-3333-4444-555555555555")));
+        // 새 세션
+        let r = b.asg.request(task, None, "", &|_| false).unwrap();
+        assert_eq!(r["kind"], "new");
+        assert!(std::fs::read_to_string(b.dir.join("bg.log")).unwrap().starts_with("ARGS --bg [hudson-fleet 요청]"));
+        assert_eq!(rows_json(&b.db.conn(), "SELECT kind FROM requests ORDER BY id", []).len(), 3);
+        // 신뢰하지 않은 폴더
+        std::fs::write(b.dir.join("untrusted"), "").unwrap();
+        assert!(b.asg.request(task, Some(SID), "", &|_| false).unwrap_err().contains("신뢰하지 않아요"));
+        // 대화 기록이 없는 세션, 끝난 일
+        assert!(b.asg.request(task, Some("99999999-2222-3333-4444-000000000000"), "", &|_| false).is_err());
+        b.db.web_task(&json!({ "id": task, "status": "done" }), &|_| false).unwrap();
+        assert!(b.asg.request(task, None, "", &|_| false).unwrap_err().contains("남은 일"));
+        assert_eq!(parse_bg_id("x\nbackgrounded · a3ecd4b0\n"), Some("a3ecd4b0".into()));
+        assert_eq!(parse_bg_id("  claude attach 1f2e3d4c    open"), Some("1f2e3d4c".into()));
+        assert_eq!(parse_bg_id("nothing"), None);
     }
 
     async fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -759,7 +1006,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         let t = rows_json(&b.db.conn(), "SELECT status FROM session_tasks WHERE id = ?1", params![task]).remove(0);
         assert_eq!(t["status"], "todo");
         // 끝난 일은 맡길 수 없다
-        b.db.set_task(task, "human", Some("done"), None, None, None, Some("x"), None, None, false);
+        b.db.set_task(task, "human", Some("done"), None, None, None, Some("x"), None, None, None, false);
         assert!(b.asg.assign(task, "fresh", "read").is_err());
     }
 }

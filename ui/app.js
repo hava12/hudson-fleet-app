@@ -74,15 +74,16 @@
 
   // 확인·입력 창. Mac 앱의 웹뷰(wry)는 confirm·prompt 를 띄우지 못해 늘 취소로 끝나므로 화면 안에 직접 그린다.
   // 칸이 없으면 확인을 누를 때 true, 칸이 있으면 입력한 값들의 배열, 취소하면 null.
-  function ask({ title, body = '', ok = '확인', danger = false, fields = [] }) {
+  function ask({ title, body = '', ok = '확인', danger = false, fields = [], wide = false }) {
     const dlg = $('ask')
+    dlg.classList.toggle('wide', wide)
     $('ask-title').textContent = title
     $('ask-body').textContent = body
     $('ask-body').hidden = !body
     const inputs = fields.map((f, i) => f.options
       ? h('select', { id: `ask-f${i}` }, f.options.map((o) => h('option', { value: o.value, selected: o.value === f.value, disabled: !!o.disabled }, o.label)))
       : f.multiline
-        ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
+        ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: f.rows || 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
         : h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '' }))
     $('ask-fields').replaceChildren(...fields.map((f, i) => h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), inputs[i])))
     $('ask-ok').textContent = ok
@@ -156,7 +157,12 @@
       } else if (/^\s*[-*+]\s/.test(l) || /^\s*\d+[.)]\s/.test(l)) {
         const ordered = /^\s*\d/.test(l)
         const list = h(ordered ? 'ol' : 'ul')
-        for (; i < lines.length && (ordered ? /^\s*\d+[.)]\s/ : /^\s*[-*+]\s/).test(lines[i]); i++) list.append(h('li', {}, inline(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''))))
+        for (; i < lines.length && (ordered ? /^\s*\d+[.)]\s/ : /^\s*[-*+]\s/).test(lines[i]); i++) {
+          const text = lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
+          const box = !ordered && text.match(/^\[( |x|X)\]\s*(.*)$/)
+          // 체크리스트 "- [ ] 할 것" / "- [x] 한 것" (체크 칸은 읽기만. 고칠 수 있는 화면이 따로 켠다)
+          list.append(box ? h('li', { class: 'task' }, h('input', { type: 'checkbox', class: 'chk', disabled: true, checked: box[1] !== ' ' }), ' ', inline(box[2])) : h('li', {}, inline(text)))
+        }
         root.append(list)
       } else if (/^>/.test(l)) {
         const buf = []

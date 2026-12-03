@@ -145,12 +145,34 @@ needs = ["hello", "files"]
 | 칸 | 들어가는 작업 | 여기로 끌어 놓으면 |
 | --- | --- | --- |
 | 남은 일 | 할 일 중 아무도 잡지 않은 것 | 남은 일로 되돌림. 맡긴 일이면 그만두기 |
-| 하는 중 | 열린 세션의 가장 최근 할 일, 맡겨서 도는 일 | 맡기기 창. 확인 대기 카드면 돌려보내기 |
+| 하는 중 | 열린 세션의 가장 최근 할 일, 맡겨서 도는 일, 세션에 요청해 그 세션이 도는 일 | 세션에 요청할지 맡길지 고름. 확인 대기 카드면 돌려보내기 |
 | 확인 대기 | 맡긴 일이 끝나 확인을 기다리는 것 | (놓을 수 없음, 저절로 옴) |
 | 멈춤 | 중단 | 멈춘 이유를 적고 중단으로 |
 | 끝남 | 완료·반려 | 완료나 반려를 고르고 비고를 적음. 확인 대기 카드면 승인 |
 
-카드를 누르면 옆 칸에 자세한 내용(할 일·한 일, 결과, 흐름도)과 같은 일을 하는 버튼이 나옵니다. 주소는 `#tasks`, 카드 하나는 `#task-<작업 번호>` 입니다.
+카드를 누르면 옆 칸에 자세한 내용(남은 일 형식, 결과, 흐름도)과 같은 일을 하는 버튼이 나옵니다. 주소는 `#tasks`, 카드 하나는 `#task-<작업 번호>` 입니다.
+
+### 남은 일 형식
+
+남은 일은 제목 2 다섯 개 아래에 적는 마크다운으로 자세히 남깁니다. 기록 도구의 `brief` 칸이고, 세션의 Claude 는 바로 하지 않고 남기는 일·멈추는 일에 이 형식을 채웁니다 (작업 기록 규칙 11). 사람은 옆 칸의 [자세히 적기]·[고치기]로 쓰고 고칩니다.
+
+```
+## 왜          필요한 이유, 누가 언제 말했나 (사용자 말은 따옴표로)
+## 할 일       번호 목록으로 단계별
+## 완료 조건   - [ ] 체크리스트 (확인 방법까지). 옆 칸에서 눌러 체크하면 카드에 ☑ 2/3 처럼 보임
+## 지금 상태   어디까지 했나, 막힌 것, 사람이 정할 것
+## 참고        파일·화면·명령·커밋·작업 #번호
+```
+
+### 세션에 요청
+
+옆 칸의 **[세션에 요청]** 은 고른 세션이 그 일을 직접 이어서 하게 합니다. 고를 수 있는 세션은 그 일을 남긴 세션, 같은 프로젝트의 세션, 같은 폴더에서 열려 있는 세션, 새 세션입니다.
+
+- 앱이 그 세션의 폴더에서 `claude --bg --resume <세션 id> "<요청>"` 을 실행합니다. 요청에는 작업 내용·남은 일 형식·덧붙인 말과 "끝나면 task_update(id=…) 로 닫으라"는 안내가 들어갑니다.
+- 그 세션이 끝나 있으면 같은 세션 id 로 뒤에서 이어지고, 열려 있으면 Claude Code 가 복사본을 띄웁니다. 열린 터미널 대화창에 직접 넣는 방법은 없습니다.
+- 뒤에서 도는 진짜 세션이라 터미널에서 `claude attach <짧은 번호>` 로 열어 대화할 수 있습니다. 권한은 Claude Code 설정 그대로입니다 (맡기기와 달리 커밋을 막지 않음).
+- Claude Code 에서 한 번은 열어 신뢰를 허락한 폴더여야 합니다.
+- 그 세션이 살아 있는 동안 카드는 하는 중에 있고, 세션이 task_update 로 닫으면 끝남으로 갑니다.
 
 ## API
 
@@ -174,7 +196,9 @@ needs = ["hello", "files"]
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
-| `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, col, live, asg_id, asg_state, asg_result}]}` (col: todo · doing · review · stopped · done) |
+| `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
+| `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
+| `POST /api/request` `{task_id, sid?, message?}` | 세션에 요청 (`claude --bg [--resume sid]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |
 | `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |
 | `POST /api/assign` `{task_id, mode: "continue" \| "fresh", power: "edit" \| "read"}` | 남은 일 맡기기 |
 | `GET /api/assignments` | 도는 중·확인 대기인 맡긴 일 |

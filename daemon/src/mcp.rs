@@ -1,6 +1,6 @@
 //! 작업 기록 도구(MCP). Claude Code 가 세션마다 하나씩 띄우고, 표준 입출력으로 JSON-RPC 를 한 줄씩 주고받는다.
 //!
-//! - 도구 이름·설명·규칙 문구는 기존 hudson-fleet(0.5.73)과 글자까지 같다. `mcp_tools.json` 은 기존 코드에서 뽑은 것이다.
+//! - 도구 이름·설명·규칙 문구는 기존 hudson-fleet(0.5.73)에서 뽑은 `mcp_tools.json` 을 바탕으로, 남은 일 형식(brief, 규칙 11)을 더했다.
 //!   다만 도구 이름은 플러그인 없이 MCP 서버 `hudson-fleet` 으로 등록하므로 `mcp__hudson-fleet__*` 다 ([MCP 연결], mcp_link.rs).
 //! - 기존과 달리 앱 서버를 거치지 않고 같은 DB 에 바로 적는다. 앱이 꺼져 있어도 기록된다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
@@ -77,8 +77,8 @@ fn call(db: Result<&Db, &String>, p: &Value) -> (String, bool) {
     let name = p.get("name").and_then(Value::as_str).unwrap_or("");
     let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
     let (op, keys): (&str, &[&str]) = match name {
-        "task_start" => ("start", &["text", "tag", "details", "project"]),
-        "task_update" => ("update", &["id", "status", "note", "details", "project", "flow"]),
+        "task_start" => ("start", &["text", "tag", "details", "project", "brief"]),
+        "task_update" => ("update", &["id", "status", "note", "details", "project", "flow", "brief"]),
         "task_list" => ("list", &[]),
         "project_list" => ("projects", &[]),
         "project_archive" => ("project_archive", &["id"]),
@@ -97,10 +97,23 @@ fn call(db: Result<&Db, &String>, p: &Value) -> (String, bool) {
         Err(e) => (e, true),
         Ok(r) => {
             let text = match name {
-                "task_update" => match r.get("open").and_then(Value::as_array) {
-                    Some(open) if !open.is_empty() => py_json(&json!({ "ok": true, "open": open, "open_hint": r["open_hint"] })),
-                    _ => "기록했습니다".into(),
-                },
+                "task_update" => {
+                    let open = r.get("open").and_then(Value::as_array).filter(|o| !o.is_empty());
+                    match (open, r.get("hint")) {
+                        (None, None) => "기록했습니다".into(),
+                        (open, hint) => {
+                            let mut o = json!({ "ok": true });
+                            if let Some(open) = open {
+                                o["open"] = json!(open);
+                                o["open_hint"] = r["open_hint"].clone();
+                            }
+                            if let Some(h) = hint {
+                                o["hint"] = h.clone();
+                            }
+                            py_json(&o)
+                        }
+                    }
+                }
                 "task_list" => py_json(&r["tasks"]),
                 "resource_search" => py_json(&r["resources"]),
                 "project_archive" => "보관했습니다".into(),

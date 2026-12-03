@@ -357,6 +357,26 @@ body.dragging .bcol.nodrop { opacity: .45; }
 .pill.bc-review { background: var(--orange); color: var(--ink); font-weight: 600; }
 .pill.bc-stopped .pdot, .pill.bc-todo .pdot { background: #8d9299; }
 
+.bbrief { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; background: #f6f7f8; border: 1px solid var(--line2); }
+.bbrief.empty { align-items: flex-start; }
+.bbhead { display: flex; align-items: center; gap: 8px; }
+.bbhead h3 { font-size: 14px; font-weight: 600; color: var(--ink2); margin-right: auto; }
+.bbrief .md { padding: 0; max-height: none; overflow: visible; line-height: 1.55; font-size: 14.5px; }
+.bbrief .md h3 { font-size: 14px; font-weight: 700; margin-top: 14px; }
+.bbrief .md h3:first-child { margin-top: 0; }
+.bbrief .md > * + * { margin-top: 6px; }
+.tmore .bbrief { margin-top: 6px; }
+.md li.task { list-style: none; margin-left: -20px; }
+.md .chk { width: 15px; height: 15px; margin: 0 4px 0 0; vertical-align: -2px; accent-color: var(--ink); }
+.md .chk:not(:disabled) { cursor: pointer; }
+.bprog { padding: 1px 7px; border-radius: 6px; background: #f1f2f4; color: var(--ink2); font-size: 12.5px; white-space: nowrap; }
+.bprog.full { background: #e6f4ea; color: #14532d; }
+.reqinfo { font-size: 14px; color: var(--ink2); overflow-wrap: anywhere; }
+.reqinfo code { color: var(--ink); }
+.ask.wide { width: min(760px, calc(100vw - 32px)); }
+.ask form { max-height: calc(100vh - 48px); overflow-y: auto; }
+.ask.wide .ask-field textarea { font-family: var(--mono); font-size: 13.5px; line-height: 1.5; }
+
 /* 확인·입력 창 (confirm·prompt 대신) */
 .ask { width: min(460px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--ink); box-shadow: 0 20px 50px rgba(17, 18, 20, .25); }
 .ask::backdrop { background: rgba(17, 18, 20, .35); }

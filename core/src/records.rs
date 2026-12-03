@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS sessions (sid TEXT PRIMARY KEY, name TEXT, title TEXT
   status TEXT, status_since TEXT, started_at TEXT, last_seen TEXT, ended_at TEXT, end_reason TEXT, tokens INT,
   tasks_mtime REAL, my_title TEXT, deleted_at TEXT);
 CREATE TABLE IF NOT EXISTS session_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, sid TEXT, sort REAL, status TEXT,
-  text TEXT, source TEXT, created_at TEXT, updated_at TEXT, tag TEXT, details TEXT, note TEXT, flow TEXT, project_id INT);
+  text TEXT, source TEXT, created_at TEXT, updated_at TEXT, tag TEXT, details TEXT, note TEXT, flow TEXT, project_id INT,
+  brief TEXT);
 CREATE INDEX IF NOT EXISTS session_tasks_sid ON session_tasks (sid, sort, id);
 CREATE INDEX IF NOT EXISTS session_tasks_project ON session_tasks (project_id, status);
 CREATE TABLE IF NOT EXISTS areas (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, keep TEXT, created_at TEXT, archived_at TEXT);
@@ -181,6 +182,19 @@ pub fn norm_details(v: Option<&Value>) -> Option<String> {
 }
 
 /// 흐름도: {trigger, steps: [{title, detail, branch?}], outputs, inputs?, rules?, summary?}. 단계가 없으면 오류.
+/// 남은 일 형식(brief)의 다섯 제목. 이 이름·순서로 `## 제목` 을 쓰고 그 아래에 적는다
+pub const BRIEF_HEADINGS: [&str; 5] = ["왜", "할 일", "완료 조건", "지금 상태", "참고"];
+
+/// 남은 일 형식(마크다운). 적지 않았으면(null) None = 그대로 둠, 빈 글이면 Some("") = 지움
+pub fn norm_brief(v: Option<&Value>) -> Option<String> {
+    let text = match v? {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"),
+        _ => return None,
+    };
+    Some(cut(text.replace('\r', "").trim(), 8000))
+}
+
 pub fn norm_flow(v: &Value) -> Result<Value, ()> {
     let empty = Map::new();
     let o = v.as_object().unwrap_or(&empty);
@@ -322,6 +336,9 @@ impl Db {
             "start" => {
                 let text = b.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).ok_or(BAD_OP)?;
                 let tid = self.add_task(sid, &cut(text, 160), "agent", b.get("tag"), b.get("details"), pj);
+                if let Some(brief) = norm_brief(b.get("brief")) {
+                    self.set_task(tid, "agent", None, None, None, None, None, None, None, Some(&brief), false);
+                }
                 let mut out = Map::new();
                 out.insert("id".into(), json!(tid));
                 if pj.is_none() {
@@ -353,7 +370,8 @@ impl Db {
                 let note = b.get("note").and_then(Value::as_str);
                 // project: 0 은 빼기, 적으면 바로잡기
                 let project = if truthy(pj_raw) { pj } else { as_int(pj_raw).filter(|x| *x == 0) };
-                let ok = self.set_task(id, "agent", status, None, None, b.get("details"), note, project, flow.as_ref(), false);
+                let brief = norm_brief(b.get("brief"));
+                let ok = self.set_task(id, "agent", status, None, None, b.get("details"), note, project, flow.as_ref(), brief.as_deref(), false);
                 if !ok {
                     return Err("없는 작업 id 이거나 분류가 잘못됐습니다".into());
                 }
@@ -366,6 +384,21 @@ impl Db {
                 }
                 let mut out = Map::new();
                 out.insert("ok".into(), json!(true));
+                // 멈추는데 남은 일 형식이 비어 있으면 채우라고 알린다 (규칙 11)
+                if status == Some("stopped") && brief.as_deref().is_none_or(str::is_empty) {
+                    let has: Option<String> = self
+                        .conn()
+                        .query_row("SELECT brief FROM session_tasks WHERE id = ?1", params![id], |r| r.get(0))
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .flatten();
+                    if has.is_none_or(|b| b.trim().is_empty()) {
+                        out.insert("hint".into(), json!(format!(
+                            "멈춘 일은 다른 세션이 이어받을 수 있게 남은 일 형식으로 적어 두세요 (규칙 11): task_update(id={id}, status=\"stopped\", brief=\"## 왜\\n...\\n## 할 일\\n...\\n## 완료 조건\\n- [ ] ...\\n## 지금 상태\\n...\\n## 참고\\n...\")"
+                        )));
+                    }
+                }
                 if pj.is_some() {
                     out.extend(self.open_hint(pj, id));
                 }
@@ -423,6 +456,7 @@ impl Db {
         note: Option<&str>,
         project: Option<i64>,
         flow: Option<&Value>,
+        brief: Option<&str>,
         delete: bool,
     ) -> bool {
         if status.is_some_and(|s| !STATUSES.contains(&s)) || tag.is_some_and(|t| !TAGS.contains(&t)) {
@@ -438,9 +472,10 @@ impl Db {
             "UPDATE session_tasks SET status = coalesce(?1, status), sort = coalesce(?2, sort), tag = coalesce(?3, tag),
                details = coalesce(?4, details), note = coalesce(?5, note), flow = coalesce(?6, flow), updated_at = ?7,
                project_id = CASE WHEN ?8 IS NULL THEN project_id ELSE nullif(?8, 0) END,
-               source = CASE WHEN ?9 = 'human' AND source = 'haiku' THEN 'human' ELSE source END
+               source = CASE WHEN ?9 = 'human' AND source = 'haiku' THEN 'human' ELSE source END,
+               brief = CASE WHEN ?11 IS NULL THEN brief ELSE nullif(?11, '') END
              WHERE id = ?10",
-            params![status, sort, tag, norm_details(details), note, flow, now_iso(), project, by, id],
+            params![status, sort, tag, norm_details(details), note, flow, now_iso(), project, by, id, brief],
         )
         .unwrap_or(0)
             == 1
@@ -486,7 +521,7 @@ impl Db {
     pub fn saved_tasks(&self, sid: &str) -> Vec<Value> {
         rows_json(
             &self.conn(),
-            "SELECT id, sort, status, text, source, tag, details, note, project_id, flow FROM session_tasks WHERE sid = ?1 ORDER BY sort, id",
+            "SELECT id, sort, status, text, source, tag, details, note, project_id, flow, brief FROM session_tasks WHERE sid = ?1 ORDER BY sort, id",
             params![sid],
         )
     }
@@ -496,7 +531,7 @@ impl Db {
         rows_json(
             &self.conn(),
             &format!(
-                "SELECT id, sort, status, text, source, tag, details, note, project_id, flow FROM session_tasks
+                "SELECT id, sort, status, text, source, tag, details, note, project_id, flow, brief FROM session_tasks
                  WHERE sid = ?1 AND {SHOWN} ORDER BY sort, id"
             ),
             params![sid],
@@ -733,7 +768,7 @@ impl Db {
         let c = self.conn();
         let mut tasks = rows_json(
             &c,
-            "SELECT t.id, date(t.created_at, 'localtime') AS date, t.status, t.tag, t.text, t.note, t.details, t.flow, s.cwd
+            "SELECT t.id, date(t.created_at, 'localtime') AS date, t.status, t.tag, t.text, t.note, t.details, t.flow, t.brief, s.cwd
              FROM session_tasks t LEFT JOIN sessions s USING (sid) WHERE t.project_id = ?1 ORDER BY t.created_at, t.id",
             params![id],
         );
@@ -807,7 +842,7 @@ impl Db {
             } else {
                 rows_json(
                     &c,
-                    "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.project_id, t.flow,
+                    "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.project_id, t.flow, t.brief,
                             coalesce(s.my_title, s.title, s.name) AS session
                      FROM session_tasks t LEFT JOIN sessions s USING (sid) WHERE t.project_id = ?1 ORDER BY t.created_at, t.id",
                     params![p["id"].as_i64()],
@@ -1013,7 +1048,7 @@ impl Db {
         Value::Array(rows_json(
             &self.conn(),
             &format!(
-                "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.project_id, t.flow,
+                "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.project_id, t.flow, t.brief,
                         coalesce(s.my_title, s.title) AS title, s.name, s.cwd, s.status AS sst
                  FROM session_tasks t JOIN sessions s USING (sid)
                  WHERE t.status = 'todo' AND s.deleted_at IS NULL
@@ -1026,21 +1061,25 @@ impl Db {
 
     /// Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 `days` 일. 칸(col)까지 정해 준다.
     /// col: todo 남은 일 · doing 하는 중 (맡겨서 도는 중이거나, 살아 있는 세션의 가장 최근 작업) ·
-    /// review 맡긴 일 확인 대기 · stopped 중단 · done 완료·반려
+    /// review 맡긴 일 확인 대기 · stopped 중단 · done 완료·반려. 세션에 요청한 일은 그 세션이 살아 있으면 하는 중
     pub fn board(&self, days: i64, is_live: &dyn Fn(&str) -> bool) -> Value {
         let days = days.clamp(1, 365);
         let since = iso_utc(crate::now() - days * 86400);
         let mut rows = rows_json(
             &self.conn(),
-            "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.flow, t.project_id, p.name AS project,
+            "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.flow, t.brief, t.project_id, p.name AS project,
                     coalesce(s.my_title, s.title) AS title, s.name, t.created_at, t.updated_at,
                     t.id = (SELECT max(x.id) FROM session_tasks x WHERE x.sid = t.sid
                               AND (x.project_id IS NULL OR x.project_id NOT IN (SELECT id FROM projects WHERE hidden_at IS NOT NULL))) AS last,
-                    a.id AS asg_id, a.state AS asg_state, a.result AS asg_result
+                    a.id AS asg_id, a.state AS asg_state, a.result AS asg_result,
+                    q.id AS req_id, q.sid AS req_sid, q.bg_id AS req_bg, q.kind AS req_kind, q.created_at AS req_at,
+                    coalesce(qs.my_title, qs.title, qs.name) AS req_title
              FROM session_tasks t
              LEFT JOIN sessions s ON s.sid = t.sid
              LEFT JOIN projects p ON p.id = t.project_id
              LEFT JOIN assignments a ON a.id = (SELECT max(id) FROM assignments WHERE task_id = t.id AND state IN ('running', 'review'))
+             LEFT JOIN requests q ON q.id = (SELECT max(id) FROM requests WHERE task_id = t.id)
+             LEFT JOIN sessions qs ON qs.sid = q.sid
              WHERE s.deleted_at IS NULL
                AND (t.project_id IS NULL OR p.hidden_at IS NULL)
                AND (t.status IN ('todo', 'stopped') OR t.updated_at >= ?1 OR a.id IS NOT NULL)
@@ -1049,16 +1088,19 @@ impl Db {
         );
         for r in &mut rows {
             let live = is_live(r["sid"].as_str().unwrap_or(""));
+            // 세션에 요청한 일: 그 세션이 살아 있는 동안은 하는 중
+            let req_live = r["req_sid"].as_str().is_some_and(is_live);
             let col = match (r["asg_state"].as_str(), r["status"].as_str().unwrap_or("")) {
                 (Some("running"), _) => "doing",
                 (Some("review"), _) => "review",
-                (_, "todo") if live && r["last"].as_i64() == Some(1) => "doing",
+                (_, "todo") if req_live || (live && r["last"].as_i64() == Some(1)) => "doing",
                 (_, "todo") => "todo",
                 (_, "stopped") => "stopped",
                 _ => "done",
             };
             r["col"] = json!(col);
             r["live"] = json!(live);
+            r["req_live"] = json!(req_live);
         }
         json!({ "days": days, "since": since, "tasks": rows })
     }
@@ -1088,7 +1130,7 @@ impl Db {
         Ok(())
     }
 
-    /// 화면의 작업 고치기 `{id, status?, tag?, sort?, project?, note?, delete?}` 와 옮기기 `{id, to}` (to 는 살아 있는 세션)
+    /// 화면의 작업 고치기 `{id, status?, tag?, sort?, project?, note?, brief?, delete?}` 와 옮기기 `{id, to}` (to 는 살아 있는 세션)
     pub fn web_task(&self, b: &Value, is_live: &dyn Fn(&str) -> bool) -> Result<(), String> {
         let id = as_int(b.get("id")).unwrap_or(-1);
         if let Some(to) = b.get("to") {
@@ -1122,6 +1164,7 @@ impl Db {
             b.get("note").and_then(Value::as_str),
             project,
             None,
+            norm_brief(b.get("brief")).as_deref(),
             truthy(b.get("delete")),
         );
         if ok { Ok(()) } else { Err("작업 또는 분류 확인".into()) }
@@ -1398,6 +1441,40 @@ mod tests {
         assert_eq!(t["note"], "결정 필요");
         assert_eq!(b["days"], 7);
         assert_eq!(db.board(9999, &|_| false)["days"], 365);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn brief_is_saved_edited_and_hinted() {
+        let (db, path) = db("brief");
+        let text = "## 왜\n이유\n## 할 일\n1. 하기\n## 완료 조건\n- [ ] 됨\n## 지금 상태\n시작 안 함\n## 참고\n#1";
+        let id = op(&db, json!({ "op": "start", "text": "미룬 일", "brief": text })).unwrap()["id"].as_i64().unwrap();
+        assert_eq!(db.saved_tasks(SID)[0]["brief"], text);
+        // 형식이 있으면 멈춰도 알림 없음
+        let u = op(&db, json!({ "op": "update", "id": id, "status": "stopped", "note": "결정 필요" })).unwrap();
+        assert!(u.get("hint").is_none(), "{u}");
+        // 화면에서 고치기, 빈 글이면 지우기
+        db.web_task(&json!({ "id": id, "brief": "## 왜\r\n바뀜 " }), &|_| false).unwrap();
+        assert_eq!(db.saved_tasks(SID)[0]["brief"], "## 왜\n바뀜");
+        db.web_task(&json!({ "id": id, "brief": "  " }), &|_| false).unwrap();
+        assert!(db.saved_tasks(SID)[0]["brief"].is_null());
+        // 형식 없이 멈추면 채우라는 알림
+        let u = op(&db, json!({ "op": "update", "id": id, "status": "stopped", "note": "x" })).unwrap();
+        assert!(u["hint"].as_str().unwrap().contains("규칙 11"), "{u}");
+        // 기록 도구로 고칠 수도 있다
+        op(&db, json!({ "op": "update", "id": id, "status": "todo", "brief": "## 왜\n다시" })).unwrap();
+        assert_eq!(db.saved_tasks(SID)[0]["brief"], "## 왜\n다시");
+        // 다른 세션에 요청한 일: 그 세션이 살아 있는 동안 하는 중
+        db.add_task(SID, "나중 일", "agent", None, None, None);
+        let other = "bbbbbbbb-2222-3333-4444-555555555555";
+        db.conn()
+            .execute("INSERT INTO requests (task_id, sid, bg_id, folder, kind, created_at) VALUES (?1, ?2, 'bg1', '/tmp', 'copy', 0)", params![id, other])
+            .unwrap();
+        let find = |b: &Value| b["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+        let t = find(&db.board(7, &|s| s == other));
+        assert_eq!((t["col"].as_str(), t["req_bg"].as_str(), t["req_live"].as_bool()), (Some("doing"), Some("bg1"), Some(true)));
+        assert_eq!(t["brief"], "## 왜\n다시");
+        assert_eq!(find(&db.board(7, &|_| false))["col"], "todo");
         let _ = std::fs::remove_file(&path);
     }
 }

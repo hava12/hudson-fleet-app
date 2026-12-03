@@ -48,7 +48,7 @@ window.HFViews = (() => {
     let flow = null
     try { details = JSON.parse(t.details || '[]') } catch { /* 빈 것으로 */ }
     try { flow = t.flow ? JSON.parse(t.flow) : null } catch { /* 없음 */ }
-    const extra = details.length || (t.note && t.status !== 'todo') || flow
+    const extra = details.length || (t.note && t.status !== 'todo') || flow || t.brief
     const status = edit
       ? h('select', { 'aria-label': '분류', onchange: (e) => upd({ status: e.target.value }) }, Object.entries(TASK).map(([k, v]) => h('option', { value: k, selected: k === t.status }, v)))
       : h('span', { class: 'pill' }, TASK[t.status] || t.status)
@@ -64,6 +64,7 @@ window.HFViews = (() => {
         h('span', { class: 'sub' }, `  #${t.id}${t.tag ? `, ${t.tag}` : ''}`),
         extra ? h('details', { class: 'tmore' }, h('summary', {}, '자세히'),
           details.length ? h('ul', {}, details.map((d) => h('li', {}, d))) : null,
+          t.brief ? h('div', { class: 'bbrief' }, HF.md(t.brief)) : null,
           t.note && t.status !== 'todo' ? h('p', { class: 'sub' }, `결과: ${t.note}`) : null,
           flow ? flowView(flow) : null) : null),
       status,
@@ -552,6 +553,91 @@ window.HFViews = (() => {
   const sessName = (t) => short(t.title || t.name || (t.sid || '').slice(0, 8), 26)
   const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id } : null)
 
+  // ── 남은 일 형식: 제목 2 다섯 개 아래에 적는 마크다운 ──
+  const BRIEF_TEMPLATE = '## 왜\n\n\n## 할 일\n1. \n\n## 완료 조건\n- [ ] \n\n## 지금 상태\n시작 안 함\n\n## 참고\n'
+  const CHECK = /^(\s*[-*+]\s+\[)( |x|X)(\].*)$/
+  // 완료 조건 체크 진행 {done, total}. 체크리스트가 없으면 null
+  function briefProgress(b) {
+    if (!b) return null
+    const sec = b.split(/^##\s+/m).find((x) => x.startsWith('완료 조건'))
+    const marks = (sec ?? b).split('\n').map((l) => l.match(CHECK)).filter(Boolean)
+    return marks.length ? { done: marks.filter((m) => m[2] !== ' ').length, total: marks.length } : null
+  }
+  // n 번째 체크 칸을 뒤집는다 (코드 블록 안은 세지 않는다)
+  function toggleCheck(text, n) {
+    let i = -1, fence = false
+    return text.split('\n').map((l) => {
+      if (/^```/.test(l)) fence = !fence
+      const m = !fence && l.match(CHECK)
+      if (!m) return l
+      i += 1
+      return i === n ? `${m[1]}${m[2] === ' ' ? 'x' : ' '}${m[3]}` : l
+    }).join('\n')
+  }
+  async function saveBrief(t, brief) {
+    try {
+      await HF.api('/api/task', { id: t.id, brief })
+      HF.changed('board', null)
+      await tasks.tick(bst.sel)
+      return true
+    } catch (e) { HF.toast(e.message); return false }
+  }
+  async function editBrief(t) {
+    const r = await HF.ask({
+      title: `#${t.id} 자세히 적기`,
+      body: '다섯 제목(## 왜 · ## 할 일 · ## 완료 조건 · ## 지금 상태 · ## 참고) 아래에 적어요. 완료 조건은 "- [ ] " 로 쓰면 체크할 수 있어요. 모두 지우면 형식도 지워져요.',
+      ok: '저장', wide: true,
+      fields: [{ label: t.text, value: t.brief || BRIEF_TEMPLATE, multiline: true, rows: 18 }],
+    })
+    if (r && (await saveBrief(t, r[0]))) HF.toast('저장했어요')
+  }
+  // 옆 칸의 남은 일 형식: 마크다운으로 보이고, 체크 칸은 눌러서 바로 고친다
+  function briefBox(t) {
+    const { h } = HF
+    if (!t.brief) {
+      return h('div', { class: 'bbrief empty' },
+        h('p', { class: 'sub' }, '아직 자세한 내용이 없어요. 왜 · 할 일 · 완료 조건 · 지금 상태 · 참고를 적어 두면 세션에 요청하거나 맡길 때 함께 보내요.'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => editBrief(t) }, '자세히 적기'))
+    }
+    const view = HF.md(t.brief)
+    view.querySelectorAll('input.chk').forEach((box, n) => {
+      box.disabled = false
+      box.addEventListener('change', () => saveBrief(t, toggleCheck(t.brief, n)))
+    })
+    const pr = briefProgress(t.brief)
+    return h('div', { class: 'bbrief' },
+      h('div', { class: 'bbhead' }, h('h3', {}, '자세한 내용'), pr ? h('span', { class: `bprog${pr.done === pr.total ? ' full' : ''}` }, `완료 조건 ${pr.done}/${pr.total}`) : null,
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => editBrief(t) }, '고치기')),
+      view)
+  }
+
+  // ── 세션에 요청: 고른 세션이 이어서 한다 (claude --bg --resume) ──
+  async function requestTask(t) {
+    let pv
+    try { pv = await HF.api(`/api/request/preview?task_id=${t.id}`) } catch (e) { HF.toast(e.message); return false }
+    if (pv.active) { HF.toast('맡겨서 도는 중이에요. 맡긴 일을 그만둔 뒤 요청하세요'); return false }
+    const WHY = { left: '이 일을 남긴 세션', project: '같은 프로젝트', live: '같은 폴더에서 열려 있음' }
+    const opts = pv.sessions.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 26)} (${WHY[x.why] || x.why}, ${x.live ? '열려 있어 복사본으로' : '이어서'})` }))
+    if (pv.fresh.ok) opts.push({ value: '', label: `새 세션: ${tilde(pv.fresh.folder, st.graph?.home)}` })
+    if (!opts.length) { HF.toast(pv.fresh.error || '요청할 세션이 없어요'); return false }
+    const r = await HF.ask({
+      title: '이 일을 세션에 요청할까요?',
+      body: `#${t.id} ${t.text}\n고른 세션이 뒤에서 이 일을 이어서 하고, 끝나면 스스로 작업을 완료로 기록해요. 자세한 내용(남은 일 형식)도 함께 보내요.\n터미널에서 claude attach 로 열어 대화할 수 있어요. 권한은 Claude Code 설정 그대로예요.`,
+      ok: '요청하기',
+      fields: [
+        { label: '어느 세션에', options: opts, value: opts[0].value },
+        { label: '덧붙일 말 (선택)', value: '', multiline: true, placeholder: '예: 표 2 도 같이 봐 줘' },
+      ],
+    })
+    if (!r) return false
+    try {
+      const q = await HF.api('/api/request', { task_id: t.id, sid: r[0] || null, message: r[1] })
+      const where = q.kind === 'copy' ? '열려 있는 세션이라 복사본에' : q.kind === 'new' ? '새 세션에' : '그 세션에'
+      HF.toast(`${where} 보냈어요. 터미널에서 ${q.attach} 로 열 수 있어요`)
+      return true
+    } catch (e) { HF.toast(e.message); return false }
+  }
+
   // 이 카드를 그 칸에 놓을 수 있나. 안 되면 까닭, 되면 ''
   function whyNot(t, to) {
     if (to === t.col) return ''
@@ -580,7 +666,14 @@ window.HFViews = (() => {
     if (asg) {
       await decideAssign(asg, { todo: 'cancel', doing: 'return', done: 'approve' }[to])
     } else if (to === 'doing') {
-      await assignTask(t, { stay: true })
+      const r = await HF.ask({
+        title: '어떻게 넘길까요?', body: `#${t.id} ${t.text}`, ok: '다음',
+        fields: [{ label: '방법', options: [
+          { value: 'request', label: '세션에 요청: 고른 세션이 이어서 하고 스스로 기록' },
+          { value: 'assign', label: '맡기기: 뒤에서 돌리고 결과를 내가 확인·승인' },
+        ], value: 'request' }],
+      })
+      if (r) await (r[0] === 'request' ? requestTask(t) : assignTask(t, { stay: true }))
     } else if (to === 'todo') {
       await setStatus(t, 'todo')
     } else if (to === 'stopped') {
@@ -659,7 +752,9 @@ window.HFViews = (() => {
     let state = null
     if (a?.state === 'running') state = h('span', { class: 'pill asg-running' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '맡김: 도는 중')
     else if (a?.state === 'review') state = h('span', { class: 'pill asg-review' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '확인 대기')
+    else if (t.col === 'doing' && t.req_live) state = h('span', { class: 'pill g-work' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '세션에 요청함')
     else if (t.col === 'doing') state = h('span', { class: 'pill g-work' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '세션에서 하는 중')
+    const pr = briefProgress(t.brief)
     const note = (t.col === 'done' || t.col === 'stopped') && t.note ? h('p', { class: 'bnote' }, t.note) : null
     const el = h('article', {
       class: `bcard c-${t.col} s-${t.status}${bst.sel === t.id ? ' sel' : ''}`,
@@ -676,6 +771,7 @@ window.HFViews = (() => {
         h('span', { class: 'bid' }, `#${t.id}`),
         t.tag ? h('span', { class: 'btag' }, t.tag) : null,
         t.status === 'rejected' ? h('span', { class: 'btag rej' }, '반려') : null,
+        pr ? h('span', { class: `bprog${pr.done === pr.total ? ' full' : ''}`, title: '완료 조건' }, `☑ ${pr.done}/${pr.total}`) : null,
         t.project ? h('span', { class: 'bproj', title: t.project }, short(t.project, 16)) : null),
       h('div', { class: 'bfoot' },
         h('span', { class: `bsess${t.live ? ' live' : ''}`, title: t.live ? '열려 있는 세션' : '끝난 세션' }, sessName(t)),
@@ -756,7 +852,8 @@ window.HFViews = (() => {
     else if (t.col === 'done') acts = [mv('todo', '남은 일로 되돌리기')]
     else {
       acts = [
-        t.col !== 'doing' ? mv('doing', '맡기기', 'btn') : null,
+        h('button', { class: 'btn', type: 'button', onclick: async () => { if (await requestTask(t)) { HF.changed('board', null); tasks.tick(bst.sel) } } }, t.req_live ? '세션에 다시 요청' : '세션에 요청'),
+        t.col !== 'doing' ? h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await assignTask(t, { stay: true })) { HF.changed('board', null); tasks.tick(bst.sel) } } }, '맡기기') : null,
         mv('done', '끝남으로'),
         t.col !== 'stopped' ? mv('stopped', '멈춤으로') : null,
         t.col !== 'todo' ? mv('todo', '남은 일로') : null,
@@ -777,6 +874,11 @@ window.HFViews = (() => {
         t.tag ? h('span', { class: 'pill' }, t.tag) : null,
         t.status !== 'todo' ? h('span', { class: 'pill' }, TASK[t.status] || t.status) : null),
       h('div', { class: 'acts' }, acts),
+      t.req_id && (t.status === 'todo' || t.status === 'stopped') ? h('p', { class: 'reqinfo' },
+        h('b', {}, t.req_live ? '요청한 세션 ' : '요청했던 세션 '),
+        `${t.req_title || (t.req_sid ? t.req_sid.slice(0, 8) : '새 세션')}${t.req_live ? ' (도는 중)' : ' (끝남)'}. 열어 보려면 터미널에서 `,
+        h('code', {}, `claude attach ${t.req_bg}`)) : null,
+      briefBox(t),
       h('dl', { class: 'bmetas' },
         h('div', {}, h('dt', {}, '프로젝트'), h('dd', {}, proj || t.project || '없음')),
         row('세션', `${sessName(t)}${t.live ? ' (열려 있음)' : ''}`),
@@ -785,7 +887,7 @@ window.HFViews = (() => {
         row('기록한 쪽', t.source === 'human' ? '사람' : '에이전트')),
       a?.state === 'review' ? h('p', { class: 'aresult' }, h('b', {}, '맡긴 일 결과 '), t.asg_result || '결과 한 줄을 받지 못했어요. [바뀐 내용 보기]에서 확인하세요.') : null,
       t.note && t.status !== 'todo' ? h('p', { class: 'aresult' }, h('b', {}, `${NOTE[t.status] || '비고'} `), t.note) : null,
-      details.length ? HF.block(t.status === 'todo' ? '할 일' : '한 일', h('ul', { class: 'adone' }, details.map((x) => h('li', {}, x)))) : null,
+      details.length && (!t.brief || t.status === 'done') ? HF.block(t.status === 'done' ? '한 일' : '할 일', h('ul', { class: 'adone' }, details.map((x) => h('li', {}, x)))) : null,
       flow ? HF.block('흐름도', flowView(flow)) : null,
       t.live ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { st.panel = t.sid; HF.changed('panel', null); HF.go('#live') } }, '이 세션 보기') : null,
     ].filter(Boolean))
