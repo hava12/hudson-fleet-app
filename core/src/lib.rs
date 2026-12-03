@@ -20,6 +20,7 @@ pub mod job;
 pub mod live;
 pub mod records;
 pub mod runner;
+pub mod talk;
 
 use serde::Serialize;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

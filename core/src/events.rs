@@ -7,7 +7,7 @@ use serde_json::Value;
 
 #[derive(Serialize)]
 pub struct Event {
-    /// start · user · text · tool · tool_result · result · fleet · stderr
+    /// start · user · app(이 앱에서 보낸 말) · peer(다른 세션의 메시지) · text · tool · tool_result · result · fleet · stderr
     pub kind: &'static str,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +47,14 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
                 }
             }
             "user" => {
+                // 다른 세션이 보낸 메시지: 이 앱에서 보낸 것은 app, 그 밖은 peer
+                if let Some((from, body)) = peer_message(&v) {
+                    match body.strip_prefix(crate::talk::PREFIX) {
+                        Some(rest) => push(&mut out, "app", cut(rest.trim(), 2000), None),
+                        None => push(&mut out, "peer", cut(&format!("{from}: {}", body.trim()), 2000), None),
+                    }
+                    continue;
+                }
                 // 사람이 한 말 (메타·압축 요약·<로 시작하는 명령 출력은 뺀다)
                 let meta = v["isMeta"].as_bool() == Some(true) || v["isCompactSummary"].as_bool() == Some(true);
                 if let Some(t) = v["message"]["content"].as_str().filter(|t| !meta && !t.trim_start().starts_with('<')) {
@@ -71,6 +79,29 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
     }
     let skip = out.len().saturating_sub(max);
     out.into_iter().skip(skip).collect()
+}
+
+/// `<cross-session-message from-name="…">본문</cross-session-message>` 이 든 줄이면 (보낸 이름, 본문)
+fn peer_message(v: &Value) -> Option<(String, String)> {
+    let c = &v["message"]["content"];
+    let text = match c {
+        Value::String(t) => t.clone(),
+        Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => return None,
+    };
+    let start = text.find("<cross-session-message")?;
+    let rest = &text[start..];
+    let open_end = rest.find('>')?;
+    let head = &rest[..open_end];
+    let from = head
+        .split("from-name=\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .unwrap_or("다른 세션")
+        .to_string();
+    let body = &rest[open_end + 1..];
+    let body = body.split("</cross-session-message>").next().unwrap_or(body);
+    Some((from, body.trim().to_string()))
 }
 
 fn s(v: &Value) -> String {
@@ -144,5 +175,14 @@ mod tests {
         assert_eq!(kinds, ["user", "tool"]);
         assert_eq!(ev[0].at.as_deref(), Some("2026-12-03T01:00:00Z"));
         assert_eq!(ev[1].text, "Bash git status");
+        // 다른 세션의 메시지: 이 앱에서 보낸 것과 다른 세션이 보낸 것
+        let peer = [
+            r#"{"type":"user","isMeta":true,"message":{"content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/x\" from-name=\"hudson-fleet 앱\" from-mode=\"prompting\">\n[hudson-fleet 앱에서 사용자가 보낸 말]\n왜 그렇게 했어?\n</cross-session-message>\n\nThis came from another"}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/y\" from-name=\"worker\">\n테스트 통과\n</cross-session-message>"}}"#,
+        ]
+        .join("\n");
+        let ev = from_log(&peer, 10);
+        assert_eq!((ev[0].kind, ev[0].text.as_str()), ("app", "왜 그렇게 했어?"));
+        assert_eq!((ev[1].kind, ev[1].text.as_str()), ("peer", "worker: 테스트 통과"));
     }
 }

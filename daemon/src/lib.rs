@@ -278,6 +278,8 @@ impl Server {
             .route("/api/session", get(session_detail))
             .route("/api/session/activity", get(session_activity))
             .route("/api/session/show", post(session_show))
+            .route("/api/session/say", post(session_say))
+            .route("/api/sessions", get(sessions_list))
             .route("/api/title", post(set_title))
             .route("/api/stop", post(stop_session))
             .route("/api/todo", get(todo))
@@ -540,8 +542,15 @@ fn live_agents(live: &Live) -> Vec<Value> {
         .collect()
 }
 
-/// 세션 하나의 최근 활동과 지금 상태 {sid, live, status, group, app, bg_id, kind, cwd, events}
-async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::Query<SidQuery>) -> Json<Value> {
+#[derive(Deserialize)]
+struct ActivityQuery {
+    sid: String,
+    /// 줄 수 (기본 40, 많아야 300)
+    max: Option<usize>,
+}
+
+/// 세션 하나의 최근 활동과 지금 상태 {sid, title, live, status, group, app, bg_id, kind, cwd, events}
+async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::Query<ActivityQuery>) -> Json<Value> {
     Json(
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
@@ -560,11 +569,84 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 "app": agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)),
                 "kind": agent.as_ref().and_then(|s| s["kind"].as_str()),
                 "cwd": agent.as_ref().and_then(|s| s["cwd"].as_str()),
-                "events": st.live.activity(&q.sid, 40),
+                "title": st.db.my_title(&q.sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&q.sid)),
+                "folder": st.live.cwd_of(&q.sid),
+                "events": st.live.activity(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
             })
         })
         .await,
     )
+}
+
+/// Sessions 탭의 세션 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 [{sid, title, name, cwd, live, group, kind, app, last}]
+async fn sessions_list(State(st): S) -> Json<Value> {
+    Json(
+        blocking(move || {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for a in live_agents(&st.live).into_iter().filter(|s| s["kind"] != "auto") {
+                let sid = a["sessionId"].as_str().unwrap_or("").to_string();
+                if sid.is_empty() || !seen.insert(sid.clone()) {
+                    continue;
+                }
+                let status = a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str()).unwrap_or("").to_string();
+                let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
+                if title.is_empty() {
+                    title = a["name"].as_str().unwrap_or("").to_string();
+                }
+                out.push(json!({
+                    "sid": sid, "title": title, "name": a["name"], "cwd": a["cwd"], "live": true,
+                    "group": fleet_core::live::group(&status), "kind": a["kind"],
+                    "app": a["pid"].as_i64().and_then(|p| st.live.host_app(p)), "last": null,
+                }));
+            }
+            for r in st.db.recent_sessions(80) {
+                let sid = r["sid"].as_str().unwrap_or("").to_string();
+                if seen.contains(&sid) || st.live.transcript(&sid).is_none() {
+                    continue;
+                }
+                out.push(json!({
+                    "sid": sid, "title": r["title"], "name": r["name"], "cwd": r["cwd"], "live": false,
+                    "group": "closed", "kind": r["kind"], "app": null, "last": r["last"],
+                }));
+                if out.len() >= 80 {
+                    break;
+                }
+            }
+            json!(out)
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct SayRequest {
+    sid: String,
+    text: String,
+}
+
+/// Sessions 탭의 [보내기]: 열린 세션에는 세션 간 메시지로, 끝난 세션은 같은 번호로 뒤에서 이어서 → {via: message·resume, bg_id?}
+async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
+    let r = blocking(move || -> Result<Value, String> {
+        let text = b.text.trim();
+        if text.is_empty() {
+            return Err("보낼 말을 적어 주세요".into());
+        }
+        let text = fleet_core::records::cut(text, 8000);
+        let claude = st.runner.claude_bin().to_string();
+        if let Some(a) = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str()) {
+            if a["kind"] == "auto" {
+                return Err("이 세션은 다른 프로그램이 띄운 자동 호출이라 말을 걸 수 없어요".into());
+            }
+            fleet_core::talk::relay(&claude, a["name"].as_str().unwrap_or(""), a["kind"].as_str().unwrap_or(""), &text)?;
+            return Ok(json!({ "via": "message" }));
+        }
+        let folder = st.live.cwd_of(&b.sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
+        let bg = fleet_core::talk::resume(&claude, &b.sid, &folder, &text)?;
+        Ok(json!({ "via": "resume", "bg_id": bg }))
+    })
+    .await;
+    reply(r)
 }
 
 /// [앱에서 보기]: 세션이 돌고 있는 앱(iTerm, VS Code, Claude 앱 등)을 앞으로 띄운다 (macOS).

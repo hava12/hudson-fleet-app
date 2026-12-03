@@ -317,6 +317,17 @@ impl Live {
         json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid), "activity": self.activity(sid, 30) })
     }
 
+    /// 대화 기록에 적힌 그 세션의 폴더 (`claude --resume` 은 이 폴더에서 해야 대화를 찾는다)
+    pub fn cwd_of(&self, sid: &str) -> Option<String> {
+        use std::io::BufRead;
+        let f = std::fs::File::open(self.transcript(sid)?).ok()?;
+        std::io::BufReader::new(f)
+            .lines()
+            .take(200)
+            .map_while(Result::ok)
+            .find_map(|l| serde_json::from_str::<Value>(&l).ok()?.get("cwd")?.as_str().map(String::from))
+    }
+
     /// 세션의 최근 활동: 대화 기록 끝부분에서 사람이 한 말, 에이전트의 말, 쓴 도구, 도구 결과.
     /// 끝에서 400KB 부터 읽고, 그림처럼 큰 줄 때문에 `max` 줄이 안 나오면 더 앞에서부터 (최대 8MB) 다시 읽는다.
     pub fn activity(&self, sid: &str, max: usize) -> Vec<crate::events::Event> {

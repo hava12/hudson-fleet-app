@@ -1038,6 +1038,18 @@ impl Db {
         json!({ "sessions": sessions, "edges": edges })
     }
 
+    /// Sessions 탭의 최근 세션 (지운 것·자동 호출 빼고, 최근 것부터)
+    pub fn recent_sessions(&self, limit: i64) -> Vec<Value> {
+        rows_json(
+            &self.conn(),
+            "SELECT sid, coalesce(nullif(my_title, ''), nullif(title, ''), nullif(name, '')) AS title, name, cwd, status, kind,
+                    coalesce(last_seen, ended_at, started_at) AS last
+             FROM sessions WHERE deleted_at IS NULL AND (kind IS NULL OR kind != 'auto')
+             ORDER BY last IS NULL, last DESC LIMIT ?1",
+            params![limit],
+        )
+    }
+
     /// 작업 줄의 프로젝트 고르기 칸 (숨긴 프로젝트 빼고)
     pub fn project_picker(&self) -> Value {
         Value::Array(rows_json(&self.conn(), "SELECT id, name, status FROM projects WHERE hidden_at IS NULL ORDER BY id DESC", []))

@@ -183,6 +183,16 @@ needs = ["hello", "files"]
 - **[앱에서 보기]**: 세션이 돌고 있는 앱(Ghostty, iTerm, VS Code, Claude 앱 등)을 앞으로 띄웁니다. 앱 없이 뒤에서만 도는 세션이면 **[터미널에서 열기]** 로 Terminal 에서 `claude attach <번호>` 를 엽니다.
 - 현황의 세션 옆 칸에도 같은 최근 활동과 [앱에서 보기]가 있습니다.
 
+## Sessions (대화 보기·이어서 말하기)
+
+메뉴의 **Sessions** 에서 세션을 고르면 그 세션의 대화(요청, Claude 의 말, 쓴 도구와 결과)가 2초마다 새로 읽혀 보이고, 아래 입력창으로 이어서 말할 수 있습니다. 열린 세션이 먼저, 그 아래 대화 기록이 남은 최근 세션이 나옵니다.
+
+- **열린 세션 (Ghostty·VS Code·Claude 앱·뒤에서 도는 세션):** Claude Code 의 세션 간 메시지로 보냅니다. 이 앱은 Claude 세션이 아니라 직접 보낼 수 없으므로, 전달만 하는 작은 claude(haiku, 이름 "hudson-fleet 앱")를 몇 초 띄워 `SendMessage` 로 보냅니다 (`--no-session-persistence`, 도구는 SendMessage·ListAgents 만).
+  받는 세션은 "다른 세션이 보낸 메시지"로 받아 동료의 요청처럼 자기 권한 안에서 처리합니다. 일하는 중이면 지금 일을 마친 뒤 받습니다. 권한 모드가 다른 세션은 그 세션 사용자의 허락을 기다릴 수 있습니다.
+- **끝난 세션:** `claude --bg --resume <세션 id> "<말>"` 로 같은 번호를 뒤에서 다시 띄워 이어서 말합니다.
+- 앱에서 보낸 말은 대화에 "나 (앱에서)", 터미널에서 친 말은 "사용자", 다른 세션의 메시지는 노란 칸으로 보입니다.
+- Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
+
 ## API
 
 모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
@@ -206,7 +216,9 @@ needs = ["hello", "files"]
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
-| `GET /api/session/activity?sid=` | 세션의 최근 활동과 상태 `{live, group, app, bg_id, kind, cwd, events: [{kind, text, at}]}` |
+| `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
+| `POST /api/session/say` `{sid, text}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`) |
+| `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
 | `POST /api/session/show` `{sid}` | 세션이 돌고 있는 앱을 앞으로 띄움. 뒤에서만 도는 세션이면 Terminal 에서 `claude attach` |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
 | `POST /api/request` `{task_id, sid?, message?}` | 세션에 요청 (`claude --bg [--resume sid]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |

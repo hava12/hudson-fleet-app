@@ -669,7 +669,7 @@ impl Assigner {
 const FORMAT: &str = "\n마지막 답은 이렇게 끝내세요:\n결과: (한 줄. 무엇을 했는지, 못 했으면 왜인지)\n한 일:\n- (한 일 1~3줄)\n";
 
 /// `claude --bg` 출력에서 뒤의 세션 짧은 번호 ("backgrounded · a3ecd4b0", 없으면 "claude attach a3ecd4b0")
-fn parse_bg_id(text: &str) -> Option<String> {
+pub(crate) fn parse_bg_id(text: &str) -> Option<String> {
     let token = |rest: &str| rest.split_whitespace().next().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-').to_string());
     text.lines()
         .find_map(|l| l.split_once("backgrounded · ").and_then(|(_, r)| token(r)))
