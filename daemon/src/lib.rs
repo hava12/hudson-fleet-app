@@ -301,6 +301,12 @@ impl Server {
             .route("/api/artifacts/{id}/raw", get(artifact_raw))
             .route("/api/artifacts/{id}/open", post(artifact_open))
             .route("/api/flows", get(flows))
+            .route("/api/job", get(job_read))
+            .route("/api/job/save", post(job_save))
+            .route("/api/job/delete", post(job_delete))
+            .route("/api/flow", get(flow_read))
+            .route("/api/flow/save", post(flow_save))
+            .route("/api/flow/delete", post(flow_delete))
             .route("/api/flow-run", post(flow_run))
             .route("/api/flow-runs", get(flow_runs))
             .route("/api/flow-runs/{id}", get(flow_run_detail))
@@ -415,6 +421,79 @@ async fn jobs(State(st): S) -> Json<Value> {
         .map(|j| json!({ "job": j, "last_run": last.get(&j.id), "schedule": schedule_info(&st, &format!("job:{}", j.id), j.schedule.as_deref()) }))
         .collect();
     Json(json!({ "jobs": list, "problems": problems, "jobs_dir": st.jobs_dir }))
+}
+
+// ── Job·워크플로우 만들기·고치기 (화면의 편집 칸, 그래프) ──
+
+#[derive(Deserialize)]
+struct FileId {
+    id: String,
+}
+
+/// 편집할 Job: 파일에 적힌 그대로 {id, form}
+async fn job_read(State(st): S, axum::extract::Query(q): axum::extract::Query<FileId>) -> Response {
+    reply(blocking(move || fleet_core::edit::read_job(&st.jobs_dir, &q.id).map(|f| json!({ "id": q.id, "form": f }))).await)
+}
+
+#[derive(Deserialize)]
+struct JobSaveBody {
+    /// 고칠 Job id. 없으면 새 Job
+    #[serde(default)]
+    id: Option<String>,
+    form: fleet_core::edit::JobForm,
+}
+
+/// Job 저장 (검사 뒤 jobs/<id>.toml) → {id}
+async fn job_save(State(st): S, Json(b): Json<JobSaveBody>) -> Response {
+    reply(blocking(move || fleet_core::edit::save_job(&st.jobs_dir, b.id.as_deref(), b.form).map(|id| json!({ "id": id }))).await)
+}
+
+/// Job 지우기 (이 Job 을 쓰는 워크플로우가 있으면 막음)
+async fn job_delete(State(st): S, Json(b): Json<FileId>) -> Response {
+    reply(
+        blocking(move || {
+            let (jobs, _) = job::load_all(&st.jobs_dir);
+            let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
+            fleet_core::edit::delete_job(&st.jobs_dir, &b.id, &flows).map(|_| json!({ "ok": true }))
+        })
+        .await,
+    )
+}
+
+/// 편집할 워크플로우: 파일에 적힌 그대로 {id, form} (단계 자리 pos 포함)
+async fn flow_read(State(st): S, axum::extract::Query(q): axum::extract::Query<FileId>) -> Response {
+    reply(blocking(move || fleet_core::edit::read_flow(&st.jobs_dir, &q.id).map(|f| json!({ "id": q.id, "form": f }))).await)
+}
+
+#[derive(Deserialize)]
+struct FlowSaveBody {
+    #[serde(default)]
+    id: Option<String>,
+    form: fleet_core::edit::FlowForm,
+}
+
+/// 워크플로우 저장 (검사 뒤 flows/<id>.toml) → {id}
+async fn flow_save(State(st): S, Json(b): Json<FlowSaveBody>) -> Response {
+    reply(
+        blocking(move || {
+            let (jobs, _) = job::load_all(&st.jobs_dir);
+            let ids: Vec<String> = job::toml_ids(&st.jobs_dir.join("flows"));
+            fleet_core::edit::save_flow(&st.jobs_dir, b.id.as_deref(), b.form, &jobs, &ids).map(|id| json!({ "id": id }))
+        })
+        .await,
+    )
+}
+
+/// 워크플로우 지우기 (뒤에 이어지는 워크플로우가 있으면 막음)
+async fn flow_delete(State(st): S, Json(b): Json<FileId>) -> Response {
+    reply(
+        blocking(move || {
+            let (jobs, _) = job::load_all(&st.jobs_dir);
+            let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
+            fleet_core::edit::delete_flow(&st.jobs_dir, &b.id, &flows).map(|_| json!({ "ok": true }))
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]

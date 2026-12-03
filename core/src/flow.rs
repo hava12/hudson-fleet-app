@@ -62,6 +62,8 @@ struct StepFile {
     #[serde(default)]
     needs: Vec<String>,
     context: Option<String>,
+    /// 그래프 편집 화면에서 둔 상자 자리 [x, y] (실행과는 상관없음)
+    pos: Option<[i32; 2]>,
 }
 
 #[derive(Clone, Serialize)]
@@ -115,6 +117,9 @@ pub struct Step {
     pub needs: Vec<String>,
     /// None 이면 앞 단계 대화를 이어 감, "fresh" 면 새 대화
     pub context: Option<String>,
+    /// 그래프 편집 화면의 상자 자리 [x, y]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<[i32; 2]>,
 }
 
 /// flows/ 아래 Flow 파일을 모두 읽는다. Job 이름은 jobs 에서 찾는다.
@@ -178,6 +183,11 @@ fn check_links(jobs_dir: &Path, flows: &mut Vec<Flow>, problems: &mut Vec<Proble
     });
 }
 
+/// Flow 파일 글을 같은 규칙으로 검사한다 (화면에서 저장하기 전에). 단계 수를 돌려준다
+pub(crate) fn check_text(text: &str, known: &HashSet<&str>) -> Result<usize, String> {
+    parse(text, known).map(|p| p.steps.len())
+}
+
 fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
     let f: FlowFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let schedule = f.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -217,7 +227,7 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
             Some("fresh") => return Err(format!("{n}번째 단계: context 는 Job 단계에만 적어요")),
             Some(other) => return Err(format!("{n}번째 단계: context \"{other}\" 은 모름. \"session\" 이나 \"fresh\" 로 적어요")),
         };
-        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context });
+        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context, pos: s.pos });
     }
     let mut seen = HashSet::new();
     for s in &steps {

@@ -101,6 +101,11 @@ pub fn load_all(jobs_dir: &Path) -> (Vec<Job>, Vec<Problem>) {
 }
 
 /// root 아래 *.toml 을 (경로, id) 로 이름순으로. id 는 root 아래 경로에서 .toml 을 뺀 것.
+/// 그 폴더 아래 TOML 파일 id 들 (경로에서 .toml 을 뺀 것)
+pub fn toml_ids(root: &Path) -> Vec<String> {
+    toml_files(root).into_iter().map(|(_, id)| id).collect()
+}
+
 pub(crate) fn toml_files(root: &Path) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     collect(root, &mut files);
@@ -135,7 +140,12 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn load_one(path: &Path, id: String) -> Result<Job, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("읽지 못함: {e}"))?;
-    let f: JobFile = toml::from_str(&text).map_err(|e| e.to_string())?;
+    parse_job(&text, id, path)
+}
+
+/// Job 파일 글을 읽어 검사한다 (화면에서 저장하기 전에도 같은 규칙으로 본다)
+pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, String> {
+    let f: JobFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let timeout_secs = match &f.timeout {
         None => 20 * 60,
         Some(t) => parse_duration(t)

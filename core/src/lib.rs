@@ -13,6 +13,7 @@
 pub mod artifact;
 pub mod assign;
 pub mod db;
+pub mod edit;
 pub mod engine;
 pub mod events;
 pub mod flow;
