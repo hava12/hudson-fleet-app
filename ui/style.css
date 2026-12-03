@@ -724,6 +724,22 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .pset-row .grow { flex: 1; min-width: 0; }
 .pset-row .sub { font-size: 12.5px; overflow-wrap: anywhere; }
 .sfrow .spreset { flex: none; }
+/* 새 세션 창: 프리셋 고르기 */
+.nsp-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--ink2); }
+.nsp-list { display: flex; flex-direction: column; gap: 6px; max-height: 42vh; overflow: auto; padding: 1px; }
+.nsp-row { display: flex; align-items: center; gap: 6px; padding: 2px 8px 2px 2px; border: 1px solid var(--line); border-left: 3px solid var(--ag-claude); border-radius: 10px; background: #fff; }
+.nsp-row.ag-codex { border-left-color: var(--ag-codex); }
+.nsp-row.on { border-color: #2f6fed; border-left-width: 3px; box-shadow: 0 0 0 1px #2f6fed inset; background: #f5f8ff; }
+.nsp-row.ag-claude.on { border-left-color: var(--ag-claude); }
+.nsp-row.ag-codex.on { border-left-color: var(--ag-codex); }
+.nsp-row.off { opacity: .55; }
+.nsp-row.basic { background: #fafafa; }
+.nsp-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px 6px; cursor: pointer; }
+.nsp-pick input { flex: none; margin: 0 2px 0 6px; }
+.nsp-txt { display: flex; flex-direction: column; min-width: 0; }
+.nsp-txt .sub { font-size: 12.5px; overflow-wrap: anywhere; }
+.nsp-sep { margin: 6px 2px 0; font-size: 12px; color: var(--ink3); }
+.nsp-err { margin: 0; color: #b42318; font-size: 13px; }
 
 @media (prefers-reduced-motion: reduce) {
   .pill.running .pdot, .spin { animation: none; }
