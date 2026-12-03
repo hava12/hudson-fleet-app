@@ -1074,7 +1074,7 @@ window.HFViews = (() => {
 
   // ── Sessions: 세션 대화를 보고 이어서 말한다 ──
   // 열린 세션에는 세션 간 메시지로(전달용 작은 Claude 가 몇 초 걸려 보냄), 끝난 세션은 같은 번호로 뒤에서 다시 띄워 이어서.
-  const sst = { list: [], q: store.get('sessq', ''), sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 } }
+  const sst = { list: [], q: store.get('sessq', ''), sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {} }
   const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
@@ -1109,10 +1109,11 @@ window.HFViews = (() => {
     const home = st.graph?.home
     const opts = folders.map((f) => ({ value: f, label: tilde(f, home) }))
     const r = await HF.ask({
-      title: '새 앱 세션',
-      body: '이 앱이 Claude Code 를 띄워 붙잡고 있는 세션이에요. 말과 / 명령(/model, /compact 등)을 입력창에 친 것처럼 보내요.\n앱을 끄면 세션도 끝나요 (대화는 남아 이어 갈 수 있어요). 권한이 필요한 일은 지금은 Claude Code 설정대로만 돼요.',
+      title: '새 세션',
+      body: '앱 터미널: Claude Code 화면을 앱 안 터미널에 그대로 띄워 직접 쳐요 (허락도 터미널에서). 대화창: 말풍선으로 보고, 허락은 카드로 물어요.\n어느 쪽이든 앱을 끄면 세션도 끝나요. 대화는 남아 이어 열 수 있어요.',
       ok: '시작', wide: true,
       fields: [
+        { label: '열 곳', options: [{ value: 'term', label: '앱 터미널 (Claude Code 화면 그대로)' }, { value: 'app', label: '대화창 (말풍선, 앱 세션)' }], value: 'term' },
         opts.length ? { label: '폴더', options: opts, value: opts[0].value } : { label: '폴더', value: '', placeholder: '~/dev/my-project' },
         ...(opts.length ? [{ label: '다른 폴더 (적으면 이걸로)', value: '', placeholder: '~/dev/my-project' }] : []),
         { label: '모델', options: optList(MODELS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
@@ -1121,9 +1122,18 @@ window.HFViews = (() => {
       ],
     })
     if (!r) return
+    const kind = r.shift()
     const [folder, other, model, effort, text] = opts.length ? r : [r[0], '', r[1], r[2], r[3]]
     const where = (other || '').trim() || folder
     if (!where) { HF.toast('폴더를 골라 주세요'); return }
+    if (kind === 'term') {
+      try {
+        const q = await HF.api('/api/term/start', { folder: where, model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
+        sst.view[q.sid] = 'term'
+        HF.go(`#session-${q.sid}`)
+      } catch (e) { HF.toast(e.message) }
+      return
+    }
     HF.toast('앱 세션을 띄우는 중… (몇 초)')
     try {
       const q = await HF.api('/api/host/start', { folder: where, model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
@@ -1137,7 +1147,7 @@ window.HFViews = (() => {
     if (sst.cmdsFor === sid && sst.cmds?.commands?.length) return
     try { sst.cmds = await HF.api(`/api/host/commands?sid=${encodeURIComponent(sid)}`); sst.cmdsFor = sid } catch { /* 다음에 */ }
   }
-  function acCan() { const d = sst.data; return !!d && d.kind !== 'auto' && (d.kind === 'app' || !d.live) }
+  function acCan() { const d = sst.data; return !!d && d.kind !== 'auto' && (d.kind === 'app' || !!d.term || !d.live) }
   function updateAc() {
     const el = sst.el
     if (!el) return
@@ -1231,7 +1241,7 @@ window.HFViews = (() => {
     }
     if (tools) out.push(toolBox(tools))
     for (const p of pending) {
-      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : '전달했어요. 답을 기다려요'
+      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : p.via === 'term' ? '터미널에 쳐 넣었어요' : '전달했어요. 답을 기다려요'
       out.push(h('div', { class: `msg me pend${p.state === 'failed' ? ' fail' : ''}` }, h('span', { class: 'who' }, app ? '나' : '나 (앱에서)'), h('div', { class: 'bub' }, p.text), h('span', { class: 'who' }, state)))
     }
     return out
@@ -1242,24 +1252,42 @@ window.HFViews = (() => {
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form)
-    if (!d) { el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
+    if (!d) { termDetach(); if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
-    const where = app ? '앱 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, d.model, d.effort])) {
+    // 앱 안 터미널에서 도는 세션: 터미널 화면(기본)과 대화(말풍선) 중 고른다
+    const termId = d.term || null
+    const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
+    const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, d.model, d.effort, termId, view])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
         app ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
           hostAct('stop', '세션을 닫았어요')
-        } }, '세션 닫기') : null)
+        } }, '세션 닫기') : null,
+        termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
+          ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
+        termId ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
+          try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
+        } }, '터미널 닫기') : null,
+        !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
+    // 보기에 맞춰 터미널 또는 대화·입력창을 놓는다
+    box.setAttribute('aria-live', view === 'term' ? 'off' : 'polite')
+    if (view === 'term') {
+      const tb = termView(termId)
+      if (!box.contains(tb) || box.contains(el.msgs)) box.replaceChildren(el.head, tb)
+      return
+    }
+    termDetach()
+    if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form)
     // 앱에서 보낸 말이 대화 기록에 나타나면 기다리던 말풍선은 지운다
     const pend = (sst.pending[sst.sid] || []).filter((p) => {
       if (p.state === 'failed') return Date.now() - p.at < 60000
@@ -1284,6 +1312,7 @@ window.HFViews = (() => {
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
     const err = d.host?.error || d.host_error
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
+      : termId ? '앱 터미널에서 도는 세션이에요. 여기 적은 말은 그 터미널에 직접 쳐 넣어요 (/ 명령도 돼요). 허락 같은 질문은 [터미널] 보기에서 답해요.'
       : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. 허락이 필요한 일은 이 위에 카드로 물어요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
         : `끝난 세션이에요. 보내면 같은 번호를 앱 세션으로 이어서 열어요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
@@ -1380,6 +1409,81 @@ window.HFViews = (() => {
     el.asks.replaceChildren(...list.map(askCard))
     // 카드만큼 대화 칸이 줄어드니, 맨 아래를 보고 있었으면 계속 맨 아래로
     if (sst.stick) el.msgs.scrollTop = el.msgs.scrollHeight
+  }
+
+  // ── 앱 안 터미널 (xterm.js ↔ 서버 웹소켓 ↔ 가상 터미널) ──
+  // 대화 칸 자리에 하나만 붙인다. 세션이나 보기를 바꾸면 떼고(터미널은 서버에서 계속 돈다), 다시 붙이면 지난 화면부터 이어 보인다
+  let tv = { id: null }
+  function termView(id) {
+    if (tv.id === id && tv.box) return tv.box
+    termDetach()
+    const { h } = HF
+    const inner = h('div', { class: 'stermx' })
+    const note = h('p', { class: 'stermnote', hidden: true })
+    const box = h('div', { class: 'sterm' }, inner, note)
+    if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; tv = { id, box }; return box }
+    const T = new window.Terminal({
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13, lineHeight: 1.15, cursorBlink: true, scrollback: 5000, macOptionIsMeta: true,
+      theme: { background: '#141517', foreground: '#e9eaec', cursor: '#e9eaec', selectionBackground: '#3a3f47' },
+    })
+    const fit = new window.FitAddon.FitAddon()
+    T.loadAddon(fit)
+    // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
+    // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
+    const me = { id, box, T, fit, ws: null, ro: null, dead: false, timer: null, muted: false }
+    tv = me
+    const send = (o) => { if (me.ws?.readyState === 1) me.ws.send(JSON.stringify(o)) }
+    T.onData((d) => { if (!me.muted) send({ t: 'i', d }) })
+    T.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }))
+    const refit = () => { try { if (inner.clientWidth > 0 && inner.clientHeight > 0) fit.fit() } catch { /* 숨겨진 동안 */ } }
+    const connect = () => {
+      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term/ws?id=${encodeURIComponent(id)}`)
+      ws.binaryType = 'arraybuffer'
+      me.ws = ws
+      ws.onopen = () => { note.hidden = true; refit(); send({ t: 'r', c: T.cols, r: T.rows }) }
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data)); return }
+        let m = {}
+        try { m = JSON.parse(e.data) } catch { return }
+        if (m.t === 'replay') { me.muted = true; T.reset() }
+        // 앞서 넣은 지난 출력을 xterm 이 다 처리한 뒤에 답을 다시 보낸다
+        if (m.t === 'live') T.write('', () => { me.muted = false })
+        if (m.t === 'exit') { me.dead = true; note.hidden = false; note.textContent = `Claude Code 가 끝났어요${m.code != null ? ` (코드 ${m.code})` : ''}. 대화는 남아 있어 [터미널로 이어 열기]로 다시 열 수 있어요.` }
+        if (m.t === 'gone') { me.dead = true; note.hidden = false; note.textContent = '이 터미널은 이제 없어요 (앱을 다시 켰거나 닫은 터미널).' }
+      }
+      ws.onclose = () => { if (tv === me && !me.dead) me.timer = setTimeout(connect, 1500) }
+    }
+    requestAnimationFrame(() => {
+      if (tv !== me) return
+      T.open(inner)
+      refit()
+      me.ro = new ResizeObserver(refit)
+      me.ro.observe(inner)
+      connect()
+      T.focus()
+    })
+    return box
+  }
+  function termDetach() {
+    const me = tv
+    if (!me.id) return
+    tv = { id: null }
+    me.dead = true
+    clearTimeout(me.timer)
+    try { me.ro?.disconnect() } catch { /* 이미 */ }
+    try { me.ws?.close() } catch { /* 이미 */ }
+    try { me.T?.dispose() } catch { /* 이미 */ }
+  }
+
+  async function openInTerm(sid) {
+    const el = sst.el
+    try {
+      const q = await HF.api('/api/term/start', { resume: sid, model: el?.model.value || undefined, effort: el?.effort.value || undefined })
+      sst.view[q.sid] = 'term'
+      HF.toast('앱 터미널에서 이어 열었어요')
+      HF.changed('sess-head', null)
+      sessions.tick(sst.sid)
+    } catch (e) { HF.toast(e.message) }
   }
 
   async function hostAct(what, done) {

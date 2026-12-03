@@ -1,0 +1,370 @@
+//! 앱 안 터미널: 가상 터미널(PTY)을 열어 그 안에서 claude(나중에 codex 등 다른 터미널 프로그램도)를 화면 그대로 돌린다.
+//!
+//! - 화면(xterm.js)은 웹소켓으로 붙는다. 서버가 들고 있으니 창을 닫았다 열어도, 여러 창에서 봐도 같은 터미널이다.
+//!   붙을 때 지난 출력(끝의 512KB)을 먼저 보내고 화면을 다시 그리게 한다 (tmux 의 attach 처럼).
+//! - 대화 입력창의 말은 이 터미널에 사람이 친 것처럼 써 넣는다 (`type_text`).
+//! - 앱이 꺼지면 터미널이 닫혀 그 안의 프로그램도 끝난다 (SIGHUP). Claude Code 대화는 기록 파일에 남아 이어 열 수 있다.
+
+use crate::runner::SESSION_VARS;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{Read, Write},
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+/// 붙은 화면에 보내는 것
+#[derive(Clone, Debug)]
+pub enum Out {
+    /// 터미널 출력 그대로
+    Data(Arc<Vec<u8>>),
+    /// 프로그램이 끝남 (끝난 코드)
+    Exit(Option<i32>),
+}
+
+/// 터미널 하나의 상태 (화면·목록에 보낸다)
+#[derive(Clone, Serialize)]
+pub struct TermInfo {
+    pub id: String,
+    /// 목록에 보일 이름 (claude, codex …)
+    pub title: String,
+    pub folder: String,
+    /// 실행한 명령과 인자
+    pub cmd: Vec<String>,
+    pub pid: i32,
+    pub alive: bool,
+    pub code: Option<i32>,
+    pub started_at: i64,
+    /// 띄울 때 정한 Claude Code 세션 id (새 세션 --session-id, 이어 열기 --resume). /clear 뒤에는 바뀔 수 있어 pid 로도 찾는다
+    pub sid: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// 지난 출력: 끝의 이만큼만 둔다
+const KEEP: usize = 512 * 1024;
+
+struct Term {
+    /// 터미널 입력 쪽 (주 장치)
+    writer: Mutex<File>,
+    info: Mutex<TermInfo>,
+    /// 지난 출력. 출력을 더하고 보내는 일과 붙는 일이 이 잠금 안에서 일어나 빠지거나 겹치지 않는다
+    buf: Mutex<Vec<u8>>,
+    tx: broadcast::Sender<Out>,
+    child: Mutex<Child>,
+}
+
+#[derive(Default)]
+pub struct Terms {
+    map: Mutex<HashMap<String, Arc<Term>>>,
+}
+
+/// 터미널 띄우기
+pub struct TermStart<'a> {
+    pub folder: &'a str,
+    /// 실행할 프로그램 (claude 의 전체 경로 등)
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub title: &'a str,
+    pub sid: Option<&'a str>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn winsize(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize { ws_row: rows.max(2), ws_col: cols.max(10), ws_xpixel: 0, ws_ypixel: 0 }
+}
+
+impl Terms {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<Term>> {
+        lock(&self.map).get(id).cloned()
+    }
+
+    /// 가상 터미널을 열고 그 안에서 프로그램을 띄운다 → 터미널 id
+    pub fn start(&self, o: TermStart) -> Result<String, String> {
+        if !Path::new(o.folder).is_dir() {
+            return Err(format!("폴더가 없어요: {}", o.folder));
+        }
+        let (mut master, mut slave) = (0, 0);
+        let mut ws = winsize(o.cols, o.rows);
+        // SAFETY: openpty 는 두 fd 를 채워 돌려준다. 이름·termios 는 쓰지 않는다
+        if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
+            return Err(format!("터미널을 열지 못했어요: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: 방금 받은 fd 를 File 이 맡는다 (닫기 포함)
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // 주 장치가 자식에게 새지 않게
+        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let io = |f: &File| f.try_clone().map(Stdio::from).map_err(|e| format!("터미널을 열지 못했어요: {e}"));
+        let mut cmd = Command::new(o.program);
+        cmd.args(o.args).current_dir(o.folder).stdin(io(&slave)?).stdout(io(&slave)?).stderr(io(&slave)?);
+        for v in SESSION_VARS {
+            cmd.env_remove(v);
+        }
+        for v in ["TERM_PROGRAM_VERSION", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "ITERM_SESSION_ID", "TMUX", "TMUX_PANE"] {
+            cmd.env_remove(v);
+        }
+        cmd.env("TERM", "xterm-256color").env("COLORTERM", "truecolor").env("TERM_PROGRAM", "hudson-fleet");
+        if std::env::var_os("LANG").is_none() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
+        // SAFETY: fork 뒤 exec 전에 새 세션을 만들고 이 터미널을 제어 터미널로 삼는다 (async-signal-safe 호출만)
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|e| format!("{} 를 실행하지 못했어요: {e}", o.title))?;
+        drop(slave);
+        let reader = master.try_clone().map_err(|e| format!("터미널을 열지 못했어요: {e}"))?;
+        let id = format!("t{:x}{:x}", now() % 0xff_ffff, child.id() % 0xffff);
+        let (tx, _) = broadcast::channel(1024);
+        let t = Arc::new(Term {
+            writer: Mutex::new(master),
+            info: Mutex::new(TermInfo {
+                id: id.clone(),
+                title: o.title.to_string(),
+                folder: o.folder.to_string(),
+                cmd: std::iter::once(o.program.to_string()).chain(o.args.iter().cloned()).collect(),
+                pid: child.id() as i32,
+                alive: true,
+                code: None,
+                started_at: now(),
+                sid: o.sid.map(String::from),
+                cols: ws.ws_col,
+                rows: ws.ws_row,
+            }),
+            buf: Mutex::default(),
+            tx,
+            child: Mutex::new(child),
+        });
+        lock(&self.map).insert(id.clone(), t.clone());
+        std::thread::spawn(move || read_loop(t, reader));
+        Ok(id)
+    }
+
+    /// 화면에 붙는다: 지금까지의 출력과, 앞으로 올 출력을 받을 통로
+    pub fn attach(&self, id: &str) -> Option<(Vec<u8>, broadcast::Receiver<Out>, TermInfo)> {
+        let t = self.get(id)?;
+        let buf = lock(&t.buf);
+        let rx = t.tx.subscribe();
+        let info = lock(&t.info).clone();
+        Some((buf.clone(), rx, info))
+    }
+
+    /// 키 입력을 그대로 쓴다
+    pub fn write(&self, id: &str, data: &[u8]) -> Result<(), String> {
+        let t = self.get(id).ok_or("터미널이 없어요")?;
+        if !lock(&t.info).alive {
+            return Err("터미널의 프로그램이 끝났어요".into());
+        }
+        let mut w = lock(&t.writer);
+        w.write_all(data).and_then(|_| w.flush()).map_err(|e| format!("터미널에 쓰지 못했어요: {e}"))
+    }
+
+    /// 대화 입력창의 말을 사람이 친 것처럼 넣는다: 글자를 넣고 잠깐 뒤 Enter.
+    /// 여러 줄이면 붙여넣기로 보내 줄바꿈에서 먼저 보내지지 않게 한다
+    pub fn type_text(&self, id: &str, text: &str) -> Result<(), String> {
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.contains('\n') {
+            self.write(id, format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\n")).as_bytes())?;
+        } else {
+            self.write(id, text.as_bytes())?;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        self.write(id, b"\r")
+    }
+
+    /// 화면 크기를 바꾼다 (그 안의 프로그램이 다시 그린다)
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let t = self.get(id).ok_or("터미널이 없어요")?;
+        let ws = winsize(cols, rows);
+        let w = lock(&t.writer);
+        // SAFETY: 열린 주 장치에 창 크기를 알린다
+        if unsafe { libc::ioctl(w.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } == -1 {
+            return Err(format!("터미널 크기를 바꾸지 못했어요: {}", std::io::Error::last_os_error()));
+        }
+        let mut i = lock(&t.info);
+        i.cols = ws.ws_col;
+        i.rows = ws.ws_row;
+        Ok(())
+    }
+
+    /// 그 안의 프로그램에게 화면을 다시 그리게 한다 (붙은 뒤 지난 출력이 어긋나 보일 때)
+    pub fn redraw(&self, id: &str) {
+        if let Some(t) = self.get(id) {
+            let i = lock(&t.info);
+            if i.alive {
+                // SAFETY: 이 터미널의 프로세스 묶음(= setsid 한 자식 pid)에 SIGWINCH
+                unsafe { libc::kill(-i.pid, libc::SIGWINCH) };
+            }
+        }
+    }
+
+    /// 터미널을 닫는다: 그 안의 프로그램에 SIGHUP, 5초 안에 끝나지 않으면 끈다
+    pub fn close(&self, id: &str) -> Result<(), String> {
+        let t = self.get(id).ok_or("터미널이 없어요")?;
+        let pid = lock(&t.info).pid;
+        // SAFETY: 이 터미널의 프로세스 묶음에 SIGHUP (터미널 창을 닫을 때와 같다)
+        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if lock(&t.info).alive {
+                let _ = lock(&t.child).kill();
+            }
+        });
+        Ok(())
+    }
+
+    pub fn info(&self, id: &str) -> Option<TermInfo> {
+        self.get(id).map(|t| lock(&t.info).clone())
+    }
+
+    /// 터미널들 (살아 있는 것 먼저). 끝난 지 30분 넘은 것은 지운다
+    pub fn list(&self) -> Vec<TermInfo> {
+        let mut g = lock(&self.map);
+        g.retain(|_, t| {
+            let i = lock(&t.info);
+            i.alive || now() - i.started_at < 1800
+        });
+        let mut v: Vec<TermInfo> = g.values().map(|t| lock(&t.info).clone()).collect();
+        v.sort_by_key(|i| (!i.alive, -i.started_at));
+        v
+    }
+
+    /// 이 pid 의 프로그램을 돌리는 살아 있는 터미널
+    pub fn by_pid(&self, pid: i64) -> Option<TermInfo> {
+        self.list().into_iter().find(|i| i.alive && i64::from(i.pid) == pid)
+    }
+
+    /// 이 세션 id 로 띄운 터미널 (살아 있는 것 먼저)
+    pub fn by_sid(&self, sid: &str) -> Option<TermInfo> {
+        self.list().into_iter().find(|i| i.sid.as_deref() == Some(sid))
+    }
+}
+
+/// 출력을 읽어 지난 출력에 더하고 붙은 화면들에 보낸다. 끝나면 끝난 코드를 알린다
+fn read_loop(t: Arc<Term>, mut r: File) {
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut buf = lock(&t.buf);
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > KEEP {
+                    let cut = buf.len() - KEEP;
+                    buf.drain(..cut);
+                }
+                let _ = t.tx.send(Out::Data(Arc::new(chunk[..n].to_vec())));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // 프로그램이 끝나 부 장치가 모두 닫히면 EIO
+            Err(_) => break,
+        }
+    }
+    let code = lock(&t.child).wait().ok().and_then(|s| s.code());
+    let _b = lock(&t.buf);
+    {
+        let mut i = lock(&t.info);
+        i.alive = false;
+        i.code = code;
+    }
+    let _ = t.tx.send(Out::Exit(code));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("{what} 을 기다리다 끝남");
+    }
+
+    #[test]
+    fn runs_a_program_in_a_terminal() {
+        let terms = Terms::new();
+        let dir = std::env::temp_dir();
+        let folder = dir.to_string_lossy().into_owned();
+        // 터미널인지, 크기, 받은 줄을 보여 주고 끝난다
+        let script = "[ -t 0 ] && echo tty-yes; echo term=$TERM; stty size; read line; echo got:$line; read line2; echo got2:$line2; stty size; exit 3".to_string();
+        let args = ["-c".to_string(), script];
+        let id = terms
+            .start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: Some("s-1"), cols: 100, rows: 30 })
+            .unwrap();
+        let info = terms.info(&id).unwrap();
+        assert!(info.alive && info.pid > 0);
+        assert_eq!(terms.by_sid("s-1").unwrap().id, id);
+        assert_eq!(terms.by_pid(i64::from(info.pid)).unwrap().id, id);
+        let text = |terms: &Terms| String::from_utf8_lossy(&terms.attach(&id).unwrap().0).into_owned();
+        wait("첫 출력", || text(&terms).contains("30 100"));
+        let out = text(&terms);
+        assert!(out.contains("tty-yes") && out.contains("term=xterm-256color"), "{out}");
+        // 붙은 화면은 앞으로 올 출력을 받는다
+        let (_, mut rx, _) = terms.attach(&id).unwrap();
+        terms.type_text(&id, "안녕 터미널").unwrap();
+        wait("받은 줄", || text(&terms).contains("got:안녕 터미널"));
+        terms.resize(&id, 120, 40).unwrap();
+        assert_eq!((terms.info(&id).unwrap().cols, terms.info(&id).unwrap().rows), (120, 40));
+        terms.write(&id, b"bye\r").unwrap();
+        wait("끝남", || !terms.info(&id).unwrap().alive);
+        let out = text(&terms);
+        assert!(out.contains("got2:bye") && out.contains("40 120"), "{out}");
+        assert_eq!(terms.info(&id).unwrap().code, Some(3));
+        let mut got = String::new();
+        let mut exit = None;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Out::Data(d) => got.push_str(&String::from_utf8_lossy(&d)),
+                Out::Exit(c) => exit = Some(c),
+            }
+        }
+        assert!(got.contains("got:안녕 터미널"), "{got}");
+        assert_eq!(exit, Some(Some(3)));
+        assert!(terms.write(&id, b"x").unwrap_err().contains("끝났어요"));
+        assert!(terms.by_pid(i64::from(info.pid)).is_none());
+        assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24 }).is_err());
+    }
+
+    #[test]
+    fn closes_a_terminal() {
+        let terms = Terms::new();
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let args = ["-c".to_string(), "sleep 30".to_string()];
+        let id = terms.start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: None, cols: 80, rows: 24 }).unwrap();
+        terms.close(&id).unwrap();
+        wait("닫힘", || !terms.info(&id).unwrap().alive);
+        assert_eq!(terms.list().len(), 1);
+    }
+}

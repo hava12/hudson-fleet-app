@@ -23,6 +23,7 @@ use fleet_core::{
     events, flow,
     job::{self, expand},
     host::{Host, Reply as HostReply, Start as HostStart},
+    term::{Out as TermOut, TermInfo, TermStart, Terms},
     live::{Live, Watcher},
 };
 use serde::Deserialize;
@@ -44,6 +45,10 @@ const INDEX: &str = include_str!("../../ui/index.html");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const STYLE: &str = include_str!("../../ui/style.css");
 const FLEET_JS: &str = include_str!("../../ui/fleet.js");
+// 앱 안 터미널 화면 (xterm.js, MIT, ui/vendor/XTERM-LICENSE.txt)
+const XTERM_JS: &str = include_str!("../../ui/vendor/xterm.js");
+const XTERM_CSS: &str = include_str!("../../ui/vendor/xterm.css");
+const XTERM_FIT_JS: &str = include_str!("../../ui/vendor/addon-fit.js");
 
 /// 기존 hudson-fleet 대시보드가 8765 를 쓰므로 8770 을 기본으로 한다
 pub const DEFAULT_PORT: u16 = 8770;
@@ -90,6 +95,8 @@ struct AppState {
     live: Arc<Live>,
     /// 앱 세션: 이 앱이 띄워 붙잡고 있는 Claude Code
     host: Arc<Host>,
+    /// 앱 안 터미널: 화면 그대로 띄운 Claude Code 등
+    terms: Arc<Terms>,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -203,6 +210,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         assigner,
         live,
         host,
+        terms: Arc::new(Terms::new()),
         watcher,
         on_session,
         mcp_link,
@@ -273,6 +281,9 @@ impl Server {
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
             .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
             .route("/fleet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], FLEET_JS) }))
+            .route("/vendor/xterm.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS) }))
+            .route("/vendor/xterm.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS) }))
+            .route("/vendor/addon-fit.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT_JS) }))
             .route("/api/status", get(status))
             .route("/api/jobs", get(jobs))
             .route("/api/run", post(run))
@@ -298,6 +309,10 @@ impl Server {
             .route("/api/host/interrupt", post(host_interrupt))
             .route("/api/host/stop", post(host_stop))
             .route("/api/host/answer", post(host_answer))
+            .route("/api/terms", get(terms_list))
+            .route("/api/term/start", post(term_start))
+            .route("/api/term/close", post(term_close))
+            .route("/api/term/ws", get(term_ws))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
@@ -349,6 +364,13 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     if !mine(host, "") {
         return err(StatusCode::FORBIDDEN, "허용하지 않은 주소입니다");
+    }
+    // 웹소켓(앱 안 터미널)은 다른 사이트도 열 수 있어 GET 이라도 이 앱 화면에서 온 것만 받는다
+    if req.headers().contains_key(header::UPGRADE) {
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !mine(origin, "http://") {
+            return err(StatusCode::FORBIDDEN, "이 앱 화면에서 연 터미널만 받습니다");
+        }
     }
     if req.method() != Method::GET {
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
@@ -699,6 +721,17 @@ fn live_agents(live: &Live) -> Vec<Value> {
         .collect()
 }
 
+/// 이 세션을 돌리는 앱 안 터미널 (살아 있는 것). 세션 목록의 pid 로 찾고, 아직 목록에 없으면 띄울 때 정한 세션 id 로
+fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo> {
+    match agent.and_then(|a| a["pid"].as_i64()) {
+        Some(pid) => terms.by_pid(pid),
+        None => terms.by_sid(sid).filter(|t| t.alive),
+    }
+}
+
+/// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
+const TERM_APP: &str = "앱 터미널";
+
 #[derive(Deserialize)]
 struct ActivityQuery {
     sid: String,
@@ -727,21 +760,25 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 });
             }
             let ended = st.host.state(&q.sid).and_then(|h| h.error);
+            let term = term_for(&st.terms, &q.sid, agent.as_ref());
             let status = agent
                 .as_ref()
                 .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
                 .unwrap_or("")
                 .to_string();
+            let live = agent.is_some() || term.is_some();
             json!({
                 "sid": q.sid,
-                "live": agent.is_some(),
+                "live": live,
                 "status": status,
-                "group": if agent.is_some() { fleet_core::live::group(&status) } else { "closed" },
+                "group": if live { fleet_core::live::group(&status) } else { "closed" },
+                // 앱 안 터미널에서 도는 세션이면 그 터미널 id (화면이 터미널을 붙인다)
+                "term": term.as_ref().map(|t| t.id.clone()),
                 "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
                 // 이 세션이 돌고 있는 앱 (Ghostty, iTerm2 등). "Ghostty에 열린 세션" 처럼 보여 준다
-                "app": agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)),
-                "kind": agent.as_ref().and_then(|s| s["kind"].as_str()),
-                "cwd": agent.as_ref().and_then(|s| s["cwd"].as_str()),
+                "app": if term.is_some() { Some(TERM_APP.to_string()) } else { agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)) },
+                "kind": agent.as_ref().and_then(|s| s["kind"].as_str()).or(term.as_ref().map(|_| "interactive")),
+                "cwd": agent.as_ref().and_then(|s| s["cwd"].as_str()).or(term.as_ref().map(|t| t.folder.as_str())),
                 "title": st.db.my_title(&q.sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&q.sid)),
                 "folder": st.live.cwd_of(&q.sid),
                 // 마지막 답의 모델·effort (claude-opus-5-5, xhigh 같은)
@@ -774,7 +811,25 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     "kind": "app", "app": null, "last": null,
                 }));
             }
-            for a in live_agents(&st.live).into_iter().filter(|s| s["kind"] != "auto") {
+            let agents = live_agents(&st.live);
+            // 앱 안 터미널에서 도는 세션 (Claude Code 가 아직 세션 목록에 올리기 전이어도)
+            for t in st.terms.list().into_iter().filter(|t| t.alive) {
+                let a = agents.iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
+                let Some(sid) = a.and_then(|a| a["sessionId"].as_str()).map(String::from).or(t.sid.clone()) else { continue };
+                if !seen.insert(sid.clone()) {
+                    continue;
+                }
+                let status = a.and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
+                let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
+                if title.is_empty() {
+                    title = a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string();
+                }
+                out.push(json!({
+                    "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
+                    "group": fleet_core::live::group(&status), "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null,
+                }));
+            }
+            for a in agents.into_iter().filter(|s| s["kind"] != "auto") {
                 let sid = a["sessionId"].as_str().unwrap_or("").to_string();
                 if sid.is_empty() || !seen.insert(sid.clone()) {
                     continue;
@@ -838,7 +893,16 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             st.host.send(&b.sid, &text)?;
             return Ok(json!({ "via": "app" }));
         }
-        if let Some(a) = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str()) {
+        let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str());
+        // 앱 안 터미널: 그 터미널에 사람이 친 것처럼 써 넣는다 (/ 명령도 그대로)
+        if let Some(t) = term_for(&st.terms, &b.sid, agent.as_ref()) {
+            if !extra.is_empty() {
+                return Err("터미널 세션은 /model, /effort 로 바꿔요".into());
+            }
+            st.terms.type_text(&t.id, &text)?;
+            return Ok(json!({ "via": "term" }));
+        }
+        if let Some(a) = agent {
             if !extra.is_empty() {
                 return Err("열린 세션의 모델·effort 는 밖에서 바꿀 수 없어요. 그 세션 창에서 /model, /effort 로 바꿔요".into());
             }
@@ -923,6 +987,177 @@ async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
         })
         .await,
     )
+}
+
+/// 앱 안 터미널들 [{id, title, folder, cmd, pid, alive, code, started_at, sid, cols, rows}]
+async fn terms_list(State(st): S) -> Json<Value> {
+    Json(json!(st.terms.list()))
+}
+
+#[derive(Deserialize)]
+struct TermStartBody {
+    /// 새 세션을 열 폴더
+    #[serde(default)]
+    folder: Option<String>,
+    /// 끝난 세션을 이어 열 때 그 세션 id
+    #[serde(default)]
+    resume: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    /// 띄우자마자 보낼 첫 마디 (선택)
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// 앱 안 터미널에서 Claude Code 를 화면 그대로 띄운다 (새 세션 또는 끝난 세션 이어 열기) → {id, sid}
+async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let mut args: Vec<String> = Vec::new();
+            let (folder, sid) = match b.resume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(sid) => {
+                    if !fleet_core::records::valid_sid(sid) {
+                        return Err("세션 번호가 올바르지 않아요".into());
+                    }
+                    if let Some(t) = st.terms.by_sid(sid).filter(|t| t.alive) {
+                        return Ok(json!({ "id": t.id, "sid": sid }));
+                    }
+                    if st.host.is_hosted(sid) || live_agents(&st.live).iter().any(|a| a["sessionId"] == sid) {
+                        return Err("이미 열린 세션이에요. 열린 곳에서 이어 가요".into());
+                    }
+                    let folder = st.live.cwd_of(sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
+                    args.extend(["--resume".to_string(), sid.to_string()]);
+                    (folder, sid.to_string())
+                }
+                None => {
+                    let f = b.folder.as_deref().map(str::trim).unwrap_or("");
+                    if f.is_empty() {
+                        return Err("폴더를 골라 주세요".into());
+                    }
+                    let sid = fleet_core::host::new_sid();
+                    args.extend(["--session-id".to_string(), sid.clone()]);
+                    (expand(f).to_string_lossy().into_owned(), sid)
+                }
+            };
+            args.extend(fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?);
+            // 첫 마디는 claude 의 인자로 (- 로 시작하면 옵션으로 읽히지 않게 앞에 빈칸)
+            if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
+            }
+            let id = st.terms.start(TermStart {
+                folder: &folder,
+                program: st.runner.claude_bin(),
+                args: &args,
+                title: "Claude Code",
+                sid: Some(&sid),
+                cols: b.cols.unwrap_or(100),
+                rows: b.rows.unwrap_or(30),
+            })?;
+            Ok(json!({ "id": id, "sid": sid }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct TermIdBody {
+    id: String,
+}
+
+/// 터미널 닫기 (그 안의 프로그램에 SIGHUP)
+async fn term_close(State(st): S, Json(b): Json<TermIdBody>) -> Response {
+    reply(st.terms.close(&b.id).map(|_| json!({ "ok": true })))
+}
+
+/// 터미널 화면을 붙인다 (웹소켓). 서버 → 화면: 바이너리 = 터미널 출력, 글 = {"t":"exit","code"} · {"t":"gone"} ·
+/// {"t":"replay"} … {"t":"live"} (그 사이의 바이너리는 지난 출력을 다시 트는 것: 화면은 그 안의 터미널 질문에 답하지 않는다.
+/// 답하면 프로그램이 기다리지 않던 답을 Esc 키 등으로 받아 버린다).
+/// 화면 → 서버: {"t":"i","d":"키 입력"} · {"t":"r","c":열,"r":줄}
+async fn term_ws(State(st): S, axum::extract::Query(q): axum::extract::Query<TermIdBody>, ws: axum::extract::ws::WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| term_socket(st, q.id, socket))
+}
+
+async fn term_socket(st: Arc<AppState>, id: String, mut socket: axum::extract::ws::WebSocket) {
+    use axum::extract::ws::Message;
+    use tokio::sync::broadcast::error::RecvError;
+    let exit_msg = |code: Option<i32>| Message::Text(json!({ "t": "exit", "code": code }).to_string().into());
+    let Some((buf, mut rx, info)) = st.terms.attach(&id) else {
+        let _ = socket.send(Message::Text(json!({ "t": "gone" }).to_string().into())).await;
+        return;
+    };
+    let replay = |buf: Vec<u8>| [Message::Text(json!({ "t": "replay" }).to_string().into()), Message::Binary(buf.into()), Message::Text(json!({ "t": "live" }).to_string().into())];
+    if !buf.is_empty() {
+        for m in replay(buf) {
+            if socket.send(m).await.is_err() {
+                return;
+            }
+        }
+    }
+    if !info.alive {
+        let _ = socket.send(exit_msg(info.code)).await;
+    }
+    let mut sized = false;
+    loop {
+        tokio::select! {
+            m = rx.recv() => match m {
+                Ok(TermOut::Data(d)) => {
+                    if socket.send(Message::Binary(d.to_vec().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(TermOut::Exit(code)) => {
+                    let _ = socket.send(exit_msg(code)).await;
+                }
+                // 화면이 너무 늦게 받아 출력이 밀렸다: 화면을 지우고 지난 출력부터 다시
+                Err(RecvError::Lagged(_)) => {
+                    let Some((buf, rx2, _)) = st.terms.attach(&id) else { break };
+                    rx = rx2;
+                    let mut all = b"\x1bc".to_vec();
+                    all.extend_from_slice(&buf);
+                    let mut ok = true;
+                    for m in replay(all) {
+                        ok = ok && socket.send(m).await.is_ok();
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            },
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) => {
+                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
+                    match v["t"].as_str() {
+                        Some("i") => {
+                            if let Some(d) = v["d"].as_str() {
+                                let _ = st.terms.write(&id, d.as_bytes());
+                            }
+                        }
+                        Some("r") => {
+                            let (c, r) = (v["c"].as_u64().unwrap_or(0) as u16, v["r"].as_u64().unwrap_or(0) as u16);
+                            if c > 0 && r > 0 {
+                                let _ = st.terms.resize(&id, c, r);
+                                // 처음 붙은 화면은 크기를 맞춘 뒤 다시 그리게 한다 (지난 출력이 어긋나 보이지 않게)
+                                if !sized {
+                                    sized = true;
+                                    st.terms.redraw(&id);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1129,7 +1364,17 @@ struct TitleRequest {
 /// 이름 바꾸기: Claude Code 의 세션 이름을 바꾼다 (끝난 세션만). 이 앱도 그 이름을 그대로 보여 준다
 async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
     let r = blocking(move || -> Result<Value, String> {
-        if live_agents(&st.live).iter().any(|s| s["sessionId"] == b.sid.as_str()) {
+        let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str());
+        // 앱 안 터미널: /rename 을 대신 친다
+        if let Some(t) = term_for(&st.terms, &b.sid, agent.as_ref()) {
+            let title = b.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if title.is_empty() {
+                return Err("새 이름을 적어 주세요".into());
+            }
+            st.terms.type_text(&t.id, &format!("/rename {title}"))?;
+            return Ok(json!({ "title": title, "via": "term" }));
+        }
+        if agent.is_some() {
             return Err("열린 세션은 밖에서 이름을 바꿀 수 없어요. 그 세션 창에서 /rename 새 이름 을 치면 이 앱에도 바로 바뀌어요".into());
         }
         let t = st.live.rename(&b.sid, &b.title)?;
@@ -1145,6 +1390,18 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
 async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
     if st.host.is_hosted(&b.sid) {
         return reply(st.host.stop(&b.sid).map(|_| json!({ "text": "앱 세션을 닫았어요" })));
+    }
+    let term = {
+        let st = st.clone();
+        let sid = b.sid.clone();
+        blocking(move || {
+            let a = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == sid.as_str());
+            term_for(&st.terms, &sid, a.as_ref())
+        })
+        .await
+    };
+    if let Some(t) = term {
+        return reply(st.terms.close(&t.id).map(|_| json!({ "text": "터미널을 닫았어요" })));
     }
     let found = {
         let st = st.clone();

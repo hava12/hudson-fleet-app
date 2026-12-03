@@ -495,6 +495,13 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .msg.out .bub { background: #f0f2f5; border-style: dashed; font-size: 13.5px; }
 .msg.out .bub .md { padding: 0; max-height: 420px; overflow: auto; }
 .scomp { position: relative; }
+.sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 8px 6px 6px 10px; }
+.stermx { flex: 1; min-height: 0; }
+.stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }
+.svseg { display: inline-flex; border: 1px solid #c4c8ce; border-radius: 10px; overflow: hidden; }
+.svb { min-height: 34px; padding: 0 12px; border: 0; background: #fff; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }
+.svb + .svb { border-left: 1px solid #c4c8ce; }
+.svb.on { background: var(--ink); color: #fff; }
 .sasks { border-top: 2px solid var(--orange); background: #fff7f2; padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
 .sask { background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .sasktitle { font-weight: 600; }
