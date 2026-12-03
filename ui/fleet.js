@@ -1427,7 +1427,7 @@ window.HFViews = (() => {
     if (termId && d.live) {
       if (!c.mirror || c.mirror.id !== termId) {
         dropMirror(c)
-        c.mirror = mkMirror(termId, (now, prev) => { renderLive(c); if (prev?.busy && !now.busy) setTimeout(() => c.refresh?.(), 400) })
+        c.mirror = mkMirror(termId, (now, prev) => { renderTermState(c); if (prev?.busy && !now.busy) setTimeout(() => c.refresh?.(), 400) })
       }
     } else dropMirror(c)
     const app = d.kind === 'app'
@@ -1638,7 +1638,7 @@ window.HFViews = (() => {
     if (!c?.mirror) return
     c.mirror.dispose()
     c.mirror = null
-    renderLive(c)
+    renderTermState(c)
   }
   function mkMirror(id, onChange) {
     if (!window.Terminal) return null
@@ -1740,7 +1740,7 @@ window.HFViews = (() => {
   }
 
   // 대화 칸의 "지금 상태" 칸: 고르기 메뉴 카드, 아니면 작업 중 한 줄
-  function renderLive(c) {
+  function renderTermState(c) {
     const el = c?.el
     if (!el?.live) return
     const { h } = HF

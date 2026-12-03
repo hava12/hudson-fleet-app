@@ -1678,6 +1678,13 @@ async fn live_graph(State(st): S) -> Json<Value> {
                     let a = agents.iter().find(|a| a["sessionId"] == sid.as_str());
                     // 현황 카드 우클릭 [세션 닫기]를 띄울지
                     n["closable"] = json!(closable(&st, &sid, a));
+                    // 앱 터미널에서 도는 세션은 "앱 터미널"로, 메뉴가 떠 있으면 입력 대기로
+                    if let Some(t) = term_for(&st.terms, &sid, a) {
+                        n["app"] = json!(TERM_APP);
+                        if n["status"] == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) {
+                            n["status"] = json!("waiting");
+                        }
+                    }
                 }
             }
             g
