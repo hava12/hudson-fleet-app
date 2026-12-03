@@ -224,6 +224,8 @@ impl Assigner {
             tools,
             deny: DENY.iter().map(|s| s.to_string()).collect(),
             model: None,
+            effort: None,
+            session: None,
             timeout_secs: 30 * 60,
             retry: 0,
             artifacts: Vec::new(),
@@ -447,7 +449,7 @@ impl Assigner {
         let plan = self.plan(&t, mode)?;
         let base = git_base(&plan.folder);
         let job = Self::job(&t, &plan.folder, power, Self::prompt(&t, power));
-        let run_id = self.runner.start_with(job, Launch { resume: plan.resume.clone(), preface: None })?;
+        let run_id = self.runner.start_with(job, Launch { resume: plan.resume.clone(), ..Launch::default() })?;
         let t0 = now();
         let id = {
             let c = self.db.conn();
@@ -586,7 +588,7 @@ impl Assigner {
                     None => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power)),
                 };
                 let job = Self::job(&t, &folder, &power, prompt);
-                let new_run = self.runner.start_with(job, Launch { resume, preface: None })?;
+                let new_run = self.runner.start_with(job, Launch { resume, ..Launch::default() })?;
                 let all = match a["feedback"].as_str().filter(|f| !f.is_empty()) {
                     Some(old) => format!("{old}\n{feedback}"),
                     None => feedback.to_string(),

@@ -173,15 +173,9 @@ impl Live {
                 return Some(p.clone());
             }
         }
-        let name = format!("{sid}.jsonl");
-        for dir in std::fs::read_dir(Self::projects_dir()).ok()?.flatten() {
-            let p = dir.path().join(&name);
-            if p.is_file() {
-                self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), p.clone());
-                return Some(p);
-            }
-        }
-        None
+        let p = find_transcript(sid)?;
+        self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), p.clone());
+        Some(p)
     }
 
     /// 제목: customTitle 이 있으면 그것, 없으면 aiTitle. 파일을 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에).
@@ -242,31 +236,7 @@ impl Live {
 
     /// 모델·생각 깊이·컨텍스트: 대화 기록 끝 256KB 에서 마지막 assistant 줄
     pub fn model_of(&self, sid: &str) -> Option<Value> {
-        let path = self.transcript(sid)?;
-        let mut f = std::fs::File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(262_144))).ok()?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
-        let text = String::from_utf8_lossy(&buf);
-        for line in text.lines().rev() {
-            if !line.contains("\"type\":\"assistant\"") {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-            let model = rec["message"]["model"].as_str().unwrap_or("").to_string();
-            // 오류 안내 같은 것은 "<synthetic>" 으로 적힌다
-            if !model.starts_with("claude") {
-                continue;
-            }
-            let u = &rec["message"]["usage"];
-            let n = |k: &str| u[k].as_i64().unwrap_or(0);
-            let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
-            let small = model.contains("claude-3") || old_four(&model);
-            let ctx_max = if small && ctx <= 200_000 { 200_000 } else { 1_000_000 };
-            return Some(json!({ "model": model, "effort": rec.get("effort").cloned().unwrap_or(Value::Null), "ctx": ctx, "ctxMax": ctx_max }));
-        }
-        None
+        model_in(&self.transcript(sid)?)
     }
 
     /// 서브에이전트: (id, 설명, 끝났는지)
@@ -429,6 +399,49 @@ impl Live {
     pub fn is_live(&self, sid: &str) -> bool {
         self.agent_list().iter().any(|s| s["sessionId"] == sid)
     }
+}
+
+/// 대화 기록 파일 (~/.claude/projects/*/<sid>.jsonl) 을 찾는다 (Live 없이 쓰는 곳: 실행기)
+pub fn find_transcript(sid: &str) -> Option<PathBuf> {
+    if !crate::records::valid_sid(sid) {
+        return None;
+    }
+    let name = format!("{sid}.jsonl");
+    std::fs::read_dir(Live::projects_dir()).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file())
+}
+
+/// 그 세션이 마지막으로 쓴 모델과 effort (claude-opus-5-5, xhigh 같은). Job 이 그 세션을 부를 때 같은 모델로 이어 가려고
+pub fn last_model(sid: &str) -> Option<(String, Option<String>)> {
+    let v = model_in(&find_transcript(sid)?)?;
+    Some((v["model"].as_str()?.to_string(), v["effort"].as_str().map(String::from)))
+}
+
+/// 대화 기록 끝 256KB 에서 마지막 assistant 줄의 모델·생각 깊이·컨텍스트
+fn model_in(path: &Path) -> Option<Value> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(262_144))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("\"type\":\"assistant\"") {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+        let model = rec["message"]["model"].as_str().unwrap_or("").to_string();
+        // 오류 안내 같은 것은 "<synthetic>" 으로 적힌다
+        if !model.starts_with("claude") {
+            continue;
+        }
+        let u = &rec["message"]["usage"];
+        let n = |k: &str| u[k].as_i64().unwrap_or(0);
+        let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+        let small = model.contains("claude-3") || old_four(&model);
+        let ctx_max = if small && ctx <= 200_000 { 200_000 } else { 1_000_000 };
+        return Some(json!({ "model": model, "effort": rec.get("effort").cloned().unwrap_or(Value::Null), "ctx": ctx, "ctxMax": ctx_max }));
+    }
+    None
 }
 
 /// 이 pid 의 프로세스가 살아 있나

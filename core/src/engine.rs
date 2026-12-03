@@ -331,6 +331,7 @@ impl Engine {
         Launch {
             resume: pick.and_then(|i| runs[i].session_id.clone()),
             preface: (!preface.is_empty()).then(|| format!("{preface}[이번 일]\n")),
+            ..Launch::default()
         }
     }
 }

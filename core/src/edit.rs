@@ -31,8 +31,14 @@ pub struct JobForm {
     pub tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// 부를 Claude Code 세션 id (대화 기록이 있으면 그 대화를 복사해 이어 감)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// 새로 시작할 때 쓸 모델·effort
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -209,7 +215,7 @@ pub fn save_job(jobs_dir: &Path, id: Option<&str>, mut f: JobForm) -> Result<Str
     f.name = f.name.trim().to_string();
     f.folder = f.folder.trim().to_string();
     f.prompt = f.prompt.trim().to_string();
-    for v in [&mut f.check, &mut f.model, &mut f.timeout, &mut f.schedule] {
+    for v in [&mut f.check, &mut f.session, &mut f.model, &mut f.effort, &mut f.timeout, &mut f.schedule] {
         tidy(v);
     }
     for v in [&mut f.tools, &mut f.deny, &mut f.artifacts] {

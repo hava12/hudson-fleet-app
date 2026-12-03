@@ -99,6 +99,26 @@ fn tail(text: &str, n: usize) -> String {
     format!("…{}", &text[start..])
 }
 
+/// Job 에 적은 "부를 세션"을 시작 방식에 넣는다 → (시작 방식, 실행 기록에 남길 한 줄).
+/// 워크플로우가 앞 단계 대화를 이어 가라고 정했으면 그것이 먼저다. 그 세션의 대화 기록이 없으면 새로 (Job 의 모델·effort)
+fn call_session(job: &Job, mut launch: Launch) -> (Launch, Option<String>) {
+    let Some(sid) = job.session.as_deref() else { return (launch, None) };
+    if launch.resume.is_some() {
+        return (launch, Some(format!("워크플로우가 앞 단계 대화를 이어 가라고 해서 부를 세션 {sid} 대신 그 대화로 시작")));
+    }
+    if crate::live::find_transcript(sid).is_none() {
+        let how = [job.model.as_deref().map(|m| format!("모델 {m}")), job.effort.as_deref().map(|e| format!("effort {e}"))]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let how = if how.is_empty() { "기본 모델".to_string() } else { how.join(", ") };
+        return (launch, Some(format!("부를 세션 {sid} 의 대화 기록이 없어 새로 시작 ({how})")));
+    }
+    launch.resume = Some(sid.to_string());
+    launch.called = true;
+    (launch, Some(format!("부를 세션 {sid} 의 대화를 복사해 이어 감 (원래 세션은 그대로)")))
+}
+
 /// Job 을 어떻게 시작할지 (워크플로우가 정한다).
 #[derive(Clone, Default)]
 pub struct Launch {
@@ -106,6 +126,8 @@ pub struct Launch {
     pub resume: Option<String>,
     /// 지시문 앞에 붙일 글 (앞 단계 결과, 사람 메모)
     pub preface: Option<String>,
+    /// resume 이 Job 에 적은 "부를 세션"이다 (그 세션이 쓰던 모델·effort 로 이어 간다)
+    pub called: bool,
 }
 
 enum Outcome {
@@ -185,6 +207,7 @@ impl Runner {
         if !Path::new(&job.folder).is_dir() {
             return Err(format!("폴더가 없습니다: {}", job.folder));
         }
+        let (launch, said) = call_session(&job, launch);
         std::fs::create_dir_all(self.data.join("logs")).map_err(|e| format!("기록 폴더를 만들지 못함: {e}"))?;
         let id = self.db.start(&job.id, &job.name, &job.folder, launch.resume.as_deref())?;
         let file = match OpenOptions::new().create(true).append(true).open(self.log_path(id)) {
@@ -195,10 +218,14 @@ impl Runner {
                 return Err(msg);
             }
         };
+        let log = Arc::new(Mutex::new(file));
+        if let Some(s) = said {
+            note(&log, s);
+        }
         let stop = Arc::new(Notify::new());
         self.stops.lock().unwrap_or_else(|e| e.into_inner()).insert(id, stop.clone());
         let me = Arc::clone(self);
-        tokio::spawn(async move { me.run(id, job, launch, Arc::new(Mutex::new(file)), stop).await });
+        tokio::spawn(async move { me.run(id, job, launch, log, stop).await });
         Ok(id)
     }
 
@@ -263,7 +290,7 @@ impl Runner {
             self.db.set_attempt(id, n);
             note(log, format!("시도 {n}/{tries}: {} 에서 claude -p 시작", job.folder));
             if let Some(sid) = &launch.resume {
-                note(log, format!("앞 단계 대화를 이어서 시작 (세션 {sid})"));
+                note(log, if launch.called { format!("부른 세션의 대화를 이어서 시작 (세션 {sid})") } else { format!("앞 단계 대화를 이어서 시작 (세션 {sid})") });
             }
             if let Some(preface) = &launch.preface {
                 note(log, format!("지시문 앞에 붙인 글:\n{}", preface.trim_end()));
@@ -303,8 +330,16 @@ impl Runner {
             // 원래 세션은 그대로 두고 복사해서 이어 간다 (갈래가 여럿이어도 서로 섞이지 않도록)
             cmd.args(["--resume", sid, "--fork-session"]);
         }
-        if let Some(model) = &job.model {
+        // 부른 세션의 복사본은 그 세션이 쓰던 모델·effort 로 (알 수 없으면 Job 에 적은 것)
+        let (model, effort) = match launch.resume.as_deref().filter(|_| launch.called).and_then(crate::live::last_model) {
+            Some((m, e)) => (Some(m), e),
+            None => (job.model.clone(), job.effort.clone()),
+        };
+        if let Some(model) = &model {
             cmd.args(["--model", model]);
+        }
+        if let Some(effort) = &effort {
+            cmd.args(["--effort", effort]);
         }
         // 결과물 경로에는 쓸 수 있게 허락한다 (Edit 규칙은 Write 에도 적용되고, 경로는 Job 폴더 기준)
         let mut allowed = job.tools.clone();
@@ -451,6 +486,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calls_session_only_when_its_conversation_exists() {
+        let job = |session: Option<&str>| Job {
+            id: "j".into(), file: String::new(), name: "j".into(), folder: "/tmp".into(), prompt: "p".into(), check: None,
+            tools: vec![], deny: vec![], model: Some("sonnet".into()), effort: Some("high".into()), session: session.map(String::from),
+            timeout_secs: 60, retry: 0, artifacts: vec![], schedule: None,
+        };
+        // 부를 세션이 없으면 그대로
+        let (l, said) = call_session(&job(None), Launch::default());
+        assert!(l.resume.is_none() && !l.called && said.is_none());
+        // 대화 기록이 없는 세션 → 새로, Job 의 모델·effort
+        let (l, said) = call_session(&job(Some("00000000-0000-4000-8000-000000000000")), Launch::default());
+        assert!(l.resume.is_none() && !l.called);
+        assert!(said.unwrap().contains("새로 시작 (모델 sonnet, effort high)"));
+        // 워크플로우가 앞 단계 대화를 정했으면 그것이 먼저
+        let (l, said) = call_session(&job(Some("00000000-0000-4000-8000-000000000000")), Launch { resume: Some("prev".into()), ..Launch::default() });
+        assert_eq!(l.resume.as_deref(), Some("prev"));
+        assert!(!l.called && said.unwrap().contains("앞 단계"));
+    }
+
+    #[test]
     fn tail_keeps_end() {
         assert_eq!(tail("abc", 5), "abc");
         assert_eq!(tail("가나다라마", 2), "…라마");
@@ -498,6 +553,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었�
             tools: vec!["Read".into()],
             deny: vec!["Bash(git push:*)".into()],
             model: None,
+            effort: None,
+            session: None,
             timeout_secs: 60,
             retry: 0,
             artifacts: vec!["out/*.html".into()],

@@ -1,5 +1,5 @@
 // Job 편집 창과 워크플로우 그래프 편집기.
-// - Job: 화면에서 만들고 고친다 (/api/job/save → jobs/<id>.toml). 이름·폴더·지시문·확인 명령·모델·도구·시간 제한·다시 시도·결과물·예약.
+// - Job: 화면에서 만들고 고친다 (/api/job/save → jobs/<id>.toml). 이름·폴더·지시문·부를 세션·세션이 없을 때 모델·effort·확인 명령·도구·시간 제한·다시 시도·결과물·예약.
 // - 워크플로우: 왼쪽 Job 목록에서 판으로 끌어다 놓으면 단계 상자가 생기고, 상자 오른쪽 점을 끌어 다음 상자에 놓으면
 //   순서 선(needs)이 생긴다. 선으로 이어지지 않은 상자는 동시에 돈다. [승인] 상자는 사람이 승인해야 다음으로.
 //   저장하면 flows/<id>.toml 에 상자 자리(pos)까지 적는다. 선은 "앞 단계가 성공하면" 하나뿐이다.
@@ -7,6 +7,8 @@
 window.HFEdit = (() => {
   const HF = () => window.HF
   const MODELS = [['', '기본값'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['fable', 'Fable']]
+  const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+  const lastDir = (p) => String(p || '').split('/').filter(Boolean).pop() || ''
   const WHEN = [['success', '성공하면'], ['failure', '실패하면'], ['always', '끝나면']]
   const splitList = (t) => String(t || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
   const homeOf = (folders) => folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
@@ -17,7 +19,7 @@ window.HFEdit = (() => {
   // id 가 없으면 새 Job. 저장하면 새 id 를 돌려준다 (취소하면 null). 저장하지 못하면 이유를 위에 적고 다시 연다
   async function editJob(id) {
     const { api, ask, toast } = HF()
-    let form = { name: '', folder: '', prompt: '', check: '', tools: [], deny: [], model: '', timeout: '', retry: 0, artifacts: [], schedule: '' }
+    let form = { name: '', folder: '', prompt: '', session: '', check: '', tools: [], deny: [], model: '', effort: '', timeout: '', retry: 0, artifacts: [], schedule: '' }
     if (id) {
       try { form = { ...form, ...(await api(`/api/job?id=${encodeURIComponent(id)}`)).form } } catch (e) { toast(e.message); return null }
     }
@@ -25,6 +27,17 @@ window.HFEdit = (() => {
     try { folders = await api('/api/folders') } catch { /* 직접 적기 */ }
     const home = homeOf(folders)
     const suggest = folders.map((f) => ({ value: tilde(f, home) }))
+    // 부를 세션: 열린 세션과 대화 기록이 남은 최근 세션 (Job 은 Claude Code 로 돌아서 Codex 세션은 뺀다)
+    let sessions = []
+    try { sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.kind !== 'auto') } catch { /* 목록 없이 */ }
+    // 새로 시작할 때 모델·effort: Claude Code 에이전트의 목록 (없으면 기본 목록)
+    let claude = null
+    try { claude = (await api('/api/agents')).find((a) => a.id === 'claude') } catch { /* 기본 목록 */ }
+    const modelOpts = [{ value: '', label: '기본값' }, ...(claude?.models?.length ? claude.models.map((m) => ({ value: m.id, label: m.name })) : MODELS.slice(1).map(([value, label]) => ({ value, label })))]
+    const effortOpts = [{ value: '', label: '기본값' }, ...(claude?.efforts?.length ? claude.efforts : EFFORTS).map((e) => ({ value: e, label: e }))]
+    // 사람이 고치지 않은 일할 폴더 값 (새 Job 의 추천 폴더). 부를 세션을 고르면 이 값일 때만 그 세션 폴더로 바꾼다
+    let autoFolder = form.folder ? null : suggest[0]?.value || ''
+    const sesLabel = (x) => `${short(x.title || x.name || x.sid.slice(0, 8), 44)}${x.cwd ? ` · ${lastDir(x.cwd)}` : ''}`
     let error = ''
     for (;;) {
       const r = await ask({
@@ -39,8 +52,26 @@ window.HFEdit = (() => {
             pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { toast(e.message); return '' } } },
           },
           { label: '지시문 (Claude 에게 할 말)', value: form.prompt, multiline: true, rows: 6, placeholder: '예: npm test 를 돌려 실패하는 테스트를 고쳐 줘. 고친 내용을 out/fix.md 에 정리해 줘.' },
+          {
+            label: '부를 세션 (선택)',
+            value: form.session || '',
+            options: [
+              { value: '', label: '부르지 않음 (새로 시작)' },
+              ...(form.session && !sessions.some((x) => x.sid === form.session) ? [{ value: form.session, label: `세션 ${form.session.slice(0, 8)} (목록에 없음)` }] : []),
+              ...sessions.filter((x) => x.live).map((x) => ({ value: x.sid, label: sesLabel(x), group: '열린 세션' })),
+              ...sessions.filter((x) => !x.live).map((x) => ({ value: x.sid, label: sesLabel(x), group: '최근 세션' })),
+            ],
+            note: '고르면 그 세션의 대화를 복사해 이어서 일해요. 그 세션이 알고 있는 내용과 쓰던 모델 그대로예요. 원래 세션은 건드리지 않아요. 세션이 끝났어도 대화 기록이 남아 있으면 돼요.',
+            // 일할 폴더를 아직 안 고쳤으면(비었거나 처음 넣어 둔 추천 폴더) 그 세션의 폴더로
+            onchange: (v, f) => {
+              const x = sessions.find((s) => s.sid === v)
+              const cur = String(f.value(1) || '').trim()
+              if (x?.cwd && (!cur || cur === autoFolder)) { f.set(1, tilde(x.cwd, home)); autoFolder = tilde(x.cwd, home) }
+            },
+          },
+          { label: '세션이 없을 때 모델', options: modelOpts, value: form.model || '', note: '부를 세션을 고르지 않았거나, 그 세션의 대화 기록이 없어졌을 때 새로 시작하며 써요.' },
+          { label: '세션이 없을 때 effort', options: effortOpts, value: form.effort || '' },
           { label: '성공 확인 명령 (선택)', value: form.check || '', placeholder: '예: npm test' },
-          { label: '모델', options: MODELS.map(([value, label]) => ({ value, label })), value: form.model || '' },
           { label: '허용 도구 (쉼표로)', value: (form.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
           { label: '막을 도구 (선택, 쉼표로)', value: (form.deny || []).join(', '), placeholder: '예: Bash(git push:*)' },
           { label: '시간 제한', value: form.timeout || '', placeholder: '20m (90s, 1h 처럼)' },
@@ -50,8 +81,8 @@ window.HFEdit = (() => {
         ],
       })
       if (!r) return null
-      const [name, folder, prompt, check, model, tools, deny, timeout, retry, artifacts, schedule] = r
-      form = { name, folder, prompt, check, model, tools: splitList(tools), deny: splitList(deny), timeout, retry: Math.max(0, parseInt(retry, 10) || 0), artifacts: splitList(artifacts), schedule }
+      const [name, folder, prompt, session, model, effort, check, tools, deny, timeout, retry, artifacts, schedule] = r
+      form = { name, folder, prompt, session, check, model, effort, tools: splitList(tools), deny: splitList(deny), timeout, retry: Math.max(0, parseInt(retry, 10) || 0), artifacts: splitList(artifacts), schedule }
       try {
         const q = await api('/api/job/save', { id: id || undefined, form })
         toast(id ? 'Job 을 고쳤어요' : `Job "${name.trim()}" 을 만들었어요`)

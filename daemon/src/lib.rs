@@ -435,7 +435,14 @@ async fn jobs(State(st): S) -> Json<Value> {
     let last: HashMap<String, Run> = st.db.last_per_job().into_iter().map(|r| (r.job_id.clone(), r)).collect();
     let list: Vec<Value> = jobs
         .iter()
-        .map(|j| json!({ "job": j, "last_run": last.get(&j.id), "schedule": schedule_info(&st, &format!("job:{}", j.id), j.schedule.as_deref()) }))
+        .map(|j| {
+            // 부를 세션: 제목과 대화 기록이 남았는지 (없으면 실행할 때 새로 시작)
+            let session = j.session.as_deref().map(|sid| {
+                let title = st.db.my_title(sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(sid));
+                json!({ "sid": sid, "title": title, "exists": st.live.transcript(sid).is_some() })
+            });
+            json!({ "job": j, "last_run": last.get(&j.id), "session": session, "schedule": schedule_info(&st, &format!("job:{}", j.id), j.schedule.as_deref()) })
+        })
         .collect();
     Json(json!({ "jobs": list, "problems": problems, "jobs_dir": st.jobs_dir }))
 }

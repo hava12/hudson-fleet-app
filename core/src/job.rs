@@ -17,6 +17,10 @@ struct JobFile {
     #[serde(default)]
     deny: Vec<String>,
     model: Option<String>,
+    /// 생각 깊이: low · medium · high · xhigh · max
+    effort: Option<String>,
+    /// 부를 Claude Code 세션 id: 그 세션 대화를 복사해 이어 간다. 대화 기록이 없으면 model·effort 로 새로
+    session: Option<String>,
     timeout: Option<String>,
     #[serde(default)]
     retry: u32,
@@ -40,7 +44,12 @@ pub struct Job {
     pub tools: Vec<String>,
     /// tools 에 있어도 막을 것 (예: "Bash(git push:*)")
     pub deny: Vec<String>,
+    /// 새로 시작할 때(부를 세션이 없거나 대화 기록이 없을 때) 쓸 모델·effort
     pub model: Option<String>,
+    pub effort: Option<String>,
+    /// 부를 Claude Code 세션: 대화 기록이 있으면 그 대화를 복사해 그 세션의 모델로 이어 간다 (원래 세션은 그대로)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     pub timeout_secs: u64,
     /// 실패하면 다시 해 볼 횟수
     pub retry: u32,
@@ -144,6 +153,9 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
 }
 
 /// Job 파일 글을 읽어 검사한다 (화면에서 저장하기 전에도 같은 규칙으로 본다)
+/// Claude Code 의 생각 깊이 (--effort)
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, String> {
     let f: JobFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let timeout_secs = match &f.timeout {
@@ -156,6 +168,18 @@ pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, Stri
     }
     for p in &f.artifacts {
         crate::artifact::check_pattern(p)?;
+    }
+    let effort = f.effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
+    if let Some(e) = &effort
+        && !EFFORTS.contains(&e.as_str())
+    {
+        return Err(format!("effort \"{e}\" 은 없어요. {} 중 하나로 적어요", EFFORTS.join(", ")));
+    }
+    let session = f.session.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(s) = &session
+        && !crate::records::valid_sid(s)
+    {
+        return Err(format!("session \"{s}\" 은 Claude Code 세션 id 모양이 아니에요"));
     }
     let schedule = f.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(s) = &schedule {
@@ -170,7 +194,9 @@ pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, Stri
         check: f.check.filter(|c| !c.trim().is_empty()),
         tools: f.tools,
         deny: f.deny,
-        model: f.model,
+        model: f.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
+        effort,
+        session,
         timeout_secs,
         retry: f.retry,
         artifacts: f.artifacts.into_iter().map(|a| a.trim().to_string()).collect(),
@@ -190,6 +216,20 @@ mod tests {
         assert_eq!(parse_duration("5"), Some(300));
         assert_eq!(parse_duration("1d"), None);
         assert_eq!(parse_duration("m"), None);
+    }
+
+    #[test]
+    fn reads_session_and_effort() {
+        let p = Path::new("jobs/x.toml");
+        let base = "name = \"x\"\nfolder = \"/tmp\"\nprompt = \"hi\"\n";
+        let j = parse_job(&format!("{base}session = \"2f5f59f1-1272-471a-8988-e5a07524cc80\"\nmodel = \"sonnet\"\neffort = \"high\"\n"), "x".into(), p).unwrap();
+        assert_eq!(j.session.as_deref(), Some("2f5f59f1-1272-471a-8988-e5a07524cc80"));
+        assert_eq!((j.model.as_deref(), j.effort.as_deref()), (Some("sonnet"), Some("high")));
+        // 빈 값은 없는 것으로
+        let j = parse_job(&format!("{base}session = \"\"\neffort = \"\"\nmodel = \"\"\n"), "x".into(), p).unwrap();
+        assert!(j.session.is_none() && j.effort.is_none() && j.model.is_none());
+        assert!(parse_job(&format!("{base}effort = \"turbo\"\n"), "x".into(), p).err().unwrap().contains("effort"));
+        assert!(parse_job(&format!("{base}session = \"../etc\"\n"), "x".into(), p).err().unwrap().contains("session"));
     }
 
     #[test]

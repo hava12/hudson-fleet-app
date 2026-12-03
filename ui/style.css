@@ -707,6 +707,8 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .ask-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--ink2); }
 .ask-field input, .ask-field select, .ask-field textarea { min-height: 38px; border-radius: 8px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 15px; color: var(--ink); padding: 0 10px; }
 .ask-field textarea { padding: 8px 10px; resize: vertical; min-height: 72px; }
+.ask-note { font-size: 12px; line-height: 1.45; color: var(--ink3, #6b7079); }
+.warn-text { color: #b45309; }
 .ask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 
 @media (prefers-reduced-motion: reduce) {

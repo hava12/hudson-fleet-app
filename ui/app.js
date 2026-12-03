@@ -83,8 +83,14 @@
     $('ask-title').textContent = title
     $('ask-body').textContent = body
     $('ask-body').hidden = !body
+    // 고르기 칸: group 이 있는 보기는 그 이름의 묶음(optgroup) 안에
+    const optEls = (list, value) => {
+      const one = (o) => h('option', { value: o.value, selected: o.value === value, disabled: !!o.disabled }, o.label)
+      const groups = [...new Set(list.filter((o) => o.group).map((o) => o.group))]
+      return [...list.filter((o) => !o.group).map(one), ...groups.map((g) => h('optgroup', { label: g }, list.filter((o) => o.group === g).map(one)))]
+    }
     const inputs = fields.map((f, i) => f.options
-      ? h('select', { id: `ask-f${i}` }, f.options.map((o) => h('option', { value: o.value, selected: o.value === f.value, disabled: !!o.disabled }, o.label)))
+      ? h('select', { id: `ask-f${i}`, 'aria-describedby': f.note ? `ask-n${i}` : null }, optEls(f.options, f.value))
       : f.multiline
         ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: f.rows || 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
         : h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '', list: f.suggest?.length ? `ask-l${i}` : null, autocomplete: 'off' }))
@@ -100,15 +106,17 @@
     }
     $('ask-fields').replaceChildren(...fields.map((f, i) => {
       const more = f.options || f.multiline ? [] : extra(f, i)
-      return h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), ...(more.length && f.pick ? more : [inputs[i], ...more]))
+      const note = f.note ? h('small', { class: 'ask-note', id: `ask-n${i}` }, f.note) : null
+      return h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), ...(more.length && f.pick ? more : [inputs[i], ...more]), note)
     }))
     // 한 칸을 바꾸면 다른 고르기 칸의 목록이 따라 바뀌게 (예: 에이전트 → 모델·effort)
     const helper = {
       value: (j) => inputs[j]?.value,
+      set: (j, v) => { if (inputs[j]) inputs[j].value = v },
       options: (j, list, value = '') => {
         const sel = inputs[j]
         if (!sel || sel.tagName !== 'SELECT') return
-        sel.replaceChildren(...list.map((o) => h('option', { value: o.value, disabled: !!o.disabled }, o.label)))
+        sel.replaceChildren(...optEls(list, value))
         sel.value = list.some((o) => o.value === value) ? value : list[0]?.value ?? ''
         sel.dispatchEvent(new Event('change'))
       },
@@ -680,14 +688,25 @@
     '# schedule = "평일 09:00"     # 예약 (선택)',
   ].join('\n')
 
+  // Job 이 어떻게 시작하나: 부를 세션(있으면 그 대화를 복사해 이어 감), 없을 때 쓸 모델·effort
+  function jobRunLine(job, ses) {
+    const how = [job.model, job.effort].filter(Boolean).join(' · ')
+    if (!job.session) return how ? h('div', { class: 'sub' }, `모델: ${how}`) : null
+    const name = ses?.title || job.session.slice(0, 8)
+    return h('div', { class: 'sub' }, `부를 세션: ${name}`,
+      ses && !ses.exists ? h('span', { class: 'warn-text' }, ' (대화 기록이 없어 새로 시작해요)') : null,
+      `  ·  세션이 없으면 ${how || '기본 모델'}`)
+  }
+
   async function refreshJobs() {
     let data
     try { data = await api('/api/jobs') } catch { return }
-    const rows = data.jobs.map(({ job, last_run: last, schedule: sc }) =>
+    const rows = data.jobs.map(({ job, last_run: last, schedule: sc, session: ses }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, job.name),
           h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder}`),
+          jobRunLine(job, ses),
           job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null,
           schedLine(sc, () => runJob(job.id))),
         last
