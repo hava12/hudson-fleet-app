@@ -501,6 +501,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었�
             timeout_secs: 60,
             retry: 0,
             artifacts: vec!["out/*.html".into()],
+            schedule: None,
         };
         let id = runner.start(job).unwrap();
         for _ in 0..200 {

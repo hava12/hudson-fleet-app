@@ -15,6 +15,11 @@
 //! 단계마다 `job` 이나 `approve` 중 하나를 적고, `needs` 에 먼저 끝나야 할 단계 id 를 적는다.
 //!
 //! Job 단계는 앞 단계의 대화(세션)를 이어서 시작한다. 새 대화로 시작하려면 `context = "fresh"`.
+//!
+//! 예약과 연계 (파일 맨 위에):
+//! - `schedule = "매일 02:00"`: 그 시각에 앱이 돌린다 (schedule.rs 의 적는 법).
+//! - `after = "밤마다 점검"`: 그 워크플로우가 성공하면 이어서 시작한다. 실패했을 때는 `after = { flow = "…", when = "failure" }`,
+//!   늘 이으려면 `when = "always"`. 이어진 워크플로우의 첫 단계 지시문 앞에는 앞 워크플로우의 마지막 답과 결과물이 붙는다.
 
 use crate::job::{Job, Problem, shown, toml_files};
 use serde::{Deserialize, Serialize};
@@ -27,8 +32,25 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct FlowFile {
     name: String,
+    schedule: Option<String>,
+    after: Option<AfterFile>,
     #[serde(default)]
     steps: Vec<StepFile>,
+}
+
+/// `after = "id"` 또는 `after = { flow = "id", when = "failure" }`
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AfterFile {
+    Name(String),
+    Table(AfterTable),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AfterTable {
+    flow: String,
+    when: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +70,38 @@ pub struct Flow {
     pub file: String,
     pub name: String,
     pub steps: Vec<Step>,
+    /// 예약 ("매일 02:00" 처럼)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// 앞 워크플로우가 끝나면 이어서 시작
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<After>,
+}
+
+/// 연계: 앞 워크플로우(flow, 파일 id)가 when(success·failure·always)으로 끝나면 시작
+#[derive(Clone, Serialize)]
+pub struct After {
+    pub flow: String,
+    pub when: String,
+}
+
+impl After {
+    /// 앞 워크플로우가 이 상태로 끝났을 때 이어야 하나
+    pub fn matches(&self, status: &str) -> bool {
+        match self.when.as_str() {
+            "always" => true,
+            "failure" => status != "success",
+            _ => status == "success",
+        }
+    }
+}
+
+/// 파일에서 읽은 것 (이름, 단계, 예약, 연계)
+struct Parsed {
+    name: String,
+    steps: Vec<Step>,
+    schedule: Option<String>,
+    after: Option<After>,
 }
 
 #[derive(Clone, Serialize)]
@@ -73,15 +127,74 @@ pub fn load_all(jobs_dir: &Path, jobs: &[Job]) -> (Vec<Flow>, Vec<Problem>) {
             .map_err(|e| format!("읽지 못함: {e}"))
             .and_then(|text| parse(&text, &known));
         match parsed {
-            Ok((name, steps)) => flows.push(Flow { id, file: path.to_string_lossy().into_owned(), name, steps }),
+            Ok(p) => flows.push(Flow {
+                id,
+                file: path.to_string_lossy().into_owned(),
+                name: p.name,
+                steps: p.steps,
+                schedule: p.schedule,
+                after: p.after,
+            }),
             Err(message) => problems.push(Problem { file: shown(jobs_dir, &path), message }),
         }
     }
+    check_links(jobs_dir, &mut flows, &mut problems);
     (flows, problems)
 }
 
-fn parse(text: &str, known: &HashSet<&str>) -> Result<(String, Vec<Step>), String> {
+/// 연계를 확인한다: after 에 적은 워크플로우가 있어야 하고, 서로를 잇는 고리가 없어야 한다. 문제가 있는 것은 목록에서 빼고 이유를 남긴다.
+fn check_links(jobs_dir: &Path, flows: &mut Vec<Flow>, problems: &mut Vec<Problem>) {
+    let ids: HashSet<String> = flows.iter().map(|f| f.id.clone()).collect();
+    let next: HashMap<String, String> =
+        flows.iter().filter_map(|f| f.after.as_ref().map(|a| (f.id.clone(), a.flow.clone()))).collect();
+    let mut bad: HashMap<String, String> = HashMap::new();
+    for f in flows.iter() {
+        let Some(a) = &f.after else { continue };
+        if a.flow == f.id {
+            bad.insert(f.id.clone(), "after 에 자기 자신을 적음".into());
+        } else if !ids.contains(&a.flow) {
+            bad.insert(f.id.clone(), format!("after 에 적은 워크플로우 \"{}\" 가 flows/ 에 없음 (파일 이름에서 .toml 을 뺀 id 로 적어요)", a.flow));
+        } else {
+            // 앞으로 따라가다 자기에게 돌아오면 고리
+            let mut cur = a.flow.clone();
+            for _ in 0..ids.len() {
+                if cur == f.id {
+                    bad.insert(f.id.clone(), "after 로 이어진 워크플로우들이 서로를 기다려 끝나지 않음".into());
+                    break;
+                }
+                match next.get(&cur) {
+                    Some(n) => cur = n.clone(),
+                    None => break,
+                }
+            }
+        }
+    }
+    flows.retain(|f| match bad.get(&f.id) {
+        Some(msg) => {
+            problems.push(Problem { file: shown(jobs_dir, Path::new(&f.file)), message: msg.clone() });
+            false
+        }
+        None => true,
+    });
+}
+
+fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
     let f: FlowFile = toml::from_str(text).map_err(|e| e.to_string())?;
+    let schedule = f.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(s) = &schedule {
+        crate::schedule::parse(s)?;
+    }
+    let after = match f.after {
+        None => None,
+        Some(AfterFile::Name(flow)) => Some(After { flow: flow.trim().to_string(), when: "success".into() }),
+        Some(AfterFile::Table(t)) => {
+            let when = t.when.unwrap_or_else(|| "success".into());
+            if !["success", "failure", "always"].contains(&when.as_str()) {
+                return Err(format!("after 의 when \"{when}\" 은 모름. \"success\", \"failure\", \"always\" 중 하나로 적어요"));
+            }
+            Some(After { flow: t.flow.trim().to_string(), when })
+        }
+    };
     if f.steps.is_empty() {
         return Err("steps 가 비어 있음. [[steps]] 를 하나 이상 적어요".into());
     }
@@ -123,7 +236,7 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<(String, Vec<Step>), Strin
         }
     }
     check_cycle(&steps)?;
-    Ok((f.name, steps))
+    Ok(Parsed { name: f.name, steps, schedule, after })
 }
 
 /// 서로를 기다려 끝나지 않는 단계가 있는지 본다 (앞 단계가 없는 것부터 지워 나가서 남는 것).
@@ -176,7 +289,8 @@ id = "deploy"
 job = "c"
 needs = ["approve"]
 "#;
-        let (name, steps) = parse(text, &known()).unwrap();
+        let p = parse(text, &known()).unwrap();
+        let (name, steps) = (p.name, p.steps);
         assert_eq!(name, "점검");
         let ids: Vec<_> = steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "approve", "deploy"]);
@@ -197,10 +311,45 @@ needs = ["approve"]
             ("name = \"x\"\n[[steps]]\njob = \"a\"\nneed = [\"b\"]\n", "unknown field"),
             ("name = \"x\"\n[[steps]]\njob = \"a\"\ncontext = \"keep\"\n", "모름"),
             ("name = \"x\"\n[[steps]]\napprove = \"?\"\ncontext = \"fresh\"\n", "Job 단계에만"),
+            ("name = \"x\"\nschedule = \"아무 때나\"\n[[steps]]\njob = \"a\"\n", "예약"),
+            ("name = \"x\"\nafter = { flow = \"y\", when = \"later\" }\n[[steps]]\njob = \"a\"\n", "when"),
         ];
         for (text, want) in bad {
             let err = parse(text, &known()).err().unwrap_or_default();
             assert!(err.contains(want), "{want:?} 를 기대했는데 {err:?}");
         }
+    }
+
+    #[test]
+    fn reads_schedule_and_links() {
+        let dir = std::env::temp_dir().join(format!("fleet-flow-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("flows")).unwrap();
+        let w = |n: &str, t: &str| std::fs::write(dir.join(format!("flows/{n}.toml")), t).unwrap();
+        w("nightly", "name = \"밤\"\nschedule = \"매일 02:00\"\n[[steps]]\njob = \"a\"\n");
+        w("report", "name = \"정리\"\nafter = \"nightly\"\n[[steps]]\njob = \"b\"\n");
+        w("onfail", "name = \"실패\"\nafter = { flow = \"nightly\", when = \"failure\" }\n[[steps]]\njob = \"b\"\n");
+        w("lost", "name = \"잃음\"\nafter = \"nope\"\n[[steps]]\njob = \"a\"\n");
+        w("x1", "name = \"고리1\"\nafter = \"x2\"\n[[steps]]\njob = \"a\"\n");
+        w("x2", "name = \"고리2\"\nafter = \"x1\"\n[[steps]]\njob = \"a\"\n");
+        let jobs: Vec<Job> = Vec::new();
+        let _ = jobs;
+        let known = known();
+        let (mut flows, mut problems) = (Vec::new(), Vec::new());
+        for (path, id) in toml_files(&dir.join("flows")) {
+            let p = parse(&std::fs::read_to_string(&path).unwrap(), &known).unwrap();
+            flows.push(Flow { id, file: path.to_string_lossy().into_owned(), name: p.name, steps: p.steps, schedule: p.schedule, after: p.after });
+        }
+        check_links(&dir, &mut flows, &mut problems);
+        let ids: Vec<&str> = flows.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["nightly", "onfail", "report"]);
+        assert_eq!(flows[0].schedule.as_deref(), Some("매일 02:00"));
+        let onfail = flows[1].after.as_ref().unwrap();
+        assert!(onfail.matches("failed") && onfail.matches("stopped") && !onfail.matches("success"));
+        assert!(flows[2].after.as_ref().unwrap().matches("success"));
+        let msgs: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+        assert_eq!(msgs.iter().filter(|m| m.contains("서로를 기다려")).count(), 2, "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("\"nope\" 가 flows/ 에 없음")), "{msgs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

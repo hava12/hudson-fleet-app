@@ -33,6 +33,8 @@ pub struct Run {
     pub cost_usd: Option<f64>,
     /// 이어 간 앞 단계의 세션 id (워크플로우에서 대화를 이어 시작했을 때)
     pub resumed_from: Option<String>,
+    /// 누가 시작했나: 없으면 사람(또는 워크플로우 단계), "schedule" 예약
+    pub trigger: Option<String>,
 }
 
 /// 실행을 끝낼 때 남길 것.
@@ -72,6 +74,22 @@ pub struct FlowRun {
     pub error: Option<String>,
     /// 승인을 기다리는 단계 수
     pub waiting: i64,
+    /// 누가 시작했나: 없으면 사람, "schedule" 예약, "after:<실행 번호>" 앞 워크플로우가 끝나서
+    pub trigger: Option<String>,
+}
+
+/// 예약 하나의 상태 (key: "flow:<id>" · "job:<id>")
+#[derive(Clone, Serialize, Default)]
+pub struct ScheduleState {
+    pub paused: bool,
+    /// 여기까지 확인했다 (이 뒤의 예약 시각부터 본다)
+    pub last_check: Option<i64>,
+    /// 앱이 꺼져 있거나 잠자던 동안 놓친 수와 마지막 놓친 시각
+    pub missed: i64,
+    pub missed_at: Option<i64>,
+    pub last_fired: Option<i64>,
+    /// 마지막 예약 시각에 있었던 일 (건너뛴 이유 등)
+    pub note: Option<String>,
 }
 
 /// 워크플로우 실행의 단계 하나.
@@ -146,10 +164,10 @@ fn e2s(e: rusqlite::Error) -> String {
 }
 
 const COLS: &str = "id, job_id, job_name, status, attempt, started_at, ended_at, session_id, folder, \
-                    result, check_ok, check_output, error, cost_usd, resumed_from";
+                    result, check_ok, check_output, error, cost_usd, resumed_from, trigger";
 
 const FLOW_COLS: &str = "id, flow_id, flow_name, status, started_at, ended_at, error, \
-     (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting')";
+     (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting'), trigger";
 
 fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
     Ok(FlowRun {
@@ -161,6 +179,7 @@ fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
         ended_at: r.get(5)?,
         error: r.get(6)?,
         waiting: r.get(7)?,
+        trigger: r.get(8)?,
     })
 }
 
@@ -201,6 +220,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         error: r.get(12)?,
         cost_usd: r.get(13)?,
         resumed_from: r.get(14)?,
+        trigger: r.get(15)?,
     })
 }
 
@@ -297,13 +317,26 @@ impl Db {
                message TEXT,
                created_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS requests_task ON requests (task_id);",
+             CREATE INDEX IF NOT EXISTS requests_task ON requests (task_id);
+             CREATE TABLE IF NOT EXISTS schedules (
+               key TEXT PRIMARY KEY,
+               paused INTEGER NOT NULL DEFAULT 0,
+               last_check INTEGER,
+               missed INTEGER NOT NULL DEFAULT 0,
+               missed_at INTEGER,
+               last_fired INTEGER,
+               note TEXT
+             );",
         )?;
         // 예전 DB 에 나중에 생긴 칸을 더한다 (이미 있으면 오류가 나므로 무시)
         for sql in [
             "ALTER TABLE runs ADD COLUMN resumed_from TEXT",
             "ALTER TABLE flow_steps ADD COLUMN context TEXT",
             "ALTER TABLE session_tasks ADD COLUMN brief TEXT",
+            "ALTER TABLE runs ADD COLUMN trigger TEXT",
+            "ALTER TABLE flow_runs ADD COLUMN trigger TEXT",
+            "ALTER TABLE flow_runs ADD COLUMN upstream TEXT",
+            "ALTER TABLE flow_runs ADD COLUMN ack INTEGER",
         ] {
             let _ = c.execute(sql, []);
         }
@@ -448,7 +481,8 @@ impl Db {
     // ── 워크플로우 ──
 
     /// 워크플로우 실행을 열고 단계를 모두 '앞 단계를 기다림'으로 적는다. 같은 워크플로우가 도는 중이면 열지 않는다.
-    pub fn start_flow(&self, flow: &Flow) -> Result<i64, String> {
+    /// trigger: None 이면 사람, "schedule" 예약, "after:<실행 번호>" 연계. upstream: 연계일 때 첫 단계 지시문 앞에 붙일 앞 워크플로우의 결과
+    pub fn start_flow(&self, flow: &Flow, trigger: Option<&str>, upstream: Option<&str>) -> Result<i64, String> {
         let mut c = self.conn();
         let busy: i64 = c
             .query_row("SELECT count(*) FROM flow_runs WHERE flow_id = ?1 AND status = 'running'", params![flow.id], |r| r.get(0))
@@ -458,8 +492,8 @@ impl Db {
         }
         let tx = c.transaction().map_err(e2s)?;
         tx.execute(
-            "INSERT INTO flow_runs (flow_id, flow_name, status, started_at) VALUES (?1, ?2, 'running', ?3)",
-            params![flow.id, flow.name, now()],
+            "INSERT INTO flow_runs (flow_id, flow_name, status, started_at, trigger, upstream) VALUES (?1, ?2, 'running', ?3, ?4, ?5)",
+            params![flow.id, flow.name, now(), trigger, upstream],
         )
         .map_err(e2s)?;
         let id = tx.last_insert_rowid();
@@ -543,7 +577,95 @@ impl Db {
     pub fn waiting_count(&self) -> usize {
         let reviews: i64 =
             self.conn().query_row("SELECT count(*) FROM assignments WHERE state = 'review'", [], |r| r.get(0)).unwrap_or(0);
-        self.waiting().len() + reviews as usize
+        self.waiting().len() + reviews as usize + self.failures().len()
+    }
+
+    /// 예약·연계로 시작해 실패한 워크플로우 실행 중 아직 열어 보지 않은 것 (최근 7일). 나를 기다리는 일에 올라간다
+    pub fn failures(&self) -> Vec<FlowRun> {
+        self.query(
+            &format!(
+                "SELECT {FLOW_COLS} FROM flow_runs
+                 WHERE status IN ('failed', 'stopped') AND trigger IS NOT NULL AND ack IS NULL AND ended_at > ?1
+                 ORDER BY id DESC LIMIT 20"
+            ),
+            params![now() - 7 * 86400],
+            flow_row,
+        )
+    }
+
+    /// 실행 화면을 열었다 (실패 알림을 나를 기다리는 일에서 내린다)
+    pub fn ack_flow(&self, id: i64) -> bool {
+        self.conn().execute("UPDATE flow_runs SET ack = 1 WHERE id = ?1 AND ack IS NULL AND status IN ('failed', 'stopped')", params![id]).unwrap_or(0) > 0
+    }
+
+    /// 연계로 시작했을 때 첫 단계에 붙일 앞 워크플로우의 결과
+    pub fn flow_upstream(&self, id: i64) -> Option<String> {
+        self.conn().query_row("SELECT upstream FROM flow_runs WHERE id = ?1", params![id], |r| r.get(0)).optional().ok().flatten().flatten()
+    }
+
+    pub fn set_run_trigger(&self, id: i64, trigger: &str) {
+        let _ = self.conn().execute("UPDATE runs SET trigger = ?1 WHERE id = ?2", params![trigger, id]);
+    }
+
+    // ── 예약 ──
+
+    pub fn schedule_state(&self, key: &str) -> Option<ScheduleState> {
+        self.conn()
+            .query_row(
+                "SELECT paused, last_check, missed, missed_at, last_fired, note FROM schedules WHERE key = ?1",
+                params![key],
+                |r| {
+                    Ok(ScheduleState {
+                        paused: r.get::<_, i64>(0)? != 0,
+                        last_check: r.get(1)?,
+                        missed: r.get(2)?,
+                        missed_at: r.get(3)?,
+                        last_fired: r.get(4)?,
+                        note: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// 여기까지 확인했다고 적는다 (처음이면 만든다)
+    pub fn schedule_checked(&self, key: &str, t: i64) {
+        let _ = self.conn().execute(
+            "INSERT INTO schedules (key, last_check) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET last_check = excluded.last_check",
+            params![key, t],
+        );
+    }
+
+    pub fn schedule_missed(&self, key: &str, n: i64, at: i64) {
+        let _ = self.conn().execute(
+            "UPDATE schedules SET missed = missed + ?1, missed_at = ?2, note = ?3 WHERE key = ?4",
+            params![n, at, "앱이 꺼져 있거나 잠자던 동안 놓침", key],
+        );
+    }
+
+    /// 예약 시각에 돌렸거나(note 없음) 돌리지 못했다(note 에 이유). 놓친 예약 표시는 사람이 지울 때까지 둔다
+    pub fn schedule_fired(&self, key: &str, at: i64, note: Option<&str>) {
+        let _ = self.conn().execute(
+            "UPDATE schedules SET last_fired = CASE WHEN ?3 IS NULL THEN ?2 ELSE last_fired END,
+                                  note = CASE WHEN ?3 IS NULL AND missed > 0 THEN note ELSE ?3 END WHERE key = ?1",
+            params![key, at, note],
+        );
+    }
+
+    /// 켜기·끄기. 다시 켜면 그동안의 예약은 놓친 것으로 세지 않는다
+    pub fn set_schedule_paused(&self, key: &str, paused: bool) {
+        let _ = self.conn().execute(
+            "INSERT INTO schedules (key, paused, last_check) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET paused = excluded.paused, last_check = excluded.last_check",
+            params![key, paused as i64, now()],
+        );
+    }
+
+    /// 놓친 예약 표시를 지운다
+    pub fn clear_missed(&self, key: &str) {
+        let _ = self.conn().execute("UPDATE schedules SET missed = 0, missed_at = NULL, note = NULL WHERE key = ?1", params![key]);
     }
 
     pub fn waiting(&self) -> Vec<Waiting> {

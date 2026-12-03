@@ -22,6 +22,8 @@ struct JobFile {
     retry: u32,
     #[serde(default)]
     artifacts: Vec<String>,
+    /// 예약: "매일 09:00" 같은 글 (schedule.rs)
+    schedule: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -44,6 +46,9 @@ pub struct Job {
     pub retry: u32,
     /// 결과물로 모을 파일 (Job 폴더 기준 경로, * ** 사용)
     pub artifacts: Vec<String>,
+    /// 예약 ("매일 09:00" 처럼). 적으면 앱이 그 시각에 돌린다
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
 }
 
 /// 읽지 못한 Job 파일. 화면에 이유와 함께 보인다.
@@ -142,6 +147,10 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
     for p in &f.artifacts {
         crate::artifact::check_pattern(p)?;
     }
+    let schedule = f.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(s) = &schedule {
+        crate::schedule::parse(s)?;
+    }
     Ok(Job {
         id,
         file: path.to_string_lossy().into_owned(),
@@ -155,6 +164,7 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
         timeout_secs,
         retry: f.retry,
         artifacts: f.artifacts.into_iter().map(|a| a.trim().to_string()).collect(),
+        schedule,
     })
 }
 

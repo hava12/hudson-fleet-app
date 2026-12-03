@@ -9,6 +9,10 @@
 //! 앞 단계가 여럿이면 첫 번째 것의 세션을 잇고, 나머지의 마지막 답과 승인 메모는 지시문 앞에 붙인다.
 //! 폴더가 다르면 세션을 이을 수 없어(세션은 폴더별로 저장됨) 새 대화로 시작하고 앞 단계의 답만 붙인다.
 //! `context = "fresh"` 인 단계는 늘 새 대화로 시작한다.
+//!
+//! 연계: 워크플로우가 끝나면 `after` 로 이 워크플로우를 적은 워크플로우들을 시작한다 (when 이 맞을 때).
+//! 이어진 워크플로우의 첫 단계(needs 가 없는 단계) 지시문 앞에는 앞 워크플로우의 마지막 답과 결과물이 붙는다.
+//! 예약·연계로 시작한 워크플로우가 실패하면 알리고, 나를 기다리는 일에 올린다 (실행 화면을 열면 내려감).
 
 use crate::{
     db::{Db, FlowStep},
@@ -66,7 +70,12 @@ impl Engine {
 
     /// 워크플로우를 뒤에서 돌리기 시작하고 실행 번호를 돌려준다.
     pub fn start(self: &Arc<Self>, flow: Flow) -> Result<i64, String> {
-        let id = self.db.start_flow(&flow)?;
+        self.start_as(flow, None, None)
+    }
+
+    /// trigger: None 사람 · "schedule" 예약 · "after:<실행 번호>" 연계. upstream: 첫 단계에 붙일 앞 워크플로우의 결과
+    pub fn start_as(self: &Arc<Self>, flow: Flow, trigger: Option<&str>, upstream: Option<String>) -> Result<i64, String> {
+        let id = self.db.start_flow(&flow, trigger, upstream.as_deref())?;
         let wake = Arc::new(Notify::new());
         lock(&self.wakes).insert(id, wake.clone());
         let me = Arc::clone(self);
@@ -112,6 +121,7 @@ impl Engine {
                 Advance::Again => continue,
                 Advance::Done(status, reason) => {
                     self.db.finish_flow(id, status, reason.as_deref());
+                    self.after_done(id, status, reason.as_deref());
                     break;
                 }
                 Advance::Wait => tokio::select! {
@@ -123,6 +133,59 @@ impl Engine {
         lock(&self.wakes).remove(&id);
         lock(&self.stopping).remove(&id);
         self.count_changed();
+    }
+
+    /// 워크플로우가 끝난 뒤: 예약·연계로 시작한 것이 실패했으면 알리고, 이 워크플로우를 after 로 적은 워크플로우들을 시작한다.
+    fn after_done(self: &Arc<Self>, id: i64, status: &str, reason: Option<&str>) {
+        let Some(fr) = self.db.flow_run(id) else { return };
+        let notify = |title: &str, body: &str| {
+            if let Some(h) = &self.hooks.on_approval {
+                h(title, body);
+            }
+        };
+        if status != "success" && fr.trigger.is_some() {
+            let how = if fr.trigger.as_deref() == Some("schedule") { "예약" } else { "연계" };
+            notify(&format!("{how}으로 시작한 워크플로우가 {}", if status == "stopped" { "멈췄어요" } else { "실패했어요" }), &format!("{}: {}", fr.flow_name, reason.unwrap_or("")));
+            self.count_changed();
+        }
+        let jobs = job::load_all(&self.jobs_dir).0;
+        let (flows, _) = crate::flow::load_all(&self.jobs_dir, &jobs);
+        let next: Vec<Flow> =
+            flows.into_iter().filter(|f| f.after.as_ref().is_some_and(|a| a.flow == fr.flow_id && a.matches(status))).collect();
+        if next.is_empty() {
+            return;
+        }
+        let upstream = self.upstream_summary(id, &fr.flow_name, status, reason);
+        for f in next {
+            let name = f.name.clone();
+            if let Err(e) = self.start_as(f, Some(&format!("after:{id}")), Some(upstream.clone())) {
+                notify("이어지는 워크플로우를 시작하지 못했어요", &format!("{name}: {e}"));
+            }
+        }
+    }
+
+    /// 앞 워크플로우의 결과 요약: 끝 단계(다른 단계가 기다리지 않는 Job 단계)들의 마지막 답과 결과물
+    fn upstream_summary(&self, id: i64, name: &str, status: &str, reason: Option<&str>) -> String {
+        let steps = self.db.flow_steps(id);
+        let needed: HashSet<&str> = steps.iter().flat_map(|s| s.needs.iter().map(String::as_str)).collect();
+        let st = match status {
+            "success" => "성공".to_string(),
+            "stopped" => "멈춤".to_string(),
+            _ => format!("실패{}", reason.map(|r| format!(": {r}")).unwrap_or_default()),
+        };
+        let mut lines = vec![format!("[앞 워크플로우 \"{name}\" (실행 #{id}, {st}) 에서 넘어온 것]")];
+        for s in steps.iter().filter(|s| s.kind == "job" && !needed.contains(s.step_id.as_str())) {
+            let Some(run) = s.run_id.and_then(|r| self.db.get(r)) else { continue };
+            if let Some(r) = run.result.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                lines.push(format!("- {}: {}", run.job_name, crate::records::cut(r, 2000)));
+            }
+            let arts = self.db.artifacts_for_run(run.id);
+            if !arts.is_empty() {
+                let paths: Vec<String> = arts.iter().map(|a| format!("{}/{}", run.folder, a.path)).collect();
+                lines.push(format!("- {} 결과물: {}", run.job_name, paths.join(", ")));
+            }
+        }
+        lines.join("\n")
     }
 
     fn advance(&self, id: i64) -> Advance {
@@ -184,6 +247,7 @@ impl Engine {
             .collect();
         if !ready.is_empty() {
             let jobs = job::load_all(&self.jobs_dir).0; // 실행할 때마다 파일을 새로 읽는다
+            let upstream = self.db.flow_upstream(id);
             for s in ready {
                 if s.kind == "approve" {
                     self.db.set_step(id, &s.step_id, "waiting", None, None);
@@ -196,7 +260,7 @@ impl Engine {
                 }
                 let job = jobs.iter().find(|j| Some(&j.id) == s.job_id.as_ref()).cloned();
                 let started = job.ok_or_else(|| "Job 파일이 없음".to_string()).and_then(|j| {
-                    let launch = self.launch_for(s, &steps, &j);
+                    let launch = self.launch_for(s, &steps, &j, upstream.as_deref());
                     self.runner.start_with(j, launch)
                 });
                 match started {
@@ -218,7 +282,7 @@ impl Engine {
     }
 
     /// 이 단계를 어떻게 시작할지: 어느 세션을 이을지, 지시문 앞에 무엇을 붙일지.
-    fn launch_for(&self, step: &FlowStep, steps: &[FlowStep], job: &Job) -> Launch {
+    fn launch_for(&self, step: &FlowStep, steps: &[FlowStep], job: &Job, upstream: Option<&str>) -> Launch {
         let by_id: HashMap<&str, &FlowStep> = steps.iter().map(|s| (s.step_id.as_str(), s)).collect();
         // 앞 Job 단계들 (needs 순서대로, 승인 칸은 건너서 그 앞으로) 과 지나온 승인 메모
         let mut parents: Vec<&FlowStep> = Vec::new();
@@ -254,9 +318,19 @@ impl Engine {
         for n in notes {
             lines.push(format!("- 사람 메모: {}", n.trim()));
         }
+        // 연계로 시작한 워크플로우의 첫 단계: 앞 워크플로우의 결과를 붙인다
+        let up = upstream.filter(|_| step.needs.is_empty());
+        let mut preface = String::new();
+        if let Some(u) = up {
+            preface.push_str(u);
+            preface.push_str("\n\n");
+        }
+        if !lines.is_empty() {
+            preface.push_str(&format!("[앞 단계에서 넘어온 것]\n{}\n\n", lines.join("\n")));
+        }
         Launch {
             resume: pick.and_then(|i| runs[i].session_id.clone()),
-            preface: (!lines.is_empty()).then(|| format!("[앞 단계에서 넘어온 것]\n{}\n\n[이번 일]\n", lines.join("\n"))),
+            preface: (!preface.is_empty()).then(|| format!("{preface}[이번 일]\n")),
         }
     }
 }
@@ -371,6 +445,41 @@ needs = ["a", "b"]
 job = "c"
 needs = ["approve"]
 "#;
+
+    #[tokio::test]
+    async fn chains_the_next_flow_and_passes_results() {
+        let (b, flow) = bench("chain", "name = \"앞\"\n[[steps]]\njob = \"a\"\n", None);
+        // g: f 가 성공하면, h: f 가 실패하면 (이번에는 안 돎)
+        std::fs::write(b.dir.join("flows/g.toml"), "name = \"뒤\"\nafter = \"f\"\n[[steps]]\njob = \"c\"\n").unwrap();
+        std::fs::write(b.dir.join("flows/h.toml"), "name = \"실패하면\"\nafter = { flow = \"f\", when = \"failure\" }\n[[steps]]\njob = \"b\"\n").unwrap();
+        let id = b.engine.start(flow).unwrap();
+        until("뒤 워크플로우가 이어서 돌고 끝남", || b.db.recent_flow_runs(10).iter().any(|r| r.flow_id == "g" && r.status == "success")).await;
+        let runs = b.db.recent_flow_runs(10);
+        let g = runs.iter().find(|r| r.flow_id == "g").unwrap();
+        assert_eq!(g.trigger.as_deref(), Some(format!("after:{id}").as_str()));
+        assert!(!runs.iter().any(|r| r.flow_id == "h"), "실패할 때만 잇는 것은 돌지 않는다");
+        // 뒤 워크플로우의 첫 단계 지시문 앞에 앞 워크플로우의 결과가 붙는다
+        let logs: Vec<String> =
+            std::fs::read_dir(b.dir.join("calls")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+        let c = logs.iter().find(|l| l.contains("c 해 줘")).expect("c 단계 호출");
+        assert!(c.contains(&format!("[앞 워크플로우 \"앞\" (실행 #{id}, 성공) 에서 넘어온 것]")), "{c}");
+        assert!(c.contains("- a 일: 했어요"), "{c}");
+        assert!(c.contains("[이번 일]\nc 해 줘"), "{c}");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_flow_that_fails_waits_for_me() {
+        let (b, flow) = bench("sched-fail", "name = \"밤 점검\"\n[[steps]]\njob = \"a\"\n", Some("a"));
+        std::fs::write(b.dir.join("flows/g.toml"), "name = \"실패 정리\"\nafter = { flow = \"f\", when = \"failure\" }\n[[steps]]\njob = \"b\"\n").unwrap();
+        let id = b.engine.start_as(flow, Some("schedule"), None).unwrap();
+        until("실패 정리가 이어서 끝남", || b.db.recent_flow_runs(10).iter().any(|r| r.flow_id == "g" && r.status != "running")).await;
+        assert_eq!(b.db.flow_run(id).unwrap().status, "failed");
+        assert_eq!(b.db.failures().len(), 1);
+        assert_eq!(b.db.waiting_count(), 1);
+        assert_eq!(b.approvals.load(Ordering::SeqCst), 1, "실패 알림");
+        assert!(b.db.ack_flow(id));
+        assert!(b.db.failures().is_empty());
+    }
 
     #[tokio::test]
     async fn runs_parallel_then_waits_for_approval_then_finishes() {

@@ -236,6 +236,15 @@ impl Server {
         let runner = state.runner.clone();
         // 맡긴 일의 실행이 끝나면 확인 대기로 옮긴다
         tokio::spawn(state.assigner.clone().listen());
+        // 20초마다 예약 확인: 예약 시각이 지난 Job·워크플로우를 돌린다
+        let sched_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let st = sched_state.clone();
+                let _ = tokio::task::spawn_blocking(move || schedule_tick(&st)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            }
+        });
         // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
         let watch_state = state.clone();
         tokio::spawn(async move {
@@ -274,6 +283,7 @@ impl Server {
             .route("/api/flow-runs/{id}/stop", post(flow_stop))
             .route("/api/flow-runs/{id}/decide", post(flow_decide))
             .route("/api/waiting", get(waiting))
+            .route("/api/schedule", post(schedule_change))
             .route("/api/live", get(live_graph))
             .route("/api/session", get(session_detail))
             .route("/api/session/activity", get(session_activity))
@@ -358,7 +368,10 @@ async fn status(State(st): S) -> Json<Value> {
 async fn jobs(State(st): S) -> Json<Value> {
     let (jobs, problems) = job::load_all(&st.jobs_dir);
     let last: HashMap<String, Run> = st.db.last_per_job().into_iter().map(|r| (r.job_id.clone(), r)).collect();
-    let list: Vec<Value> = jobs.iter().map(|j| json!({ "job": j, "last_run": last.get(&j.id) })).collect();
+    let list: Vec<Value> = jobs
+        .iter()
+        .map(|j| json!({ "job": j, "last_run": last.get(&j.id), "schedule": schedule_info(&st, &format!("job:{}", j.id), j.schedule.as_deref()) }))
+        .collect();
     Json(json!({ "jobs": list, "problems": problems, "jobs_dir": st.jobs_dir }))
 }
 
@@ -408,7 +421,20 @@ async fn flows(State(st): S) -> Json<Value> {
     let (flows, problems) = flow::load_all(&st.jobs_dir, &jobs);
     let last: HashMap<String, FlowRun> =
         st.db.last_flow_run_per_flow().into_iter().map(|r| (r.flow_id.clone(), r)).collect();
-    let list: Vec<Value> = flows.iter().map(|f| json!({ "flow": f, "last_run": last.get(&f.id) })).collect();
+    let list: Vec<Value> = flows
+        .iter()
+        .map(|f| {
+            // 이 워크플로우가 끝나면 이어서 도는 것들
+            let downstream: Vec<Value> = flows
+                .iter()
+                .filter_map(|g| g.after.as_ref().filter(|a| a.flow == f.id).map(|a| json!({ "id": g.id, "name": g.name, "when": a.when })))
+                .collect();
+            json!({
+                "flow": f, "last_run": last.get(&f.id), "downstream": downstream,
+                "schedule": schedule_info(&st, &format!("flow:{}", f.id), f.schedule.as_deref()),
+            })
+        })
+        .collect();
     Json(json!({ "flows": list, "problems": problems, "jobs_dir": st.jobs_dir }))
 }
 
@@ -435,7 +461,121 @@ async fn flow_run(State(st): S, Json(req): Json<FlowRunRequest>) -> Response {
 }
 
 async fn flow_runs(State(st): S) -> Json<Value> {
-    Json(json!({ "runs": st.db.recent_flow_runs(30) }))
+    let runs: Vec<Value> = st.db.recent_flow_runs(30).into_iter().map(|r| with_trigger(&st, r)).collect();
+    Json(json!({ "runs": runs }))
+}
+
+/// 실행에 "누가 시작했나"를 화면에 보일 말로 붙인다: 예약 · ← 앞 워크플로우 #번호
+fn with_trigger(st: &AppState, r: FlowRun) -> Value {
+    let label = match r.trigger.as_deref() {
+        Some("schedule") => Some("예약".to_string()),
+        Some(t) => t
+            .strip_prefix("after:")
+            .and_then(|n| n.parse::<i64>().ok())
+            .map(|n| match st.db.flow_run(n) {
+                Some(up) => format!("← {} #{n}", up.flow_name),
+                None => format!("← 실행 #{n}"),
+            }),
+        None => None,
+    };
+    let mut v = json!(r);
+    v["trigger_label"] = json!(label);
+    v
+}
+
+/// 예약 하나의 화면용 정보 {text, next, paused, missed, missed_at, last_fired, note}. 예약이 없으면 null
+fn schedule_info(st: &AppState, key: &str, text: Option<&str>) -> Value {
+    let Some(text) = text else { return Value::Null };
+    let state = st.db.schedule_state(key).unwrap_or_default();
+    let next = fleet_core::schedule::parse(text).ok().and_then(|s| s.next_after(fleet_core::now()));
+    json!({
+        "key": key, "text": text, "next": if state.paused { None } else { next }, "paused": state.paused,
+        "missed": state.missed, "missed_at": state.missed_at, "last_fired": state.last_fired, "note": state.note,
+    })
+}
+
+/// 예약 확인 한 번 (20초마다): 지난 예약 시각이 2분 안이면 돌리고, 그보다 오래된 것은 놓친 것으로 적는다.
+/// 같은 Job·워크플로우가 아직 도는 중이면 이번 회차는 건너뛰고 알린다. 처음 보는 예약은 지금부터 센다.
+fn schedule_tick(st: &AppState) {
+    let now = fleet_core::now();
+    let (jobs, _) = job::load_all(&st.jobs_dir);
+    let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
+    let notify = |title: &str, body: &str| {
+        if let Some(h) = &st.on_session {
+            h(title, body);
+        }
+    };
+    let mut items: Vec<(String, String, String)> = Vec::new();
+    for j in &jobs {
+        if let Some(s) = &j.schedule {
+            items.push((format!("job:{}", j.id), s.clone(), j.name.clone()));
+        }
+    }
+    for f in &flows {
+        if let Some(s) = &f.schedule {
+            items.push((format!("flow:{}", f.id), s.clone(), f.name.clone()));
+        }
+    }
+    for (key, text, name) in items {
+        let Ok(sched) = fleet_core::schedule::parse(&text) else { continue };
+        let Some(state) = st.db.schedule_state(&key) else {
+            st.db.schedule_checked(&key, now);
+            continue;
+        };
+        if state.paused {
+            st.db.schedule_checked(&key, now);
+            continue;
+        }
+        let d = fleet_core::schedule::due(&sched, state.last_check.unwrap_or(now), now, 120);
+        if d.missed > 0 {
+            st.db.schedule_missed(&key, d.missed as i64, d.last_missed.unwrap_or(now));
+        }
+        if let Some(at) = d.fire {
+            let started: Result<(), String> = if let Some(id) = key.strip_prefix("job:") {
+                match jobs.iter().find(|j| j.id == id) {
+                    Some(j) => st.runner.start(j.clone()).map(|rid| st.db.set_run_trigger(rid, "schedule")),
+                    None => Err("Job 파일이 없음".into()),
+                }
+            } else {
+                let id = key.trim_start_matches("flow:");
+                match flows.iter().find(|f| f.id == id) {
+                    Some(f) => st.engine.start_as(f.clone(), Some("schedule"), None).map(|_| ()),
+                    None => Err("워크플로우 파일이 없음".into()),
+                }
+            };
+            match started {
+                Ok(()) => st.db.schedule_fired(&key, at, None),
+                Err(e) => {
+                    st.db.schedule_fired(&key, at, Some(&format!("건너뜀: {e}")));
+                    notify("예약 실행을 건너뛰었어요", &format!("{name}: {e}"));
+                }
+            }
+        }
+        st.db.schedule_checked(&key, now);
+    }
+}
+
+#[derive(Deserialize)]
+struct ScheduleChange {
+    /// "flow:<id>" · "job:<id>"
+    key: String,
+    paused: Option<bool>,
+    #[serde(default)]
+    clear_missed: bool,
+}
+
+/// 예약 켜기·끄기, 놓친 예약 표시 지우기
+async fn schedule_change(State(st): S, Json(b): Json<ScheduleChange>) -> Response {
+    if !(b.key.starts_with("flow:") || b.key.starts_with("job:")) {
+        return err(StatusCode::UNPROCESSABLE_ENTITY, "key 는 flow:<id> 나 job:<id> 입니다");
+    }
+    if let Some(p) = b.paused {
+        st.db.set_schedule_paused(&b.key, p);
+    }
+    if b.clear_missed {
+        st.db.clear_missed(&b.key);
+    }
+    Json(json!({ "ok": true })).into_response()
 }
 
 /// 워크플로우 실행 하나와 그 단계들. 단계마다 화면에 보일 이름(title)과 Job 실행(run)을 붙인다.
@@ -466,7 +606,12 @@ async fn flow_run_detail(State(st): S, Path(id): Path<i64>) -> Response {
             v
         })
         .collect();
-    Json(json!({ "flow_run": fr, "steps": steps })).into_response()
+    // 예약·연계로 시작해 실패한 실행은 열어 보면 나를 기다리는 일에서 내린다
+    if fr.status != "running" {
+        st.db.ack_flow(id);
+    }
+    let upstream = st.db.flow_upstream(id);
+    Json(json!({ "flow_run": with_trigger(&st, fr), "steps": steps, "upstream": upstream })).into_response()
 }
 
 async fn flow_stop(State(st): S, Path(id): Path<i64>) -> Response {
@@ -495,7 +640,8 @@ async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>)
 
 async fn waiting(State(st): S) -> Json<Value> {
     let reviews: Vec<Value> = st.assigner.active().into_iter().filter(|a| a["state"] == "review").collect();
-    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews }))
+    let failures: Vec<Value> = st.db.failures().into_iter().map(|r| with_trigger(&st, r)).collect();
+    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews, "failures": failures }))
 }
 
 // ── 남은 일 맡기기 ──

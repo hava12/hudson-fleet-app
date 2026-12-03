@@ -227,6 +227,7 @@ impl Assigner {
             timeout_secs: 30 * 60,
             retry: 0,
             artifacts: Vec::new(),
+            schedule: None,
         }
     }
 

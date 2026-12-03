@@ -129,6 +129,38 @@ needs = ["hello", "files"]
 - 세션은 폴더별로 저장되므로, 앞 단계와 폴더가 다르면 새 대화로 시작하고 앞 단계의 답만 붙입니다.
 - 새 대화로 시작하려면 그 단계에 `context = "fresh"` 를 적습니다 (앞 단계의 답은 그래도 붙습니다).
 
+## 예약과 연계
+
+Jenkins 처럼 정한 시각에 저절로 돌리고(예약), 워크플로우가 끝나면 다음 워크플로우를 이어서 시작합니다(연계). 둘 다 파일 맨 위에 적습니다.
+
+```toml
+# flows/nightly.toml
+name = "밤마다 점검"
+schedule = "매일 02:00"
+
+[[steps]]
+job = "test-all"
+```
+
+```toml
+# flows/report.toml
+name = "점검 결과 정리"
+after = "nightly"                                   # 앞 워크플로우(파일 id)가 성공하면 이어서
+# after = { flow = "nightly", when = "failure" }    # 실패(또는 멈춤)했을 때만, "always" 는 늘
+
+[[steps]]
+job = "summarize"
+```
+
+- **예약 적는 법** (24시간제, 이 Mac 의 시간대): `매일 09:00`, `평일 09:00`, `주말 10:30`, `매주 월,수 18:00`, `매시 정각`, `매시 15분`, `30분마다`, `2시간마다`, 또는 cron 다섯 칸 `0 9 * * 1-5`. Job 파일에도 `schedule` 을 적을 수 있습니다.
+- 앱(서버)이 20초마다 확인해, 지난 예약 시각이 2분 안이면 돌립니다. 같은 것이 아직 도는 중이면 그 회차는 건너뛰고 알립니다.
+- 앱이 꺼져 있거나 Mac 이 잠자던 동안 지난 예약은 돌리지 않고 **놓친 예약 N번** 으로 보입니다 ([지금 실행]·[지우기]). 처음 보는 예약과 다시 켠 예약은 그때부터 셉니다.
+- 화면에서 예약을 **켜기·끄기** 할 수 있습니다 (파일은 그대로, 상태는 앱 DB).
+- **연계**: 앞 워크플로우가 끝나면 `after` 로 그것을 적은 워크플로우들을 시작합니다. 이어진 워크플로우의 첫 단계(needs 가 없는 단계) 지시문 앞에 `[앞 워크플로우 "…" (실행 #N, 성공) 에서 넘어온 것]` 과 끝 단계들의 마지막 답·결과물 경로가 붙습니다.
+- `after` 에 없는 워크플로우를 적거나 서로를 잇는 고리가 있으면 그 파일은 실행하지 않고 이유를 보입니다.
+- 실행 기록에 **누가** 시작했는지(사람 · 예약 · ← 앞 워크플로우 #번호)가 남습니다. 예약·연계로 시작한 워크플로우가 실패하거나 멈추면 알리고 "나를 기다리는 일"에 올립니다 (그 실행 화면을 열면 내려감).
+- 워크플로우 화면 위쪽에 **이어지는 워크플로우** 가 나무 모양으로 보입니다.
+
 ## 실행 한 번에 일어나는 일
 
 1. 지시문을 표준 입력으로 넘겨 `claude -p --output-format stream-json --verbose` 를 Job 폴더에서 실행합니다.
@@ -200,18 +232,19 @@ needs = ["hello", "files"]
 | 주소 | 하는 일 |
 | --- | --- |
 | `GET /api/status` | 버전, 켜진 시간, Job·기록 폴더 |
-| `GET /api/jobs` | Job 목록과 Job 마다 마지막 실행 `{jobs: [{job, last_run}], problems}` |
+| `GET /api/jobs` | Job 목록과 Job 마다 마지막 실행 `{jobs: [{job, last_run, schedule}], problems}` |
 | `POST /api/run` `{job}` | Job 실행 → `{id}`. 같은 Job 이 도는 중이면 409 |
 | `GET /api/runs` | 최근 실행 50개 |
 | `GET /api/runs/{id}` | 실행 하나와 진행 기록 `{run, events}` (마지막 400줄) |
 | `POST /api/runs/{id}/stop` | 멈추기 |
-| `GET /api/flows` | 워크플로우 목록과 마지막 실행 `{flows: [{flow, last_run}], problems}` |
+| `GET /api/flows` | 워크플로우 목록과 마지막 실행 `{flows: [{flow, last_run, schedule, downstream}], problems}` (schedule: `{text, next, paused, missed, missed_at, last_fired, note}`) |
 | `POST /api/flow-run` `{flow}` | 워크플로우 실행 → `{id}`. 도는 중이면 409, 파일에 문제가 있으면 422 |
 | `GET /api/flow-runs` | 최근 워크플로우 실행 30개 (`waiting` 은 승인을 기다리는 단계 수) |
 | `GET /api/flow-runs/{id}` | 실행 하나와 단계들 `{flow_run, steps: [{step_id, kind, needs, status, title, run, note, …}]}` |
 | `POST /api/flow-runs/{id}/stop` | 워크플로우 멈추기 (도는 Job 은 끄고, 기다리던 승인은 멈춤, 남은 단계는 건너뜀) |
 | `POST /api/flow-runs/{id}/decide` `{step, ok, note?}` | 승인(ok: true)·거절(ok: false) |
-| `GET /api/waiting` | 나를 기다리는 일: 승인을 기다리는 워크플로우 단계(`waiting`)와 확인을 기다리는 맡긴 일(`reviews`) |
+| `GET /api/waiting` | 나를 기다리는 일: 승인을 기다리는 워크플로우 단계(`waiting`), 확인을 기다리는 맡긴 일(`reviews`), 예약·연계로 시작해 실패한 워크플로우(`failures`) |
+| `POST /api/schedule` `{key: "flow:<id>" \| "job:<id>", paused?, clear_missed?}` | 예약 켜기·끄기, 놓친 예약 표시 지우기 |
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |

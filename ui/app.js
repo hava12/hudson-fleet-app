@@ -312,7 +312,8 @@
     try { data = await api('/api/waiting') } catch { return }
     const list = data.waiting
     const reviews = data.reviews || []
-    const n = list.length + reviews.length
+    const failures = data.failures || []
+    const n = list.length + reviews.length + failures.length
     const badge = $('waiting-count')
     badge.hidden = n === 0
     badge.textContent = String(n)
@@ -321,6 +322,9 @@
           ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
             h('span', {}, h('b', {}, '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),
+          ...failures.map((f) => h('a', { class: 'wait', href: `#flow-${f.id}` },
+            h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+            h('span', {}, h('b', {}, `${f.trigger_label === '예약' ? '예약' : '연계'} 실행 ${f.status === 'stopped' ? '멈춤' : '실패'}`), h('span', { class: 'wsub' }, cut(f.flow_name, 40))))),
           ...list.map((w) => h('a', { class: 'wait', href: `#flow-${w.flow_run_id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
             h('span', {}, h('b', {}, w.flow_name), h('span', { class: 'wsub' }, cut(w.message || '승인', 40))))),
@@ -332,6 +336,8 @@
 
   const FLOW_EXAMPLE = [
     'name = "README 요약하고 승인"',
+    '# schedule = "매일 09:00"     # 예약 (선택): 평일 09:00, 30분마다, cron "0 9 * * 1-5"',
+    '# after = "다른-워크플로우"    # 연계 (선택): 그 워크플로우가 성공하면 이어서 시작',
     '',
     '[[steps]]',
     'job = "hello"            # jobs/hello.toml',
@@ -341,14 +347,63 @@
     'needs = ["hello"]',
   ].join('\n')
 
+  // ── 예약·연계 ──
+  const WHEN = { success: '성공하면', failure: '실패하면', always: '끝나면' }
+  // 앞날 시각: 오늘·내일·M월 D일 HH:MM
+  function whenNext(sec) {
+    if (!sec) return '-'
+    const d = new Date(sec * 1000)
+    const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    const today = new Date()
+    const tomorrow = new Date()
+    tomorrow.setDate(today.getDate() + 1)
+    if (d.toDateString() === today.toDateString()) return `오늘 ${hm}`
+    if (d.toDateString() === tomorrow.toDateString()) return `내일 ${hm}`
+    return `${d.getMonth() + 1}월 ${d.getDate()}일 ${hm}`
+  }
+  // 예약 한 줄: 예약 글, 다음 실행, 켜기·끄기, 놓친 예약과 [지금 실행]
+  function schedLine(sc, runNow) {
+    if (!sc) return null
+    const set = async (body) => { try { await api('/api/schedule', { key: sc.key, ...body }); tick() } catch (e) { toast(e.message) } }
+    return h('div', { class: 'sched' },
+      h('span', { class: `schip${sc.paused ? ' off' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '예약 ', h('b', {}, sc.text)),
+      h('span', { class: 'sub' }, sc.paused ? '꺼 둠' : `다음 실행 ${whenNext(sc.next)}`),
+      h('button', { class: 'btn ghost sm', type: 'button', onclick: () => set({ paused: !sc.paused }) }, sc.paused ? '켜기' : '끄기'),
+      sc.missed ? h('span', { class: 'smissed' }, `놓친 예약 ${sc.missed}번 (마지막 ${when(sc.missed_at)})`,
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { await set({ clear_missed: true }); runNow() } }, '지금 실행'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => set({ clear_missed: true }) }, '지우기')) : null,
+      sc.note && !sc.missed ? h('span', { class: 'sub snote' }, sc.note) : null)
+  }
+  // 연결된 워크플로우: 앞이 없는 것부터 이어지는 것들을 나무 모양으로
+  function chainView(flows) {
+    const byId = Object.fromEntries(flows.map((x) => [x.flow.id, x]))
+    const roots = flows.filter((x) => !x.flow.after && x.downstream?.length)
+    if (!roots.length) return null
+    const node = (x, how) => h('span', { class: 'cnode' },
+      how && how !== 'success' ? h('small', { class: 'cwhen' }, WHEN[how]) : null,
+      x.flow.schedule ? h('small', { class: 'csched' }, `예약 ${x.flow.schedule}`) : null,
+      h('b', {}, x.flow.name))
+    const walk = (x, how, seen) => {
+      if (seen.has(x.flow.id)) return null
+      seen.add(x.flow.id)
+      const kids = (x.downstream || []).filter((d) => byId[d.id])
+      return h('li', {}, node(x, how), kids.length ? h('ul', {}, kids.map((d) => walk(byId[d.id], d.when, seen))) : null)
+    }
+    return h('div', { class: 'chains' }, h('h3', {}, '이어지는 워크플로우'), h('ul', { class: 'ctree' }, roots.map((r) => walk(r, null, new Set()))))
+  }
+
   async function refreshFlows() {
     let data
     try { data = await api('/api/flows') } catch { return }
-    const rows = data.flows.map(({ flow, last_run: last }) =>
+    const nameOf = (id) => data.flows.find((x) => x.flow.id === id)?.flow.name || id
+    const rows = data.flows.map(({ flow, last_run: last, schedule: sc, downstream = [] }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, flow.name),
-          h('div', { class: 'sub' }, h('code', {}, flow.id), `  단계 ${flow.steps.length}개`)),
+          h('div', { class: 'sub' }, h('code', {}, flow.id), `  단계 ${flow.steps.length}개`),
+          flow.after ? h('div', { class: 'sub flink' }, `← "${nameOf(flow.after.flow)}" 이(가) ${WHEN[flow.after.when] || '끝나면'} 이어서 시작`) : null,
+          downstream.length ? h('div', { class: 'sub flink' }, `끝나면 → ${downstream.map((d) => `${d.name}${d.when !== 'success' ? ` (${WHEN[d.when]})` : ''}`).join(', ')}`) : null,
+          schedLine(sc, () => runFlow(flow.id))),
         last
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#flow-${last.id}`), 'aria-label': `${flow.name} 마지막 실행 보기` },
               pill(last.waiting ? 'waiting' : last.status), h('span', { class: 'sub' }, when(last.started_at)))
@@ -358,7 +413,7 @@
     const empty = h('div', { class: 'empty' },
       h('p', {}, h('code', {}, `${data.jobs_dir}/flows/이름.toml`), ' 파일을 만들면 여기에 나타나요. needs 로 앞 단계를 적고, approve 로 승인 칸을 넣어요.'),
       h('pre', {}, FLOW_EXAMPLE))
-    $('flows').replaceChildren(...(rows.length ? rows : [empty]), ...problems)
+    fill($('flows'), chainView(data.flows), ...(rows.length ? rows : [empty]), ...problems)
   }
 
   async function refreshFlowRuns() {
@@ -368,6 +423,7 @@
       h('button', { class: `row run${r.id === sel.flowRun ? ' sel' : ''}`, type: 'button', onclick: () => go(`#flow-${r.id}`) },
         pill(r.waiting ? 'waiting' : r.status),
         h('span', { class: 'grow title' }, r.flow_name),
+        r.trigger_label ? h('span', { class: 'tlabel' }, r.trigger_label) : null,
         h('span', { class: 'sub nowrap' }, `${when(r.started_at)}, ${took(r.started_at, r.ended_at)}`)))
     $('flow-runs').replaceChildren(...(rows.length ? rows : [h('p', { class: 'sub' }, '아직 실행한 적이 없어요.')]))
   }
@@ -512,7 +568,8 @@
         h('h2', {}, fr.flow_name),
         pill(waiting.length ? 'waiting' : fr.status),
         fr.status === 'running' ? h('button', { class: 'btn ghost', type: 'button', onclick: () => stopFlow(fr.id) }, '멈추기') : null),
-      h('dl', { class: 'meta' }, item('실행', `#${fr.id}`), item('시작', when(fr.started_at)), item('걸린 시간', took(fr.started_at, fr.ended_at))),
+      h('dl', { class: 'meta' }, item('실행', `#${fr.id}`), item('누가', fr.trigger_label || '사람'), item('시작', when(fr.started_at)), item('걸린 시간', took(fr.started_at, fr.ended_at))),
+      data.upstream ? h('details', { class: 'tmore' }, h('summary', {}, '앞 워크플로우에서 넘어온 것 (첫 단계 지시문 앞에 붙음)'), h('pre', { class: 'upstream' }, data.upstream)) : null,
       progress(steps),
       fr.error ? h('p', { class: 'error' }, fr.error) : null,
       graph(steps),
@@ -558,17 +615,19 @@
     'tools = ["Read"]',
     'model = "haiku"',
     'timeout = "5m"',
+    '# schedule = "평일 09:00"     # 예약 (선택)',
   ].join('\n')
 
   async function refreshJobs() {
     let data
     try { data = await api('/api/jobs') } catch { return }
-    const rows = data.jobs.map(({ job, last_run: last }) =>
+    const rows = data.jobs.map(({ job, last_run: last, schedule: sc }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, job.name),
           h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder}`),
-          job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null),
+          job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null,
+          schedLine(sc, () => runJob(job.id))),
         last
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
@@ -587,6 +646,7 @@
       h('button', { class: `row run${r.id === sel.run ? ' sel' : ''}`, type: 'button', onclick: () => go(`#run-${r.id}`) },
         pill(r.status),
         h('span', { class: 'grow title' }, r.job_name),
+        r.trigger === 'schedule' ? h('span', { class: 'tlabel' }, '예약') : null,
         h('span', { class: 'sub nowrap' }, `${when(r.started_at)}, ${took(r.started_at, r.ended_at)}`)))
     $('runs').replaceChildren(...(rows.length ? rows : [h('p', { class: 'sub' }, '아직 실행한 적이 없어요.')]))
   }

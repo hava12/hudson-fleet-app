@@ -20,6 +20,7 @@ pub mod job;
 pub mod live;
 pub mod records;
 pub mod runner;
+pub mod schedule;
 pub mod talk;
 
 use serde::Serialize;
