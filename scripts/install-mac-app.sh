@@ -89,7 +89,8 @@ fi
 # 앱을 끄고 (앱 터미널 안의 Claude Code 는 대화를 저장하고 끝난다) 바꿔 끼운 뒤 다시 켠다
 osascript -e 'quit app "hudson-fleet"' >/dev/null 2>&1 || true
 for _ in $(seq 1 20); do
-  pgrep -f "$APP/Contents/MacOS/hudson-fleet-app\$" >/dev/null || break
+  # -a: 앱 터미널 안에서 돌린 경우 앱이 이 스크립트의 조상이라 -a 없이는 보이지 않는다 (macOS pgrep)
+  pgrep -a -f "$APP/Contents/MacOS/hudson-fleet-app\$" >/dev/null || break
   sleep 1
 done
 rm -rf "$APP"
