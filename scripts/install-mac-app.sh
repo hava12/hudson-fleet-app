@@ -35,6 +35,19 @@ if [ "$build" = 1 ]; then
   (cd app && cargo tauri build)
 fi
 [ -d "$NEW" ] || { echo "빌드한 앱이 없어요: $NEW" >&2; exit 1; }
+
+# 설치는 하나만: 앞서 기다리던 설치가 있으면 그것을 멈추고 이것이 맡는다 (가장 새 빌드를 넣으므로 두 번 껐다 켜지 않게)
+mkdir -p "$DATA"
+LOCK="$DATA/install.pid"
+if [ -f "$LOCK" ]; then
+  old=$(cat "$LOCK" 2>/dev/null || true)
+  if [ -n "$old" ] && [ "$old" != "$$" ] && ps -p "$old" -o command= 2>/dev/null | grep -q "install-mac-app.sh"; then
+    kill "$old" 2>/dev/null || true
+    echo "앞서 기다리던 설치(pid $old)를 멈추고 이어 맡아요"
+  fi
+fi
+echo $$ > "$LOCK"
+trap '[ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] && rm -f "$LOCK"' EXIT
 sleep "$after"
 
 # 앱 터미널 세션이 모두 쉬는 중일 때만 (10초 동안 이어서 쉬면) 설치한다
@@ -55,6 +68,13 @@ print(" ".join((x.get("title") or x["sid"][:8]) for x in l if x.get("term") and 
     sleep 5
   done
 fi
+
+# 기다리는 동안 앱을 새로 빌드하고 있을 수 있다: 빌드한 앱이 10초 동안 바뀌지 않을 때 넣는다 (반쯤 쓴 것을 넣지 않게)
+for _ in $(seq 1 120); do
+  newest=$(/usr/bin/find "$NEW" -type f -mtime -10s 2>/dev/null | head -1)
+  [ -z "$newest" ] && break
+  sleep 5
+done
 
 # 지금 앱 터미널에서 도는 세션을 terms.json 에 더한다 (이미 적힌 것은 그대로)
 mkdir -p "$DATA"
