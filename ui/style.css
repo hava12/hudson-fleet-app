@@ -343,8 +343,16 @@ a.pill:hover { outline: 1px solid #8d9299; }
 body.dragging, body.dragging * { cursor: grabbing !important; }
 body.dragging .bcol.over { background: #fff; border: 2px dashed var(--ink); padding: 11px 9px; }
 body.dragging .bcol.nodrop { opacity: .45; }
-.bdetail { position: fixed; top: 0; right: 0; bottom: 0; z-index: 30; width: min(440px, 100vw); padding: 20px 22px 32px; overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -18px 0 40px rgba(17, 18, 20, .14); display: flex; flex-direction: column; gap: 14px; }
+.bdetail { position: fixed; top: 0; right: 0; bottom: 0; z-index: 30; width: min(var(--bw, 440px), 100vw); padding: 20px 22px 32px; overflow-y: auto; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -18px 0 40px rgba(17, 18, 20, .14); display: flex; flex-direction: column; gap: 14px; }
 .bdetail .dhead { justify-content: space-between; }
+.bresize { position: fixed; top: 0; bottom: 0; right: calc(min(var(--bw, 440px), 100vw) - 5px); width: 10px; cursor: col-resize; z-index: 31; touch-action: none; }
+.bresize::after { content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; background: transparent; transition: background .12s; }
+.bresize:hover::after, .bresize:focus-visible::after, body.resizing .bresize::after { background: var(--blue); }
+.bresize:focus-visible { outline: none; }
+body.resizing, body.resizing * { cursor: col-resize !important; user-select: none !important; -webkit-user-select: none !important; }
+/* 넓은 화면에서는 패널 폭만큼 보드를 비켜 두어 카드가 가려지지 않게 */
+@media (min-width: 1100px) { body.bpanel #view-tasks { padding-right: calc(var(--bw, 440px) - 16px); } }
+
 .bclose { margin-left: auto; }
 .btitle { font-size: 20px; line-height: 1.35; font-weight: 600; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .bmetas { margin: 0; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }

@@ -828,16 +828,60 @@ window.HFViews = (() => {
     renderTaskDetail(all)
   }
 
+  // ── 사이드 패널 폭: 왼쪽 가장자리를 끌어 바꾼다 (두 번 누르면 처음 폭, 화살표 키로도) ──
+  const PANEL_W = 440
+  const panelMax = () => Math.max(360, window.innerWidth - 260)
+  function setPanelWidth(w, save) {
+    const v = Math.round(Math.min(panelMax(), Math.max(340, w)))
+    document.documentElement.style.setProperty('--bw', `${v}px`)
+    bst.handle?.setAttribute('aria-valuenow', String(v))
+    if (save) store.set('boardw', String(v))
+    return v
+  }
+  setPanelWidth(Number(store.get('boardw', String(PANEL_W))) || PANEL_W, false)
+  function panelHandle() {
+    if (bst.handle) return bst.handle
+    const el = HF.h('div', { class: 'bresize', role: 'separator', 'aria-orientation': 'vertical', 'aria-label': '패널 폭 (끌거나 화살표 키, 두 번 누르면 처음 폭)', tabindex: 0, 'aria-valuemin': 340, title: '끌어서 폭 바꾸기 · 두 번 누르면 처음 폭' })
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      el.setPointerCapture(e.pointerId)
+      document.body.classList.add('resizing')
+      const move = (ev) => setPanelWidth(window.innerWidth - ev.clientX, false)
+      const up = (ev) => {
+        el.removeEventListener('pointermove', move)
+        el.removeEventListener('pointerup', up)
+        el.removeEventListener('pointercancel', up)
+        document.body.classList.remove('resizing')
+        setPanelWidth(window.innerWidth - ev.clientX, true)
+      }
+      el.addEventListener('pointermove', move)
+      el.addEventListener('pointerup', up)
+      el.addEventListener('pointercancel', up)
+    })
+    el.addEventListener('dblclick', () => setPanelWidth(PANEL_W, true))
+    el.addEventListener('keydown', (e) => {
+      const cur = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--bw'), 10) || PANEL_W
+      if (e.key === 'ArrowLeft') { e.preventDefault(); setPanelWidth(cur + 40, true) }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); setPanelWidth(cur - 40, true) }
+    })
+    bst.handle = el
+    setPanelWidth(Number(store.get('boardw', String(PANEL_W))) || PANEL_W, false)
+    return el
+  }
+  window.addEventListener('resize', () => { if (bst.handle) setPanelWidth(parseInt(getComputedStyle(document.documentElement).getPropertyValue('--bw'), 10) || PANEL_W, false) })
+
   // 옆 칸: 고른 카드의 자세한 내용과 옮기기 버튼 (끌어 놓기를 못 쓸 때도 같은 일을 한다)
   function renderTaskDetail(all) {
     const { h } = HF
     const box = $('board-detail')
     const t = bst.sel ? all.find((x) => x.id === bst.sel) : null
+    document.body.classList.toggle('bpanel', !!bst.sel)
     if (!bst.sel) { box.hidden = true; return }
     box.hidden = false
     const close = h('button', { class: 'btn ghost sm bclose', type: 'button', 'aria-label': '닫기', onclick: () => HF.go('#tasks') }, '닫기')
     if (!t) {
-      box.replaceChildren(h('div', { class: 'dhead' }, h('h2', {}, `작업 #${bst.sel}`), close),
+      box.replaceChildren(panelHandle(), h('div', { class: 'dhead' }, h('h2', {}, `작업 #${bst.sel}`), close),
         h('p', { class: 'sub' }, '이 작업은 지금 보드에 없어요. 끝난 지 오래됐거나 숨긴 프로젝트의 일일 수 있어요.'))
       return
     }
@@ -867,6 +911,7 @@ window.HFViews = (() => {
           st.projects.filter((p) => p.status !== 'done' || p.id === t.project_id).map((p) => h('option', { value: p.id, selected: p.id === t.project_id }, p.name)))
       : null
     box.replaceChildren(...[
+      panelHandle(),
       h('div', { class: 'dhead' }, h('span', { class: 'sub' }, `작업 #${t.id}`), close),
       h('h2', { class: 'btitle' }, t.text),
       h('div', { class: 'chips' },
