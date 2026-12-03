@@ -1106,38 +1106,28 @@ window.HFViews = (() => {
   async function newSession() {
     let folders = []
     try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
-    const home = st.graph?.home
-    const opts = folders.map((f) => ({ value: f, label: tilde(f, home) }))
+    const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
+    const suggest = folders.map((f) => ({ value: tilde(f, home) }))
     const r = await HF.ask({
       title: '새 세션',
-      body: '앱 터미널: Claude Code 화면을 앱 안 터미널에 그대로 띄워 직접 쳐요 (허락도 터미널에서). 대화창: 말풍선으로 보고, 허락은 카드로 물어요.\n어느 쪽이든 앱을 끄면 세션도 끝나요. 대화는 남아 이어 열 수 있어요.',
+      body: '앱 안 터미널에 Claude Code 를 화면 그대로 띄워요. 대화 위쪽의 [대화]를 누르면 말풍선으로도 보고 입력창으로 보낼 수 있어요.\n앱을 끄면 세션도 끝나요. 대화는 남아 이어 열 수 있어요.',
       ok: '시작', wide: true,
       fields: [
-        { label: '열 곳', options: [{ value: 'term', label: '앱 터미널 (Claude Code 화면 그대로)' }, { value: 'app', label: '대화창 (말풍선, 앱 세션)' }], value: 'term' },
-        opts.length ? { label: '폴더', options: opts, value: opts[0].value } : { label: '폴더', value: '', placeholder: '~/dev/my-project' },
-        ...(opts.length ? [{ label: '다른 폴더 (적으면 이걸로)', value: '', placeholder: '~/dev/my-project' }] : []),
+        {
+          label: '폴더', value: suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
+          pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await HF.api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { HF.toast(e.message); return '' } } },
+        },
         { label: '모델', options: optList(MODELS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
         { label: 'effort', options: optList(EFFORTS).map((o) => (o.value ? o : { ...o, label: '기본값' })), value: '' },
         { label: '첫 마디 (선택)', value: '', multiline: true, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' },
       ],
     })
     if (!r) return
-    const kind = r.shift()
-    const [folder, other, model, effort, text] = opts.length ? r : [r[0], '', r[1], r[2], r[3]]
-    const where = (other || '').trim() || folder
-    if (!where) { HF.toast('폴더를 골라 주세요'); return }
-    if (kind === 'term') {
-      try {
-        const q = await HF.api('/api/term/start', { folder: where, model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
-        sst.view[q.sid] = 'term'
-        HF.go(`#session-${q.sid}`)
-      } catch (e) { HF.toast(e.message) }
-      return
-    }
-    HF.toast('앱 세션을 띄우는 중… (몇 초)')
+    const [folder, model, effort, text] = r
+    if (!folder.trim()) { HF.toast('폴더를 골라 주세요'); return }
     try {
-      const q = await HF.api('/api/host/start', { folder: where, model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
-      HF.toast('앱 세션을 시작했어요')
+      const q = await HF.api('/api/term/start', { folder: folder.trim(), model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
+      sst.view[q.sid] = 'term'
       HF.go(`#session-${q.sid}`)
     } catch (e) { HF.toast(e.message) }
   }
@@ -1241,7 +1231,7 @@ window.HFViews = (() => {
     }
     if (tools) out.push(toolBox(tools))
     for (const p of pending) {
-      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : p.via === 'term' ? '터미널에 쳐 넣었어요' : '전달했어요. 답을 기다려요'
+      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : p.via === 'term' ? (p.started ? '앱 터미널로 이어 열고 보냈어요' : '터미널에 쳐 넣었어요') : '전달했어요. 답을 기다려요'
       out.push(h('div', { class: `msg me pend${p.state === 'failed' ? ' fail' : ''}` }, h('span', { class: 'who' }, app ? '나' : '나 (앱에서)'), h('div', { class: 'bub' }, p.text), h('span', { class: 'who' }, state)))
     }
     return out
@@ -1315,7 +1305,7 @@ window.HFViews = (() => {
       : termId ? '앱 터미널에서 도는 세션이에요. 여기 적은 말은 그 터미널에 직접 쳐 넣어요 (/ 명령도 돼요). 허락 같은 질문은 [터미널] 보기에서 답해요.'
       : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. 허락이 필요한 일은 이 위에 카드로 물어요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
-        : `끝난 세션이에요. 보내면 같은 번호를 앱 세션으로 이어서 열어요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
+        : `끝난 세션이에요. 보내면 같은 번호를 앱 터미널로 이어 열고 그 말을 보내요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
   }
 
   // ── 앱 세션이 묻는 것: 허락 카드와 보기 질문 ──
@@ -1510,7 +1500,7 @@ window.HFViews = (() => {
       p.state = 'sent'
       p.via = r.via
       p.started = !!r.started
-      if (r.started) HF.toast('끝난 세션을 앱 세션으로 이어서 열었어요')
+      if (r.started) { HF.toast('끝난 세션을 앱 터미널로 이어 열고 보냈어요'); sst.view[sid] = 'term' }
     } catch (e) {
       p.state = 'failed'
       p.error = e.message

@@ -393,6 +393,8 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .reqinfo { font-size: 14px; color: var(--ink2); overflow-wrap: anywhere; }
 .reqinfo code { color: var(--ink); }
 .ask.wide { width: min(760px, calc(100vw - 32px)); }
+.ask-row { display: flex; gap: 8px; align-items: center; }
+.ask-row input { flex: 1; min-width: 0; }
 .ask form { max-height: calc(100vh - 48px); overflow-y: auto; }
 .ask.wide .ask-field textarea { font-family: var(--mono); font-size: 13.5px; line-height: 1.5; }
 

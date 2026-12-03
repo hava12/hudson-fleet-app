@@ -74,6 +74,7 @@
 
   // 확인·입력 창. Mac 앱의 웹뷰(wry)는 confirm·prompt 를 띄우지 못해 늘 취소로 끝나므로 화면 안에 직접 그린다.
   // 칸이 없으면 확인을 누를 때 true, 칸이 있으면 입력한 값들의 배열, 취소하면 null.
+  // 글 칸에 suggest: [{value, label}] 를 주면 고를 수 있는 후보가 뜨고, pick: {label, run: async (지금 값) => 새 값} 을 주면 옆에 버튼이 생긴다
   function ask({ title, body = '', ok = '확인', danger = false, fields = [], wide = false }) {
     const dlg = $('ask')
     dlg.classList.toggle('wide', wide)
@@ -84,8 +85,21 @@
       ? h('select', { id: `ask-f${i}` }, f.options.map((o) => h('option', { value: o.value, selected: o.value === f.value, disabled: !!o.disabled }, o.label)))
       : f.multiline
         ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: f.rows || 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
-        : h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '' }))
-    $('ask-fields').replaceChildren(...fields.map((f, i) => h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), inputs[i])))
+        : h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '', list: f.suggest?.length ? `ask-l${i}` : null, autocomplete: 'off' }))
+    const extra = (f, i) => {
+      const parts = []
+      if (f.suggest?.length) parts.push(h('datalist', { id: `ask-l${i}` }, f.suggest.map((o) => h('option', { value: o.value }, o.label || ''))))
+      if (!f.pick) return parts
+      const btn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+        btn.disabled = true
+        try { const v = await f.pick.run(inputs[i].value); if (v) inputs[i].value = v } finally { btn.disabled = false; inputs[i].focus() }
+      } }, f.pick.label)
+      return [h('div', { class: 'ask-row' }, inputs[i], btn), ...parts]
+    }
+    $('ask-fields').replaceChildren(...fields.map((f, i) => {
+      const more = f.options || f.multiline ? [] : extra(f, i)
+      return h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), ...(more.length && f.pick ? more : [inputs[i], ...more]))
+    }))
     $('ask-ok').textContent = ok
     $('ask-ok').classList.toggle('danger', danger)
     return new Promise((resolve) => {

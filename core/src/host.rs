@@ -99,6 +99,8 @@ pub struct Host {
     map: Mutex<HashMap<String, Arc<Hosted>>>,
     /// 가장 최근에 받은 명령 목록 (끝난 세션 입력창의 자동완성에 쓴다)
     last_cmds: Arc<Mutex<Commands>>,
+    /// 폴더마다 받아 둔 명령 목록 (앱 세션이 없을 때 잠깐 띄워 받은 것)
+    probed: Mutex<HashMap<String, Commands>>,
 }
 
 /// 새 앱 세션 띄우기
@@ -132,7 +134,7 @@ pub fn new_sid() -> String {
 
 impl Host {
     pub fn new(claude: &str, live: Arc<Live>) -> Self {
-        Self { claude: claude.to_string(), live, map: Mutex::default(), last_cmds: Arc::default() }
+        Self { claude: claude.to_string(), live, map: Mutex::default(), last_cmds: Arc::default(), probed: Mutex::default() }
     }
 
     fn get(&self, sid: &str) -> Option<Arc<Hosted>> {
@@ -326,6 +328,59 @@ impl Host {
 /// 답에 담은 모드 바꾸기 (세션 동안 파일 고치기 허락)
 fn reply_mode(resp: &Value) -> Option<&str> {
     resp["updatedPermissions"].as_array()?.iter().find(|p| p["type"] == "setMode").and_then(|p| p["mode"].as_str())
+}
+
+impl Host {
+    /// 그 폴더에서 쓸 수 있는 `/` 명령. 앱 세션이 없어도 되게 Claude Code 를 잠깐 띄워 시작 인사로만 받는다
+    /// (모델을 부르지 않고 대화도 남기지 않음). 폴더마다 한 번 받아 둔다. 프로젝트 스킬이 폴더마다 달라서다
+    pub fn commands_in(&self, folder: &str) -> Commands {
+        if let Some(c) = self.probed.lock().unwrap_or_else(|e| e.into_inner()).get(folder) {
+            return c.clone();
+        }
+        let c = self.probe(folder).unwrap_or_default();
+        if !c.commands.is_empty() {
+            self.probed.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.to_string(), c.clone());
+            *self.last_cmds.lock().unwrap_or_else(|e| e.into_inner()) = c.clone();
+        }
+        c
+    }
+
+    fn probe(&self, folder: &str) -> Option<Commands> {
+        if !Path::new(folder).is_dir() {
+            return None;
+        }
+        let mut cmd = Command::new(&self.claude);
+        cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence"])
+            .current_dir(folder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for v in SESSION_VARS {
+            cmd.env_remove(v);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let out = child.stdout.take()?;
+        let _ = writeln!(stdin, "{}", json!({ "type": "control_request", "request_id": "hf-init", "request": { "subtype": "initialize" } }));
+        let _ = stdin.flush();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if v["type"] == "control_response" && v["response"]["request_id"] == "hf-init" {
+                    let _ = tx.send(v);
+                    break;
+                }
+            }
+        });
+        let v = rx.recv_timeout(Duration::from_secs(20)).ok();
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        let commands = v?["response"]["response"]["commands"].as_array()?.clone();
+        // 터미널에서는 터미널 전용 명령도 되므로 비워 둔다
+        Some(Commands { commands, terminal_only: Vec::new() })
+    }
 }
 
 fn write_line(h: &Hosted, v: &Value) -> Result<(), String> {
@@ -558,6 +613,12 @@ done
         wait("오류로 끝남", || host.state(&sid).is_some_and(|s| !s.alive));
         assert!(host.state(&sid).unwrap().error.unwrap().contains("망가짐"));
         assert!(host.start(Start { folder: "/no/such", resume: None, extra: &[], text: None }).is_err());
+        // 앱 세션 없이 폴더의 명령 목록만 받기 (대화를 남기지 않는 시작 인사만)
+        let c = host.commands_in(&folder);
+        assert_eq!(c.commands.len(), 2);
+        assert!(c.terminal_only.is_empty());
+        assert!(std::fs::read_to_string(dir.join("args.log")).unwrap().contains("--no-session-persistence"));
+        assert!(host.commands_in("/no/such").commands.is_empty());
         assert!(host.start(Start { folder: &folder, resume: Some("x"), extra: &[], text: None }).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

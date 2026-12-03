@@ -313,6 +313,7 @@ impl Server {
             .route("/api/term/start", post(term_start))
             .route("/api/term/close", post(term_close))
             .route("/api/term/ws", get(term_ws))
+            .route("/api/pick-folder", post(pick_folder))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
@@ -912,10 +913,12 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             fleet_core::talk::relay(&claude, a["name"].as_str().unwrap_or(""), a["kind"].as_str().unwrap_or(""), &text)?;
             return Ok(json!({ "via": "message" }));
         }
-        // 끝난 세션: 같은 번호를 앱 세션으로 이어서 열고 그 말을 보낸다
-        let folder = st.live.cwd_of(&b.sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
-        let sid = st.host.start(HostStart { folder: &folder, resume: Some(&b.sid), extra: &extra, text: Some(&text) })?;
-        Ok(json!({ "via": "app", "sid": sid, "started": true }))
+        // 끝난 세션: 같은 번호를 앱 터미널로 이어서 열고 그 말을 첫 마디로 보낸다
+        let r = open_term(
+            &st,
+            &TermStartBody { folder: None, resume: Some(b.sid.clone()), model: b.model.clone(), effort: b.effort.clone(), cols: None, rows: None, text: Some(text.clone()) },
+        )?;
+        Ok(json!({ "via": "term", "sid": r["sid"], "term": r["id"], "started": true }))
     })
     .await;
     reply(r)
@@ -1017,8 +1020,13 @@ struct TermStartBody {
 
 /// 앱 안 터미널에서 Claude Code 를 화면 그대로 띄운다 (새 세션 또는 끝난 세션 이어 열기) → {id, sid}
 async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
-    reply(
-        blocking(move || -> Result<Value, String> {
+    reply(blocking(move || open_term(&st, &b)).await)
+}
+
+/// 앱 터미널에서 claude 띄우기: 새 세션은 --session-id <새 번호>, 이어 열기는 --resume <세션 id>, 첫 마디는 인자로
+fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    {
+        {
             let mut args: Vec<String> = Vec::new();
             let (folder, sid) = match b.resume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(sid) => {
@@ -1060,6 +1068,50 @@ async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
                 rows: b.rows.unwrap_or(30),
             })?;
             Ok(json!({ "id": id, "sid": sid }))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PickFolderBody {
+    /// 처음 보여 줄 폴더 (없으면 홈)
+    #[serde(default)]
+    start: Option<String>,
+}
+
+/// [Finder에서 고르기]: Mac 의 폴더 고르기 창을 띄워 고른 폴더를 돌려준다 → {path} (취소하면 path 가 null)
+async fn pick_folder(Json(b): Json<PickFolderBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let start = b.start.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(expand).filter(|p| p.is_dir()).unwrap_or_else(|| expand("~"));
+            // 폴더 이름은 인자로 넘겨 스크립트에 섞이지 않게. 취소(-128)면 빈 글
+            let script = [
+                "on run argv",
+                "activate",
+                "try",
+                "set p to choose folder with prompt \"세션을 열 폴더를 고르세요\" default location (POSIX file (item 1 of argv))",
+                "on error number -128",
+                "return \"\"",
+                "end try",
+                "return POSIX path of p",
+                "end run",
+            ];
+            let mut cmd = std::process::Command::new("osascript");
+            for line in script {
+                cmd.args(["-e", line]);
+            }
+            let out = cmd.arg(start.as_os_str()).output().map_err(|e| format!("폴더 고르기 창을 띄우지 못했어요: {e}"))?;
+            // 고른 뒤 이 앱 창을 다시 앞으로 (Mac 앱으로 돌 때)
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(bundle) = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app"))
+            {
+                let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
+            }
+            if !out.status.success() {
+                return Err(format!("폴더 고르기 창 오류: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(json!({ "path": if path.is_empty() { Value::Null } else { Value::from(path) } }))
         })
         .await,
     )
@@ -1167,7 +1219,21 @@ struct MaybeSid {
 
 /// 입력창 / 자동완성: 그 세션에서 쓸 수 있는 명령 {commands: [{name, description, argumentHint, aliases}], terminal_only}
 async fn host_commands(State(st): S, axum::extract::Query(q): axum::extract::Query<MaybeSid>) -> Json<Value> {
-    Json(json!(st.host.commands(q.sid.as_deref())))
+    Json(
+        blocking(move || {
+            let sid = q.sid.as_deref();
+            if let Some(s) = sid.filter(|s| st.host.is_hosted(s)) {
+                return json!(st.host.commands(Some(s)));
+            }
+            // 앱 터미널·끝난 세션: 그 폴더에서 받은 목록 (프로젝트 스킬 포함)
+            let folder = sid
+                .and_then(|s| st.live.cwd_of(s).or_else(|| st.terms.by_sid(s).map(|t| t.folder)))
+                .unwrap_or_else(|| expand("~").to_string_lossy().into_owned());
+            let c = st.host.commands_in(&folder);
+            if c.commands.is_empty() { json!(st.host.commands(None)) } else { json!(c) }
+        })
+        .await,
+    )
 }
 
 /// [새 세션] 창의 폴더 고르기: 앱 세션·열린 세션·최근 세션의 폴더 (있는 것만, 겹치면 하나)
