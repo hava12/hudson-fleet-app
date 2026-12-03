@@ -175,8 +175,8 @@ window.HFEdit = (() => {
     const state = h('span', { class: 'sub fedstate', 'aria-live': 'polite' })
     const save = h('button', { class: 'btn', type: 'button', onclick: () => saveFlow() }, '저장')
     const run = h('button', { class: 'btn ghost', type: 'button', onclick: () => runFlow() }, '실행')
-    const del = h('button', { class: 'btn ghost', type: 'button', onclick: () => deleteFlow() }, '지우기')
-    const shut = h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
+    const del = h('button', { class: 'btn quiet danger-text', type: 'button', onclick: () => deleteFlow() }, '지우기')
+    const shut = h('button', { class: 'btn quiet', type: 'button', onclick: async () => {
       if (ed.dirty && !(await HF().ask({ title: '저장하지 않고 닫을까요?', body: '고친 내용이 저장되지 않았어요. 닫으면 버려요.', ok: '버리고 닫기', danger: true }))) return
       ed = null
       HF().go('#flows')
@@ -326,7 +326,7 @@ window.HFEdit = (() => {
       const b = stepOf(sel.to)
       const nm = (x) => (x.kind === 'approve' ? '승인' : jobName(x.job))
       el.insp.replaceChildren(h('h3', {}, '선'), h('p', {}, `"${nm(a)}" 이(가) 성공하면 "${nm(b)}" 이(가) 돌아요.`),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => removeSel() }, '선 지우기'))
+        h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: () => removeSel() }, '선 지우기'))
       return
     }
     const st = stepOf(sel.id)
@@ -349,7 +349,7 @@ window.HFEdit = (() => {
     parts.push(h('div', { class: 'fedlink' }, h('label', { class: 'fedf col', for: 'fed-link' }, '다음 단계로 잇기', linkSel),
       h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { const to = linkSel.value; if (to) link(st.id, to) } }, '잇기')))
     if (st.needs.length) parts.push(h('p', { class: 'sub' }, `앞 단계: ${st.needs.map((n) => { const x = stepOf(n); return x ? (x.kind === 'approve' ? '승인' : jobName(x.job)) : n }).join(', ')}`))
-    parts.push(h('button', { class: 'btn ghost sm danger-text', type: 'button', onclick: () => removeSel() }, '단계 빼기'))
+    parts.push(h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: () => removeSel() }, '단계 빼기'))
     el.insp.replaceChildren(...parts)
   }
 

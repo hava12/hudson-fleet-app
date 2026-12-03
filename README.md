@@ -335,7 +335,7 @@ job = "summarize"
 | `core/` | 실행기·DB·Job 파일 (서버와 Mac 앱이 같이 쓰는 Rust 라이브러리) |
 | `daemon/` | 서버(`lib.rs`, Mac 앱도 씀)와 실행 파일 `hudson-fleet`: `serve`, `mcp`(작업 기록 도구), `import-old`(기존 hudson-fleet 데이터 가져오기) |
 | `app/` | Mac 앱 (Tauri). 창·메뉴 막대·서버 |
-| `ui/` | 화면 (HTML·JS·CSS). 브라우저와 앱 창이 같이 씀. `ui/vendor/` 는 터미널 화면(xterm.js) |
+| `ui/` | 화면 (HTML·JS·CSS). 브라우저와 앱 창이 같이 씀. `ui/vendor/` 는 터미널 화면(xterm.js). 화면 디자인 규칙(색·단추 네 가지·입력 칸·전환)은 `ui/style.css` 맨 위 머리말과 `:root` 값 |
 | `examples/` | 예시 Job |
 | `scripts/` | `install-mac-app.sh`: 앱 빌드·설치 (앱 터미널 세션은 다시 켤 때 이어 열림) |
 | `extras/` | 기존 hudson-fleet 의 기획 스킬·에이전트 (2단계에서 쓸 예정, 아직 설치하지 않음) |

@@ -351,7 +351,7 @@ window.HFViews = (() => {
       h('div', { class: 'dhead' },
         h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
         node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sid, o.title || node?.label || '', !!node, reload) }, '이름 바꾸기'),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sid, o.title || node?.label || '', !!node, reload) }, '이름 바꾸기'),
         h('a', { class: 'btn ghost sm linkbtn', href: `#session-${sid}` }, '대화 열기'),
         node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 세션을 끝낼까요?', body: '하던 일이 멈춥니다.', ok: '세션 끝내기', danger: true }))) return
@@ -1088,7 +1088,7 @@ window.HFViews = (() => {
       $('sess-filter').replaceChildren(
         h('div', { class: 'sfrow' },
           h('button', { class: 'sidetog light', type: 'button', 'aria-label': '세션 목록 숨기기', title: '세션 목록 숨기기', 'aria-controls': 'sess-side', onclick: () => setList(false) }, panelIcon('close')),
-          h('button', { class: 'btn snew', type: 'button', onclick: newSession }, '+ 새 세션')),
+          h('button', { class: 'btn ghost snew', type: 'button', onclick: newSession }, '+ 새 세션')),
         sst.qInput)
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
@@ -1386,19 +1386,19 @@ window.HFViews = (() => {
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
-        SOLO ? null : h('button', { class: 'btn ghost sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
+        SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
-        app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
-        app ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+        app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
+        app ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
           hostAct('stop', '세션을 닫았어요')
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
-        d.live && !app && !termId && x.closable ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
+        d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
           ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
-        termId ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+        termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,

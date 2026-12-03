@@ -1,5 +1,10 @@
-/* 시안(https://claude.ai/artifact/He2CMgx5bMb8aM7QtPC3DY)의 색과 모양을 따른다.
-   주황은 "나를 기다리는 것"에만 쓴다. 바깥 글꼴을 받지 않고 시스템 글꼴만 쓴다. */
+/* hudson-fleet 디자인 시스템 (시안 https://claude.ai/artifact/He2CMgx5bMb8aM7QtPC3DY 의 색과 모양에서).
+   - 색: 알루미늄 회색 바탕, 검은 메뉴, 글은 먹색. 주황은 "나를 기다리는 것"에만, 파랑은 초점·고른 것·도는 중에만.
+   - 단추는 네 가지: 주(.btn, 검정, 한 화면·칸에 하나) · 보통(.btn.ghost, 흰 바탕+옅은 테두리) ·
+     조용한(.btn.quiet, 글자만, 올리면 옅은 바탕: 닫기·이름 바꾸기처럼 덜 중요한 것) · 위험(.danger 빨강 바탕은 확인 창에만, 줄 안에서는 .quiet.danger-text 빨간 글자).
+   - 크기: 32px(.sm 28px), 모서리 7px, 글자 13.5px 500. 입력 칸도 같은 높이·모서리·테두리.
+   - 전환(세그먼트): 회색 판 위에 고른 칸만 흰 바탕으로 떠오른다 (Mac 방식). 검게 칠하지 않는다.
+   - 바깥 글꼴을 받지 않고 시스템 글꼴만 쓴다. */
 :root {
   --ground: #ebecee;
   --panel: #ffffff;
@@ -17,6 +22,15 @@
   --fail: #b3261e;
   --sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  /* 컨트롤 */
+  --c-h: 32px;
+  --c-h-sm: 28px;
+  --c-r: 7px;
+  --c-fs: 13.5px;
+  --c-line: #cdd1d6;
+  --c-hover: rgba(17, 18, 20, .06);
+  --c-press: rgba(17, 18, 20, .11);
+  --ring: 0 0 0 3px rgba(31, 94, 255, .28);
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
@@ -44,7 +58,11 @@ a { color: var(--ink); }
 /* 세션 창(새 창): 메뉴·목록·도구 줄 없이 그 세션만 */
 body.solo .side, body.solo .sideopen, body.solo #sess-side, body.solo #sess-bar { display: none !important; }
 body.solo[data-view="sessions"] .main { padding: 8px !important; }
-.iconbtn { width: 34px; padding: 0; display: inline-grid; place-items: center; }
+.btn.iconbtn { width: var(--c-h); padding: 0; }
+.btn.sm.iconbtn { width: var(--c-h-sm); padding: 0; }
+.btn svg { flex: none; }
+/* 목록 한 줄의 단추 묶음: 오른쪽에 모아 둔다 (좁으면 묶음째 아래로) */
+.racts { display: flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
 .pbtn svg { vertical-align: middle; }
 /* 메뉴를 숨겼을 때: 왼쪽에 얇은 띠(hudson-fleet 표시)만 남고, 띠를 누르면 메뉴가 다시 보인다 */
 .sideopen { display: none; }
@@ -99,9 +117,22 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .last { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; padding: 4px; border-radius: 8px; }
 .last:hover { background: var(--soft); }
 
-.btn { min-height: 40px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--ink); background: var(--ink); color: #fff; font: inherit; font-weight: 500; cursor: pointer; }
-.btn:disabled { opacity: .4; cursor: default; }
-.btn.ghost { background: #fff; color: var(--ink); border-color: #c4c8ce; }
+/* ── 단추 (위 머리말의 네 가지) ── */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: var(--c-h); padding: 0 12px; border-radius: var(--c-r); border: 1px solid transparent; background: var(--ink); color: #fff; font: inherit; font-size: var(--c-fs); font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; text-decoration: none; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.btn:hover { background: #2c2e33; }
+.btn:active { background: #000; }
+.btn:focus-visible { outline: none; box-shadow: var(--ring); }
+.btn:disabled, .btn:disabled:hover { opacity: .4; cursor: default; background: var(--ink); }
+.btn.ghost { background: #fff; color: var(--ink); border-color: var(--c-line); }
+.btn.ghost:hover { background: #f4f5f6; border-color: #bfc4ca; }
+.btn.ghost:active { background: #eceef0; }
+.btn.ghost:disabled, .btn.ghost:disabled:hover { background: #fff; border-color: var(--c-line); }
+.btn.quiet { background: transparent; color: var(--ink2); border-color: transparent; }
+.btn.quiet:hover { background: var(--c-hover); color: var(--ink); }
+.btn.quiet:active { background: var(--c-press); }
+.btn.quiet:disabled, .btn.quiet:disabled:hover { background: transparent; }
+.btn.danger-text, .btn.quiet.danger-text { color: var(--fail); }
+.btn.quiet.danger-text:hover { background: #fbeceb; color: var(--fail); }
 
 .pill { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 10px; border-radius: 999px; background: #f1f2f4; font-size: 13px; font-weight: 500; white-space: nowrap; }
 .pdot { width: 8px; height: 8px; border-radius: 4px; background: var(--ink); }
@@ -192,7 +223,7 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .art-head code { overflow-wrap: anywhere; }
 .art-head select { min-height: 34px; border-radius: 8px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 14px; padding: 0 8px; }
 .art-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
-.btn.sm { min-height: 34px; padding: 0 12px; font-size: 14px; }
+.btn.sm { min-height: var(--c-h-sm); padding: 0 10px; font-size: 13px; }
 .art-body { border: 1px solid var(--line2); border-radius: 12px; overflow: hidden; background: #fff; }
 .art-body iframe { display: block; width: 100%; height: 560px; border: 0; background: #fff; }
 .art-body img { display: block; max-width: 100%; margin: 0 auto; }
@@ -295,7 +326,8 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .pill.mcp-warn { background: var(--orange); color: var(--ink); font-weight: 600; }
 .pill.mcp-off .pdot { background: #8d9299; }
 .acts { display: flex; flex-wrap: wrap; gap: 8px; }
-.btn.danger { background: #b3261e; border-color: #b3261e; color: #fff; }
+.btn.danger { background: var(--fail); border-color: var(--fail); color: #fff; }
+.btn.danger:hover { background: #9a1f18; border-color: #9a1f18; }
 .meta dd.mono { font-weight: 400; overflow-wrap: anywhere; }
 
 /* ── 남은 일 맡기기 ── */
@@ -538,10 +570,12 @@ body[data-view="sessions"] .main { height: 100vh; padding: 14px 18px; gap: 12px;
 .sbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .sbar-end { margin-left: auto; }
 .sbar-hint { font-size: 13px; }
-.lseg { display: inline-flex; gap: 2px; padding: 3px; background: #fff; border: 1px solid #c4c8ce; border-radius: 10px; }
-.lseg button { width: 36px; height: 28px; border: 0; border-radius: 7px; background: none; color: var(--ink3); cursor: pointer; display: grid; place-items: center; }
-.lseg button:hover { background: var(--soft); color: var(--ink); }
-.lseg button.on { background: var(--ink); color: #fff; }
+/* 전환(세그먼트): 회색 판 위에 고른 칸만 흰 바탕 */
+.lseg { display: inline-flex; gap: 2px; padding: 2px; background: #e2e4e7; border-radius: 8px; }
+.lseg button { width: 34px; height: 26px; border: 0; border-radius: 6px; background: none; color: var(--ink3); cursor: pointer; display: grid; place-items: center; }
+.lseg button:hover { color: var(--ink); background: rgba(255, 255, 255, .5); }
+.lseg button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .14), 0 0 0 .5px rgba(17, 18, 20, .06); }
+.lseg button:focus-visible { outline: none; box-shadow: var(--ring); }
 .lseg rect { fill: none; stroke: currentColor; stroke-width: 1.4; }
 
 /* 크게 보기: 앱 메뉴·세션 목록을 숨기고 세션 칸이 창을 다 쓴다. 한 칸 보기의 위 띠도 줄인다 */
@@ -605,10 +639,11 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
   .spane { min-height: 360px; }
   .gsplit { display: none; }
 }
-.svseg { display: inline-flex; border: 1px solid #c4c8ce; border-radius: 10px; overflow: hidden; }
-.svb { min-height: 34px; padding: 0 12px; border: 0; background: #fff; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }
-.svb + .svb { border-left: 1px solid #c4c8ce; }
-.svb.on { background: var(--ink); color: #fff; }
+.svseg { display: inline-flex; gap: 2px; padding: 2px; background: #e2e4e7; border-radius: 8px; }
+.svb { min-height: 24px; padding: 0 12px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; color: var(--ink3); }
+.svb:hover { color: var(--ink); background: rgba(255, 255, 255, .5); }
+.svb.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .14), 0 0 0 .5px rgba(17, 18, 20, .06); }
+.svb:focus-visible { outline: none; box-shadow: var(--ring); }
 .sasks { border-top: 2px solid var(--orange); background: #fff7f2; padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
 .sask { background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .sasktitle { font-weight: 600; }
@@ -724,3 +759,27 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .fedlink .fedf { flex: 1; }
 .danger-text { color: var(--fail); }
 @media (max-width: 1100px) { .fedbody { grid-template-columns: 180px minmax(0, 1fr); } .fedinsp { grid-column: 1 / -1; max-height: none; } }
+
+/* ── 입력 칸: 한 모양 (높이·모서리·테두리·초점은 단추와 같은 규칙) ── */
+.ask-field input, .ask-field select, .ask-field textarea, .slist input, .todo-head select, .trow select, .phead select,
+.pform input, .pform select, .pgroup > input, .art-head select, .bbar select, .bbar input, .bmetas select, .approve textarea,
+.fedf input, .fedf select, .fedf textarea, .fedq, .fedname, .saskmsg, .sopt select, .scomp textarea {
+  border: 1px solid var(--c-line); border-radius: var(--c-r); background: #fff; color: var(--ink); font: inherit; font-size: 14px;
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.ask-field input, .ask-field select, .slist input, .todo-head select, .trow select, .phead select, .pform input, .pform select,
+.pgroup > input, .art-head select, .bbar select, .bbar input, .bmetas select, .fedf input, .fedf select, .fedq, .saskmsg {
+  min-height: var(--c-h); padding: 0 10px;
+}
+.sopt select { min-height: var(--c-h-sm); padding: 0 6px; font-size: 13px; }
+.fedname { min-height: 36px; font-size: 16px; }
+.ask-field textarea, .approve textarea, .fedf textarea { padding: 7px 10px; }
+.scomp textarea { padding: 9px 11px; border-radius: 9px; }
+.ask-field input:focus, .ask-field select:focus, .ask-field textarea:focus, .slist input:focus, .todo-head select:focus, .trow select:focus,
+.phead select:focus, .pform input:focus, .pform select:focus, .pgroup > input:focus, .art-head select:focus, .bbar select:focus,
+.bbar input:focus, .bmetas select:focus, .approve textarea:focus, .fedf input:focus, .fedf select:focus, .fedf textarea:focus,
+.fedq:focus, .fedname:focus, .saskmsg:focus, .sopt select:focus, .scomp textarea:focus {
+  outline: none; border-color: var(--blue); box-shadow: var(--ring);
+}
+.ask-field textarea { min-height: 72px; }
+.ask-acts { gap: 6px; }

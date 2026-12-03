@@ -446,8 +446,9 @@
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#flow-${last.id}`), 'aria-label': `${flow.name} 마지막 실행 보기` },
               pill(last.waiting ? 'waiting' : last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
-        h('a', { class: 'btn ghost linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
-        h('button', { class: 'btn', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행')))
+        h('div', { class: 'racts' },
+          h('a', { class: 'btn quiet linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
+          h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
       h('p', {}, '[+ 새 워크플로우] 로 그래프에서 Job 을 이어 만들어요. ', h('code', {}, `${data.jobs_dir}/flows/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
@@ -670,9 +671,10 @@
         last
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
-        h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) refreshJobs() } }, '고치기'),
-        h('button', { class: 'btn ghost', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) refreshJobs() } }, '지우기'),
-        h('button', { class: 'btn', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행')))
+        h('div', { class: 'racts' },
+          h('button', { class: 'btn quiet', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) refreshJobs() } }, '고치기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) refreshJobs() } }, '지우기'),
+          h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
       h('p', {}, '[+ 새 Job] 으로 만들어요. ', h('code', {}, `${data.jobs_dir}/jobs/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
