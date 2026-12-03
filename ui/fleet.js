@@ -1271,7 +1271,7 @@ window.HFViews = (() => {
     return [o.ag[p.agent]?.name || p.agent, p.model ? o.modelName(p.agent, p.model) : '기본 모델', p.effort, ...perm].filter(Boolean).join(' · ')
   }
 
-  async function editPreset(p, agents) {
+  async function editPreset(p, agents, intro = '', ok = '저장') {
     const o = agentOpts(agents)
     p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', ...p }
     const perms = (f, agent) => { for (const j of [4, 5, 6]) f.show(j, agent !== 'codex'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
@@ -1279,8 +1279,8 @@ window.HFViews = (() => {
     for (;;) {
       const r = await HF.ask({
         title: p.id ? `프리셋 고치기: ${p.name}` : '새 프리셋',
-        wide: true, ok: '저장',
-        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}새 세션이나 Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.`,
+        wide: true, ok,
+        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}${intro ? `${intro}\n\n` : ''}새 세션이나 Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.`,
         fields: [
           { label: '이름', value: p.name, placeholder: '예: 검토용 (읽기만), 빠른 수정' },
           { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: p.agent,
@@ -1334,14 +1334,23 @@ window.HFViews = (() => {
     if (!dlg.open) dlg.showModal()
   }
 
-  // [새 세션]: 프리셋을 골라 폴더에서 앱 터미널에 띄운다. 원하는 프리셋이 없으면 [+ 새 프리셋] 으로 만들어 바로 고른다.
-  // 프리셋이 없는 에이전트도 띄울 수 있게 맨 아래에 "기본"(그 에이전트의 기본 모델·권한)을 둔다. 마지막에 고른 것을 기억한다
+  // [새 세션]: 프리셋을 드롭다운에서 골라 폴더에서 앱 터미널에 띄운다. 쓸 수 있는 프리셋이 없으면 먼저 만들게 하고(만들면 그것으로),
+  // 옆의 [고치기]·[+ 새 프리셋] 으로 그 자리에서 고치거나 더 만든다. 마지막에 시작한 것을 기억한다
   async function newSession() {
     const { h } = HF
     let folders = []
     try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
     const agents = await loadAgents()
     const o = agentOpts(agents)
+    const ok = (p) => !!o.ag[p.agent]?.ok
+    let presets = await loadPresets()
+    let pick = store.get('spreset', '')
+    if (!presets.some(ok)) {
+      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요.', '만들고 계속')
+      if (!id) return
+      presets = await loadPresets()
+      pick = id
+    }
     const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
     let dlg = $('newsess-dlg')
     if (!dlg) {
@@ -1350,47 +1359,43 @@ window.HFViews = (() => {
       // 프리셋 편집 창이 위에 떠 있을 때 Esc 는 그 창만 닫는다
       dlg.addEventListener('cancel', (e) => { if ($('ask')?.open) e.preventDefault() })
     }
-    let presets = []
-    let pick = store.get('spreset', '')
+    const sel = h('select', { id: 'nsp-preset', 'aria-describedby': 'nsp-sum', onchange: () => { pick = sel.value; drawSum() } })
+    const sum = h('small', { class: 'ask-note', id: 'nsp-sum' })
+    const editBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+      const p = presets.find((x) => x.id === pick)
+      if (p && (await editPreset(p, agents))) await reload()
+    } }, '고치기')
+    const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents); if (id) await reload(id) } }, '+ 새 프리셋')
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
     const textIn = h('textarea', { id: 'nsp-text', rows: 3, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' })
-    const list = h('div', { class: 'nsp-list', role: 'radiogroup', 'aria-label': '프리셋' })
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
     const startBtn = h('button', { class: 'btn', type: 'submit' }, '시작')
-    // 기본: 프리셋 없이 그 에이전트의 기본값으로
-    const basics = () => agents.map((a) => ({ id: `basic:${a.id}`, name: `${a.name} 기본`, agent: a.id, basic: true }))
-    const choices = () => [...presets, ...basics()]
-    const drawList = () => {
-      const all = choices()
-      if (!all.some((p) => p.id === pick && o.ag[p.agent]?.ok)) pick = all.find((p) => o.ag[p.agent]?.ok)?.id || ''
-      const row = (p) => {
-        const ok = !!o.ag[p.agent]?.ok
-        const radio = h('input', { type: 'radio', name: 'nsp', value: p.id, checked: p.id === pick || null, disabled: !ok || null, onchange: () => { pick = p.id; drawList() } })
-        return h('div', { class: `nsp-row ag-${p.agent}${p.id === pick ? ' on' : ''}${ok ? '' : ' off'}${p.basic ? ' basic' : ''}` },
-          h('label', { class: 'nsp-pick' }, radio,
-            h('span', { class: 'nsp-txt' }, h('b', {}, p.name),
-              h('span', { class: 'sub' }, ok ? (p.basic ? '모델·effort·권한은 그 에이전트의 기본값' : presetLine(p, o)) : `설치 안 됨: ${o.ag[p.agent]?.install || p.agent}`))),
-          p.basic ? null : h('button', { class: 'btn quiet sm', type: 'button', 'aria-label': `${p.name} 고치기`, onclick: async () => { if (await editPreset(p, agents)) { await reload(); } } }, '고치기'))
-      }
-      list.replaceChildren(
-        ...(presets.length ? presets.map(row) : [h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 에이전트·모델·effort·권한을 묶어 두면 다음부터 골라서 바로 시작해요.')]),
-        h('p', { class: 'nsp-sep' }, '프리셋 없이'),
-        ...basics().map(row))
-      startBtn.disabled = !pick
+    const drawSum = () => {
+      const p = presets.find((x) => x.id === pick)
+      sum.textContent = p ? presetLine(p, o) : ''
+      editBtn.disabled = !p
+      startBtn.disabled = !p || !ok(p)
     }
-    const reload = async (select) => { presets = await loadPresets(); if (select) pick = select; drawList() }
+    const drawSel = () => {
+      if (!presets.some((p) => p.id === pick && ok(p))) pick = presets.find(ok)?.id || ''
+      const opt = (p) => h('option', { value: p.id, selected: p.id === pick || null, disabled: !ok(p) || null }, ok(p) ? p.name : `${p.name} (${o.ag[p.agent]?.name || p.agent} 설치 안 됨)`)
+      const groups = agents.filter((a) => presets.some((p) => p.agent === a.id))
+      sel.replaceChildren(...(groups.length > 1 ? groups.map((a) => h('optgroup', { label: a.name }, presets.filter((p) => p.agent === a.id).map(opt))) : presets.map(opt)))
+      drawSum()
+    }
+    const reload = async (select) => { presets = await loadPresets(); if (select) pick = select; drawSel() }
     const pickFolder = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
       try { const q = await HF.api('/api/pick-folder', { start: folderIn.value || undefined }); if (q.path) folderIn.value = tilde(q.path.replace(/\/$/, ''), home) } catch (e) { HF.toast(e.message) }
       folderIn.focus()
     } }, 'Finder에서 고르기')
     const form = h('form', { class: 'ask-form', onsubmit: async (e) => {
       e.preventDefault()
-      const p = choices().find((x) => x.id === pick)
+      const p = presets.find((x) => x.id === pick)
       const folder = folderIn.value.trim()
       const fail = (m) => { err.textContent = m; err.hidden = false }
       if (!p) return fail('프리셋을 골라 주세요')
       if (!folder) { folderIn.focus(); return fail('폴더를 골라 주세요') }
-      const perm = p.basic ? {} : p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
+      const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
       startBtn.disabled = true
       try {
         const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, ...perm })
@@ -1402,18 +1407,16 @@ window.HFViews = (() => {
     } },
       h('h2', { id: 'nsp-title' }, '새 세션'),
       h('p', { class: 'ask-body' }, '프리셋을 고르고 폴더를 정하면 앱 안 터미널에 화면 그대로 띄워요. 앱을 끄면 세션도 끝나고, 다시 켜면 같은 설정으로 이어서 열어요.'),
-      h('div', { class: 'nsp-head' }, h('span', {}, '프리셋'),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents); if (id) await reload(id) } }, '+ 새 프리셋')),
-      list,
+      h('label', { class: 'ask-field', for: 'nsp-preset' }, h('span', {}, '프리셋'), h('div', { class: 'ask-row nsp-prow' }, sel, editBtn, newBtn), sum),
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
         h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) })))),
       h('label', { class: 'ask-field', for: 'nsp-text' }, h('span', {}, '첫 마디 (선택)'), textIn),
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
     dlg.replaceChildren(form)
-    await reload()
+    drawSel()
     dlg.showModal()
-    ;(list.querySelector('input:checked') || folderIn).focus()
+    sel.focus()
   }
 
   // ── 대화 칸 (말풍선 + 입력창) ──
