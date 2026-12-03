@@ -77,7 +77,7 @@
   // 칸이 없으면 확인을 누를 때 true, 칸이 있으면 입력한 값들의 배열, 취소하면 null.
   // 글 칸에 suggest: [{value, label}] 를 주면 고를 수 있는 후보가 뜨고, pick: {label, run: async (지금 값) => 새 값} 을 주면 옆에 버튼이 생긴다.
   // 고르기 칸에 onchange: (값, f) => … 를 주면 바꿀 때 불린다. f.value(i) 로 다른 칸 값을, f.options(i, [{value, label}], 고른 값) 으로 다른 고르기 칸의 목록을 바꾼다
-  function ask({ title, body = '', ok = '확인', danger = false, fields = [], wide = false }) {
+  function ask({ title, body = '', ok = '확인', danger = false, fields = [], wide = false, onopen = null }) {
     const dlg = $('ask')
     dlg.classList.toggle('wide', wide)
     $('ask-title').textContent = title
@@ -114,6 +114,9 @@
       value: (j) => inputs[j]?.value,
       set: (j, v) => { if (inputs[j]) inputs[j].value = v },
       el: (j) => inputs[j],
+      // 칸 보이기·숨기기 (예: 에이전트에 맞는 권한 칸만), 칸 아래 설명 바꾸기
+      show: (j, on) => { const l = inputs[j]?.closest('.ask-field'); if (l) l.hidden = !on },
+      note: (j, text) => { const n = document.getElementById(`ask-n${j}`); if (n) { n.textContent = text || ''; n.hidden = !text } },
       options: (j, list, value = '') => {
         const sel = inputs[j]
         if (!sel || sel.tagName !== 'SELECT') return
@@ -123,6 +126,7 @@
       },
     }
     fields.forEach((f, i) => { if (f.onchange && f.options) inputs[i].addEventListener('change', () => f.onchange(inputs[i].value, helper)) })
+    if (onopen) onopen(helper)
     $('ask-ok').textContent = ok
     $('ask-ok').classList.toggle('danger', danger)
     return new Promise((resolve) => {

@@ -101,6 +101,8 @@ struct AppState {
     terms: Arc<Terms>,
     /// Codex 대화 기록 읽기 (codex app-server 통로)
     codex: fleet_core::codex::Codex,
+    /// 세션 프리셋 (에이전트·모델·effort·권한, presets.json)
+    presets: fleet_core::preset::Presets,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -205,6 +207,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
     // 앱 터미널: 다시 켤 때 이어 열 세션을 기록 폴더의 terms.json 에 적어 둔다
     let terms = Arc::new(Terms::with_keep_file(cfg.data_dir.join("terms.json")));
+    let presets = fleet_core::preset::Presets::new(&cfg.data_dir);
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -218,6 +221,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         host,
         terms,
         codex: Default::default(),
+        presets,
         watcher,
         on_session,
         mcp_link,
@@ -338,6 +342,9 @@ impl Server {
             .route("/api/host/answer", post(host_answer))
             .route("/api/terms", get(terms_list))
             .route("/api/agents", get(agents_list))
+            .route("/api/presets", get(presets_list))
+            .route("/api/preset/save", post(preset_save))
+            .route("/api/preset/delete", post(preset_delete))
             .route("/api/term/start", post(term_start))
             .route("/api/term/close", post(term_close))
             .route("/api/term/ws", get(term_ws))
@@ -1101,6 +1108,25 @@ fn codex_models() -> Vec<Value> {
         .clone()
 }
 
+/// 세션 프리셋 목록
+async fn presets_list(State(st): S) -> Json<Value> {
+    Json(json!(st.presets.list()))
+}
+
+#[derive(Deserialize)]
+struct PresetBody {
+    preset: fleet_core::preset::Preset,
+}
+
+/// 프리셋 저장 (id 가 없으면 새로) → {id}
+async fn preset_save(State(st): S, Json(b): Json<PresetBody>) -> Response {
+    reply(blocking(move || st.presets.save(b.preset).map(|id| json!({ "id": id }))).await)
+}
+
+async fn preset_delete(State(st): S, Json(b): Json<FileId>) -> Response {
+    reply(blocking(move || st.presets.delete(&b.id).map(|_| json!({ "ok": true }))).await)
+}
+
 /// 새 세션 창에서 고를 에이전트와 그 에이전트의 모델·effort: Claude Code 는 늘, Codex 는 깔려 있을 때
 async fn agents_list(State(st): S) -> Json<Value> {
     let claude = st.runner.claude_bin().to_string();
@@ -1387,7 +1413,7 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         // 끝난 세션: 같은 번호를 앱 터미널로 이어서 열고 그 말을 첫 마디로 보낸다
         let r = open_term(
             &st,
-            &TermStartBody { folder: None, resume: Some(b.sid.clone()), model: b.model.clone(), effort: b.effort.clone(), cols: None, rows: None, text: Some(text.clone()), agent: None },
+            &TermStartBody { folder: None, resume: Some(b.sid.clone()), model: b.model.clone(), effort: b.effort.clone(), cols: None, rows: None, text: Some(text.clone()), ..Default::default() },
         )?;
         Ok(json!({ "via": "term", "sid": r["sid"], "term": r["id"], "started": true }))
     })
@@ -1468,7 +1494,7 @@ async fn terms_list(State(st): S) -> Json<Value> {
     Json(json!(st.terms.list()))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct TermStartBody {
     /// 새 세션을 열 폴더
     #[serde(default)]
@@ -1490,6 +1516,24 @@ struct TermStartBody {
     /// claude(기본) · codex
     #[serde(default)]
     agent: Option<String>,
+    /// 권한 (프리셋에서): Claude Code 권한 모드·묻지 않고 쓸 도구·막을 도구, Codex 샌드박스·승인
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    approval: Option<String>,
+}
+
+impl TermStartBody {
+    /// 권한 값 → 그 에이전트의 인자 (다시 켤 때도 같은 권한으로 열도록 이어 열 인자에 함께 적는다)
+    fn perm_args(&self, agent: &str) -> Result<Vec<String>, String> {
+        fleet_core::preset::perm_args(agent, self.mode.as_deref(), &self.tools, &self.deny, self.sandbox.as_deref(), self.approval.as_deref())
+    }
 }
 
 /// 앱 안 터미널에서 Claude Code 를 화면 그대로 띄운다 (새 세션 또는 끝난 세션 이어 열기) → {id, sid}
@@ -1509,7 +1553,8 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
         return Err("폴더를 골라 주세요".into());
     }
     let folder = expand(f).to_string_lossy().into_owned();
-    let extra = codex_args(b.model.as_deref(), b.effort.as_deref())?;
+    let mut extra = codex_args(b.model.as_deref(), b.effort.as_deref())?;
+    extra.extend(b.perm_args("codex")?);
     let mut args = vec!["-C".to_string(), folder.clone()];
     args.extend(extra.iter().cloned());
     if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -1524,7 +1569,7 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
         sid: Some(&sid),
         cols: b.cols.unwrap_or(100),
         rows: b.rows.unwrap_or(30),
-        // 다시 켤 때 같은 모델·effort 로 (`codex resume --last -m … -c …`)
+        // 다시 켤 때 같은 모델·effort·권한으로 (`codex resume <대화 id> -m … -c … -s … -a …`)
         keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "codex".into(), thread: None }),
         agent: "codex",
     })?;
@@ -1564,7 +1609,8 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                     (expand(f).to_string_lossy().into_owned(), sid)
                 }
             };
-            let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+            let mut extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+            extra.extend(b.perm_args("claude")?);
             args.extend(extra.iter().cloned());
             // 첫 마디는 claude 의 인자로 (- 로 시작하면 옵션으로 읽히지 않게 앞에 빈칸)
             if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -1627,7 +1673,7 @@ async fn session_move(State(st): S, Json(b): Json<SidQuery>) -> Response {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None, agent: None })?;
+            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None, ..Default::default() })?;
             st.live.refresh();
             Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
         })

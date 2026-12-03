@@ -710,6 +710,15 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .ask-note { font-size: 12px; line-height: 1.45; color: var(--ink3, #6b7079); }
 .warn-text { color: #b45309; }
 .ask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+/* 세션 프리셋 목록 창 */
+.ask .ask-form { display: flex; flex-direction: column; gap: 12px; padding: 20px; }
+.ask .ask-form > .sub { margin: 0; font-size: 14px; }
+.pset-list { display: flex; flex-direction: column; gap: 6px; max-height: 55vh; overflow: auto; }
+.pset-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--ag-claude); border-radius: 10px; background: #fff; }
+.pset-row.ag-codex { border-left-color: var(--ag-codex); }
+.pset-row .grow { flex: 1; min-width: 0; }
+.pset-row .sub { font-size: 12.5px; overflow-wrap: anywhere; }
+.sfrow .spreset { flex: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .pill.running .pdot, .spin { animation: none; }

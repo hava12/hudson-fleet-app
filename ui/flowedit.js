@@ -35,6 +35,9 @@ window.HFEdit = (() => {
     try { claude = (await api('/api/agents')).find((a) => a.id === 'claude') } catch { /* 기본 목록 */ }
     const modelOpts = [{ value: '', label: '기본값' }, ...(claude?.models?.length ? claude.models.map((m) => ({ value: m.id, label: m.name })) : MODELS.slice(1).map(([value, label]) => ({ value, label })))]
     const effortOpts = [{ value: '', label: '기본값' }, ...(claude?.efforts?.length ? claude.efforts : EFFORTS).map((e) => ({ value: e, label: e }))]
+    // 프리셋으로 채우기: Job 은 Claude Code 로 돌아서 Claude Code 프리셋만
+    let presets = []
+    try { presets = (await api('/api/presets')).filter((x) => x.agent === 'claude') } catch { /* 없이 */ }
     const sesLabel = (x) => `${short(x.title || x.name || x.sid.slice(0, 8), 44)}${x.cwd ? ` · ${lastDir(x.cwd)}` : ''}`
     const sesOf = (sid) => sessions.find((x) => x.sid === sid)
     // 일할 폴더: 부를 세션을 고르면 비워 둬도 된다 (그 세션의 폴더에서 일함). 새 Job 에 세션이 없으면 추천 폴더를 넣어 둔다
@@ -66,11 +69,22 @@ window.HFEdit = (() => {
             ],
             note: '고르면 그 세션의 대화를 복사해 이어서 일해요. 그 세션이 알고 있는 내용과 쓰던 모델 그대로, 그 세션의 폴더에서요. 원래 세션은 건드리지 않아요. 세션이 끝났어도 대화 기록이 남아 있으면 돼요.',
             onchange: (v, f) => {
-              const cur = String(f.value(3) || '').trim()
+              const cur = String(f.value(4) || '').trim()
               // 폴더를 아직 안 고쳤으면: 세션을 고르면 비우고(세션 폴더를 따름), 세션을 빼면 추천 폴더로
-              if (autoFolder !== null && (cur === autoFolder || !cur)) { autoFolder = v ? '' : suggest[0]?.value || ''; f.set(3, autoFolder) }
-              const inp = f.el(3)
+              if (autoFolder !== null && (cur === autoFolder || !cur)) { autoFolder = v ? '' : suggest[0]?.value || ''; f.set(4, autoFolder) }
+              const inp = f.el(4)
               if (inp) inp.placeholder = folderHint(v)
+            },
+          },
+          {
+            label: '프리셋으로 채우기 (선택)', value: '',
+            options: [{ value: '', label: presets.length ? '고르지 않음' : '고르지 않음 (프리셋은 Sessions 의 [프리셋] 에서 만들어요)' }, ...presets.map((x) => ({ value: x.id, label: x.name }))],
+            note: '고르면 아래 모델·effort·허용 도구·막을 도구를 그 프리셋 값으로 채워요. 채운 뒤 고쳐도 되고, 이 칸은 저장하지 않아요 (Claude Code 프리셋만).',
+            onchange: (v, f) => {
+              const x = presets.find((p) => p.id === v)
+              if (!x) return
+              f.set(5, x.model || ''); f.set(6, x.effort || '')
+              f.set(8, (x.tools || []).join(', ')); f.set(9, (x.deny || []).join(', '))
             },
           },
           {
@@ -89,7 +103,7 @@ window.HFEdit = (() => {
         ],
       })
       if (!r) return null
-      const [name, prompt, session, folder, model, effort, check, tools, deny, timeout, retry, artifacts, schedule] = r
+      const [name, prompt, session, , folder, model, effort, check, tools, deny, timeout, retry, artifacts, schedule] = r
       form = { name, folder, prompt, session, check, model, effort, tools: splitList(tools), deny: splitList(deny), timeout, retry: Math.max(0, parseInt(retry, 10) || 0), artifacts: splitList(artifacts), schedule }
       try {
         const q = await api('/api/job/save', { id: id || undefined, form })

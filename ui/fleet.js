@@ -1088,7 +1088,8 @@ window.HFViews = (() => {
       $('sess-filter').replaceChildren(
         h('div', { class: 'sfrow' },
           h('button', { class: 'sidetog light', type: 'button', 'aria-label': '세션 목록 숨기기', title: '세션 목록 숨기기', 'aria-controls': 'sess-side', onclick: () => setList(false) }, panelIcon('close')),
-          h('button', { class: 'btn ghost snew', type: 'button', onclick: newSession }, '+ 새 세션')),
+          h('button', { class: 'btn ghost snew', type: 'button', onclick: newSession }, '+ 새 세션'),
+          h('button', { class: 'btn ghost spreset', type: 'button', title: '세션 프리셋: 에이전트·모델·effort·권한 묶음', onclick: managePresets }, '프리셋')),
         sst.qInput)
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
@@ -1230,43 +1231,145 @@ window.HFViews = (() => {
   }
 
   // [새 세션]: 고른 폴더에서 앱 터미널에 Claude Code 를 띄운다
-  async function newSession() {
-    let folders = []
-    try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
+  // 에이전트 목록(/api/agents) → 고르기 칸 목록: 에이전트마다 모델, 모델마다 effort (모델이 받는 것만, 기본값은 그 모델의 기본)
+  async function loadAgents() {
     let agents = [{ id: 'claude', name: 'Claude Code', ok: true, models: MODELS.filter(([v]) => v).map(([id, name]) => ({ id, name })), efforts: EFFORTS.filter(([v]) => v).map(([v]) => v) }]
     try { agents = await HF.api('/api/agents') } catch { /* Claude 만 */ }
+    return agents
+  }
+  const EFFORT_NOTE = { low: '가볍게', max: '가장 깊게', ultra: '가장 깊게 + 일을 나눠 맡김', minimal: '가장 가볍게' }
+  function agentOpts(agents) {
     const ag = Object.fromEntries(agents.map((a) => [a.id, a]))
-    // 에이전트마다 모델 목록, 모델마다 effort (모델이 받는 것만, 기본값은 그 모델의 기본)
     const modelOpts = (id) => [{ value: '', label: '기본값' }, ...(ag[id]?.models || []).map((m) => ({ value: m.id, label: m.desc ? `${m.name} — ${short(m.desc, 48)}` : m.name }))]
-    const EFFORT_NOTE = { low: '가볍게', max: '가장 깊게', ultra: '가장 깊게 + 일을 나눠 맡김', minimal: '가장 가볍게' }
     const effortOpts = (id, model) => {
       const m = (ag[id]?.models || []).find((x) => x.id === model)
       const list = m?.efforts || ag[id]?.efforts || []
       return [{ value: '', label: m?.default_effort ? `기본값 (${m.default_effort})` : '기본값' }, ...list.map((e) => ({ value: e, label: EFFORT_NOTE[e] ? `${e} (${EFFORT_NOTE[e]})` : e }))]
     }
+    const modelName = (id, model) => (ag[id]?.models || []).find((x) => x.id === model)?.name || model
+    return { ag, modelOpts, effortOpts, modelName }
+  }
+
+  // ── 세션 프리셋: 에이전트·모델·effort·권한을 미리 정해 두고 새 세션·Job 을 만들 때 골라 쓴다 (고를 때 값을 복사) ──
+  const MODE_OPTS = [['', '기본값 (그때그때 물어봄)'], ['auto', 'auto — 위험한 것만 묻고 알아서 진행'], ['acceptEdits', 'acceptEdits — 파일 고치기는 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음'], ['bypassPermissions', 'bypassPermissions — 아무것도 묻지 않음 (위험)']]
+  const SANDBOX_OPTS = [['', '기본값'], ['read-only', 'read-only — 읽기만'], ['workspace-write', 'workspace-write — 그 폴더 안에서만 쓰기'], ['danger-full-access', 'danger-full-access — 제한 없음 (위험)']]
+  const APPROVAL_OPTS = [['', '기본값'], ['on-request', 'on-request — 필요할 때 물어봄'], ['never', 'never — 묻지 않음']]
+  const splitTools = (t) => String(t || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
+  async function loadPresets() { try { return await HF.api('/api/presets') } catch { return [] } }
+  // 프리셋 한 줄 요약: "Claude Code · Opus · high · auto · 허용 Read, Edit"
+  function presetLine(p, o) {
+    const perm = p.agent === 'codex'
+      ? [p.sandbox && `샌드박스 ${p.sandbox}`, p.approval && `승인 ${p.approval}`]
+      : [p.mode && `권한 ${p.mode}`, p.tools?.length && `허용 ${short(p.tools.join(', '), 40)}`, p.deny?.length && `막음 ${short(p.deny.join(', '), 30)}`]
+    return [o.ag[p.agent]?.name || p.agent, p.model ? o.modelName(p.agent, p.model) : '기본 모델', p.effort, ...perm].filter(Boolean).join(' · ')
+  }
+
+  async function editPreset(p, agents) {
+    const o = agentOpts(agents)
+    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', ...p }
+    const perms = (f, agent) => { for (const j of [4, 5, 6]) f.show(j, agent !== 'codex'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
+    let error = ''
+    for (;;) {
+      const r = await HF.ask({
+        title: p.id ? `프리셋 고치기: ${p.name}` : '새 프리셋',
+        wide: true, ok: '저장',
+        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}새 세션이나 Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.`,
+        fields: [
+          { label: '이름', value: p.name, placeholder: '예: 검토용 (읽기만), 빠른 수정' },
+          { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: p.agent,
+            onchange: (v, f) => { f.options(2, o.modelOpts(v), ''); f.options(3, o.effortOpts(v, ''), ''); perms(f, v) } },
+          { label: '모델', options: o.modelOpts(p.agent), value: p.model || '', onchange: (v, f) => f.options(3, o.effortOpts(f.value(1), v), f.value(3)) },
+          { label: 'effort', options: o.effortOpts(p.agent, p.model), value: p.effort || '' },
+          { label: '권한 모드 (Claude Code)', options: MODE_OPTS.map(([value, label]) => ({ value, label })), value: p.mode || '' },
+          { label: '묻지 않고 쓸 도구 (쉼표로)', value: (p.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
+          { label: '막을 도구 (쉼표로)', value: (p.deny || []).join(', '), placeholder: '예: Bash(git push:*)', note: '세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.' },
+          { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
+          { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: p.approval || '' },
+        ],
+        onopen: (f) => perms(f, p.agent),
+      })
+      if (!r) return null
+      const [name, agent, model, effort, mode, tools, deny, sandbox, approval] = r
+      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval }
+      try { return (await HF.api('/api/preset/save', { preset: p })).id } catch (e) { error = e.message }
+    }
+  }
+
+  // [프리셋] : 목록 창 (고치기·지우기·새로)
+  async function managePresets() {
+    const { h } = HF
+    const agents = await loadAgents()
+    let dlg = $('preset-dlg')
+    if (!dlg) {
+      dlg = h('dialog', { id: 'preset-dlg', class: 'ask wide', 'aria-labelledby': 'preset-title' })
+      document.body.append(dlg)
+      dlg.addEventListener('cancel', (e) => { if (document.getElementById('ask')?.open) e.preventDefault() })
+    }
+    const draw = async () => {
+      const list = await loadPresets()
+      const o = agentOpts(agents)
+      const row = (p) => h('div', { class: `pset-row ag-${p.agent}` },
+        h('div', { class: 'grow' }, h('b', {}, p.name), h('div', { class: 'sub' }, presetLine(p, o))),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents)) draw() } }, '고치기'),
+        h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${p.name} 지우기`, onclick: async () => {
+          if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
+          try { await HF.api('/api/preset/delete', { id: p.id }); draw() } catch (e) { HF.toast(e.message) }
+        } }, '지우기'))
+      dlg.replaceChildren(h('div', { class: 'ask-form' },
+        h('h2', { id: 'preset-title' }, '세션 프리셋'),
+        h('p', { class: 'sub' }, '에이전트·모델·effort·권한을 미리 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요.'),
+        h('div', { class: 'pset-list' }, list.length ? list.map(row) : h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.')),
+        h('div', { class: 'ask-acts' },
+          h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents)) draw() } }, '+ 새 프리셋'),
+          h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, '닫기'))))
+    }
+    await draw()
+    if (!dlg.open) dlg.showModal()
+  }
+
+  async function newSession() {
+    let folders = []
+    try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
+    const [agents, presets] = await Promise.all([loadAgents(), loadPresets()])
+    const o = agentOpts(agents)
     const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
     const suggest = folders.map((f) => ({ value: tilde(f, home) }))
+    const usable = presets.filter((p) => o.ag[p.agent]?.ok)
+    const PRESET_NOTE = '고르면 에이전트·모델·effort·권한을 그 프리셋 값으로 채워요.'
     const r = await HF.ask({
       title: '새 세션',
-      body: '앱 안 터미널에 에이전트를 화면 그대로 띄워요. 모델·effort 는 고른 에이전트의 것이 보여요 (비우면 그 에이전트의 기본값). Claude Code 는 대화 위쪽의 [대화]로 말풍선으로도 봐요.\n앱을 끄면 세션도 끝나고, 다시 켜면 같은 모델·effort 로 이어서 열어요.',
+      body: '앱 안 터미널에 에이전트를 화면 그대로 띄워요. 모델·effort 는 고른 에이전트의 것이 보여요 (비우면 그 에이전트의 기본값). 대화 위쪽의 [대화]로 말풍선으로도 봐요.\n앱을 끄면 세션도 끝나고, 다시 켜면 같은 모델·effort·권한으로 이어서 열어요.',
       ok: '시작', wide: true,
       fields: [
+        { label: '프리셋', options: [{ value: '', label: usable.length ? '직접 고르기' : '직접 고르기 (프리셋은 세션 목록 위 [프리셋] 에서 만들어요)' }, ...usable.map((p) => ({ value: p.id, label: `${p.name} · ${o.ag[p.agent]?.name || p.agent}` }))], value: '',
+          note: PRESET_NOTE,
+          onchange: (v, f) => {
+            const p = usable.find((x) => x.id === v)
+            if (!p) { f.note(0, PRESET_NOTE); return }
+            f.set(1, p.agent)
+            f.options(3, o.modelOpts(p.agent), p.model || '')
+            f.options(4, o.effortOpts(p.agent, p.model || ''), p.effort || '')
+            f.note(0, presetLine(p, o))
+          } },
         { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨: ${a.install || ''})`, disabled: !a.ok })), value: 'claude',
-          onchange: (v, f) => { f.options(2, modelOpts(v), ''); f.options(3, effortOpts(v, ''), '') } },
+          onchange: (v, f) => { f.options(3, o.modelOpts(v), ''); f.options(4, o.effortOpts(v, ''), '') } },
         {
           label: '폴더', value: suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
           pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await HF.api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { HF.toast(e.message); return '' } } },
         },
-        { label: '모델', options: modelOpts('claude'), value: '', onchange: (v, f) => f.options(3, effortOpts(f.value(0), v), '') },
-        { label: 'effort', options: effortOpts('claude', ''), value: '' },
+        { label: '모델', options: o.modelOpts('claude'), value: '', onchange: (v, f) => f.options(4, o.effortOpts(f.value(1), v), f.value(4)) },
+        { label: 'effort', options: o.effortOpts('claude', ''), value: '' },
         { label: '첫 마디 (선택)', value: '', multiline: true, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' },
       ],
     })
     if (!r) return
-    const [agent, folder, model, effort, text] = r
+    const [presetId, agent, folder, model, effort, text] = r
     if (!folder.trim()) { HF.toast('폴더를 골라 주세요'); return }
+    // 프리셋의 권한은 그 프리셋의 에이전트로 띄울 때만
+    const p = usable.find((x) => x.id === presetId && x.agent === agent)
+    const perm = p ? (agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }) : {}
     try {
-      const q = await HF.api('/api/term/start', { agent, folder: folder.trim(), model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
+      const q = await HF.api('/api/term/start', { agent, folder: folder.trim(), model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined, ...perm })
       sst.view[q.sid] = 'term'
       HF.go(`#session-${q.sid}`)
     } catch (e) { HF.toast(e.message) }
