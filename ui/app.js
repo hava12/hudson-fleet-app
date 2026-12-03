@@ -23,7 +23,8 @@
   const NS = 'http://www.w3.org/2000/svg'
   function s(tag, attrs = {}, ...kids) {
     const el = document.createElementNS(NS, tag)
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v)
+    // on* 는 h 처럼 이벤트로 붙인다 (속성으로 적으면 함수가 글자로 들어가 동작하지 않는다)
+    for (const [k, v] of Object.entries(attrs)) if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v); else el.setAttribute(k, v)
     el.append(...kids)
     return el
   }
@@ -272,7 +273,7 @@
 
   // ── 보는 곳 ──
 
-  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null, task: null, session: null }
+  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null, task: null, session: null, edit: null }
   let shownFlow = null // 지금 보이는 워크플로우 실행 (도는 중이면 계속 새로 읽는다)
   let shownStep = null // 지금 보이는 단계의 Job 실행
   let shownRun = null // Job 화면에서 보이는 실행
@@ -280,7 +281,9 @@
   function route() {
     const hash = location.hash
     let m
-    if ((m = hash.match(/^#flow-(\d+)$/))) Object.assign(sel, { view: 'flows', flowRun: Number(m[1]) })
+    sel.edit = null
+    if ((m = hash.match(/^#flowedit(?:-(.+))?$/))) Object.assign(sel, { view: 'flows', flowRun: null, edit: m[1] ? decodeURIComponent(m[1]) : '' })
+    else if ((m = hash.match(/^#flow-(\d+)$/))) Object.assign(sel, { view: 'flows', flowRun: Number(m[1]) })
     else if ((m = hash.match(/^#run-(\d+)$/))) Object.assign(sel, { view: 'jobs', run: Number(m[1]) })
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
@@ -293,6 +296,10 @@
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
     for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
+    // 워크플로우 그래프 편집기: 열려 있으면 목록·실행 칸을 숨긴다
+    const editing = sel.view === 'flows' && sel.edit !== null
+    $('flow-lists').hidden = editing
+    if (editing) { $('flow-detail').hidden = true; $('step-detail').hidden = true; window.HFEdit?.openFlow(sel.edit || null) } else window.HFEdit?.close()
     // 지금 화면 (세션 화면의 크게 보기처럼 화면마다 틀을 바꾸는 스타일이 쓴다)
     document.body.dataset.view = sel.view
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
@@ -439,10 +446,11 @@
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#flow-${last.id}`), 'aria-label': `${flow.name} 마지막 실행 보기` },
               pill(last.waiting ? 'waiting' : last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
+        h('a', { class: 'btn ghost linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
         h('button', { class: 'btn', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행')))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, h('code', {}, `${data.jobs_dir}/flows/이름.toml`), ' 파일을 만들면 여기에 나타나요. needs 로 앞 단계를 적고, approve 로 승인 칸을 넣어요.'),
+      h('p', {}, '[+ 새 워크플로우] 로 그래프에서 Job 을 이어 만들어요. ', h('code', {}, `${data.jobs_dir}/flows/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
       h('pre', {}, FLOW_EXAMPLE))
     fill($('flows'), chainView(data.flows), ...(rows.length ? rows : [empty]), ...problems)
   }
@@ -662,10 +670,12 @@
         last
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
+        h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) refreshJobs() } }, '고치기'),
+        h('button', { class: 'btn ghost', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) refreshJobs() } }, '지우기'),
         h('button', { class: 'btn', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행')))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, h('code', {}, `${data.jobs_dir}/jobs/이름.toml`), ' 파일을 만들면 여기에 나타나요.'),
+      h('p', {}, '[+ 새 Job] 으로 만들어요. ', h('code', {}, `${data.jobs_dir}/jobs/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
       h('pre', {}, JOB_EXAMPLE))
     $('jobs').replaceChildren(...(rows.length ? rows : [empty]), ...problems)
   }
@@ -780,6 +790,7 @@
 
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   window.HF = { h, s, fill, api, toast, changed, block, md, go, ask }
+  $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()
   setInterval(tick, 2000)

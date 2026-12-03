@@ -1,0 +1,520 @@
+// Job 편집 창과 워크플로우 그래프 편집기.
+// - Job: 화면에서 만들고 고친다 (/api/job/save → jobs/<id>.toml). 이름·폴더·지시문·확인 명령·모델·도구·시간 제한·다시 시도·결과물·예약.
+// - 워크플로우: 왼쪽 Job 목록에서 판으로 끌어다 놓으면 단계 상자가 생기고, 상자 오른쪽 점을 끌어 다음 상자에 놓으면
+//   순서 선(needs)이 생긴다. 선으로 이어지지 않은 상자는 동시에 돈다. [승인] 상자는 사람이 승인해야 다음으로.
+//   저장하면 flows/<id>.toml 에 상자 자리(pos)까지 적는다. 선은 "앞 단계가 성공하면" 하나뿐이다.
+// app.js 의 HF(h, s, api, toast, ask, go) 를 부를 때 쓴다 (이 파일이 먼저 읽힌다).
+window.HFEdit = (() => {
+  const HF = () => window.HF
+  const MODELS = [['', '기본값'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['fable', 'Fable']]
+  const WHEN = [['success', '성공하면'], ['failure', '실패하면'], ['always', '끝나면']]
+  const splitList = (t) => String(t || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
+  const homeOf = (folders) => folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
+  const tilde = (p, home) => (p && home && p.startsWith(home) ? `~${p.slice(home.length)}` : p || '')
+  const short = (t, n) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '')
+
+  // ── Job 편집 창 ──
+  // id 가 없으면 새 Job. 저장하면 새 id 를 돌려준다 (취소하면 null). 저장하지 못하면 이유를 위에 적고 다시 연다
+  async function editJob(id) {
+    const { api, ask, toast } = HF()
+    let form = { name: '', folder: '', prompt: '', check: '', tools: [], deny: [], model: '', timeout: '', retry: 0, artifacts: [], schedule: '' }
+    if (id) {
+      try { form = { ...form, ...(await api(`/api/job?id=${encodeURIComponent(id)}`)).form } } catch (e) { toast(e.message); return null }
+    }
+    let folders = []
+    try { folders = await api('/api/folders') } catch { /* 직접 적기 */ }
+    const home = homeOf(folders)
+    const suggest = folders.map((f) => ({ value: tilde(f, home) }))
+    let error = ''
+    for (;;) {
+      const r = await ask({
+        title: id ? `Job 고치기: ${form.name}` : '새 Job',
+        wide: true,
+        ok: '저장',
+        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}Job 은 Claude 에게 맡길 일 하나예요. 이 폴더에서 지시문대로 일하고, 확인 명령을 적으면 그 명령이 성공해야 성공으로 봐요. 허용 도구에 적은 도구만 묻지 않고 써요 (비우면 도구 없이 답만 해요).`,
+        fields: [
+          { label: '이름', value: form.name, placeholder: '예: 테스트 고치기' },
+          {
+            label: '일할 폴더', value: form.folder || suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
+            pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { toast(e.message); return '' } } },
+          },
+          { label: '지시문 (Claude 에게 할 말)', value: form.prompt, multiline: true, rows: 6, placeholder: '예: npm test 를 돌려 실패하는 테스트를 고쳐 줘. 고친 내용을 out/fix.md 에 정리해 줘.' },
+          { label: '성공 확인 명령 (선택)', value: form.check || '', placeholder: '예: npm test' },
+          { label: '모델', options: MODELS.map(([value, label]) => ({ value, label })), value: form.model || '' },
+          { label: '허용 도구 (쉼표로)', value: (form.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
+          { label: '막을 도구 (선택, 쉼표로)', value: (form.deny || []).join(', '), placeholder: '예: Bash(git push:*)' },
+          { label: '시간 제한', value: form.timeout || '', placeholder: '20m (90s, 1h 처럼)' },
+          { label: '실패하면 다시 해 볼 횟수', value: String(form.retry || 0) },
+          { label: '결과물로 모을 파일 (선택, 쉼표로)', value: (form.artifacts || []).join(', '), placeholder: '예: out/report.md, dist/*.png' },
+          { label: '예약 (선택)', value: form.schedule || '', placeholder: '예: 매일 09:00 · 평일 09:00 · 30분마다' },
+        ],
+      })
+      if (!r) return null
+      const [name, folder, prompt, check, model, tools, deny, timeout, retry, artifacts, schedule] = r
+      form = { name, folder, prompt, check, model, tools: splitList(tools), deny: splitList(deny), timeout, retry: Math.max(0, parseInt(retry, 10) || 0), artifacts: splitList(artifacts), schedule }
+      try {
+        const q = await api('/api/job/save', { id: id || undefined, form })
+        toast(id ? 'Job 을 고쳤어요' : `Job "${name.trim()}" 을 만들었어요`)
+        return q.id
+      } catch (e) { error = e.message }
+    }
+  }
+
+  async function deleteJob(id, name) {
+    const { api, ask, toast } = HF()
+    if (!(await ask({ title: 'Job 을 지울까요?', body: `"${name || id}" Job 파일(jobs/${id}.toml)을 지워요. 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
+    try { await api('/api/job/delete', { id }); toast('Job 을 지웠어요'); return true } catch (e) { toast(e.message); return false }
+  }
+
+  // ── 워크플로우 그래프 편집기 ──
+  const W = 196 // 상자 너비
+  const NH = 64 // 상자 높이
+  const GRID = 10
+  let ed = null // { id, name, schedule, after:{flow, when}, steps:[{key,id,kind,job,message,needs,context,x,y}], sel, dirty, jobs, flows }
+  let el = null // 화면 요소
+  let drag = null // 상자 옮기기·선 잇기 중
+
+  const snap = (v) => Math.round(v / GRID) * GRID
+  const stepOf = (id) => ed.steps.find((s) => s.id === id)
+  const jobName = (jid) => ed.jobs.find((j) => j.id === jid)?.name || jid
+
+  // 같은 Job·승인 칸이 여러 번이면 id 뒤에 -2, -3
+  function freshId(base) {
+    let id = base
+    let n = 2
+    while (stepOf(id)) id = `${base}-${n++}`
+    return id
+  }
+
+  // 자리가 없는 단계: 앞 단계가 없는 것을 왼쪽에, needs 를 따라 오른쪽으로
+  function autoLayout(steps) {
+    const by = new Map(steps.map((s) => [s.id, s]))
+    const depth = new Map()
+    const dv = (id, n = 0) => {
+      if (depth.has(id)) return depth.get(id)
+      const s = by.get(id)
+      const v = s && s.needs.length && n <= steps.length ? 1 + Math.max(...s.needs.map((x) => dv(x, n + 1))) : 0
+      depth.set(id, v)
+      return v
+    }
+    const rows = []
+    for (const s of steps) {
+      const d = dv(s.id)
+      rows[d] = (rows[d] || 0) + 1
+      if (s.x == null) { s.x = 40 + d * (W + 70); s.y = 40 + (rows[d] - 1) * (NH + 40) }
+    }
+  }
+
+  // from 이 끝나야 to 가 돈다 (to.needs 에 from). 고리가 생기면 false
+  function canLink(from, to) {
+    if (from === to || stepOf(to).needs.includes(from)) return false
+    // to 에서 뒤로 이어진 것들 중에 from 이 있으면 고리
+    const seen = new Set()
+    const walk = (id) => {
+      if (id === from) return true
+      if (seen.has(id)) return false
+      seen.add(id)
+      return ed.steps.filter((s) => s.needs.includes(id)).some((s) => walk(s.id))
+    }
+    return !walk(to)
+  }
+
+  async function loadLists() {
+    const { api } = HF()
+    try { ed.jobs = (await api('/api/jobs')).jobs.map((x) => x.job) } catch { /* 그대로 */ }
+    try { ed.flows = (await api('/api/flows')).flows.map((x) => ({ id: x.flow.id, name: x.flow.name })) } catch { /* 그대로 */ }
+  }
+
+  // 편집기 열기: id 가 없으면 새 워크플로우. 같은 것을 다시 열면 저장하지 않은 편집이 남아 있다
+  async function openFlow(id) {
+    const { api, toast, ask } = HF()
+    if (ed && ed.id === (id || null) && el?.root.isConnected) { el.root.hidden = false; return }
+    // 다른 워크플로우를 고치던 중이면: 버릴지 묻고, 아니면 그쪽으로 돌아간다
+    if (ed?.dirty && !(await ask({ title: '저장하지 않은 고친 내용이 있어요', body: `"${ed.name || '새 워크플로우'}" 의 고친 내용을 버리고 열까요?`, ok: '버리고 열기', danger: true }))) {
+      HF().go(ed.id ? `#flowedit-${encodeURIComponent(ed.id)}` : '#flowedit')
+      return
+    }
+    ed = { id: id || null, name: '', schedule: '', after: { flow: '', when: 'success' }, steps: [], sel: null, dirty: false, jobs: [], flows: [], seq: 0 }
+    await loadLists()
+    if (id) {
+      try {
+        const f = (await api(`/api/flow?id=${encodeURIComponent(id)}`)).form
+        ed.name = f.name || ''
+        ed.schedule = f.schedule || ''
+        if (f.after) ed.after = { flow: f.after.flow, when: f.after.when || 'success' }
+        ed.steps = (f.steps || []).map((s) => ({
+          key: ++ed.seq, id: s.id || s.job || 'approve', kind: s.job ? 'job' : 'approve', job: s.job || null,
+          message: s.approve || '', needs: s.needs || [], context: s.context || null, x: s.pos?.[0] ?? null, y: s.pos?.[1] ?? null,
+        }))
+        autoLayout(ed.steps)
+      } catch (e) { toast(e.message) }
+    }
+    build()
+    render()
+  }
+
+  function close() {
+    if (el) el.root.hidden = true
+  }
+  const isOpen = () => !!el && !el.root.hidden
+  const isDirty = () => !!ed?.dirty
+
+  function touch() {
+    ed.dirty = true
+    renderTop()
+  }
+
+  // ── 화면 뼈대 ──
+  function build() {
+    const { h } = HF()
+    const box = document.getElementById('flow-editor')
+    const name = h('input', { id: 'fed-name', class: 'fedname', placeholder: '워크플로우 이름', 'aria-label': '워크플로우 이름', oninput: (e) => { ed.name = e.target.value; touch() } })
+    const sched = h('input', { id: 'fed-sched', placeholder: '예약 (선택): 매일 09:00', 'aria-label': '예약', oninput: (e) => { ed.schedule = e.target.value; touch() } })
+    const afterSel = h('select', { id: 'fed-after', 'aria-label': '이어서 시작할 앞 워크플로우', onchange: (e) => { ed.after.flow = e.target.value; touch(); renderTop() } })
+    const whenSel = h('select', { id: 'fed-when', 'aria-label': '앞 워크플로우가 어떻게 끝나면', onchange: (e) => { ed.after.when = e.target.value; touch() } }, WHEN.map(([v, l]) => h('option', { value: v }, l)))
+    const state = h('span', { class: 'sub fedstate', 'aria-live': 'polite' })
+    const save = h('button', { class: 'btn', type: 'button', onclick: () => saveFlow() }, '저장')
+    const run = h('button', { class: 'btn ghost', type: 'button', onclick: () => runFlow() }, '실행')
+    const del = h('button', { class: 'btn ghost', type: 'button', onclick: () => deleteFlow() }, '지우기')
+    const shut = h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
+      if (ed.dirty && !(await HF().ask({ title: '저장하지 않고 닫을까요?', body: '고친 내용이 저장되지 않았어요. 닫으면 버려요.', ok: '버리고 닫기', danger: true }))) return
+      ed = null
+      HF().go('#flows')
+    } }, '닫기')
+    const top = h('div', { class: 'fedtop' },
+      h('div', { class: 'fedrow' }, name, state, h('span', { class: 'fedgrow' }), save, run, del, shut),
+      h('div', { class: 'fedrow sub' },
+        h('label', { class: 'fedf', for: 'fed-sched' }, '예약', sched),
+        h('label', { class: 'fedf', for: 'fed-after' }, '이어서 시작', afterSel, whenSel)))
+    // 왼쪽: Job 목록 (끌어다 놓기, 눌러서 넣기)
+    const q = h('input', { type: 'search', class: 'fedq', placeholder: 'Job 찾기', 'aria-label': 'Job 찾기', oninput: () => renderPalette() })
+    const items = h('div', { class: 'fedjobs', role: 'list' })
+    const palette = h('aside', { class: 'fedpal', 'aria-label': '단계로 넣을 것' },
+      h('p', { class: 'fedhint' }, '끌어다 판에 놓거나 눌러서 넣어요'),
+      h('button', { class: 'fedjob approve', type: 'button', draggable: 'true', title: '사람이 승인해야 다음 단계로',
+        ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-step', JSON.stringify({ approve: true })); e.dataTransfer.effectAllowed = 'copy' },
+        onclick: () => addStep({ approve: true }) }, h('b', {}, '승인 칸'), h('span', {}, '사람이 확인하고 넘김')),
+      q, items,
+      h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editJob(null); if (id) { await loadLists(); renderPalette() } } }, '+ 새 Job'))
+    // 가운데: 판
+    const svg = HF().s('svg', { class: 'fededges', 'aria-hidden': 'true' })
+    const canvas = h('div', { class: 'fedcanvas', tabindex: '0', role: 'application', 'aria-label': '워크플로우 판. 상자를 끌어 옮기고, 오른쪽 점을 끌어 다음 상자에 놓으면 이어져요. 고른 것은 Delete 키로 지워요.',
+      onpointerdown: (e) => { if (e.target === canvas || e.target === svg) { ed.sel = null; render() } },
+      onkeydown: (e) => { if ((e.key === 'Delete' || e.key === 'Backspace') && ed.sel && e.target === canvas) { e.preventDefault(); removeSel() } },
+      ondragover: (e) => { if (e.dataTransfer.types.includes('text/x-hf-step')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy' } },
+      ondrop: (e) => {
+        const raw = e.dataTransfer.getData('text/x-hf-step')
+        if (!raw) return
+        e.preventDefault()
+        // 판의 자리 (판이 스크롤과 함께 움직이므로 판 기준 좌표가 곧 자리)
+        const r = canvas.getBoundingClientRect()
+        addStep(JSON.parse(raw), e.clientX - r.left - W / 2, e.clientY - r.top - NH / 2)
+      } }, svg)
+    const wrap = h('div', { class: 'fedwrap' }, canvas)
+    // 오른쪽: 고른 것 설정
+    const insp = h('aside', { class: 'fedinsp', 'aria-label': '고른 단계 설정' })
+    const body = h('div', { class: 'fedbody' }, palette, wrap, insp)
+    const root = h('div', { class: 'fed' }, top, body)
+    box.replaceChildren(root)
+    box.hidden = false
+    el = { root: box, name, sched, afterSel, whenSel, state, del, items, q, canvas, wrap, svg, insp }
+  }
+
+  // ── 그리기 ──
+  function render() {
+    renderTop()
+    renderPalette()
+    renderCanvas()
+    renderInspector()
+  }
+
+  function renderTop() {
+    const { h } = HF()
+    if (document.activeElement !== el.name) el.name.value = ed.name
+    if (document.activeElement !== el.sched) el.sched.value = ed.schedule
+    const others = ed.flows.filter((f) => f.id !== ed.id)
+    const want = ed.after.flow
+    if (el.afterSel.dataset.sig !== JSON.stringify([others, want])) {
+      el.afterSel.dataset.sig = JSON.stringify([others, want])
+      el.afterSel.replaceChildren(h('option', { value: '' }, '없음 (직접·예약으로만)'), ...others.map((f) => h('option', { value: f.id, selected: f.id === want || null }, `${f.name} 다음에`)))
+      el.afterSel.value = want
+    }
+    el.whenSel.value = ed.after.when || 'success'
+    el.whenSel.hidden = !ed.after.flow
+    el.state.textContent = ed.dirty ? '저장 안 함' : ed.id ? `저장됨 · flows/${ed.id}.toml` : '새 워크플로우'
+    el.del.hidden = !ed.id
+  }
+
+  function renderPalette() {
+    const { h } = HF()
+    const words = el.q.value.toLowerCase().split(/\s+/).filter(Boolean)
+    const list = ed.jobs.filter((j) => words.every((w) => `${j.name} ${j.id} ${j.folder}`.toLowerCase().includes(w)))
+    el.items.replaceChildren(...(list.length ? list.map((j) => h('button', {
+      class: 'fedjob', type: 'button', role: 'listitem', draggable: 'true', title: `${j.name}\n${j.folder}\n\n${short(j.prompt, 200)}`,
+      ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-step', JSON.stringify({ job: j.id })); e.dataTransfer.effectAllowed = 'copy' },
+      onclick: () => addStep({ job: j.id }),
+    }, h('b', {}, j.name), h('span', {}, j.id))) : [h('p', { class: 'sub' }, ed.jobs.length ? '찾는 Job 이 없어요' : 'Job 이 없어요. [+ 새 Job] 으로 만들어요')]))
+  }
+
+  function renderCanvas() {
+    const { h, s } = HF()
+    const maxX = Math.max(800, ...ed.steps.map((x) => x.x + W + 240))
+    const maxY = Math.max(460, ...ed.steps.map((x) => x.y + NH + 160))
+    Object.assign(el.canvas.style, { width: `${maxX}px`, height: `${maxY}px` })
+    el.svg.setAttribute('width', maxX)
+    el.svg.setAttribute('height', maxY)
+    // 선: 앞 상자 오른쪽 → 뒤 상자 왼쪽
+    const edges = []
+    for (const st of ed.steps) {
+      for (const n of st.needs) {
+        const a = stepOf(n)
+        if (!a) continue
+        const on = ed.sel?.type === 'edge' && ed.sel.from === n && ed.sel.to === st.id
+        const d = curve(a.x + W, a.y + NH / 2, st.x, st.y + NH / 2)
+        edges.push(s('g', { class: `fedge${on ? ' on' : ''}` },
+          s('path', { d, class: 'line', 'marker-end': 'url(#fed-arrow)' }),
+          s('path', { d, class: 'hit', onpointerdown: (e) => { e.stopPropagation(); ed.sel = { type: 'edge', from: n, to: st.id }; render(); el.canvas.focus() } })))
+      }
+    }
+    if (drag?.type === 'link') edges.push(s('path', { d: curve(drag.x1, drag.y1, drag.x2, drag.y2), class: 'fedtmp' }))
+    el.svg.replaceChildren(
+      s('defs', {}, s('marker', { id: 'fed-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, s('path', { d: 'M0 0 L10 5 L0 10 Z', fill: '#8d9299' }))),
+      ...edges)
+    // 상자
+    for (const old of el.canvas.querySelectorAll('.fednode')) old.remove()
+    for (const st of ed.steps) {
+      const on = ed.sel?.type === 'node' && ed.sel.id === st.id
+      const title = st.kind === 'approve' ? '승인' : jobName(st.job)
+      const sub = st.kind === 'approve' ? short(st.message || '다음으로 넘어가도 될까요?', 40) : `${st.job}${st.context === 'fresh' ? ' · 새 대화' : ''}`
+      const node = h('div', {
+        class: `fednode ${st.kind}${on ? ' on' : ''}`, style: `left:${st.x}px;top:${st.y}px;width:${W}px;height:${NH}px`,
+        tabindex: '0', role: 'button', 'aria-label': `${title} 단계${st.needs.length ? `, 앞 단계 ${st.needs.length}개` : ''}`,
+        onpointerdown: (e) => startMove(e, st),
+        onkeydown: (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ed.sel = { type: 'node', id: st.id }; render() }
+          if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); ed.sel = { type: 'node', id: st.id }; removeSel() }
+        },
+      },
+      h('span', { class: 'fedport in', 'aria-hidden': 'true' }),
+      h('b', {}, title), h('span', { class: 'sub' }, sub),
+      h('span', { class: 'fedport out', title: '끌어서 다음 단계에 놓으면 이어져요', onpointerdown: (e) => startLink(e, st) }))
+      el.canvas.append(node)
+    }
+    if (!ed.steps.length) {
+      el.canvas.append(h('p', { class: 'fednode fedempty' }, '왼쪽에서 Job 을 끌어다 여기에 놓아요'))
+    }
+  }
+
+  function curve(x1, y1, x2, y2) {
+    const dx = Math.max(40, Math.abs(x2 - x1) / 2)
+    return `M${x1} ${y1} C${x1 + dx} ${y1} ${x2 - dx} ${y2} ${x2} ${y2}`
+  }
+
+  function renderInspector() {
+    const { h } = HF()
+    const sel = ed.sel
+    if (!sel) {
+      el.insp.replaceChildren(h('h3', {}, '설정'), h('p', { class: 'sub' }, '상자나 선을 누르면 여기서 고쳐요.'),
+        h('ul', { class: 'fedtips sub' },
+          h('li', {}, '선으로 이어진 앞 단계가 성공하면 다음 단계가 돌아요.'),
+          h('li', {}, '이어지지 않은 상자들은 동시에 돌아요.'),
+          h('li', {}, 'Job 단계는 앞 단계의 대화를 이어받아요 (새 대화로 바꿀 수 있어요).')))
+      return
+    }
+    if (sel.type === 'edge') {
+      const a = stepOf(sel.from)
+      const b = stepOf(sel.to)
+      const nm = (x) => (x.kind === 'approve' ? '승인' : jobName(x.job))
+      el.insp.replaceChildren(h('h3', {}, '선'), h('p', {}, `"${nm(a)}" 이(가) 성공하면 "${nm(b)}" 이(가) 돌아요.`),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => removeSel() }, '선 지우기'))
+      return
+    }
+    const st = stepOf(sel.id)
+    if (!st) { ed.sel = null; renderInspector(); return }
+    const targets = ed.steps.filter((x) => x.id !== st.id && canLink(st.id, x.id))
+    const linkSel = h('select', { id: 'fed-link', 'aria-label': '다음 단계로 이을 상자' }, h('option', { value: '' }, '고르기'), targets.map((x) => h('option', { value: x.id }, x.kind === 'approve' ? `승인 (${x.id})` : `${jobName(x.job)} (${x.id})`)))
+    const parts = [h('h3', {}, st.kind === 'approve' ? '승인 칸' : jobName(st.job))]
+    if (st.kind === 'approve') {
+      const ta = h('textarea', { id: 'fed-msg', rows: 3, placeholder: '다음으로 넘어가도 될까요?', oninput: (e) => { st.message = e.target.value; touch(); renderCanvas() } })
+      ta.value = st.message || ''
+      parts.push(h('label', { class: 'fedf col', for: 'fed-msg' }, '승인할 때 볼 질문', ta))
+    } else {
+      const job = ed.jobs.find((j) => j.id === st.job)
+      parts.push(h('p', { class: 'sub' }, job ? `${tilde(job.folder)}` : `Job "${st.job}" 이 없어요`))
+      if (job) parts.push(h('p', { class: 'fedprompt' }, short(job.prompt, 220)))
+      const ctx = (v, label) => h('label', { class: 'fedradio' }, h('input', { type: 'radio', name: 'fed-ctx', checked: (st.context || 'session') === v || null, onchange: () => { st.context = v === 'fresh' ? 'fresh' : null; touch(); renderCanvas() } }), label)
+      parts.push(h('fieldset', { class: 'fedset' }, h('legend', {}, '대화'), ctx('session', '앞 단계 대화를 이어받기'), ctx('fresh', '새 대화로 시작')))
+      parts.push(h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await editJob(st.job)) { await loadLists(); render() } } }, 'Job 고치기'))
+    }
+    parts.push(h('div', { class: 'fedlink' }, h('label', { class: 'fedf col', for: 'fed-link' }, '다음 단계로 잇기', linkSel),
+      h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { const to = linkSel.value; if (to) link(st.id, to) } }, '잇기')))
+    if (st.needs.length) parts.push(h('p', { class: 'sub' }, `앞 단계: ${st.needs.map((n) => { const x = stepOf(n); return x ? (x.kind === 'approve' ? '승인' : jobName(x.job)) : n }).join(', ')}`))
+    parts.push(h('button', { class: 'btn ghost sm danger-text', type: 'button', onclick: () => removeSel() }, '단계 빼기'))
+    el.insp.replaceChildren(...parts)
+  }
+
+  // ── 편집 ──
+  function addStep(what, x, y) {
+    const st = what.approve
+      ? { key: ++ed.seq, id: freshId('approve'), kind: 'approve', job: null, message: '', needs: [], context: null }
+      : { key: ++ed.seq, id: freshId(what.job), kind: 'job', job: what.job, message: '', needs: [], context: null }
+    if (x == null) {
+      // 눌러서 넣으면: 고른 상자 오른쪽(그 다음 단계로 이어서), 없으면 빈 자리
+      const prev = ed.sel?.type === 'node' ? stepOf(ed.sel.id) : null
+      if (prev) { x = prev.x + W + 70; y = prev.y; st.needs = [prev.id] } else { x = 40; y = 40 + ed.steps.length * (NH + 30) }
+    }
+    st.x = snap(Math.max(0, x))
+    st.y = snap(Math.max(0, y))
+    ed.steps.push(st)
+    ed.sel = { type: 'node', id: st.id }
+    touch()
+    render()
+  }
+
+  function link(from, to) {
+    if (!canLink(from, to)) { HF().toast('이을 수 없어요 (이미 이어졌거나 서로를 기다리게 돼요)'); return }
+    stepOf(to).needs.push(from)
+    ed.sel = { type: 'edge', from, to }
+    touch()
+    render()
+  }
+
+  function removeSel() {
+    const sel = ed.sel
+    if (!sel) return
+    if (sel.type === 'edge') {
+      const to = stepOf(sel.to)
+      if (to) to.needs = to.needs.filter((n) => n !== sel.from)
+    } else {
+      ed.steps = ed.steps.filter((x) => x.id !== sel.id)
+      for (const x of ed.steps) x.needs = x.needs.filter((n) => n !== sel.id)
+    }
+    ed.sel = null
+    touch()
+    render()
+    el.canvas.focus()
+  }
+
+  // 상자 옮기기 (끌기). 조금만 움직이면 고르기로 본다
+  function startMove(e, st) {
+    if (e.button !== 0 || e.target.closest('.fedport.out')) return
+    e.preventDefault()
+    const node = e.currentTarget
+    node.setPointerCapture(e.pointerId)
+    const start = { x: e.clientX, y: e.clientY, sx: st.x, sy: st.y }
+    let moved = false
+    const move = (ev) => {
+      const dx = ev.clientX - start.x
+      const dy = ev.clientY - start.y
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return
+      moved = true
+      st.x = snap(Math.max(0, start.sx + dx))
+      st.y = snap(Math.max(0, start.sy + dy))
+      node.style.left = `${st.x}px`
+      node.style.top = `${st.y}px`
+      renderCanvasEdgesOnly()
+    }
+    const up = () => {
+      node.removeEventListener('pointermove', move)
+      node.removeEventListener('pointerup', up)
+      node.removeEventListener('pointercancel', up)
+      ed.sel = { type: 'node', id: st.id }
+      if (moved) touch()
+      render()
+      el.canvas.querySelector('.fednode.on')?.focus()
+    }
+    node.addEventListener('pointermove', move)
+    node.addEventListener('pointerup', up)
+    node.addEventListener('pointercancel', up)
+  }
+
+  // 선 잇기: 오른쪽 점을 끌어 다음 상자 위에서 놓는다
+  function startLink(e, st) {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const port = e.currentTarget
+    port.setPointerCapture(e.pointerId)
+    const r = el.canvas.getBoundingClientRect()
+    const at = (ev) => ({ x: ev.clientX - r.left, y: ev.clientY - r.top })
+    drag = { type: 'link', from: st.id, x1: st.x + W, y1: st.y + NH / 2, x2: st.x + W, y2: st.y + NH / 2 }
+    const move = (ev) => { const p = at(ev); drag.x2 = p.x; drag.y2 = p.y; renderCanvasEdgesOnly() }
+    const up = (ev) => {
+      port.removeEventListener('pointermove', move)
+      port.removeEventListener('pointerup', up)
+      port.removeEventListener('pointercancel', up)
+      const p = at(ev)
+      drag = null
+      const to = ed.steps.find((x) => x.id !== st.id && p.x >= x.x && p.x <= x.x + W && p.y >= x.y && p.y <= x.y + NH)
+      if (to) link(st.id, to.id)
+      else render()
+    }
+    port.addEventListener('pointermove', move)
+    port.addEventListener('pointerup', up)
+    port.addEventListener('pointercancel', up)
+  }
+
+  // 끄는 동안에는 선만 다시 그린다 (상자를 다시 만들면 끌던 것이 끊긴다)
+  function renderCanvasEdgesOnly() {
+    const { s } = HF()
+    const defs = el.svg.querySelector('defs')
+    const edges = []
+    for (const st of ed.steps) for (const n of st.needs) {
+      const a = stepOf(n)
+      if (a) edges.push(s('path', { d: curve(a.x + W, a.y + NH / 2, st.x, st.y + NH / 2), class: 'fedge-line', 'marker-end': 'url(#fed-arrow)' }))
+    }
+    if (drag?.type === 'link') edges.push(s('path', { d: curve(drag.x1, drag.y1, drag.x2, drag.y2), class: 'fedtmp' }))
+    el.svg.replaceChildren(defs, ...edges)
+  }
+
+  // ── 저장·실행·지우기 ──
+  function formOf() {
+    return {
+      name: ed.name,
+      schedule: ed.schedule || null,
+      after: ed.after.flow ? { flow: ed.after.flow, when: ed.after.when || 'success' } : null,
+      steps: ed.steps.map((s) => ({
+        id: s.id, job: s.kind === 'job' ? s.job : null, approve: s.kind === 'approve' ? s.message || '' : null,
+        needs: s.needs, context: s.context || null, pos: [Math.round(s.x), Math.round(s.y)],
+      })),
+    }
+  }
+
+  async function saveFlow() {
+    const { api, toast } = HF()
+    try {
+      const q = await api('/api/flow/save', { id: ed.id || undefined, form: formOf() })
+      const wasNew = !ed.id
+      ed.id = q.id
+      ed.dirty = false
+      await loadLists()
+      render()
+      toast(wasNew ? `워크플로우를 만들었어요 (flows/${q.id}.toml)` : '저장했어요')
+      if (wasNew) history.replaceState(null, '', `#flowedit-${encodeURIComponent(q.id)}`)
+      return true
+    } catch (e) { toast(`저장하지 못했어요: ${e.message}`); return false }
+  }
+
+  async function runFlow() {
+    const { api, toast, ask, go } = HF()
+    if (ed.dirty || !ed.id) {
+      if (!(await ask({ title: '저장하고 실행할까요?', body: '저장하지 않은 고친 내용이 있어요. 저장한 뒤 실행해요.', ok: '저장하고 실행' }))) return
+      if (!(await saveFlow())) return
+    }
+    try { const { id } = await api('/api/flow-run', { flow: ed.id }); go(`#flow-${id}`) } catch (e) { toast(e.message) }
+  }
+
+  async function deleteFlow() {
+    const { api, ask, toast, go } = HF()
+    if (!ed.id) return
+    if (!(await ask({ title: '워크플로우를 지울까요?', body: `"${ed.name || ed.id}" 파일(flows/${ed.id}.toml)을 지워요. 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return
+    try {
+      await api('/api/flow/delete', { id: ed.id })
+      toast('워크플로우를 지웠어요')
+      ed = null
+      go('#flows')
+    } catch (e) { toast(e.message) }
+  }
+
+  return { editJob, deleteJob, openFlow, close, isOpen, isDirty }
+})()

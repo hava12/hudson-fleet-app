@@ -77,6 +77,8 @@ cargo run -p hudson-fleet -- serve --jobs-dir examples
 
 ## Job 파일
 
+**앱에서 만들기·고치기:** Job 화면의 **[+ 새 Job]**, 줄마다 **[고치기]·[지우기]**. 이름·일할 폴더([Finder에서 고르기])·지시문·성공 확인 명령·모델·허용 도구·막을 도구·시간 제한·다시 시도·결과물·예약을 적으면, 아래 규칙으로 검사한 뒤 `jobs/<이름에서 만든 id>.toml` 로 저장합니다 (저장하지 못하면 이유를 보여 주고 다시 엶). 파일 맨 위의 `#` 설명 줄은 남깁니다. 워크플로우가 쓰는 Job 은 지우지 않습니다.
+
 `<jobs 폴더>/jobs/` 아래 TOML 파일 하나가 Job 하나입니다. 하위 폴더도 읽고, Job id 는 `jobs/` 아래 경로에서 `.toml` 을 뺀 것입니다 (`jobs/oksanggo/measure.toml` → `oksanggo/measure`). 실행을 누를 때마다 파일을 새로 읽습니다.
 
 ```toml
@@ -103,6 +105,13 @@ retry = 0                           # 실패하면 다시 해 볼 횟수
 - [기본 앱으로 열기] · [Finder 에서 보기] 는 모아 둔 복사본을 엽니다.
 
 ## 워크플로우(Flow) 파일
+
+**앱에서 그래프로 만들기·고치기:** 워크플로우 화면의 **[+ 새 워크플로우]**, 줄마다 **[고치기]** (주소 `#flowedit-<id>`, 새 것은 `#flowedit`, `ui/flowedit.js`).
+- 왼쪽 Job 목록에서 판으로 **끌어다 놓으면** 단계 상자가 생깁니다 (눌러서 넣으면 고른 상자 다음으로 이어서). 같은 Job 을 여러 번 써도 됩니다 (id 가 `job-2` 처럼 붙음). **[승인 칸]** 도 같은 방법으로.
+- 상자 **오른쪽 점을 끌어 다음 상자에 놓으면** 순서 선이 생깁니다 (앞 단계가 성공하면 다음 단계가 돎). 서로를 기다리게 되는 선은 막습니다. 선으로 이어지지 않은 상자는 동시에 돕니다.
+- 상자를 끌어 옮기고, 상자·선을 눌러 오른쪽 칸에서 고칩니다: Job 단계는 "앞 단계 대화 이어받기 / 새 대화로", [Job 고치기], 승인 칸은 질문 글. 키보드로는 오른쪽 칸의 [다음 단계로 잇기], Delete 키로 지우기.
+- 위쪽에서 이름·예약·이어서 시작(앞 워크플로우와 성공하면/실패하면/끝나면)을 고르고 [저장]. 아래 규칙으로 검사한 뒤 `flows/<id>.toml` 에 상자 자리(`pos = [x, y]`)까지 적습니다. [실행]은 저장한 뒤 돌립니다. 뒤에 이어지는 워크플로우가 있으면 지우지 않습니다.
+- 선은 아직 "성공하면" 하나입니다 (실패했을 때 다른 길로 가는 분기는 다음에).
 
 `<jobs 폴더>/flows/` 아래 TOML 파일 하나가 워크플로우 하나입니다. 단계마다 `job`(jobs/ 의 Job id) 이나 `approve`(승인 칸에 보일 질문) 중 하나를 적고, `needs` 에 먼저 끝나야 할 단계 id 를 적습니다. `id` 를 안 적으면 Job id 가 단계 id 이고, 승인 칸은 `approve` 입니다.
 
@@ -282,6 +291,8 @@ job = "summarize"
 | `GET /api/runs/{id}` | 실행 하나와 진행 기록 `{run, events}` (마지막 400줄) |
 | `POST /api/runs/{id}/stop` | 멈추기 |
 | `GET /api/flows` | 워크플로우 목록과 마지막 실행 `{flows: [{flow, last_run, schedule, downstream}], problems}` (schedule: `{text, next, paused, missed, missed_at, last_fired, note}`) |
+| `GET /api/job?id=` · `POST /api/job/save` `{id?, form}` · `POST /api/job/delete` `{id}` | Job 편집 값 읽기 `{id, form}` · 검사 뒤 저장 → `{id}` (id 없으면 새 Job) · 지우기 |
+| `GET /api/flow?id=` · `POST /api/flow/save` `{id?, form}` · `POST /api/flow/delete` `{id}` | 워크플로우 편집 값 읽기 (`form.steps[].pos` 상자 자리) · 검사 뒤 저장 → `{id}` · 지우기 |
 | `POST /api/flow-run` `{flow}` | 워크플로우 실행 → `{id}`. 도는 중이면 409, 파일에 문제가 있으면 422 |
 | `GET /api/flow-runs` | 최근 워크플로우 실행 30개 (`waiting` 은 승인을 기다리는 단계 수) |
 | `GET /api/flow-runs/{id}` | 실행 하나와 단계들 `{flow_run, steps: [{step_id, kind, needs, status, title, run, note, …}]}` |

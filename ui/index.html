@@ -75,9 +75,11 @@
         <h1>워크플로우</h1>
         <p class="lead">Flow 파일 폴더 <code class="dir" data-sub="flows"></code></p>
       </header>
-      <div class="cols">
+      <!-- 그래프 편집기 (#flowedit-<id>, 새 것은 #flowedit). 열려 있으면 아래 목록은 숨긴다 -->
+      <section id="flow-editor" class="card fedcard" hidden></section>
+      <div class="cols" id="flow-lists">
         <section class="card" aria-labelledby="flows-title">
-          <h2 id="flows-title">저장한 워크플로우</h2>
+          <div class="chead2"><h2 id="flows-title">저장한 워크플로우</h2><a class="btn sm linkbtn" href="#flowedit">+ 새 워크플로우</a></div>
           <div id="flows" class="list"></div>
         </section>
         <section class="card" aria-labelledby="flow-runs-title">
@@ -96,7 +98,7 @@
       </header>
       <div class="cols">
         <section class="card" aria-labelledby="jobs-title">
-          <h2 id="jobs-title">저장한 Job</h2>
+          <div class="chead2"><h2 id="jobs-title">저장한 Job</h2><button id="job-new" class="btn sm" type="button">+ 새 Job</button></div>
           <div id="jobs" class="list"></div>
         </section>
         <section class="card" aria-labelledby="runs-title">
@@ -152,6 +154,7 @@
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
 <script src="/fleet.js"></script>
+<script src="/flowedit.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

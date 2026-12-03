@@ -140,6 +140,47 @@ fn header(path: &Path, default: &str) -> String {
     if kept.is_empty() { String::new() } else { format!("{}\n", kept.join("\n")) }
 }
 
+/// 줄마다 하나씩 적힌 짧은 목록(글자·숫자만)을 한 줄로 모은다: `pos = [\n    60,\n    60,\n]` → `pos = [60, 60]`
+fn compact_arrays(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    // 여러 줄 글(""" … """, \'\'\' … \'\'\') 안은 그대로 둔다 (지시문에 코드가 있어도 바뀌지 않게)
+    let mut in_str = false;
+    while i < lines.len() {
+        let line = lines[i];
+        let quotes = line.matches("\"\"\"").count() + line.matches("\'\'\'").count();
+        if in_str || quotes % 2 == 1 {
+            if quotes % 2 == 1 {
+                in_str = !in_str;
+            }
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if line.trim_end().ends_with("= [") {
+            let mut items = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim() != "]" {
+                items.push(lines[j].trim().trim_end_matches(',').to_string());
+                j += 1;
+            }
+            let simple = j < lines.len() && items.iter().all(|x| !x.is_empty() && !x.contains(['[', '{', '\n']));
+            let joined = format!("{} {}]", line.trim_end(), items.join(", ")).replacen("= [ ", "= [", 1);
+            if simple && joined.len() <= 110 {
+                out.push(joined);
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    let mut t = out.join("\n");
+    t.push('\n');
+    t
+}
+
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("폴더를 만들지 못했어요: {e}"))?;
@@ -191,7 +232,7 @@ pub fn save_job(jobs_dir: &Path, id: Option<&str>, mut f: JobForm) -> Result<Str
         None => new_id(&jobs_dir.join("jobs"), &f.name, "job"),
     };
     let path = job_path(jobs_dir, &id);
-    let body = toml::to_string_pretty(&f).map_err(|e| e.to_string())?;
+    let body = compact_arrays(&toml::to_string_pretty(&f).map_err(|e| e.to_string())?);
     let text = format!("{}{body}", header(&path, "hudson-fleet 앱에서 만든 Job"));
     job::parse_job(&text, id.clone(), &path)?;
     write_atomic(&path, &text)?;
@@ -270,7 +311,7 @@ pub fn save_flow(jobs_dir: &Path, id: Option<&str>, mut f: FlowForm, jobs: &[Job
         f.after = None;
     }
     let path = flow_path(jobs_dir, &id);
-    let body = toml::to_string_pretty(&f).map_err(|e| e.to_string())?;
+    let body = compact_arrays(&toml::to_string_pretty(&f).map_err(|e| e.to_string())?);
     let text = format!("{}{body}", header(&path, "hudson-fleet 앱에서 만든 워크플로우"));
     let known: HashSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
     flow::check_text(&text, &known)?;
@@ -313,7 +354,13 @@ mod tests {
         assert_eq!(id, "readme");
         let text = std::fs::read_to_string(d.join("jobs/readme.toml")).unwrap();
         assert!(text.starts_with("# hudson-fleet 앱에서 만든 Job\n"), "{text}");
-        assert!(!text.contains("check") && !text.contains("retry") && text.contains("model = \"haiku\""), "{text}");
+        assert!(!text.contains("check") && !text.contains("retry") && text.contains("model = \"haiku\"") && text.contains("tools = [\"Read\"]"), "{text}");
+        // 여러 줄 지시문 안의 "= [" 줄은 합치지 않는다
+        let mut code = job(&folder, "코드 지시문");
+        code.prompt = "이 코드를 고쳐 줘:\nlet a = [\n    1,\n    2,\n]\n끝".into();
+        let cid = save_job(&d, Some("code"), code.clone()).unwrap();
+        assert_eq!(read_job(&d, &cid).unwrap().prompt, code.prompt);
+        std::fs::remove_file(d.join("jobs/code.toml")).unwrap();
         let f = read_job(&d, "readme").unwrap();
         assert_eq!((f.prompt.as_str(), f.tools.clone()), ("README 를 읽고\n한 줄로 요약해 줘", vec!["Read".to_string()]));
         let (jobs, problems) = job::load_all(&d);
@@ -377,7 +424,7 @@ mod tests {
         };
         let id = save_flow(&d, Some("nightly"), form.clone(), &jobs, &[]).unwrap();
         let text = std::fs::read_to_string(d.join("flows/nightly.toml")).unwrap();
-        assert!(text.contains("id = \"a-2\"") && !text.contains("id = \"a\"\n") && text.contains("pos = [") && text.contains("context = \"fresh\""), "{text}");
+        assert!(text.contains("id = \"a-2\"") && !text.contains("id = \"a\"\n") && text.contains("pos = [40, 200]") && text.contains("needs = [\"a\", \"a-2\"]") && text.contains("context = \"fresh\""), "{text}");
         assert!(text.contains("approve = \"다음으로 넘어가도 될까요?\""), "{text}");
         let (flows, problems) = flow::load_all(&d, &jobs);
         assert!(problems.is_empty(), "{:?}", problems.iter().map(|p| &p.message).collect::<Vec<_>>());

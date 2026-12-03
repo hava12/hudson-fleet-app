@@ -671,3 +671,56 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 @media (prefers-reduced-motion: reduce) {
   .pill.running .pdot, .spin { animation: none; }
 }
+
+/* ── 워크플로우 그래프 편집기 ── */
+.chead2 { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.fedcard { padding: 14px; }
+.fed { display: flex; flex-direction: column; gap: 12px; }
+.fedtop { display: flex; flex-direction: column; gap: 8px; }
+.fedrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fedgrow { flex: 1; }
+.fedname { min-width: 260px; flex: 0 1 420px; min-height: 40px; padding: 0 12px; border: 1px solid #c4c8ce; border-radius: 10px; font: inherit; font-size: 17px; font-weight: 600; }
+.fedstate { white-space: nowrap; }
+.fedf { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--ink2); }
+.fedf.col { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+.fedf input, .fedf select, .fedf textarea { min-height: 34px; padding: 0 8px; border: 1px solid #c4c8ce; border-radius: 8px; font: inherit; font-size: 14px; background: #fff; color: var(--ink); }
+.fedf textarea { padding: 6px 8px; resize: vertical; }
+.fedbody { display: grid; grid-template-columns: 220px minmax(0, 1fr) 260px; gap: 12px; min-height: 0; }
+.fedpal, .fedinsp { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-height: calc(100vh - 250px); overflow-y: auto; }
+.fedhint { font-size: 12.5px; color: var(--ink3); }
+.fedq { min-height: 34px; padding: 0 10px; border: 1px solid #c4c8ce; border-radius: 8px; font: inherit; font-size: 14px; }
+.fedjobs { display: flex; flex-direction: column; gap: 6px; }
+.fedjob { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: #fff; font: inherit; text-align: left; cursor: grab; }
+.fedjob b { font-size: 14px; font-weight: 600; }
+.fedjob span { font-size: 12px; color: var(--ink3); font-family: var(--mono); overflow-wrap: anywhere; }
+.fedjob:hover, .fedjob:focus-visible { border-color: var(--ink); outline: none; }
+.fedjob.approve { border-left: 4px solid var(--orange); }
+.fedjob.approve span { font-family: inherit; }
+.fedwrap { position: relative; overflow: auto; height: calc(100vh - 250px); min-height: 380px; border-radius: 12px; background-color: var(--soft); background-image: radial-gradient(#d3d6db 1px, transparent 1px); background-size: 20px 20px; }
+.fedcanvas { position: relative; outline: none; }
+.fedcanvas:focus-visible { box-shadow: inset 0 0 0 2px var(--blue); }
+.fededges { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.fedge .line, .fedge-line { fill: none; stroke: #8d9299; stroke-width: 2; }
+.fedge.on .line { stroke: var(--blue); stroke-width: 3; }
+.fedge .hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; cursor: pointer; }
+.fedtmp { fill: none; stroke: var(--blue); stroke-width: 2; stroke-dasharray: 6 4; }
+.fednode { position: absolute; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 8px 14px; border: 1px solid #c4c8ce; border-radius: 12px; background: #fff; box-shadow: 0 1px 2px rgba(17, 18, 20, .08); cursor: grab; user-select: none; touch-action: none; }
+.fednode b { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fednode .sub { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fednode.approve { border-left: 4px solid var(--orange); }
+.fednode.on, .fednode:focus-visible { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue); outline: none; }
+.fedport { position: absolute; top: 50%; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%; background: #fff; border: 2px solid #8d9299; }
+.fedport.in { left: -7px; }
+.fedport.out { right: -7px; cursor: crosshair; }
+.fedport.out:hover { border-color: var(--blue); background: var(--blue); }
+.fedempty { left: 40px; top: 40px; width: 280px; height: auto; padding: 16px; color: var(--ink3); border-style: dashed; cursor: default; box-shadow: none; }
+.fedinsp h3 { font-size: 16px; }
+.fedtips { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.fedprompt { font-size: 13px; color: var(--ink2); background: var(--soft); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap; }
+.fedset { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.fedset legend { font-size: 13px; color: var(--ink2); padding: 0 4px; }
+.fedradio { display: flex; align-items: center; gap: 6px; font-size: 14px; }
+.fedlink { display: flex; align-items: flex-end; gap: 6px; }
+.fedlink .fedf { flex: 1; }
+.danger-text { color: var(--fail); }
+@media (max-width: 1100px) { .fedbody { grid-template-columns: 180px minmax(0, 1fr); } .fedinsp { grid-column: 1 / -1; max-height: none; } }

@@ -45,6 +45,7 @@ const INDEX: &str = include_str!("../../ui/index.html");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const STYLE: &str = include_str!("../../ui/style.css");
 const FLEET_JS: &str = include_str!("../../ui/fleet.js");
+const FLOWEDIT_JS: &str = include_str!("../../ui/flowedit.js");
 // 앱 안 터미널 화면 (xterm.js, MIT, ui/vendor/XTERM-LICENSE.txt)
 const XTERM_JS: &str = include_str!("../../ui/vendor/xterm.js");
 const XTERM_CSS: &str = include_str!("../../ui/vendor/xterm.css");
@@ -288,6 +289,7 @@ impl Server {
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
             .route("/style.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }))
             .route("/fleet.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], FLEET_JS) }))
+            .route("/flowedit.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], FLOWEDIT_JS) }))
             .route("/vendor/xterm.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS) }))
             .route("/vendor/xterm.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS) }))
             .route("/vendor/addon-fit.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT_JS) }))
