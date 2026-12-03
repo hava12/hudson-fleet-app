@@ -1088,7 +1088,7 @@ window.HFViews = (() => {
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
-    const item = (x) => h('a', { class: `sitem${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null },
+    const item = (x) => h('a', { class: `sitem${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x) },
       h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live
@@ -1102,7 +1102,83 @@ window.HFViews = (() => {
       list.length ? null : h('p', { class: 'sub' }, sst.list.length ? '찾는 세션이 없어요.' : '대화 기록이 있는 세션이 없어요.'))
   }
 
-  // [새 세션]: 고른 폴더에서 앱 세션을 띄운다. 이 앱이 붙잡고 있어 말과 / 명령을 사람으로서 보낸다
+  // ── 세션 목록 우클릭 메뉴 ──
+  // 밖의 터미널·뒤에서 도는 세션: [앱 터미널로 옮기기] (그 claude 를 끝내고 같은 세션을 앱 터미널에서 이어 엶). 끝난 세션: [앱 터미널로 이어 열기]
+  let ctx = null
+  function closeMenu() {
+    if (!ctx) return
+    ctx.menu.remove()
+    document.removeEventListener('mousedown', ctx.out, true)
+    document.removeEventListener('keydown', ctx.key, true)
+    window.removeEventListener('blur', closeMenu)
+    window.removeEventListener('resize', closeMenu)
+    ctx = null
+  }
+  function sessMenu(e, x) {
+    const items = []
+    if (x.live && x.movable) items.push(['앱 터미널로 옮기기', () => moveSession(x)])
+    if (!x.live && x.kind !== 'auto') items.push(['앱 터미널로 이어 열기', () => openClosedInTerm(x.sid)])
+    if (!items.length) return
+    e.preventDefault()
+    closeMenu()
+    const { h } = HF
+    const menu = h('div', { class: 'ctxmenu', role: 'menu', 'aria-label': short(x.title || x.name || '세션', 40) },
+      items.map(([label, run]) => h('button', { type: 'button', role: 'menuitem', onclick: () => { closeMenu(); run() } }, label)))
+    document.body.append(menu)
+    // 키보드로 연 메뉴(좌표 0)는 그 줄 아래에
+    let { clientX: left, clientY: top } = e
+    if (!left && !top) { const r = e.currentTarget.getBoundingClientRect(); left = r.left + 16; top = r.bottom - 4 }
+    menu.style.left = `${Math.min(left, window.innerWidth - menu.offsetWidth - 8)}px`
+    menu.style.top = `${Math.min(top, window.innerHeight - menu.offsetHeight - 8)}px`
+    const out = (ev) => { if (!menu.contains(ev.target)) closeMenu() }
+    const key = (ev) => {
+      const btns = [...menu.querySelectorAll('button')]
+      const i = btns.indexOf(document.activeElement)
+      if (ev.key === 'Escape') { ev.preventDefault(); closeMenu() }
+      else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); btns[(i + (ev.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length]?.focus() }
+      else if (ev.key === 'Tab') closeMenu()
+    }
+    ctx = { menu, out, key }
+    document.addEventListener('mousedown', out, true)
+    document.addEventListener('keydown', key, true)
+    window.addEventListener('blur', closeMenu)
+    window.addEventListener('resize', closeMenu)
+    menu.querySelector('button')?.focus()
+  }
+
+  async function moveSession(x) {
+    const where = x.kind === 'background' ? '뒤에서 도는' : `${x.app || '터미널'}에서 도는`
+    const busy = x.group === 'work' || x.group === 'wait'
+    const ok = await HF.ask({
+      title: '이 세션을 앱 터미널로 옮길까요?',
+      body: `${where} Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 열어요. 대화는 그대로 이어져요.${busy ? '\n지금 일하는 중(또는 답을 기다리는 중)이라 하던 일은 멈춰요.' : ''}${x.kind !== 'background' ? `\n${x.app || '그 터미널'} 창은 셸로 돌아가요. 창은 직접 닫아 주세요.` : ''}`,
+      ok: '옮기기',
+    })
+    if (!ok) return
+    HF.toast('옮기는 중… (몇 초)')
+    try {
+      const q = await HF.api('/api/session/move', { sid: x.sid })
+      sst.view[q.sid] = 'term'
+      HF.toast('앱 터미널로 옮겼어요')
+      HF.changed('sess-head', null)
+      HF.changed('sess-list', null)
+      if (sst.sid === q.sid) sessions.tick(q.sid)
+      else HF.go(`#session-${q.sid}`)
+    } catch (e) { HF.toast(e.message) }
+  }
+
+  async function openClosedInTerm(sid) {
+    try {
+      const q = await HF.api('/api/term/start', { resume: sid })
+      sst.view[q.sid] = 'term'
+      HF.toast('앱 터미널에서 이어 열었어요')
+      HF.changed('sess-head', null)
+      if (sst.sid === q.sid) sessions.tick(q.sid)
+      else HF.go(`#session-${q.sid}`)
+    } catch (e) { HF.toast(e.message) }
+  }
+
+  // [새 세션]: 고른 폴더에서 앱 터미널에 Claude Code 를 띄운다
   async function newSession() {
     let folders = []
     try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }

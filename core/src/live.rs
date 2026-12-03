@@ -78,6 +78,17 @@ impl Live {
         }
     }
 
+    /// 이 pid 의 세션을 무엇이 띄웠나: cli(터미널), claude-desktop, sdk-cli … (세션 기록 파일의 entrypoint)
+    pub fn entrypoint_of(&self, pid: i64) -> Option<String> {
+        let v = read_json(&Self::sessions_dir().join(format!("{pid}.json")))?;
+        v["entrypoint"].as_str().map(String::from)
+    }
+
+    /// 열린 세션 목록을 다음에 부를 때 새로 읽게 한다 (세션을 끝내거나 옮긴 뒤)
+    pub fn refresh(&self) {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
+    }
+
     pub fn is_asking(&self, sid: &str) -> bool {
         self.asking.lock().unwrap_or_else(|e| e.into_inner()).contains(sid)
     }

@@ -497,6 +497,9 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .msg.out .bub { background: #f0f2f5; border-style: dashed; font-size: 13.5px; }
 .msg.out .bub .md { padding: 0; max-height: 420px; overflow: auto; }
 .scomp { position: relative; }
+.ctxmenu { position: fixed; z-index: 50; min-width: 200px; padding: 6px; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px rgba(17, 18, 20, .16); display: flex; flex-direction: column; }
+.ctxmenu button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: none; font: inherit; font-size: 14px; text-align: left; cursor: pointer; color: var(--ink); }
+.ctxmenu button:hover, .ctxmenu button:focus-visible { background: var(--soft); outline: none; }
 .sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 8px 6px 6px 10px; }
 .stermx { flex: 1; min-height: 0; }
 .stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }

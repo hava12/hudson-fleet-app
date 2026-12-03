@@ -230,6 +230,7 @@ job = "summarize"
 - **[터미널 닫기]** 는 터미널 창을 닫을 때처럼 끝냅니다 (SIGHUP). 끝난 세션은 대화 위쪽의 **[터미널로 이어 열기]** 로 같은 번호를 다시 엽니다 (`claude --resume <세션 id>`).
 - 터미널은 서버가 들고 있어서 다른 세션을 보다가 돌아오거나 창을 새로 열어도 같은 터미널에 붙습니다 (끝의 512KB 를 다시 틀고, 다시 그리게 SIGWINCH). 다시 트는 동안 화면은 그 안의 터미널 질문에 답하지 않습니다 (답하면 Claude Code 가 Esc 키 등으로 받아 버림).
 - 앱을 끄면 터미널도 닫혀 그 안의 Claude Code 도 끝납니다. 대화는 남아 이어 열 수 있습니다.
+- **세션 목록 우클릭:** 밖의 터미널(Ghostty 등)에서 연 세션과 뒤에서 도는 세션은 **[앱 터미널로 옮기기]** 가 뜹니다. 누르면 그 Claude Code 를 끝내고(터미널 세션은 SIGTERM, 뒤에서 도는 세션은 `claude stop`, 15초 안에 끝나지 않으면 그대로 두고 알림) 같은 세션을 앱 터미널에서 이어 엽니다 (`claude --resume <세션 id>`). 일하는 중이면 하던 일은 멈추고, 밖의 창은 셸로 돌아가니 직접 닫습니다. Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 옮기지 않습니다 (`~/.claude/sessions/<pid>.json` 의 entrypoint 가 `cli` 인 것만). 끝난 세션은 **[앱 터미널로 이어 열기]** 가 뜹니다.
 - 웹소켓은 이 앱 화면(`http://127.0.0.1:<포트>`)에서 연 것만 받습니다 (다른 사이트가 터미널을 열지 못하게).
 - 세션 목록에는 "앱 터미널"로 보입니다. 화면 파일: `ui/vendor/` (xterm.js 6.0.0, addon-fit 0.11.0, MIT).
 
@@ -294,6 +295,7 @@ job = "summarize"
 | `GET /api/folders` | 새 세션 창의 폴더 후보 (앱 세션·열린 세션·최근 세션의 폴더) |
 | `POST /api/term/start` `{folder?, resume?, model?, effort?, text?, cols?, rows?}` | 앱 터미널에서 Claude Code 띄우기 (새 세션은 `folder`, 끝난 세션 이어 열기는 `resume: 세션 id`) → `{id, sid}` |
 | `GET /api/terms` · `POST /api/term/close` `{id}` | 앱 터미널 목록 · 닫기 |
+| `POST /api/session/move` `{sid}` | 밖의 터미널·뒤에서 도는 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열기 → `{id, sid, from}`. 세션 목록의 `movable` 이 옮길 수 있는지 |
 | `GET /api/term/ws?id=` (웹소켓) | 터미널 화면 붙이기. 서버→화면: 바이너리 = 출력, 글 `{"t":"replay"}`…`{"t":"live"}`(지난 출력 다시 틀기)·`{"t":"exit","code"}`·`{"t":"gone"}`. 화면→서버: `{"t":"i","d":키}`·`{"t":"r","c":열,"r":줄}`. 같은 출처(Origin)만 받음 |
 | `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |
 | `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, model, effort, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |

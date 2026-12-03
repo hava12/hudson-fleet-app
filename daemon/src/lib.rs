@@ -314,6 +314,7 @@ impl Server {
             .route("/api/term/close", post(term_close))
             .route("/api/term/ws", get(term_ws))
             .route("/api/pick-folder", post(pick_folder))
+            .route("/api/session/move", post(session_move))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
@@ -730,6 +731,11 @@ fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo>
     }
 }
 
+/// 앱 터미널로 옮길 수 있는 세션인지: 터미널에서 연 것(entrypoint cli)과 뒤에서 도는 것. Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 뺀다
+fn movable(live: &Live, a: &Value) -> bool {
+    a["kind"] == "background" || (a["kind"] == "interactive" && a["pid"].as_i64().and_then(|p| live.entrypoint_of(p)).as_deref() == Some("cli"))
+}
+
 /// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
 const TERM_APP: &str = "앱 터미널";
 
@@ -844,6 +850,8 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     "sid": sid, "title": title, "name": a["name"], "cwd": a["cwd"], "live": true,
                     "group": fleet_core::live::group(&status), "kind": a["kind"],
                     "app": a["pid"].as_i64().and_then(|p| st.live.host_app(p)), "last": null,
+                    // 앱 터미널로 옮길 수 있는지 (터미널에서 연 세션, 뒤에서 도는 세션)
+                    "movable": movable(&st.live, &a),
                 }));
             }
             for r in st.db.recent_sessions(80) {
@@ -1070,6 +1078,54 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
             Ok(json!({ "id": id, "sid": sid }))
         }
     }
+}
+
+/// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+async fn session_move(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let sid = b.sid.as_str();
+            if st.host.is_hosted(sid) {
+                return Err("이 앱이 띄운 앱 세션이에요".into());
+            }
+            st.live.refresh();
+            let a = live_agents(&st.live)
+                .into_iter()
+                .find(|s| s["sessionId"] == sid)
+                .ok_or("열린 세션이 아니에요. 끝난 세션은 [터미널로 이어 열기]로 열어요")?;
+            if term_for(&st.terms, sid, Some(&a)).is_some() {
+                return Err("이미 앱 터미널에서 도는 세션이에요".into());
+            }
+            if !movable(&st.live, &a) {
+                return Err("터미널에서 연 세션과 뒤에서 도는 세션만 옮길 수 있어요 (Claude 앱·VS Code 세션은 그 앱에서 닫은 뒤 이어 열어요)".into());
+            }
+            let from = a["pid"].as_i64().and_then(|p| st.live.host_app(p)).unwrap_or_else(|| "뒤".into());
+            if a["kind"] == "background" {
+                let id = a["id"].as_str().unwrap_or("").to_string();
+                let out = std::process::Command::new(st.runner.claude_bin()).args(["stop", &id]).output().map_err(|e| format!("세션을 멈추지 못했어요: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("세션을 멈추지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                }
+            } else {
+                let pid = a["pid"].as_i64().ok_or("그 세션의 프로세스를 찾지 못했어요")? as i32;
+                if !fleet_core::term::end_process(pid, std::time::Duration::from_secs(15)) {
+                    return Err("그 세션이 끝나지 않았어요. 그 창에서 직접 닫은 뒤 [터미널로 이어 열기]를 눌러요".into());
+                }
+            }
+            // 세션 목록에서 빠질 때까지 (길어야 10초) 기다린 뒤 같은 번호로 연다
+            for _ in 0..20 {
+                st.live.refresh();
+                if !live_agents(&st.live).iter().any(|s| s["sessionId"] == sid) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None })?;
+            st.live.refresh();
+            Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]

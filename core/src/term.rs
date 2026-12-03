@@ -268,6 +268,28 @@ impl Terms {
     }
 }
 
+/// 이 앱 밖에서 도는 프로세스를 끝낸다 (SIGTERM, 터미널에서 Claude Code 를 닫을 때처럼 대화를 저장하고 끝남).
+/// wait 안에 끝나면 true. 끝나지 않아도 더 세게 끄지는 않는다
+pub fn end_process(pid: i32, wait: Duration) -> bool {
+    let gone = || {
+        // SAFETY: 신호 0 은 있는지만 본다
+        unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    };
+    if pid <= 1 || gone() {
+        return pid > 1;
+    }
+    // SAFETY: 그 프로세스 하나에 SIGTERM
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < wait {
+        if gone() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
 /// 출력을 읽어 지난 출력에 더하고 붙은 화면들에 보낸다. 끝나면 끝난 코드를 알린다
 fn read_loop(t: Arc<Term>, mut r: File) {
     let mut chunk = vec![0u8; 64 * 1024];
@@ -355,6 +377,15 @@ mod tests {
         assert!(terms.write(&id, b"x").unwrap_err().contains("끝났어요"));
         assert!(terms.by_pid(i64::from(info.pid)).is_none());
         assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24 }).is_err());
+    }
+
+    #[test]
+    fn ends_an_outside_process() {
+        // 이 앱의 자식이 아닌 것처럼: sh 가 띄우고 바로 놓아준 sleep (부모 sh 는 기다리지 않고 끝남)
+        let out = std::process::Command::new("/bin/sh").args(["-c", "sleep 30 > /dev/null 2>&1 & echo $!"]).output().unwrap();
+        let pid: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert!(end_process(pid, Duration::from_secs(5)));
+        assert!(!end_process(1, Duration::from_millis(10)));
     }
 
     #[test]
