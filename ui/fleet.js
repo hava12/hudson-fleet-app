@@ -1084,7 +1084,12 @@ window.HFViews = (() => {
     if (!sst.qInput) {
       sst.qInput = h('input', { id: 'sess-q', type: 'search', 'aria-label': '세션 찾기', placeholder: '제목·폴더로 찾기', value: sst.q,
         oninput: (e) => { sst.q = e.target.value; store.set('sessq', sst.q); renderSessList() } })
-      $('sess-filter').replaceChildren(h('button', { class: 'btn snew', type: 'button', onclick: newSession }, '+ 새 세션'), sst.qInput)
+      // 맨 위: 목록 숨기기 아이콘(앱 메뉴의 숨기기와 같은 모양) + 새 세션
+      $('sess-filter').replaceChildren(
+        h('div', { class: 'sfrow' },
+          h('button', { class: 'sidetog light', type: 'button', 'aria-label': '세션 목록 숨기기', title: '세션 목록 숨기기', 'aria-controls': 'sess-side', onclick: () => setList(false) }, panelIcon('close')),
+          h('button', { class: 'btn snew', type: 'button', onclick: newSession }, '+ 새 세션')),
+        sst.qInput)
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
@@ -1634,6 +1639,20 @@ window.HFViews = (() => {
     $('sess-chat').hidden = multi()
     $('sess-grid').hidden = !multi()
   }
+  // 사이드바 모양 아이콘: close(숨기기, 왼쪽 화살) · open(보기, 오른쪽 화살)
+  function panelIcon(dir) {
+    const { s } = HF
+    return s('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+      s('rect', { x: 3, y: 4, width: 18, height: 16, rx: 2.5 }), s('path', { d: 'M9 4v16' }), s('path', { d: dir === 'close' ? 'M15.5 9.5 13 12l2.5 2.5' : 'M13 9.5 15.5 12 13 14.5' }))
+  }
+  function setList(show) {
+    lay.list = show
+    store.set('slist', show ? '1' : '0')
+    applyChrome()
+    renderBar()
+    // 누른 아이콘이 사라지므로 반대쪽 아이콘으로 옮긴다
+    requestAnimationFrame(() => (show ? document.querySelector('#sess-filter .sidetog') : $('sess-list-open'))?.focus())
+  }
   function toggleFocus() {
     lay.focus = !lay.focus
     store.set('sfocus', lay.focus ? '1' : '0')
@@ -1663,7 +1682,8 @@ window.HFViews = (() => {
         }))
     }
     HF.fill($('sess-bar'),
-      lay.focus ? null : h('button', { class: 'btn ghost sm', type: 'button', 'aria-pressed': String(!lay.list), onclick: () => { lay.list = !lay.list; store.set('slist', lay.list ? '1' : '0'); applyChrome(); renderBar() } }, lay.list ? '목록 숨기기' : '목록 보기'),
+      // 목록을 숨겼을 때만: 다시 보이는 아이콘 (목록 위의 숨기기 아이콘과 같은 모양, 방향만 반대)
+      lay.focus || lay.list ? null : h('button', { id: 'sess-list-open', class: 'sidetog light', type: 'button', 'aria-label': '세션 목록 보기', title: '세션 목록 보기', 'aria-controls': 'sess-side', onclick: () => setList(true) }, panelIcon('open')),
       h('div', { class: 'lseg', role: 'group', 'aria-label': '칸 배치' },
         LAYOUT_LIST.map(([k, v]) => h('button', { type: 'button', class: k === lay.kind ? 'on' : null, 'aria-pressed': String(k === lay.kind), title: v.label, 'aria-label': v.label, onclick: () => setLayout(k) }, icon(k)))),
       multi() ? h('span', { class: 'sub sbar-hint' }, '목록에서 누르거나 끌어다 놓으면 고른 칸에 들어가요') : null,

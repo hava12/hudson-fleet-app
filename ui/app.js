@@ -306,6 +306,18 @@
     tick()
   }
   window.addEventListener('hashchange', route)
+
+  // 앱 메뉴 숨기기: 메뉴 위 hudson-fleet 옆 아이콘으로 숨기고, 왼쪽 위 hudson-fleet 표시로 다시 보인다 (이 브라우저에 기억)
+  function setSide(hide, moveFocus) {
+    document.body.classList.toggle('noside', hide)
+    $('side-close').setAttribute('aria-expanded', String(!hide))
+    $('side-open').setAttribute('aria-expanded', String(!hide))
+    try { localStorage.setItem('noside', hide ? '1' : '0') } catch { /* 기억 못 해도 됨 */ }
+    if (moveFocus) (hide ? $('side-open') : $('side-close')).focus()
+  }
+  $('side-close').onclick = () => setSide(true, true)
+  $('side-open').onclick = () => setSide(false, true)
+  setSide((() => { try { return localStorage.getItem('noside') === '1' } catch { return false } })(), false)
   const go = (hash) => (location.hash === hash ? route() : (location.hash = hash))
 
   // ── 서버 상태와 나를 기다리는 일 ──
