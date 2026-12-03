@@ -238,6 +238,8 @@ job = "summarize"
 
 앱 안의 터미널에서 Claude Code 를 **화면 그대로** 띄우고 직접 칩니다 (Ghostty 없이). 서버가 가상 터미널(PTY)을 열어 그 안에서 `claude` 를 돌리고, 화면(xterm.js)은 웹소켓으로 붙습니다 (`core/src/term.rs`). 터미널 프로그램이면 무엇이든 같은 방식으로 띄울 수 있어 나중에 Codex 도 이 길로 붙입니다.
 
+- **Codex:** [+ 새 세션] 의 **에이전트** 에서 Claude Code 나 Codex 를 고릅니다 (Codex 는 깔려 있을 때만, `brew install codex`, 처음 한 번은 앱 터미널에서 OpenAI 로그인). Codex 는 `codex -C <폴더> [첫 마디]` 로 띄우고, 지금은 터미널 보기만 됩니다 (Codex 대화 기록은 Codex 가 SQLite 로 들고 있어 대화 보기는 다음에). 모델·effort 칸은 Claude Code 에만 쓰고 Codex 는 Codex 설정대로입니다. 앱이 다시 켜지면 그 폴더의 마지막 Codex 세션으로 이어 엽니다 (`codex resume --last`). 끝난 Codex 세션은 목록에 남지 않습니다.
+- **에이전트 테두리 색:** 세션 목록·대화 칸·여러 칸의 칸·현황 카드의 테두리 선이 Claude Code 는 주황 갈색(`--ag-claude`), Codex 는 초록(`--ag-codex`)입니다. 대화 위쪽에도 에이전트 표시가 붙습니다. 에이전트 색은 선에만 쓰고, 진한 주황 점(나를 기다림)과 헷갈리지 않게 바탕은 칠하지 않습니다.
 - **[+ 새 세션]** 은 늘 앱 터미널로 엽니다. 폴더는 한 칸이고 최근 폴더가 후보로 뜨며, **[Finder에서 고르기]** 로 Mac 의 폴더 고르기 창을 띄울 수도 있습니다 (`POST /api/pick-folder`). 그 폴더에서 `claude --session-id <새 번호>` (모델·effort·첫 마디를 고르면 `--model`·`--effort`·첫 마디 인자)를 띄웁니다. 처음 여는 폴더는 Claude Code 가 폴더를 믿을지 묻습니다 (터미널에서 답함).
 - **[대화] 보기도 같은 세션의 다른 모습입니다:** 대화 보기에는 보이지 않는 터미널 화면(거울)이 같이 붙어, 화면 글자에서 지금 상태를 읽어 보여 줍니다. 일하는 중이면 맨 아래에 "작업 중 · Symbioting…" 한 줄과 [멈추기](Esc), 허락·보기 고르기·폴더 믿기 같은 고르기 메뉴가 뜨면 대화 안 카드(질문과 보기 버튼, [취소 (Esc)], [터미널로 보기])로 보이고, 보기를 누르면 화살표·Enter 를 대신 칩니다. 일을 마치면 대화를 바로 새로 읽습니다. 서버도 터미널마다 화면을 해석해(vt100) 둬서, 메뉴가 떠 있으면 세션 목록·대화 위쪽·나를 기다리는 일에 "입력 대기"로 보입니다. Claude Code 화면 모양이 바뀌면 메뉴를 못 읽을 수 있습니다 ([터미널로 보기]).
 - 대화 위쪽의 **[터미널] · [대화]** 로 보기를 바꿉니다. [터미널]은 Claude Code 화면 그대로(허락·질문도 여기서 답함), [대화]는 말풍선이고 입력창에 적은 말은 **그 터미널에 직접 쳐 넣습니다** (사람이 친 것과 같아서 `/` 명령도 됨, 여러 줄은 붙여넣기로).
@@ -315,7 +317,8 @@ job = "summarize"
 | `POST /api/pick-folder` `{start?}` | Mac 의 폴더 고르기 창을 띄워 고른 폴더 → `{path}` (취소하면 `null`) |
 | `GET /api/folders` | 새 세션 창의 폴더 후보 (앱 세션·열린 세션·최근 세션의 폴더) |
 | `POST /api/term/start` `{folder?, resume?, model?, effort?, text?, cols?, rows?}` | 앱 터미널에서 Claude Code 띄우기 (새 세션은 `folder`, 끝난 세션 이어 열기는 `resume: 세션 id`) → `{id, sid}` |
-| `GET /api/terms` · `POST /api/term/close` `{id}` | 앱 터미널 목록 · 닫기 |
+| `GET /api/terms` · `POST /api/term/close` `{id}` | 앱 터미널 목록(`agent`: claude·codex) · 닫기 |
+| `GET /api/agents` | 새 세션 창에서 고를 에이전트 `[{id, name, ok, path, install?}]` (Codex 는 PATH 에 있을 때 ok). `POST /api/term/start` 에 `agent: "codex"` 를 주면 Codex 를 띄움 |
 | `POST /api/session/move` `{sid}` | 밖의 터미널·뒤에서 도는 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열기 → `{id, sid, from}`. 세션 목록의 `movable` 이 옮길 수 있는지 |
 | `GET /api/term/ws?id=` (웹소켓) | 터미널 화면 붙이기. 서버→화면: 바이너리 = 출력, 글 `{"t":"replay"}`…`{"t":"live"}`(지난 출력 다시 틀기)·`{"t":"exit","code"}`·`{"t":"gone"}`. 화면→서버: `{"t":"i","d":키}`·`{"t":"r","c":열,"r":줄}`. 같은 출처(Origin)만 받음 |
 | `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |

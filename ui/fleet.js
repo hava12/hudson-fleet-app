@@ -255,7 +255,7 @@ window.HFViews = (() => {
     const app = n.kind === 'background' ? '뒤에서 도는 세션' : n.app || '?'
     const model = n.model ? `${modelName(n.model)}${n.effort ? ` ${n.effort}` : ''}` : ''
     const title = n.title || n.label || n.sessionId.slice(0, 8)
-    return h('button', { type: 'button', class: `scard g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId), oncontextmenu: (e) => cardMenu(e, n) },
+    return h('button', { type: 'button', class: `scard ag-${n.agent || 'claude'} g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId), oncontextmenu: (e) => cardMenu(e, n) },
       h('div', { class: 'shead' }, gpill(g), agents ? h('span', { class: 'sagents' }, `서브에이전트 ${agents}`) : null),
       h('div', {},
         h('b', { class: 'stitle', title }, title),
@@ -1093,7 +1093,7 @@ window.HFViews = (() => {
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
-    const item = (x) => h('a', { class: `sitem${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
+    const item = (x) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
       // 여러 칸 보기에서 칸에 끌어다 놓기
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
@@ -1233,13 +1233,16 @@ window.HFViews = (() => {
   async function newSession() {
     let folders = []
     try { folders = await HF.api('/api/folders') } catch { /* 직접 적기 */ }
+    let agents = [{ id: 'claude', name: 'Claude Code', ok: true }]
+    try { agents = await HF.api('/api/agents') } catch { /* Claude 만 */ }
     const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
     const suggest = folders.map((f) => ({ value: tilde(f, home) }))
     const r = await HF.ask({
       title: '새 세션',
-      body: '앱 안 터미널에 Claude Code 를 화면 그대로 띄워요. 대화 위쪽의 [대화]를 누르면 말풍선으로도 보고 입력창으로 보낼 수 있어요.\n앱을 끄면 세션도 끝나요. 대화는 남아 이어 열 수 있어요.',
+      body: '앱 안 터미널에 에이전트를 화면 그대로 띄워요. Claude Code 는 대화 위쪽의 [대화]로 말풍선으로도 봐요. 모델·effort 는 Claude Code 에만 써요 (Codex 는 Codex 설정대로).\n앱을 끄면 세션도 끝나고, 다시 켜면 이어서 열어요.',
       ok: '시작', wide: true,
       fields: [
+        { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨: ${a.install || ''})`, disabled: !a.ok })), value: 'claude' },
         {
           label: '폴더', value: suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
           pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await HF.api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { HF.toast(e.message); return '' } } },
@@ -1250,10 +1253,11 @@ window.HFViews = (() => {
       ],
     })
     if (!r) return
-    const [folder, model, effort, text] = r
+    const [agent, folder, model, effort, text] = r
     if (!folder.trim()) { HF.toast('폴더를 골라 주세요'); return }
     try {
-      const q = await HF.api('/api/term/start', { folder: folder.trim(), model: model || undefined, effort: effort || undefined, text: text?.trim() || undefined })
+      const codex = agent === 'codex'
+      const q = await HF.api('/api/term/start', { agent, folder: folder.trim(), model: (!codex && model) || undefined, effort: (!codex && effort) || undefined, text: text?.trim() || undefined })
       sst.view[q.sid] = 'term'
       HF.go(`#session-${q.sid}`)
     } catch (e) { HF.toast(e.message) }
@@ -1380,12 +1384,17 @@ window.HFViews = (() => {
     const app = d.kind === 'app'
     // 앱 안 터미널에서 도는 세션: 터미널 화면(기본)과 대화(말풍선) 중 고른다
     const termId = d.term || null
-    const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
+    // Codex 는 터미널 보기만 (Codex 대화 기록 읽기는 아직)
+    const codex = d.agent === 'codex'
+    const view = termId ? (codex ? 'term' : sst.view[sst.sid] || 'term') : 'chat'
+    box.classList.toggle('ag-codex', codex)
+    box.classList.toggle('ag-claude', !codex)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view])) {
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
+        h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
@@ -1398,7 +1407,7 @@ window.HFViews = (() => {
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
-        termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
+        termId && !codex ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
           ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
@@ -2082,8 +2091,11 @@ window.HFViews = (() => {
     const opts = paneOptions()
     // 이 칸에 보일 것: 앱 터미널 세션은 고른 보기(터미널·대화), 나머지는 대화
     const termId = x?.live && x.term ? x.term : null
-    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? sst.view[sid] || 'term' : 'chat'
-    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode])
+    const codex = x?.agent === 'codex'
+    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? (codex ? 'term' : sst.view[sid] || 'term') : 'chat'
+    p.root.classList.toggle('ag-codex', !!x && codex)
+    p.root.classList.toggle('ag-claude', !!x && !codex)
+    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent])
     if (barSig !== p.barSig) {
       p.barSig = barSig
       const known = [...opts.live, ...opts.closed].some((o) => o.sid === sid)
@@ -2097,7 +2109,7 @@ window.HFViews = (() => {
           opts.live.length ? h('optgroup', { label: '열린 세션' }, opts.live.map(opt)) : null,
           opts.closed.length ? h('optgroup', { label: '최근 끝난 세션' }, opts.closed.map(opt)) : null),
         h('span', { class: 'pmeta' }, x ? [where, lastDir(x.cwd)].filter(Boolean).join(' · ') : ''),
-        termId ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
+        termId && !codex ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
           ['term', 'chat'].map((v) => h('button', { type: 'button', class: mode === v ? 'on' : null, 'aria-pressed': String(mode === v),
             onclick: () => { sst.view[sid] = v; renderPane(p, i); if (v === 'chat') gridTick(null) } }, v === 'term' ? '터미널' : '대화'))) : null,
         sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,

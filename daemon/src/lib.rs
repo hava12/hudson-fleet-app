@@ -325,6 +325,7 @@ impl Server {
             .route("/api/host/stop", post(host_stop))
             .route("/api/host/answer", post(host_answer))
             .route("/api/terms", get(terms_list))
+            .route("/api/agents", get(agents_list))
             .route("/api/term/start", post(term_start))
             .route("/api/term/close", post(term_close))
             .route("/api/term/ws", get(term_ws))
@@ -865,6 +866,21 @@ fn restore_terms(st: &AppState) {
     }
     let agents = live_agents(&st.live);
     for k in kept {
+        if k.agent == "codex" {
+            // Codex: 그 폴더의 마지막 세션으로 (Codex 대화 기록은 Codex 가 들고 있다)
+            let Some(codex) = which("codex") else { continue };
+            if !std::path::Path::new(&k.folder).is_dir() || st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
+                continue;
+            }
+            let mut args = vec!["resume".to_string(), "--last".to_string()];
+            args.extend(k.extra.iter().cloned());
+            let r = st.terms.start(TermStart { folder: &k.folder, program: &codex, args: &args, title: "Codex", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "codex" });
+            match r {
+                Ok(id) => eprintln!("앱 터미널 다시 엶 (Codex): {} → {id}", k.folder),
+                Err(e) => eprintln!("Codex 를 다시 열지 못함 {}: {e}", k.folder),
+            }
+            continue;
+        }
         if st.live.transcript(&k.sid).is_none()
             || st.host.is_hosted(&k.sid)
             || agents.iter().any(|a| a["sessionId"] == k.sid.as_str())
@@ -883,6 +899,7 @@ fn restore_terms(st: &AppState) {
             cols: 100,
             rows: 30,
             keep: Some(k.clone()),
+            agent: "claude",
         });
         match r {
             Ok(id) => eprintln!("앱 터미널 다시 엶: {} → {id}", k.sid),
@@ -900,6 +917,21 @@ fn movable(live: &Live, a: &Value) -> bool {
 /// Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 그 앱에서 닫는다
 fn closable(st: &AppState, sid: &str, a: Option<&Value>) -> bool {
     st.host.is_hosted(sid) || term_for(&st.terms, sid, a).is_some() || a.is_some_and(|a| movable(&st.live, a))
+}
+
+/// PATH 에서 프로그램 찾기 (앱은 켜질 때 로그인 셸의 PATH 를 받아 둔다)
+fn which(name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 새 세션 창에서 고를 에이전트: Claude Code 는 늘, Codex 는 깔려 있을 때
+async fn agents_list(State(st): S) -> Json<Value> {
+    let claude = st.runner.claude_bin().to_string();
+    Json(json!([
+        { "id": "claude", "name": "Claude Code", "ok": true, "path": claude },
+        { "id": "codex", "name": "Codex", "ok": which("codex").is_some(), "path": which("codex"), "install": "brew install codex" },
+    ]))
 }
 
 /// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
@@ -962,6 +994,8 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 "group": group,
                 // 앱 안 터미널에서 도는 세션이면 그 터미널 id (화면이 터미널을 붙인다)
                 "term": term.as_ref().map(|t| t.id.clone()),
+                // claude · codex (테두리 색, Codex 는 터미널 보기만)
+                "agent": term.as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| "claude".into()),
                 "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
                 // 이 세션이 돌고 있는 앱 (Ghostty, iTerm2 등). "Ghostty에 열린 세션" 처럼 보여 준다
                 "app": if term.is_some() { Some(TERM_APP.to_string()) } else { agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)) },
@@ -1014,7 +1048,11 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 let status = a.and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
                 let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
                 if title.is_empty() {
-                    title = a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string();
+                    title = if t.agent == "codex" {
+                        format!("Codex · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(""))
+                    } else {
+                        a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string()
+                    };
                 }
                 let mut group = fleet_core::live::group(&status);
                 if group == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) {
@@ -1022,7 +1060,7 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 }
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
-                    "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true,
+                    "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true, "agent": t.agent,
                 }));
             }
             for a in agents.into_iter().filter(|s| s["kind"] != "auto") {
@@ -1115,7 +1153,7 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         // 끝난 세션: 같은 번호를 앱 터미널로 이어서 열고 그 말을 첫 마디로 보낸다
         let r = open_term(
             &st,
-            &TermStartBody { folder: None, resume: Some(b.sid.clone()), model: b.model.clone(), effort: b.effort.clone(), cols: None, rows: None, text: Some(text.clone()) },
+            &TermStartBody { folder: None, resume: Some(b.sid.clone()), model: b.model.clone(), effort: b.effort.clone(), cols: None, rows: None, text: Some(text.clone()), agent: None },
         )?;
         Ok(json!({ "via": "term", "sid": r["sid"], "term": r["id"], "started": true }))
     })
@@ -1215,6 +1253,9 @@ struct TermStartBody {
     /// 띄우자마자 보낼 첫 마디 (선택)
     #[serde(default)]
     text: Option<String>,
+    /// claude(기본) · codex
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 /// 앱 안 터미널에서 Claude Code 를 화면 그대로 띄운다 (새 세션 또는 끝난 세션 이어 열기) → {id, sid}
@@ -1222,8 +1263,42 @@ async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
     reply(blocking(move || open_term(&st, &b)).await)
 }
 
+/// 앱 터미널에서 Codex 띄우기: `codex -C <폴더> [첫 마디]`. 세션 번호는 이 앱이 붙이는 것(Codex 의 세션 id 와 다름).
+/// 앱이 다시 켜지면 그 폴더의 마지막 Codex 세션으로 이어 연다 (`codex resume --last`). 끝난 Codex 세션 이어 열기는 아직 없다
+fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    let codex = which("codex").ok_or("Codex 가 없어요. 터미널에서 brew install codex 로 설치해요")?;
+    if b.resume.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        return Err("끝난 Codex 세션을 이어 열기는 아직 못 해요".into());
+    }
+    let f = b.folder.as_deref().map(str::trim).unwrap_or("");
+    if f.is_empty() {
+        return Err("폴더를 골라 주세요".into());
+    }
+    let folder = expand(f).to_string_lossy().into_owned();
+    let mut args = vec!["-C".to_string(), folder.clone()];
+    if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
+    }
+    let sid = fleet_core::host::new_sid();
+    let id = st.terms.start(TermStart {
+        folder: &folder,
+        program: &codex,
+        args: &args,
+        title: "Codex",
+        sid: Some(&sid),
+        cols: b.cols.unwrap_or(100),
+        rows: b.rows.unwrap_or(30),
+        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra: Vec::new(), agent: "codex".into() }),
+        agent: "codex",
+    })?;
+    Ok(json!({ "id": id, "sid": sid }))
+}
+
 /// 앱 터미널에서 claude 띄우기: 새 세션은 --session-id <새 번호>, 이어 열기는 --resume <세션 id>, 첫 마디는 인자로
 fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    if b.agent.as_deref() == Some("codex") {
+        return open_codex(st, b);
+    }
     {
         {
             let mut args: Vec<String> = Vec::new();
@@ -1267,7 +1342,8 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                 cols: b.cols.unwrap_or(100),
                 rows: b.rows.unwrap_or(30),
                 // 앱이 다시 켜지면 같은 세션(같은 모델·effort)으로 이어 연다
-                keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra }),
+                keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "claude".into() }),
+                agent: "claude",
             })?;
             Ok(json!({ "id": id, "sid": sid }))
         }
@@ -1314,7 +1390,7 @@ async fn session_move(State(st): S, Json(b): Json<SidQuery>) -> Response {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None })?;
+            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None, agent: None })?;
             st.live.refresh();
             Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
         })
@@ -1672,12 +1748,29 @@ async fn live_graph(State(st): S) -> Json<Value> {
         blocking(move || {
             let mut g = st.live.graph(&st.db);
             let agents = live_agents(&st.live);
+            // Codex 앱 터미널은 Claude Code 세션 목록에 없으므로 따로 더한다 (폴더 칸과 함께)
+            if let Some(nodes) = g["nodes"].as_array_mut() {
+                for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex") {
+                    let pkey = format!("p:{}", t.folder);
+                    if !nodes.iter().any(|n| n["id"] == pkey.as_str()) {
+                        let label = std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(&t.folder).to_string();
+                        nodes.push(json!({ "type": "project", "label": label, "bgId": null, "id": pkey }));
+                    }
+                    nodes.push(json!({
+                        "type": "session", "id": format!("s:{}", t.sid.clone().unwrap_or_default()), "sessionId": t.sid, "kind": "interactive",
+                        "status": "idle", "cwd": t.folder, "app": TERM_APP, "title": "Codex", "label": "Codex", "agent": "codex",
+                    }));
+                }
+            }
             if let Some(nodes) = g["nodes"].as_array_mut() {
                 for n in nodes.iter_mut().filter(|n| n["type"] == "session") {
                     let sid = n["sessionId"].as_str().unwrap_or("").to_string();
                     let a = agents.iter().find(|a| a["sessionId"] == sid.as_str());
                     // 현황 카드 우클릭 [세션 닫기]를 띄울지
                     n["closable"] = json!(closable(&st, &sid, a));
+                    if n["agent"].is_null() {
+                        n["agent"] = json!("claude");
+                    }
                     // 앱 터미널에서 도는 세션은 "앱 터미널"로, 메뉴가 떠 있으면 입력 대기로
                     if let Some(t) = term_for(&st.terms, &sid, a) {
                         n["app"] = json!(TERM_APP);

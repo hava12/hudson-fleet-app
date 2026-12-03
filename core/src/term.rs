@@ -50,6 +50,8 @@ pub struct TermInfo {
     pub sid: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// 어떤 에이전트인지: claude · codex (테두리 색과 이어 열기 방법이 다르다)
+    pub agent: String,
 }
 
 /// 앱이 다시 켜질 때 이어 열 세션
@@ -60,6 +62,13 @@ pub struct Keep {
     /// 이어 열 때 붙일 인자 (모델·effort)
     #[serde(default)]
     pub extra: Vec<String>,
+    /// claude · codex (예전 기록에는 없어서 기본 claude)
+    #[serde(default = "claude_agent")]
+    pub agent: String,
+}
+
+fn claude_agent() -> String {
+    "claude".into()
 }
 
 /// 지난 출력: 끝의 이만큼만 둔다
@@ -104,6 +113,8 @@ pub struct TermStart<'a> {
     pub rows: u16,
     /// 앱이 다시 켜질 때 이어 열려면 (Claude Code 세션)
     pub keep: Option<Keep>,
+    /// claude · codex
+    pub agent: &'a str,
 }
 
 /// 살아 있는 터미널의 이어 열 세션들을 파일에 적는다 (임시 파일에 쓰고 바꿔 끼워 반쯤 쓴 파일이 남지 않게)
@@ -238,6 +249,7 @@ impl Terms {
                 sid: o.sid.map(String::from),
                 cols: ws.ws_col,
                 rows: ws.ws_row,
+                agent: o.agent.to_string(),
             }),
             buf: Mutex::default(),
             tx,
@@ -448,7 +460,7 @@ mod tests {
         let script = "[ -t 0 ] && echo tty-yes; echo term=$TERM; stty size; read line; echo got:$line; read line2; echo got2:$line2; stty size; exit 3".to_string();
         let args = ["-c".to_string(), script];
         let id = terms
-            .start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: Some("s-1"), cols: 100, rows: 30, keep: None })
+            .start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: Some("s-1"), cols: 100, rows: 30, keep: None, agent: "claude" })
             .unwrap();
         let info = terms.info(&id).unwrap();
         assert!(info.alive && info.pid > 0);
@@ -486,7 +498,7 @@ mod tests {
         assert_eq!(sizes, 1, "크기가 바뀌면 붙은 화면에 알린다");
         assert!(terms.write(&id, b"x").unwrap_err().contains("끝났어요"));
         assert!(terms.by_pid(i64::from(info.pid)).is_none());
-        assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24, keep: None }).is_err());
+        assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24, keep: None, agent: "claude" }).is_err());
     }
 
     #[test]
@@ -497,10 +509,10 @@ mod tests {
         let file = dir.join("terms.json");
         let terms = Terms::with_keep_file(file.clone());
         let folder = dir.to_string_lossy().into_owned();
-        let keep = |sid: &str| Some(Keep { sid: sid.into(), folder: folder.clone(), extra: vec!["--model".into(), "haiku".into()] });
+        let keep = |sid: &str| Some(Keep { sid: sid.into(), folder: folder.clone(), extra: vec!["--model".into(), "haiku".into()], agent: "claude".into() });
         let sleep = ["-c".to_string(), "sleep 30".to_string()];
         let quit = ["-c".to_string(), "read x; exit 0".to_string()];
-        let start = |args: &[String], k| terms.start(TermStart { folder: &folder, program: "/bin/sh", args, title: "sh", sid: None, cols: 80, rows: 24, keep: k }).unwrap();
+        let start = |args: &[String], k| terms.start(TermStart { folder: &folder, program: "/bin/sh", args, title: "sh", sid: None, cols: 80, rows: 24, keep: k, agent: "claude" }).unwrap();
         let a = start(&sleep, keep("a"));
         let b = start(&quit, keep("b"));
         let c = start(&sleep, keep("c"));
@@ -541,7 +553,7 @@ mod tests {
         let terms = Terms::new();
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
         let args = ["-c".to_string(), "sleep 30".to_string()];
-        let id = terms.start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: None, cols: 80, rows: 24, keep: None }).unwrap();
+        let id = terms.start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: None, cols: 80, rows: 24, keep: None, agent: "claude" }).unwrap();
         terms.close(&id).unwrap();
         wait("닫힘", || !terms.info(&id).unwrap().alive);
         assert_eq!(terms.list().len(), 1);
