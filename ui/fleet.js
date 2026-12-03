@@ -1917,6 +1917,7 @@ window.HFViews = (() => {
   // 그래서 조합 중인 글자는 모아 두고 커서 자리에 미리 보여 주다가, 다음 글자나 다른 키를 칠 때 완성된 글자를 보낸다.
   // Chrome 처럼 조합 신호가 오는 곳은 xterm.js 에 그대로 맡긴다 (window.HF_FORCE_WK_IME 는 시험용)
   const HANGUL = /[\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uAC00-\uD7AF\uD7B0-\uD7FF]/
+  const MODKEYS = new Set(['Shift', 'Control', 'Alt', 'AltGraph', 'Meta', 'CapsLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'OS'])
   const wkIme = () => !!window.HF_FORCE_WK_IME || (/AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg|Firefox|CriOS/.test(navigator.userAgent))
   function termKeys(me, inner, send) {
     const T = me.T
@@ -1948,6 +1949,9 @@ window.HFViews = (() => {
       if (useWk) {
         // 입력기가 처리하는 키: 글자는 input 으로 받는다 (xterm 이 자모를 따로 보내지 않게)
         if (e.keyCode === 229) { blocked = true; return false }
+        // Shift 같은 조합키만 누른 것은 조합을 끝내지 않는다. 쌍자음(ㄲ·ㄸ·ㅃ·ㅆ·ㅉ)·ㅒ·ㅖ 를 치려고 Shift 를 누를 때 보내 버리면
+        // 입력기는 그 글자를 아직 조합 중으로 들고 있다가 다음 글자에서 다시 보내 두 번 들어간다 (자꾸 → 자자꾸, 있게 → 이있게)
+        if (MODKEYS.has(e.key)) return true
         blocked = false
         flush() // Enter·화살표·지우기 같은 키보다 조합한 글자를 먼저
       }
