@@ -60,7 +60,7 @@ fi
 mkdir -p "$DATA"
 if terms=$(curl -s -m 5 "http://127.0.0.1:$PORT/api/terms"); then
   python3 - "$DATA/terms.json" "$terms" <<'PY'
-import json, sys
+import json, subprocess, sys
 path, raw = sys.argv[1], sys.argv[2]
 try:
     old = json.load(open(path))
@@ -70,7 +70,24 @@ try:
     terms = json.loads(raw)
 except Exception:
     terms = []
+def codex_thread(pid):
+    """앱 터미널의 Codex 가 쓰는 대화 id: 그 프로세스가 잡은 ~/.codex/thread-writer-locks/<id>.lock (예전 앱은 적어 두지 않았다)"""
+    try:
+        out = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-a", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    ids = {l.split("/thread-writer-locks/")[1][:-5] for l in out.splitlines() if l.startswith("n") and "/thread-writer-locks/" in l and l.endswith(".lock")}
+    ids = [i for i in ids if not i.startswith(".") and "/" not in i]
+    return ids[0] if len(ids) == 1 else None
+
 have = {k.get("sid") for k in old}
+for t in terms:
+    if t.get("alive") and t.get("agent") == "codex" and not t.get("thread") and t.get("pid"):
+        t["thread"] = codex_thread(t["pid"])
+        # 앱이 이미 적어 둔 것에도 대화 id 를 채운다
+        for k in old:
+            if k.get("sid") == t.get("sid") and not k.get("thread") and t["thread"]:
+                k["thread"] = t["thread"]
 for t in terms:
     if not t.get("alive") or not t.get("sid") or t["sid"] in have:
         continue
@@ -99,6 +116,22 @@ for _ in $(seq 1 20); do
   pgrep -a -f "$APP/Contents/MacOS/hudson-fleet-app\$" >/dev/null || break
   sleep 1
 done
+# 예전 앱은 꺼질 때 Codex 를 끄지 않는다 (Codex 는 SIGHUP 을 무시해 터미널 없이 남는다): 앱 터미널에 있던 Codex 를 끝낸다.
+# 새 앱이 같은 대화로 이어 열 때 둘이 한 대화를 잡지 않게
+codex_pids=$(printf '%s' "${terms:-[]}" | python3 -c 'import json,sys
+try: l = json.load(sys.stdin)
+except Exception: l = []
+print(" ".join(str(t["pid"]) for t in l if t.get("alive") and t.get("agent") == "codex" and t.get("pid")))' || true)
+if [ -n "$codex_pids" ]; then
+  for pid in $codex_pids; do kill -TERM "$pid" 2>/dev/null || true; done
+  for _ in 1 2 3 4 5 6; do
+    left=""
+    for pid in $codex_pids; do kill -0 "$pid" 2>/dev/null && left="$left $pid"; done
+    [ -z "$left" ] && break
+    sleep 0.5
+  done
+  for pid in $left; do kill -KILL "$pid" 2>/dev/null || true; done
+fi
 rm -rf "$APP"
 cp -R "$NEW" /Applications/
 open "$APP"

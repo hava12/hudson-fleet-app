@@ -7,7 +7,7 @@
 //! - 워크플로우가 승인을 기다리면 macOS 알림을 띄우고, 기다리는 수를 Dock 배지와 메뉴 막대에 보인다.
 //! - 화면이 새 창을 열면(세션 [새 창]) 앱 창을 하나 더 띄운다. 같은 세션이면 있던 창을 앞으로. 바깥 주소는 기본 브라우저로 연다.
 
-use hudson_fleet::{ApprovalHook, Config, CountHook, Hooks, Runner, Start};
+use hudson_fleet::{ApprovalHook, Config, CountHook, Hooks, Runner, Start, Terms};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
