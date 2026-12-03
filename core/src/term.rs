@@ -4,16 +4,18 @@
 //!   붙을 때 지난 출력(끝의 512KB)을 먼저 보내고 화면을 다시 그리게 한다 (tmux 의 attach 처럼).
 //! - 대화 입력창의 말은 이 터미널에 사람이 친 것처럼 써 넣는다 (`type_text`).
 //! - 앱이 꺼지면 터미널이 닫혀 그 안의 프로그램도 끝난다 (SIGHUP). Claude Code 대화는 기록 파일에 남아 이어 열 수 있다.
+//! - 다시 켤 때 이어 열 세션(`Keep`)을 파일에 적어 둔다. 사람이 닫거나(/exit, [터미널 닫기]) 하면 빼고,
+//!   앱이 꺼져서 끝난 것은 남겨 다음에 켤 때 같은 세션으로 다시 연다 (설치·재시작에도 세션이 이어지게).
 
 use crate::runner::SESSION_VARS;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::Duration,
@@ -48,6 +50,16 @@ pub struct TermInfo {
     pub rows: u16,
 }
 
+/// 앱이 다시 켜질 때 이어 열 세션
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Keep {
+    pub sid: String,
+    pub folder: String,
+    /// 이어 열 때 붙일 인자 (모델·effort)
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+
 /// 지난 출력: 끝의 이만큼만 둔다
 const KEEP: usize = 512 * 1024;
 
@@ -59,11 +71,21 @@ struct Term {
     buf: Mutex<Vec<u8>>,
     tx: broadcast::Sender<Out>,
     child: Mutex<Child>,
+    /// 앱이 다시 켜질 때 이어 열 것 (사람이 닫으면 None)
+    keep: Mutex<Option<Keep>>,
+    /// 연 순서 (다시 열 때도 이 순서로)
+    seq: u64,
 }
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type Map = Arc<Mutex<HashMap<String, Arc<Term>>>>;
 
 #[derive(Default)]
 pub struct Terms {
-    map: Mutex<HashMap<String, Arc<Term>>>,
+    map: Map,
+    /// 이어 열 세션을 적어 두는 파일 (없으면 적지 않음)
+    keep_file: Option<PathBuf>,
 }
 
 /// 터미널 띄우기
@@ -76,6 +98,22 @@ pub struct TermStart<'a> {
     pub sid: Option<&'a str>,
     pub cols: u16,
     pub rows: u16,
+    /// 앱이 다시 켜질 때 이어 열려면 (Claude Code 세션)
+    pub keep: Option<Keep>,
+}
+
+/// 살아 있는 터미널의 이어 열 세션들을 파일에 적는다 (임시 파일에 쓰고 바꿔 끼워 반쯤 쓴 파일이 남지 않게)
+fn save_keeps(map: &Map, file: &Option<PathBuf>) {
+    let Some(file) = file else { return };
+    let mut list: Vec<(u64, Keep)> = lock(map).values().filter_map(|t| Some((t.seq, lock(&t.keep).clone()?))).collect();
+    list.sort_by_key(|(at, _)| *at);
+    let list: Vec<Keep> = list.into_iter().map(|(_, k)| k).collect();
+    let tmp = file.with_extension("json.tmp");
+    if let Ok(text) = serde_json::to_string_pretty(&list)
+        && std::fs::write(&tmp, text).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, file);
+    }
 }
 
 fn now() -> i64 {
@@ -93,6 +131,40 @@ fn winsize(cols: u16, rows: u16) -> libc::winsize {
 impl Terms {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 이어 열 세션을 이 파일에 적어 두는 터미널 모음
+    pub fn with_keep_file(file: PathBuf) -> Self {
+        Self { map: Map::default(), keep_file: Some(file) }
+    }
+
+    /// 지난번에 적어 둔 이어 열 세션 (앱이 켜질 때 한 번 읽는다)
+    pub fn kept(&self) -> Vec<Keep> {
+        let Some(f) = &self.keep_file else { return Vec::new() };
+        std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self) {
+        save_keeps(&self.map, &self.keep_file);
+    }
+
+    /// 터미널 안의 세션 id 가 바뀌었다 (/clear 등): 다시 켤 때도 바뀐 세션을 연다
+    pub fn set_sid(&self, id: &str, sid: &str) {
+        let Some(t) = self.get(id) else { return };
+        lock(&t.info).sid = Some(sid.to_string());
+        let changed = {
+            let mut k = lock(&t.keep);
+            match k.as_mut() {
+                Some(k) if k.sid != sid => {
+                    k.sid = sid.to_string();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.save();
+        }
     }
 
     fn get(&self, id: &str) -> Option<Arc<Term>> {
@@ -162,9 +234,13 @@ impl Terms {
             buf: Mutex::default(),
             tx,
             child: Mutex::new(child),
+            keep: Mutex::new(o.keep),
+            seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         });
         lock(&self.map).insert(id.clone(), t.clone());
-        std::thread::spawn(move || read_loop(t, reader));
+        self.save();
+        let (map, file) = (self.map.clone(), self.keep_file.clone());
+        std::thread::spawn(move || read_loop(t, reader, map, file));
         Ok(id)
     }
 
@@ -230,6 +306,9 @@ impl Terms {
     pub fn close(&self, id: &str) -> Result<(), String> {
         let t = self.get(id).ok_or("터미널이 없어요")?;
         let pid = lock(&t.info).pid;
+        // 사람이 닫은 것: 다시 켤 때 이어 열지 않는다
+        lock(&t.keep).take();
+        self.save();
         // SAFETY: 이 터미널의 프로세스 묶음에 SIGHUP (터미널 창을 닫을 때와 같다)
         unsafe { libc::kill(-pid, libc::SIGHUP) };
         std::thread::spawn(move || {
@@ -291,7 +370,7 @@ pub fn end_process(pid: i32, wait: Duration) -> bool {
 }
 
 /// 출력을 읽어 지난 출력에 더하고 붙은 화면들에 보낸다. 끝나면 끝난 코드를 알린다
-fn read_loop(t: Arc<Term>, mut r: File) {
+fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>) {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match r.read(&mut chunk) {
@@ -311,12 +390,17 @@ fn read_loop(t: Arc<Term>, mut r: File) {
         }
     }
     let code = lock(&t.child).wait().ok().and_then(|s| s.code());
-    let _b = lock(&t.buf);
+    // 스스로 끝냈으면(/exit 등) 다시 켤 때 이어 열지 않는다. 터미널이 끊겨 끝난 것(SIGHUP: 코드 129 나 신호)은 남긴다
+    if code.is_some_and(|c| c != 129) {
+        lock(&t.keep).take();
+    }
     {
+        let _b = lock(&t.buf);
         let mut i = lock(&t.info);
         i.alive = false;
         i.code = code;
     }
+    save_keeps(&map, &file);
     let _ = t.tx.send(Out::Exit(code));
 }
 
@@ -343,7 +427,7 @@ mod tests {
         let script = "[ -t 0 ] && echo tty-yes; echo term=$TERM; stty size; read line; echo got:$line; read line2; echo got2:$line2; stty size; exit 3".to_string();
         let args = ["-c".to_string(), script];
         let id = terms
-            .start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: Some("s-1"), cols: 100, rows: 30 })
+            .start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: Some("s-1"), cols: 100, rows: 30, keep: None })
             .unwrap();
         let info = terms.info(&id).unwrap();
         assert!(info.alive && info.pid > 0);
@@ -376,7 +460,45 @@ mod tests {
         assert_eq!(exit, Some(Some(3)));
         assert!(terms.write(&id, b"x").unwrap_err().contains("끝났어요"));
         assert!(terms.by_pid(i64::from(info.pid)).is_none());
-        assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24 }).is_err());
+        assert!(terms.start(TermStart { folder: "/no/such", program: "/bin/sh", args: &[], title: "sh", sid: None, cols: 80, rows: 24, keep: None }).is_err());
+    }
+
+    #[test]
+    fn keeps_sessions_to_reopen() {
+        let dir = std::env::temp_dir().join(format!("fleet-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("terms.json");
+        let terms = Terms::with_keep_file(file.clone());
+        let folder = dir.to_string_lossy().into_owned();
+        let keep = |sid: &str| Some(Keep { sid: sid.into(), folder: folder.clone(), extra: vec!["--model".into(), "haiku".into()] });
+        let sleep = ["-c".to_string(), "sleep 30".to_string()];
+        let quit = ["-c".to_string(), "read x; exit 0".to_string()];
+        let start = |args: &[String], k| terms.start(TermStart { folder: &folder, program: "/bin/sh", args, title: "sh", sid: None, cols: 80, rows: 24, keep: k }).unwrap();
+        let a = start(&sleep, keep("a"));
+        let b = start(&quit, keep("b"));
+        let c = start(&sleep, keep("c"));
+        let _plain = start(&sleep, None);
+        let sids = |t: &Terms| t.kept().into_iter().map(|k| k.sid).collect::<Vec<_>>();
+        assert_eq!(sids(&terms), ["a", "b", "c"]);
+        assert_eq!(terms.kept()[0].extra, ["--model", "haiku"]);
+        // /clear 로 세션이 바뀌면 바뀐 세션을 적는다
+        terms.set_sid(&c, "c2");
+        assert_eq!(sids(&terms), ["a", "b", "c2"]);
+        // 스스로 끝냄(코드 0) → 뺀다
+        terms.write(&b, b"\r").unwrap();
+        wait("b 끝남", || !terms.info(&b).unwrap().alive);
+        assert_eq!(sids(&terms), ["a", "c2"]);
+        // 터미널이 끊겨 끝남(앱이 꺼질 때처럼 밖에서 SIGHUP) → 남긴다
+        let pid = terms.info(&a).unwrap().pid;
+        unsafe { libc::kill(-pid, libc::SIGHUP) };
+        wait("a 끝남", || !terms.info(&a).unwrap().alive);
+        assert_eq!(sids(&terms), ["a", "c2"]);
+        // [터미널 닫기] → 뺀다. 다음에 켤 때 읽으면 남은 것만
+        terms.close(&c).unwrap();
+        wait("c 닫힘", || !terms.info(&c).unwrap().alive);
+        assert_eq!(sids(&Terms::with_keep_file(file.clone())), ["a"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -393,7 +515,7 @@ mod tests {
         let terms = Terms::new();
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
         let args = ["-c".to_string(), "sleep 30".to_string()];
-        let id = terms.start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: None, cols: 80, rows: 24 }).unwrap();
+        let id = terms.start(TermStart { folder: &folder, program: "/bin/sh", args: &args, title: "sh", sid: None, cols: 80, rows: 24, keep: None }).unwrap();
         terms.close(&id).unwrap();
         wait("닫힘", || !terms.info(&id).unwrap().alive);
         assert_eq!(terms.list().len(), 1);

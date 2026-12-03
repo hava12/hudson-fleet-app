@@ -255,7 +255,7 @@ window.HFViews = (() => {
     const app = n.kind === 'background' ? '뒤에서 도는 세션' : n.app || '?'
     const model = n.model ? `${modelName(n.model)}${n.effort ? ` ${n.effort}` : ''}` : ''
     const title = n.title || n.label || n.sessionId.slice(0, 8)
-    return h('button', { type: 'button', class: `scard g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId) },
+    return h('button', { type: 'button', class: `scard g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId), oncontextmenu: (e) => cardMenu(e, n) },
       h('div', { class: 'shead' }, gpill(g), agents ? h('span', { class: 'sagents' }, `서브에이전트 ${agents}`) : null),
       h('div', {},
         h('b', { class: 'stitle', title }, title),
@@ -1088,7 +1088,9 @@ window.HFViews = (() => {
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
-    const item = (x) => h('a', { class: `sitem${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x) },
+    const item = (x) => h('a', { class: `sitem${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
+      // 여러 칸 보기에서 칸에 끌어다 놓기
+      draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live
@@ -1102,8 +1104,9 @@ window.HFViews = (() => {
       list.length ? null : h('p', { class: 'sub' }, sst.list.length ? '찾는 세션이 없어요.' : '대화 기록이 있는 세션이 없어요.'))
   }
 
-  // ── 세션 목록 우클릭 메뉴 ──
+  // ── 세션 우클릭 메뉴 (세션 목록, 현황 카드) ──
   // 밖의 터미널·뒤에서 도는 세션: [앱 터미널로 옮기기] (그 claude 를 끝내고 같은 세션을 앱 터미널에서 이어 엶). 끝난 세션: [앱 터미널로 이어 열기]
+  // 닫을 수 있는 열린 세션(closable: 앱 세션, 앱 터미널, 밖의 터미널, 뒤에서 도는 세션): [세션 닫기]
   let ctx = null
   function closeMenu() {
     if (!ctx) return
@@ -1117,13 +1120,23 @@ window.HFViews = (() => {
   function sessMenu(e, x) {
     const items = []
     if (x.live && x.movable) items.push(['앱 터미널로 옮기기', () => moveSession(x)])
+    if (x.live && x.closable) items.push(['세션 닫기', () => closeSession(x)])
     if (!x.live && x.kind !== 'auto') items.push(['앱 터미널로 이어 열기', () => openClosedInTerm(x.sid)])
+    showMenu(e, x.title || x.name || '세션', items)
+  }
+  // 현황 카드 우클릭: 세션 목록과 같은 [세션 닫기]
+  function cardMenu(e, n) {
+    if (!n.closable) return
+    const x = { sid: n.sessionId, title: n.title || n.label, kind: n.kind, app: n.app, group: grp(n.status) }
+    showMenu(e, x.title || '세션', [['세션 닫기', () => closeSession(x)]])
+  }
+  function showMenu(e, label, items) {
     if (!items.length) return
     e.preventDefault()
     closeMenu()
     const { h } = HF
-    const menu = h('div', { class: 'ctxmenu', role: 'menu', 'aria-label': short(x.title || x.name || '세션', 40) },
-      items.map(([label, run]) => h('button', { type: 'button', role: 'menuitem', onclick: () => { closeMenu(); run() } }, label)))
+    const menu = h('div', { class: 'ctxmenu', role: 'menu', 'aria-label': short(label, 40) },
+      items.map(([text, run]) => h('button', { type: 'button', role: 'menuitem', onclick: () => { closeMenu(); run() } }, text)))
     document.body.append(menu)
     // 키보드로 연 메뉴(좌표 0)는 그 줄 아래에
     let { clientX: left, clientY: top } = e
@@ -1165,6 +1178,30 @@ window.HFViews = (() => {
       if (sst.sid === q.sid) sessions.tick(q.sid)
       else HF.go(`#session-${q.sid}`)
     } catch (e) { HF.toast(e.message) }
+  }
+
+  // [세션 닫기]: 앱 세션·앱 터미널·밖의 터미널·뒤에서 도는 세션을 끝낸다 (/api/stop 은 실제로 끝날 때까지 보고 답한다)
+  async function closeSession(x) {
+    const app = x.kind === 'app' || x.app === '앱 터미널'
+    const where = x.kind === 'app' ? '앱 세션' : x.app === '앱 터미널' ? '앱 터미널에서 도는 세션' : x.kind === 'background' ? '뒤에서 도는 세션' : `${x.app || '터미널'}에서 도는 세션`
+    const busy = x.group === 'work' || x.group === 'wait'
+    const ok = await HF.ask({
+      title: '이 세션을 닫을까요?',
+      body: `${where}을 끝내요. 대화는 남아서 다시 이어 열 수 있어요.${busy ? '\n지금 일하는 중(또는 답을 기다리는 중)이라 하던 일은 멈춰요.' : ''}${!app && x.kind !== 'background' ? `\n${x.app || '그 터미널'} 창은 셸로 돌아가요. 창은 직접 닫아 주세요.` : ''}`,
+      ok: '세션 닫기',
+      danger: true,
+    })
+    if (!ok) return
+    HF.toast('닫는 중…')
+    try {
+      const r = await HF.api('/api/stop', { sid: x.sid })
+      HF.toast(r.text || '세션을 닫았어요')
+    } catch (e) { HF.toast(e.message) }
+    if (st.panel === x.sid) st.panel = null
+    HF.changed('sess-head', null)
+    HF.changed('sess-list', null)
+    HF.changed('live', null)
+    HF.changed('panel', null)
   }
 
   async function openClosedInTerm(sid) {
@@ -1325,7 +1362,7 @@ window.HFViews = (() => {
     const termId = d.term || null
     const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, d.model, d.effort, termId, view])) {
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
@@ -1337,6 +1374,8 @@ window.HFViews = (() => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
           hostAct('stop', '세션을 닫았어요')
         } }, '세션 닫기') : null,
+        // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
+        d.live && !app && !termId && x.closable ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
           ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
         termId ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
@@ -1478,16 +1517,26 @@ window.HFViews = (() => {
   }
 
   // ── 앱 안 터미널 (xterm.js ↔ 서버 웹소켓 ↔ 가상 터미널) ──
-  // 대화 칸 자리에 하나만 붙인다. 세션이나 보기를 바꾸면 떼고(터미널은 서버에서 계속 돈다), 다시 붙이면 지난 화면부터 이어 보인다
-  let tv = { id: null }
+  // mkTerm 은 터미널 화면 하나를 만든다. 한 칸 보기는 대화 칸 자리에 하나(tv), 여러 칸 보기는 칸마다 하나씩 붙인다.
+  // 세션이나 보기를 바꾸면 떼고(터미널은 서버에서 계속 돈다), 다시 붙이면 지난 화면부터 이어 보인다
+  let tv = null
   function termView(id) {
-    if (tv.id === id && tv.box) return tv.box
+    if (tv?.id === id) return tv.box
     termDetach()
+    tv = mkTerm(id, { focus: true })
+    return tv.box
+  }
+  function termDetach() {
+    if (!tv) return
+    tv.dispose()
+    tv = null
+  }
+  function mkTerm(id, { focus = false } = {}) {
     const { h } = HF
     const inner = h('div', { class: 'stermx' })
     const note = h('p', { class: 'stermnote', hidden: true })
     const box = h('div', { class: 'sterm' }, inner, note)
-    if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; tv = { id, box }; return box }
+    if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
     const T = new window.Terminal({
       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13, lineHeight: 1.15, cursorBlink: true, scrollback: 5000, macOptionIsMeta: true,
       theme: { background: '#141517', foreground: '#e9eaec', cursor: '#e9eaec', selectionBackground: '#3a3f47' },
@@ -1496,8 +1545,16 @@ window.HFViews = (() => {
     T.loadAddon(fit)
     // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
     // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
-    const me = { id, box, T, fit, ws: null, ro: null, dead: false, timer: null, muted: false }
-    tv = me
+    const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
+    me.dispose = () => {
+      me.gone = true
+      me.dead = true
+      clearTimeout(me.timer)
+      try { me.ro?.disconnect() } catch { /* 이미 */ }
+      try { me.ws?.close() } catch { /* 이미 */ }
+      try { me.T?.dispose() } catch { /* 이미 */ }
+    }
+    me.focus = () => { try { T.focus() } catch { /* 아직 안 열림 */ } }
     const send = (o) => { if (me.ws?.readyState === 1) me.ws.send(JSON.stringify(o)) }
     T.onData((d) => { if (!me.muted) send({ t: 'i', d }) })
     T.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }))
@@ -1517,28 +1574,357 @@ window.HFViews = (() => {
         if (m.t === 'exit') { me.dead = true; note.hidden = false; note.textContent = `Claude Code 가 끝났어요${m.code != null ? ` (코드 ${m.code})` : ''}. 대화는 남아 있어 [터미널로 이어 열기]로 다시 열 수 있어요.` }
         if (m.t === 'gone') { me.dead = true; note.hidden = false; note.textContent = '이 터미널은 이제 없어요 (앱을 다시 켰거나 닫은 터미널).' }
       }
-      ws.onclose = () => { if (tv === me && !me.dead) me.timer = setTimeout(connect, 1500) }
+      ws.onclose = () => { if (!me.dead) me.timer = setTimeout(connect, 1500) }
     }
     requestAnimationFrame(() => {
-      if (tv !== me) return
+      if (me.gone) return
       T.open(inner)
       refit()
       me.ro = new ResizeObserver(refit)
       me.ro.observe(inner)
       connect()
-      T.focus()
+      if (focus) T.focus()
     })
-    return box
+    return me
   }
-  function termDetach() {
-    const me = tv
-    if (!me.id) return
-    tv = { id: null }
-    me.dead = true
-    clearTimeout(me.timer)
-    try { me.ro?.disconnect() } catch { /* 이미 */ }
-    try { me.ws?.close() } catch { /* 이미 */ }
-    try { me.T?.dispose() } catch { /* 이미 */ }
+
+  // ── 세션 화면 배치: 한 칸·여러 칸, 크게 보기 ──
+  // 한 칸: 대화(말풍선)·터미널 칸 하나. 여러 칸: 칸마다 앱 터미널 화면을 하나씩 붙인다 (말풍선 대화는 한 칸 보기에서).
+  // 칸 경계를 끌어 크기를 바꾸고(더블클릭하면 같은 크기, 화살표 키로도), 배치·칸의 세션·크기·크게 보기는 이 브라우저에 기억한다.
+  // 목록에서 세션을 누르면 고른 칸(파란 테두리)에 들어가고, 칸에 끌어다 놓거나 칸 위 띠에서 골라도 된다
+  // 도구 줄에 이 순서로 보인다 (객체 키로만 두면 '1'·'4' 같은 숫자 키가 앞으로 정렬된다)
+  const LAYOUT_LIST = [
+    ['1', { label: '한 칸', areas: ['a'] }],
+    ['2c', { label: '좌우 두 칸', areas: ['a b'] }],
+    ['2r', { label: '위아래 두 칸', areas: ['a', 'b'] }],
+    ['3c', { label: '세 칸', areas: ['a b c'] }],
+    ['1+2', { label: '큰 칸 하나와 오른쪽 두 칸', areas: ['a b', 'a c'] }],
+    ['4', { label: '네 칸', areas: ['a b', 'c d'] }],
+  ]
+  const LAYOUTS = Object.fromEntries(LAYOUT_LIST)
+  const GAP = 8 // 칸 사이 (= 경계 손잡이 두께)
+  const readJSON = (k, d) => { try { return JSON.parse(store.get(k, '')) ?? d } catch { return d } }
+  const lay = {
+    kind: LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
+    panes: readJSON('spanes', []), // 칸마다 세션 id (빈 칸은 null)
+    sizes: readJSON('ssizes', {}), // 배치마다 { c: 열 비율, r: 줄 비율 }
+    active: 0, // 고른 칸
+    zoom: -1, // 잠깐 크게 본 칸
+    focus: store.get('sfocus', '0') === '1',
+    list: store.get('slist', '1') !== '0',
+    els: [], splits: [], built: '', init: false,
+  }
+  const multi = () => lay.kind !== '1'
+  function layInfo(kind = lay.kind) {
+    const grid = LAYOUTS[kind].areas.map((r) => r.split(' '))
+    return { grid, names: [...new Set(grid.flat())], rows: grid.length, cols: grid[0].length }
+  }
+  function laySizes(info) {
+    const s = lay.sizes[lay.kind] || {}
+    const ok = (a, n) => Array.isArray(a) && a.length === n && a.every((v) => v > 0)
+    return { c: ok(s.c, info.cols) ? s.c : Array(info.cols).fill(1), r: ok(s.r, info.rows) ? s.r : Array(info.rows).fill(1) }
+  }
+  const saveLay = () => { store.set('slayout', lay.kind); store.set('spanes', JSON.stringify(lay.panes)); store.set('ssizes', JSON.stringify(lay.sizes)) }
+  const sum = (a, i = 0, j = a.length) => a.slice(i, j).reduce((m, v) => m + v, 0)
+
+  // 크게 보기(앱 메뉴·세션 목록을 숨김), 목록 숨기기, 한 칸/여러 칸 자리
+  function applyChrome() {
+    document.body.classList.toggle('sfocus', lay.focus)
+    $('sess').classList.toggle('nolist', !lay.list)
+    $('sess-chat').hidden = multi()
+    $('sess-grid').hidden = !multi()
+  }
+  function toggleFocus() {
+    lay.focus = !lay.focus
+    store.set('sfocus', lay.focus ? '1' : '0')
+    applyChrome()
+    renderBar()
+  }
+  // ⌘⇧F: 크게 보기 켜고 끄기 (Esc 는 Claude Code 가 쓰므로 쓰지 않는다)
+  document.addEventListener('keydown', (e) => {
+    if (document.body.dataset.view !== 'sessions' || !e.metaKey || !e.shiftKey || e.altKey || e.ctrlKey || e.key.toLowerCase() !== 'f') return
+    e.preventDefault()
+    e.stopPropagation()
+    toggleFocus()
+  }, true)
+
+  function renderBar() {
+    const { h, s } = HF
+    const icon = (kind) => {
+      const { grid, names, rows, cols } = layInfo(kind)
+      const W = 20, H = 14
+      return s('svg', { width: W + 2, height: H + 2, viewBox: `-1 -1 ${W + 2} ${H + 2}`, 'aria-hidden': 'true' },
+        ...names.map((n) => {
+          const cells = grid.flatMap((r, i) => r.map((x, j) => (x === n ? [i, j] : null))).filter(Boolean)
+          const r0 = Math.min(...cells.map((c) => c[0])), r1 = Math.max(...cells.map((c) => c[0]))
+          const c0 = Math.min(...cells.map((c) => c[1])), c1 = Math.max(...cells.map((c) => c[1]))
+          const cw = W / cols, rh = H / rows
+          return s('rect', { x: c0 * cw + 0.8, y: r0 * rh + 0.8, width: (c1 - c0 + 1) * cw - 1.6, height: (r1 - r0 + 1) * rh - 1.6, rx: 1.5 })
+        }))
+    }
+    HF.fill($('sess-bar'),
+      lay.focus ? null : h('button', { class: 'btn ghost sm', type: 'button', 'aria-pressed': String(!lay.list), onclick: () => { lay.list = !lay.list; store.set('slist', lay.list ? '1' : '0'); applyChrome(); renderBar() } }, lay.list ? '목록 숨기기' : '목록 보기'),
+      h('div', { class: 'lseg', role: 'group', 'aria-label': '칸 배치' },
+        LAYOUT_LIST.map(([k, v]) => h('button', { type: 'button', class: k === lay.kind ? 'on' : null, 'aria-pressed': String(k === lay.kind), title: v.label, 'aria-label': v.label, onclick: () => setLayout(k) }, icon(k)))),
+      multi() ? h('span', { class: 'sub sbar-hint' }, '목록에서 누르거나 끌어다 놓으면 고른 칸에 들어가요') : null,
+      h('button', { class: 'btn ghost sm sbar-end', type: 'button', 'aria-pressed': String(lay.focus), title: '⌘⇧F', onclick: toggleFocus }, lay.focus ? '크게 보기 끄기' : '크게 보기'))
+  }
+
+  function setLayout(k) {
+    if (k === lay.kind || !LAYOUTS[k]) return
+    lay.kind = k
+    lay.zoom = -1
+    if (multi()) {
+      termDetach()
+      // 칸 채우기: 전에 두었던 세션과 지금 보던 세션, 남는 칸은 앱 터미널에서 도는 다른 세션으로
+      const n = layInfo().names.length
+      let panes = lay.panes.filter(Boolean)
+      if (sst.sid && !panes.includes(sst.sid)) panes.unshift(sst.sid)
+      for (const x of sst.list) if (panes.length < n && x.live && x.term && !panes.includes(x.sid)) panes.push(x.sid)
+      panes = panes.slice(0, n)
+      while (panes.length < n) panes.push(null)
+      lay.panes = panes
+      lay.active = Math.max(0, panes.indexOf(sst.sid))
+      sst.sid = panes[lay.active]
+    } else {
+      disposePanes()
+      if (sst.data && sst.data.sid !== sst.sid) sst.data = null
+      sst.sig = ''
+      HF.changed('sess-head', null)
+    }
+    saveLay()
+    applyChrome()
+    renderBar()
+    if (multi()) renderGrid()
+    else if (sst.sid) renderChat()
+    else renderChatEmpty()
+    HF.go(sst.sid ? `#session-${sst.sid}` : '#sessions')
+  }
+
+  function disposePanes() {
+    for (const p of lay.els) p.term?.dispose()
+    lay.els = []
+    lay.splits = []
+    lay.built = ''
+    $('sess-grid').replaceChildren()
+  }
+
+  // 여러 칸 보기의 새로 읽기 (2초마다): 주소의 세션은 고른 칸에 (이미 다른 칸에 있으면 그 칸을 고른다)
+  async function gridTick(sid) {
+    if (sid && sid !== sst.sid) {
+      const j = lay.panes.indexOf(sid)
+      if (j >= 0) lay.active = j
+      else lay.panes[lay.active] = sid
+      sst.sid = sid
+      saveLay()
+    }
+    let list = null
+    try { list = await HF.api('/api/sessions') } catch { /* 그대로 */ }
+    if (list) { sst.list = list; if (HF.changed('sess-list', [list, sst.sid])) renderSessList() }
+    if (multi()) renderGrid()
+  }
+
+  function activatePane(i) {
+    if (lay.active === i) return
+    lay.active = i
+    sst.sid = lay.panes[i] || null
+    lay.els.forEach((p, j) => p.root.classList.toggle('on', j === i))
+    HF.changed('sess-list', null)
+    HF.go(sst.sid ? `#session-${sst.sid}` : '#sessions')
+  }
+  // 칸 i 에 세션을 둔다 (그 세션이 다른 칸에 있으면 두 칸을 맞바꾼다)
+  function assignPane(i, sid) {
+    const j = sid ? lay.panes.indexOf(sid) : -1
+    if (j >= 0 && j !== i) lay.panes[j] = lay.panes[i] || null
+    lay.panes[i] = sid || null
+    lay.active = i
+    sst.sid = sid || null
+    saveLay()
+    HF.changed('sess-list', null)
+    renderGrid()
+    HF.go(sid ? `#session-${sid}` : '#sessions')
+  }
+
+  function renderGrid() {
+    const { h } = HF
+    const info = layInfo()
+    const grid = $('sess-grid')
+    if (lay.built !== lay.kind) {
+      disposePanes()
+      lay.built = lay.kind
+      grid.style.gridTemplateAreas = info.grid.map((r) => `"${r.join(' ')}"`).join(' ')
+      lay.els = info.names.map((name, i) => {
+        const bar = h('div', { class: 'pbar', ondblclick: (e) => { if (!e.target.closest('select, button')) toggleZoom(i) } })
+        const body = h('div', { class: 'pbody' })
+        const root = h('div', {
+          class: 'spane', style: `grid-area: ${name}`, role: 'region',
+          onpointerdown: () => activatePane(i),
+          ondragover: (e) => { if (e.dataTransfer.types.includes('text/x-hf-sid')) { e.preventDefault(); root.classList.add('drop') } },
+          ondragleave: (e) => { if (!root.contains(e.relatedTarget)) root.classList.remove('drop') },
+          ondrop: (e) => { root.classList.remove('drop'); const sid = e.dataTransfer.getData('text/x-hf-sid'); if (sid) { e.preventDefault(); assignPane(i, sid) } },
+        }, bar, body)
+        return { root, bar, body, term: null, sig: '', barSig: '' }
+      })
+      grid.replaceChildren(...lay.els.map((p) => p.root), ...splitters(info))
+    }
+    applySizes(info)
+    lay.els.forEach((p, i) => renderPane(p, i))
+  }
+
+  function toggleZoom(i) {
+    lay.zoom = lay.zoom === i ? -1 : i
+    renderGrid()
+  }
+
+  // 칸 위 띠에서 고를 세션: 열린 세션, 최근 끝난 세션
+  let paneOpts = { list: null }
+  function paneOptions() {
+    if (paneOpts.list === sst.list) return paneOpts
+    const label = (x) => short(x.title || x.name || x.sid.slice(0, 8), 40)
+    const live = sst.list.filter((x) => x.live && x.kind !== 'auto').map((x) => ({ sid: x.sid, label: label(x) }))
+    const closed = sst.list.filter((x) => !x.live && x.kind !== 'auto').slice(0, 20).map((x) => ({ sid: x.sid, label: label(x) }))
+    paneOpts = { list: sst.list, live, closed, sig: JSON.stringify([live, closed]) }
+    return paneOpts
+  }
+
+  function renderPane(p, i) {
+    const { h } = HF
+    const sid = lay.panes[i] || null
+    const x = sid ? sst.list.find((s) => s.sid === sid) : null
+    const zoomed = i === lay.zoom
+    p.root.classList.toggle('on', i === lay.active)
+    p.root.classList.toggle('zoom', zoomed)
+    p.root.setAttribute('aria-label', x ? `칸 ${i + 1}: ${short(x.title || x.name || '', 40)}` : `칸 ${i + 1}`)
+    // 위 띠: 상태 점, 세션 이름(누르면 다른 세션으로 바꾸는 고르기), 어디서 도는지, 크게 보기
+    const opts = paneOptions()
+    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed])
+    if (barSig !== p.barSig) {
+      p.barSig = barSig
+      const known = [...opts.live, ...opts.closed].some((o) => o.sid === sid)
+      const opt = (o) => h('option', { value: o.sid, selected: o.sid === sid || null }, o.label)
+      const where = x ? (x.live ? (x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : '')) : '끝남') : ''
+      HF.fill(p.bar,
+        h('span', { class: `sdot g-${x?.live ? x.group : 'closed'}`, 'aria-hidden': 'true' }),
+        h('select', { class: 'psel', 'aria-label': `칸 ${i + 1}에 둘 세션`, title: '이 칸에 둘 세션 바꾸기', onchange: (e) => assignPane(i, e.target.value || null) },
+          h('option', { value: '', selected: !sid || null }, '빈 칸'),
+          sid && !known ? h('option', { value: sid, selected: true }, x ? short(x.title || x.name || sid.slice(0, 8), 40) : sid.slice(0, 8)) : null,
+          opts.live.length ? h('optgroup', { label: '열린 세션' }, opts.live.map(opt)) : null,
+          opts.closed.length ? h('optgroup', { label: '최근 끝난 세션' }, opts.closed.map(opt)) : null),
+        h('span', { class: 'pmeta' }, x ? [where, lastDir(x.cwd)].filter(Boolean).join(' · ') : ''),
+        h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
+    }
+    // 본문: 앱 터미널이면 화면 그대로, 아니면 이 칸에서 볼 수 있게 하는 안내와 버튼
+    const termId = x?.live && x.term ? x.term : null
+    const sig = JSON.stringify([sid, termId, termId ? null : [!!x, x?.live, x?.kind, x?.app, x?.movable]])
+    if (sig === p.sig) return
+    p.sig = sig
+    if (termId) {
+      if (p.term?.id !== termId) { p.term?.dispose(); p.term = mkTerm(termId, { focus: i === lay.active }) }
+      p.body.replaceChildren(p.term.box)
+      return
+    }
+    p.term?.dispose()
+    p.term = null
+    const btn = (label, run, ghost) => h('button', { class: `btn sm${ghost ? ' ghost' : ''}`, type: 'button', onclick: () => { activatePane(i); run() } }, label)
+    const note = (text, ...btns) => h('div', { class: 'pnote' }, h('p', {}, text), h('div', { class: 'pbtns' }, btns))
+    const single = () => setLayout('1')
+    if (!sid) p.body.replaceChildren(note('세션 목록에서 누르거나 끌어다 놓으면 이 칸에 보여요.', btn('+ 새 세션', newSession)))
+    else if (!x) p.body.replaceChildren(note('불러오는 중…'))
+    else if (x.kind === 'app') p.body.replaceChildren(note('앱 세션은 한 칸 보기에서 대화로 봐요.', btn('한 칸으로 보기', single)))
+    else if (x.live) p.body.replaceChildren(note(`${x.kind === 'background' ? '뒤에서 도는' : `${x.app || '터미널'}에 열린`} 세션이에요. 앱 터미널로 옮기면 이 칸에서 화면 그대로 봐요.`,
+      x.movable ? btn('앱 터미널로 옮기기', () => moveSession(x)) : null, btn('한 칸에서 대화로 보기', single, true)))
+    else p.body.replaceChildren(note('끝난 세션이에요. 앱 터미널로 이어 열면 이 칸에서 봐요.', btn('앱 터미널로 이어 열기', () => openClosedInTerm(sid))))
+  }
+
+  // 칸 경계 손잡이: 이웃한 두 칸이 다른 곳마다 하나씩 (큰 칸 + 두 칸이면 오른쪽 위아래 경계는 오른쪽에만)
+  function splitters(info) {
+    const { grid, rows, cols } = info
+    const runs = (on) => {
+      const out = []
+      let s = -1
+      on.forEach((v, i) => { if (v && s < 0) s = i; if (!v && s >= 0) { out.push([s, i - 1]); s = -1 } })
+      if (s >= 0) out.push([s, on.length - 1])
+      return out
+    }
+    const out = []
+    for (let k = 0; k < cols - 1; k++) out.push(...runs(grid.map((r) => r[k] !== r[k + 1])).map(([a, b]) => mkSplit('c', k, a, b)))
+    for (let k = 0; k < rows - 1; k++) out.push(...runs(grid[k].map((x, j) => x !== grid[k + 1][j])).map(([a, b]) => mkSplit('r', k, a, b)))
+    return out
+  }
+
+  // 열·줄 비율을 칸과 손잡이에 반영한다 (손잡이 자리는 calc 로 두어 창 크기가 바뀌어도 맞는다)
+  function applySizes(info) {
+    const z = laySizes(info)
+    const grid = $('sess-grid')
+    grid.style.gridTemplateColumns = z.c.map((v) => `minmax(0, ${v}fr)`).join(' ')
+    grid.style.gridTemplateRows = z.r.map((v) => `minmax(0, ${v}fr)`).join(' ')
+    // 트랙 i 앞까지의 길이(사이 간격 포함)와 트랙 i..j-1 의 길이
+    const before = (arr, i) => `calc((100% - ${(arr.length - 1) * GAP}px) * ${sum(arr, 0, i) / sum(arr)} + ${i * GAP}px)`
+    const span = (arr, i, j) => `calc((100% - ${(arr.length - 1) * GAP}px) * ${sum(arr, i, j) / sum(arr)} + ${(j - i - 1) * GAP}px)`
+    for (const sp of lay.splits) {
+      const [main, cross] = sp.axis === 'c' ? [z.c, z.r] : [z.r, z.c]
+      // 손잡이는 트랙 k 바로 뒤의 간격 자리
+      const along = `calc((100% - ${(main.length - 1) * GAP}px) * ${sum(main, 0, sp.k + 1) / sum(main)} + ${sp.k * GAP}px)`
+      const start = before(cross, sp.a)
+      const size = span(cross, sp.a, sp.b + 1)
+      Object.assign(sp.el.style, sp.axis === 'c' ? { left: along, top: start, height: size, width: `${GAP}px` } : { top: along, left: start, width: size, height: `${GAP}px` })
+      sp.el.setAttribute('aria-valuenow', String(Math.round((100 * main[sp.k]) / (main[sp.k] + main[sp.k + 1]))))
+    }
+  }
+
+  function mkSplit(axis, k, a, b) {
+    const el = HF.h('div', {
+      class: `gsplit ${axis === 'c' ? 'v' : 'h'}`, role: 'separator', tabindex: '0',
+      'aria-orientation': axis === 'c' ? 'vertical' : 'horizontal', 'aria-valuemin': '10', 'aria-valuemax': '90',
+      'aria-label': axis === 'c' ? '왼쪽·오른쪽 칸 크기' : '위·아래 칸 크기', title: '끌어서 크기 바꾸기, 더블클릭하면 같은 크기',
+    })
+    // frac: 앞 칸이 두 칸 합에서 차지하는 몫 (10%~90%)
+    const set = (frac) => {
+      const info = layInfo()
+      const z = laySizes(info)
+      const arr = (axis === 'c' ? z.c : z.r).slice()
+      const pair = arr[k] + arr[k + 1]
+      arr[k] = pair * Math.min(0.9, Math.max(0.1, frac))
+      arr[k + 1] = pair - arr[k]
+      lay.sizes[lay.kind] = axis === 'c' ? { c: arr, r: z.r } : { c: z.c, r: arr }
+      applySizes(info)
+    }
+    const cur = () => { const z = laySizes(layInfo()); const arr = axis === 'c' ? z.c : z.r; return arr[k] / (arr[k] + arr[k + 1]) }
+    el.addEventListener('pointerdown', (e) => {
+      e.preventDefault()
+      el.setPointerCapture(e.pointerId)
+      const grid = $('sess-grid')
+      el.classList.add('drag')
+      grid.classList.add('dragging')
+      const z = laySizes(layInfo())
+      const arr = axis === 'c' ? z.c : z.r
+      const rect = grid.getBoundingClientRect()
+      const avail = (axis === 'c' ? rect.width : rect.height) - (arr.length - 1) * GAP
+      const start = (axis === 'c' ? rect.left : rect.top) + (avail * sum(arr, 0, k)) / sum(arr) + k * GAP
+      const pairPx = (avail * (arr[k] + arr[k + 1])) / sum(arr)
+      const move = (ev) => set(((axis === 'c' ? ev.clientX : ev.clientY) - start - GAP / 2) / pairPx)
+      const up = () => {
+        el.classList.remove('drag')
+        grid.classList.remove('dragging')
+        el.removeEventListener('pointermove', move)
+        el.removeEventListener('pointerup', up)
+        el.removeEventListener('pointercancel', up)
+        saveLay()
+      }
+      el.addEventListener('pointermove', move)
+      el.addEventListener('pointerup', up)
+      el.addEventListener('pointercancel', up)
+    })
+    el.addEventListener('dblclick', () => { set(0.5); saveLay() })
+    el.addEventListener('keydown', (e) => {
+      const d = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[e.key]
+      if (!d) return
+      e.preventDefault()
+      set(cur() + d * 0.05)
+      saveLay()
+    })
+    lay.splits.push({ el, axis, k, a, b })
+    return el
   }
 
   async function openInTerm(sid) {
@@ -1588,6 +1974,8 @@ window.HFViews = (() => {
 
   const sessions = {
     async tick(sid) {
+      if (!lay.init) { lay.init = true; applyChrome(); renderBar() }
+      if (multi()) return gridTick(sid)
       if (sid !== sst.sid) {
         if (sst.el && sst.sid) sst.drafts[sst.sid] = sst.el.ta.value
         sst.sid = sid

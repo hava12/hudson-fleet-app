@@ -293,6 +293,8 @@
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
     for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
+    // 지금 화면 (세션 화면의 크게 보기처럼 화면마다 틀을 바꾸는 스타일이 쓴다)
+    document.body.dataset.view = sel.view
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
       const on = a.dataset.view === sel.view
       a.classList.toggle('on', on)

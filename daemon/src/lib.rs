@@ -23,7 +23,7 @@ use fleet_core::{
     events, flow,
     job::{self, expand},
     host::{Host, Reply as HostReply, Start as HostStart},
-    term::{Out as TermOut, TermInfo, TermStart, Terms},
+    term::{Keep as TermKeep, Out as TermOut, TermInfo, TermStart, Terms},
     live::{Live, Watcher},
 };
 use serde::Deserialize;
@@ -199,6 +199,8 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
+    // 앱 터미널: 다시 켤 때 이어 열 세션을 기록 폴더의 terms.json 에 적어 둔다
+    let terms = Arc::new(Terms::with_keep_file(cfg.data_dir.join("terms.json")));
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -210,7 +212,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         assigner,
         live,
         host,
-        terms: Arc::new(Terms::new()),
+        terms,
         watcher,
         on_session,
         mcp_link,
@@ -261,6 +263,11 @@ impl Server {
         });
         // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
         let watch_state = state.clone();
+        // 지난번 앱 터미널에서 돌던 세션을 같은 세션으로 다시 연다 (설치·재시작 뒤에도 이어지게)
+        {
+            let st = watch_state.clone();
+            tokio::task::spawn_blocking(move || restore_terms(&st));
+        }
         tokio::spawn(async move {
             loop {
                 let st = watch_state.clone();
@@ -731,9 +738,50 @@ fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo>
     }
 }
 
+/// 앱이 켜질 때: terms.json 에 남은 세션(앱이 꺼져서 끝난 앱 터미널 세션)을 `claude --resume` 으로 다시 연다.
+/// 대화 기록이 없거나 이미 다른 곳에서 열린 세션은 건너뛴다
+fn restore_terms(st: &AppState) {
+    let kept = st.terms.kept();
+    if kept.is_empty() {
+        return;
+    }
+    let agents = live_agents(&st.live);
+    for k in kept {
+        if st.live.transcript(&k.sid).is_none()
+            || st.host.is_hosted(&k.sid)
+            || agents.iter().any(|a| a["sessionId"] == k.sid.as_str())
+            || st.terms.by_sid(&k.sid).is_some_and(|t| t.alive)
+        {
+            continue;
+        }
+        let mut args = vec!["--resume".to_string(), k.sid.clone()];
+        args.extend(k.extra.iter().cloned());
+        let r = st.terms.start(TermStart {
+            folder: &k.folder,
+            program: st.runner.claude_bin(),
+            args: &args,
+            title: "Claude Code",
+            sid: Some(&k.sid),
+            cols: 100,
+            rows: 30,
+            keep: Some(k.clone()),
+        });
+        match r {
+            Ok(id) => eprintln!("앱 터미널 다시 엶: {} → {id}", k.sid),
+            Err(e) => eprintln!("앱 터미널을 다시 열지 못함 {}: {e}", k.sid),
+        }
+    }
+}
+
 /// 앱 터미널로 옮길 수 있는 세션인지: 터미널에서 연 것(entrypoint cli)과 뒤에서 도는 것. Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 뺀다
 fn movable(live: &Live, a: &Value) -> bool {
     a["kind"] == "background" || (a["kind"] == "interactive" && a["pid"].as_i64().and_then(|p| live.entrypoint_of(p)).as_deref() == Some("cli"))
+}
+
+/// 이 앱에서 닫을 수 있는 세션인지 ([세션 닫기] → /api/stop): 앱 세션, 앱 터미널, 밖의 터미널(cli)·뒤에서 도는 세션.
+/// Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 그 앱에서 닫는다
+fn closable(st: &AppState, sid: &str, a: Option<&Value>) -> bool {
+    st.host.is_hosted(sid) || term_for(&st.terms, sid, a).is_some() || a.is_some_and(|a| movable(&st.live, a))
 }
 
 /// 앱 안 터미널에서 도는 세션의 표시 이름 (Ghostty, iTerm2 자리에)
@@ -815,7 +863,7 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 out.push(json!({
                     "sid": h.sid, "title": title, "name": null, "cwd": h.folder,
                     "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
-                    "kind": "app", "app": null, "last": null,
+                    "kind": "app", "app": null, "last": null, "closable": true,
                 }));
             }
             let agents = live_agents(&st.live);
@@ -823,6 +871,10 @@ async fn sessions_list(State(st): S) -> Json<Value> {
             for t in st.terms.list().into_iter().filter(|t| t.alive) {
                 let a = agents.iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
                 let Some(sid) = a.and_then(|a| a["sessionId"].as_str()).map(String::from).or(t.sid.clone()) else { continue };
+                // /clear 등으로 터미널 안의 세션이 바뀌었으면 따라간다 (다시 켤 때도 바뀐 세션을 연다)
+                if t.sid.as_deref() != Some(sid.as_str()) {
+                    st.terms.set_sid(&t.id, &sid);
+                }
                 if !seen.insert(sid.clone()) {
                     continue;
                 }
@@ -833,7 +885,7 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 }
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
-                    "group": fleet_core::live::group(&status), "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null,
+                    "group": fleet_core::live::group(&status), "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true,
                 }));
             }
             for a in agents.into_iter().filter(|s| s["kind"] != "auto") {
@@ -852,6 +904,8 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     "app": a["pid"].as_i64().and_then(|p| st.live.host_app(p)), "last": null,
                     // 앱 터미널로 옮길 수 있는지 (터미널에서 연 세션, 뒤에서 도는 세션)
                     "movable": movable(&st.live, &a),
+                    // 이 앱에서 닫을 수 있는지 (옮길 수 있는 세션과 같다: Claude 앱·VS Code 세션은 그 앱에서 닫는다)
+                    "closable": movable(&st.live, &a),
                 }));
             }
             for r in st.db.recent_sessions(80) {
@@ -1061,7 +1115,8 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                     (expand(f).to_string_lossy().into_owned(), sid)
                 }
             };
-            args.extend(fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?);
+            let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+            args.extend(extra.iter().cloned());
             // 첫 마디는 claude 의 인자로 (- 로 시작하면 옵션으로 읽히지 않게 앞에 빈칸)
             if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
@@ -1074,6 +1129,8 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                 sid: Some(&sid),
                 cols: b.cols.unwrap_or(100),
                 rows: b.rows.unwrap_or(30),
+                // 앱이 다시 켜지면 같은 세션(같은 모델·effort)으로 이어 연다
+                keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra }),
             })?;
             Ok(json!({ "id": id, "sid": sid }))
         }
@@ -1464,7 +1521,22 @@ fn done(r: Result<(), String>) -> Response {
 
 /// 현황 그림: 프로젝트(폴더) → 세션 → 서브에이전트
 async fn live_graph(State(st): S) -> Json<Value> {
-    Json(blocking(move || st.live.graph(&st.db)).await)
+    Json(
+        blocking(move || {
+            let mut g = st.live.graph(&st.db);
+            let agents = live_agents(&st.live);
+            if let Some(nodes) = g["nodes"].as_array_mut() {
+                for n in nodes.iter_mut().filter(|n| n["type"] == "session") {
+                    let sid = n["sessionId"].as_str().unwrap_or("").to_string();
+                    let a = agents.iter().find(|a| a["sessionId"] == sid.as_str());
+                    // 현황 카드 우클릭 [세션 닫기]를 띄울지
+                    n["closable"] = json!(closable(&st, &sid, a));
+                }
+            }
+            g
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1525,26 +1597,34 @@ async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
     if let Some(t) = term {
         return reply(st.terms.close(&t.id).map(|_| json!({ "text": "터미널을 닫았어요" })));
     }
-    let found = {
-        let st = st.clone();
-        let sid = b.sid.clone();
-        blocking(move || st.live.agent_list().into_iter().find(|s| s["sessionId"] == sid.as_str())).await
-    };
-    let Some(s) = found else { return err(StatusCode::NOT_FOUND, "실행 중인 세션이 아님") };
-    if s["kind"] == "background" {
-        let id = s["id"].as_str().unwrap_or("").to_string();
-        let out = blocking(move || std::process::Command::new("claude").args(["stop", &id]).output()).await;
-        let text = out.map(|o| String::from_utf8_lossy(if o.stdout.is_empty() { &o.stderr } else { &o.stdout }).trim().to_string()).unwrap_or_default();
-        return Json(json!({ "text": text })).into_response();
-    }
-    match s["pid"].as_i64() {
-        #[cfg(unix)]
-        Some(pid) => {
-            let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
-            Json(json!({ "text": format!("{} 종료 신호 보냄", s["name"].as_str().unwrap_or("세션")) })).into_response()
-        }
-        _ => err(StatusCode::NOT_FOUND, "실행 중인 세션이 아님"),
-    }
+    // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션: 실제로 끝날 때까지 보고 답한다
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let sid = b.sid.as_str();
+            st.live.refresh();
+            let a = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == sid).ok_or("열린 세션이 아니에요")?;
+            if !movable(&st.live, &a) {
+                return Err("Claude 앱·VS Code 세션은 그 앱에서 닫아 주세요".into());
+            }
+            if a["kind"] == "background" {
+                let id = a["id"].as_str().unwrap_or("").to_string();
+                let out = std::process::Command::new(st.runner.claude_bin()).args(["stop", &id]).output().map_err(|e| format!("세션을 멈추지 못했어요: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("세션을 멈추지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                }
+                st.live.refresh();
+                return Ok(json!({ "text": "뒤에서 도는 세션을 멈췄어요" }));
+            }
+            let pid = a["pid"].as_i64().ok_or("그 세션의 프로세스를 찾지 못했어요")? as i32;
+            let from = st.live.host_app(i64::from(pid)).unwrap_or_else(|| "터미널".into());
+            if !fleet_core::term::end_process(pid, std::time::Duration::from_secs(10)) {
+                return Err(format!("세션이 끝나지 않았어요. {from} 창에서 직접 닫아 주세요"));
+            }
+            st.live.refresh();
+            Ok(json!({ "text": format!("{from}에서 도는 세션을 닫았어요. 창은 셸로 돌아갔어요") }))
+        })
+        .await,
+    )
 }
 
 /// [MCP 연결] 상태: Claude Code 에 이 앱의 작업 기록 도구가 등록돼 있나

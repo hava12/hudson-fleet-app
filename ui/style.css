@@ -503,6 +503,73 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 8px 6px 6px 10px; }
 .stermx { flex: 1; min-height: 0; }
 .stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }
+
+/* ── 세션 화면 틀: 창 높이를 꽉 채운다. 제목은 화면 읽기 프로그램에만 ── */
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+body[data-view="sessions"] .main { height: 100vh; padding: 14px 18px; gap: 12px; }
+#view-sessions { flex: 1; min-height: 0; }
+#view-sessions .sess { flex: 1; min-height: 0; align-items: stretch; }
+#view-sessions .slist { max-height: none; position: static; }
+.sess.nolist { grid-template-columns: minmax(0, 1fr); }
+.sess.nolist #sess-side { display: none; }
+.sstage { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.sstage .schat { flex: 1; height: auto; min-height: 0; }
+.sbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.sbar-end { margin-left: auto; }
+.sbar-hint { font-size: 13px; }
+.lseg { display: inline-flex; gap: 2px; padding: 3px; background: #fff; border: 1px solid #c4c8ce; border-radius: 10px; }
+.lseg button { width: 36px; height: 28px; border: 0; border-radius: 7px; background: none; color: var(--ink3); cursor: pointer; display: grid; place-items: center; }
+.lseg button:hover { background: var(--soft); color: var(--ink); }
+.lseg button.on { background: var(--ink); color: #fff; }
+.lseg rect { fill: none; stroke: currentColor; stroke-width: 1.4; }
+
+/* 크게 보기: 앱 메뉴·세션 목록을 숨기고 세션 칸이 창을 다 쓴다. 한 칸 보기의 위 띠도 줄인다 */
+body.sfocus[data-view="sessions"] .side { display: none; }
+body.sfocus[data-view="sessions"] .main { padding: 8px; gap: 8px; }
+body.sfocus[data-view="sessions"] .sess { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+body.sfocus[data-view="sessions"] #sess-side { display: none; }
+body.sfocus[data-view="sessions"] .sstage { gap: 8px; }
+body.sfocus[data-view="sessions"] .sbar-hint,
+body.sfocus[data-view="sessions"] .chead .sub,
+body.sfocus[data-view="sessions"] .chead .mchip { display: none; }
+body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
+
+/* 여러 칸 보기: 칸은 grid-template-areas, 경계 손잡이는 칸 사이 간격 위에 겹쳐 둔다 */
+.sgrid { position: relative; flex: 1; min-height: 0; display: grid; gap: 8px; }
+.sgrid.dragging { user-select: none; }
+.sgrid.dragging .spane { pointer-events: none; }
+.spane { position: relative; display: flex; flex-direction: column; min-height: 0; background: #141517; border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px #2b2d33; }
+.spane.on { box-shadow: 0 0 0 2px var(--blue); }
+.spane.drop { box-shadow: 0 0 0 2px var(--blue), 0 0 0 6px rgba(31, 94, 255, .25); }
+/* 이 칸만 크게: 칸 자리(grid-area, 줄에 직접 둔 값)를 덮어 격자 전체에 겹친다 */
+.spane.zoom { grid-area: 1 / 1 / -1 / -1 !important; z-index: 6; }
+.pbar { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 6px 0 12px; background: #1d1f23; color: var(--side-ink); font-size: 13px; border-bottom: 1px solid #2b2d33; }
+.pbar .sdot { margin-top: 0; flex: none; }
+.psel { flex: 0 1 auto; max-width: 60%; min-height: 28px; border-radius: 7px; border: 1px solid transparent; background: none; color: var(--side-ink); font: inherit; font-size: 13.5px; font-weight: 600; padding: 0 4px; cursor: pointer; text-overflow: ellipsis; }
+.psel:hover, .psel:focus-visible { border-color: #3a3d44; background: #26282d; outline: none; }
+.psel option, .psel optgroup { background: #fff; color: var(--ink); font-weight: 400; }
+.pmeta { flex: 1 1 0; color: var(--side-ink2); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pbtn { flex: none; width: 30px; height: 28px; border: 0; border-radius: 7px; background: none; color: var(--side-ink2); font-size: 15px; cursor: pointer; }
+.pbtn:hover, .pbtn:focus-visible { background: #2c2f35; color: var(--side-ink); }
+.pbody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pbody .sterm { border-radius: 0; }
+.pnote { margin: auto; max-width: 360px; padding: 20px; display: flex; flex-direction: column; align-items: center; gap: 14px; text-align: center; color: var(--side-ink2); font-size: 14px; }
+.pbtns { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.pnote .btn { background: var(--side-ink); color: var(--ink); border-color: var(--side-ink); }
+.pnote .btn.ghost { background: none; color: var(--side-ink); border-color: #4a4d55; }
+.gsplit { position: absolute; z-index: 4; border-radius: 4px; touch-action: none; }
+.gsplit.v { cursor: col-resize; }
+.gsplit.h { cursor: row-resize; }
+.gsplit:hover, .gsplit:focus-visible, .gsplit.drag { background: rgba(31, 94, 255, .45); outline: none; }
+
+/* 좁은 화면: 칸을 위아래로 쌓는다 (경계 손잡이는 숨김) */
+@media (max-width: 900px) {
+  body[data-view="sessions"] .main { height: auto; }
+  .sstage .schat { min-height: 70vh; }
+  .sgrid { display: flex; flex-direction: column; }
+  .spane { min-height: 360px; }
+  .gsplit { display: none; }
+}
 .svseg { display: inline-flex; border: 1px solid #c4c8ce; border-radius: 10px; overflow: hidden; }
 .svb { min-height: 34px; padding: 0 12px; border: 0; background: #fff; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }
 .svb + .svb { border-left: 1px solid #c4c8ce; }

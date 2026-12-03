@@ -34,14 +34,16 @@
       <aside id="board-detail" class="bdetail" aria-label="고른 작업" hidden></aside>
     </div>
 
+    <!-- 세션 화면: 제목·설명 없이 얇은 도구 줄과 세션 칸만. 칸 배치(한 칸·여러 칸)와 크게 보기는 도구 줄에서 -->
     <div id="view-sessions" class="view" hidden>
-      <header class="head">
-        <h1>Sessions</h1>
-        <p class="lead">세션의 대화를 보고 이어서 말해요. [새 세션]은 앱 안 터미널에 Claude Code 를 화면 그대로 띄우고, 입력창의 말은 그 터미널에 직접 쳐 넣어요. 열린 Ghostty 세션에는 메시지로 보내고, 끝난 세션은 같은 번호를 앱 터미널로 이어 열어요.</p>
-      </header>
-      <div class="sess">
-        <aside class="slist card" aria-label="세션 목록"><div id="sess-filter"></div><div id="sess-list" class="slist-items"></div></aside>
-        <section id="sess-chat" class="schat card" aria-live="polite"></section>
+      <h1 class="vh">Sessions</h1>
+      <div id="sess" class="sess">
+        <aside id="sess-side" class="slist card" aria-label="세션 목록"><div id="sess-filter"></div><div id="sess-list" class="slist-items"></div></aside>
+        <div class="sstage">
+          <div id="sess-bar" class="sbar" role="toolbar" aria-label="세션 화면"></div>
+          <section id="sess-chat" class="schat card" aria-live="polite"></section>
+          <section id="sess-grid" class="sgrid" aria-label="여러 세션 보기" hidden></section>
+        </div>
       </div>
     </div>
 
