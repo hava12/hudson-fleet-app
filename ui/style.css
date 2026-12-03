@@ -495,6 +495,22 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .msg.out .bub { background: #f0f2f5; border-style: dashed; font-size: 13.5px; }
 .msg.out .bub .md { padding: 0; max-height: 420px; overflow: auto; }
 .scomp { position: relative; }
+.sasks { border-top: 2px solid var(--orange); background: #fff7f2; padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
+.sask { background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.sasktitle { font-weight: 600; }
+.saskpath { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; overflow-wrap: anywhere; }
+.saskpre { margin: 0; padding: 8px 10px; background: var(--soft); border-radius: 8px; font-size: 13px; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.saskpre .a-del { color: #9b1c14; } .saskpre .a-add { color: #1d6b32; }
+.saskacts { display: flex; flex-wrap: wrap; gap: 8px; }
+.saskmsg { min-height: 36px; padding: 0 10px; border: 1px solid #c4c8ce; border-radius: 8px; font: inherit; font-size: 14px; }
+.saskq { display: flex; flex-direction: column; gap: 6px; }
+.saskqt { font-weight: 500; }
+.saskchip { display: inline-block; margin-right: 6px; padding: 1px 8px; border-radius: 99px; background: var(--soft); font-size: 12.5px; font-weight: 600; }
+.saskopts { display: flex; flex-wrap: wrap; gap: 6px; }
+.saskopt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-height: 40px; padding: 6px 12px; border: 1px solid #c4c8ce; border-radius: 10px; background: #fff; font: inherit; text-align: left; cursor: pointer; max-width: 100%; }
+.saskopt span { font-size: 12.5px; color: var(--ink3); }
+.saskopt[aria-pressed="true"] { border-color: var(--ink); background: var(--ink); color: #fff; }
+.saskopt[aria-pressed="true"] span { color: #d7dade; }
 .sac { position: absolute; left: 18px; right: 18px; bottom: calc(100% - 6px); max-height: 300px; overflow-y: auto; background: #fff; border: 1px solid #c9ced6; border-radius: 12px; box-shadow: 0 10px 28px rgba(17, 18, 20, .16); padding: 6px; display: flex; flex-direction: column; gap: 1px; z-index: 5; }
 .acitem { display: grid; grid-template-columns: minmax(150px, max-content) minmax(0, 1fr); gap: 12px; align-items: baseline; text-align: left; border: 0; background: none; font: inherit; padding: 7px 10px; border-radius: 8px; cursor: pointer; color: var(--ink); }
 .acitem:hover, .acitem.on { background: #eef1f5; }

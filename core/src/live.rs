@@ -43,6 +43,8 @@ pub struct Live {
     paths: Mutex<HashMap<String, PathBuf>>,
     /// 이 앱이 띄워 붙잡고 있는 세션 id (host 가 고친다)
     hosted: Mutex<std::collections::HashSet<String>>,
+    /// 그중 허락이나 답을 기다리는 세션 id
+    asking: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Default for Live {
@@ -53,7 +55,7 @@ impl Default for Live {
 
 impl Live {
     pub fn new() -> Self {
-        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default() }
+        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default() }
     }
 
     /// 이 앱이 띄워 붙잡고 있는 세션(앱 세션)으로 표시하거나 지운다 (host 가 부른다)
@@ -64,6 +66,20 @@ impl Live {
         } else {
             g.remove(sid);
         }
+    }
+
+    /// 앱 세션이 허락이나 답을 기다리는지 표시한다 (host 가 부른다)
+    pub fn set_asking(&self, sid: &str, on: bool) {
+        let mut g = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            g.insert(sid.to_string());
+        } else {
+            g.remove(sid);
+        }
+    }
+
+    pub fn is_asking(&self, sid: &str) -> bool {
+        self.asking.lock().unwrap_or_else(|e| e.into_inner()).contains(sid)
     }
 
     pub fn is_hosted(&self, sid: &str) -> bool {
@@ -118,6 +134,10 @@ impl Live {
                 let mut s = s;
                 let hosted = s["sessionId"].as_str().is_some_and(|sid| self.is_hosted(sid));
                 s["kind"] = json!(if hosted { "app" } else { "auto" });
+                // 앱에 허락을 묻고 기다리는 중이면 입력 대기로 보인다
+                if hosted && s["sessionId"].as_str().is_some_and(|sid| self.is_asking(sid)) {
+                    s["status"] = json!("waiting");
+                }
                 out.push(s);
             } else {
                 out.push(s);

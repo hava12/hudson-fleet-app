@@ -3,6 +3,8 @@
 //! - 사람의 말과 `/` 명령을 입력 통로로 그대로 보낸다 (Claude 데스크톱 앱·VS Code 와 같은 방식). 동료 메시지가 아니라 사람의 말이다.
 //! - 출력 통로로 상태(작업 중·쉬는 중), 모델, 쓸 수 있는 명령 목록(설명 포함)이 온다.
 //! - 대화는 Claude Code 가 평소처럼 대화 기록 파일에 남기므로 화면은 그 파일을 읽는다.
+//! - 허락이 필요한 일(파일 고치기, 명령 실행 등)과 보기 중에 고르는 질문은 앱에 묻는다 (`--permission-prompt-tool stdio`).
+//!   세션은 답이 올 때까지 기다리고, 앱 화면에 [허락]·[거절] 카드나 보기 버튼이 뜬다.
 //! - 앱이 꺼지면 입력 통로가 닫혀 세션도 끝난다. 대화는 남아 같은 번호로 이어 갈 수 있다.
 
 use crate::{live::Live, records::cut, runner::SESSION_VARS};
@@ -35,6 +37,39 @@ pub struct HostState {
     pub sent: u32,
     /// 처음 보낸 말 (Claude Code 가 제목을 붙이기 전까지 제목 대신 쓴다)
     pub first: Option<String>,
+    /// 세션이 앱에 묻고 답을 기다리는 것들 (오래된 것 먼저)
+    pub asks: Vec<Ask>,
+}
+
+/// 세션이 앱에 묻는 것: 도구를 써도 되는지, 또는 보기 중에 고르라는 질문(AskUserQuestion)
+#[derive(Clone, Serialize)]
+pub struct Ask {
+    /// 답할 때 쓰는 번호 (Claude Code 의 request_id)
+    pub id: String,
+    /// 도구 이름 (Bash, Write, Edit, AskUserQuestion ...)
+    pub tool: String,
+    /// 그 도구가 받을 입력 그대로 (명령, 파일 경로·내용, 질문과 보기)
+    pub input: Value,
+    /// Claude Code 가 붙인 짧은 설명 (명령 그 자체나 파일 이름)
+    pub description: Option<String>,
+    /// 허락이 필요한 까닭이 된 경로 (작업 폴더 밖 등)
+    pub blocked_path: Option<String>,
+    /// "이 세션 동안 파일 고치기는 묻지 않기"를 고를 수 있는지 (Claude Code 가 그렇게 제안했을 때)
+    pub session_edits: bool,
+    /// 보기 중에 고르는 질문인지
+    pub question: bool,
+    pub at: i64,
+}
+
+/// 앱이 묻는 것에 하는 답
+pub enum Reply<'a> {
+    Allow,
+    /// 허락하고, 이 세션이 끝날 때까지 파일 고치기는 묻지 않게 한다 (설정 파일은 건드리지 않는다)
+    AllowEdits,
+    /// 거절. 할 말이 있으면 세션에 그대로 전한다
+    Deny(&'a str),
+    /// 보기 질문의 답 {질문: 고른 보기(여럿이면 ", " 로 이음)}
+    Answers(Value),
 }
 
 /// 명령 목록: 시작할 때 Claude Code 가 알려 준다
@@ -118,7 +153,7 @@ impl Host {
             return Ok(sid);
         }
         let mut cmd = Command::new(&self.claude);
-        cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]);
+        cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio"]);
         if o.resume.is_some() {
             cmd.args(["--resume", &sid]);
         } else {
@@ -219,6 +254,44 @@ impl Host {
         Ok(())
     }
 
+    /// 세션이 물은 것에 답한다. 이미 답했거나 세션이 취소한 질문이면 오류
+    pub fn answer(&self, sid: &str, id: &str, reply: Reply) -> Result<(), String> {
+        let h = self.get(sid).ok_or("앱 세션이 아니에요")?;
+        let ask = {
+            let st = h.st.lock().unwrap_or_else(|e| e.into_inner());
+            st.asks.iter().find(|a| a.id == id).cloned().ok_or("이미 답했거나 세션이 거둔 질문이에요")?
+        };
+        let resp = match reply {
+            Reply::Allow => json!({ "behavior": "allow", "updatedInput": ask.input }),
+            Reply::AllowEdits if ask.session_edits => json!({
+                "behavior": "allow", "updatedInput": ask.input,
+                "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }],
+            }),
+            Reply::AllowEdits => return Err("이 질문은 세션 동안 허락을 고를 수 없어요".into()),
+            Reply::Deny(m) => {
+                let m = m.trim();
+                let msg = if m.is_empty() { "사용자가 앱에서 거절했어요".to_string() } else { format!("사용자가 앱에서 거절하며 남긴 말: {m}") };
+                json!({ "behavior": "deny", "message": msg })
+            }
+            Reply::Answers(a) => {
+                if !ask.question || !a.is_object() {
+                    return Err("보기 질문의 답이 아니에요".into());
+                }
+                let mut input = ask.input.clone();
+                input["answers"] = a;
+                json!({ "behavior": "allow", "updatedInput": input })
+            }
+        };
+        write_line(&h, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": resp } }))?;
+        let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.asks.retain(|a| a.id != id);
+        if matches!(reply_mode(&resp), Some("acceptEdits")) {
+            st.permission_mode = Some("acceptEdits".into());
+        }
+        self.live.set_asking(sid, !st.asks.is_empty());
+        Ok(())
+    }
+
     /// 살아 있는 앱 세션인지
     pub fn is_hosted(&self, sid: &str) -> bool {
         self.get(sid).is_some_and(|h| h.st.lock().unwrap_or_else(|e| e.into_inner()).alive)
@@ -250,6 +323,11 @@ impl Host {
     }
 }
 
+/// 답에 담은 모드 바꾸기 (세션 동안 파일 고치기 허락)
+fn reply_mode(resp: &Value) -> Option<&str> {
+    resp["updatedPermissions"].as_array()?.iter().find(|p| p["type"] == "setMode").and_then(|p| p["mode"].as_str())
+}
+
 fn write_line(h: &Hosted, v: &Value) -> Result<(), String> {
     let mut g = h.stdin.lock().unwrap_or_else(|e| e.into_inner());
     let w = g.as_mut().ok_or("세션 입력이 닫혔어요")?;
@@ -260,7 +338,7 @@ fn write_line(h: &Hosted, v: &Value) -> Result<(), String> {
 fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, last: Arc<Mutex<Commands>>) {
     for line in BufReader::new(out).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        apply(&h, &v, &last);
+        apply(&h, &v, &last, &live);
     }
     let code = h.child.lock().unwrap_or_else(|e| e.into_inner()).wait().ok().and_then(|s| s.code());
     for _ in 0..20 {
@@ -273,6 +351,8 @@ fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, la
     let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
     st.alive = false;
     st.busy = false;
+    st.asks.clear();
+    live.set_asking(&st.sid, false);
     if code != Some(0) && st.error.is_none() {
         let why = if tail.trim().is_empty() { format!("세션이 끝났어요 (코드 {})", code.map_or("?".into(), |c| c.to_string())) } else { cut(tail.trim(), 400) };
         st.error = Some(why);
@@ -280,7 +360,7 @@ fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, la
     live.set_hosted(&st.sid, false);
 }
 
-fn apply(h: &Hosted, v: &Value, last: &Mutex<Commands>) {
+fn apply(h: &Hosted, v: &Value, last: &Mutex<Commands>, live: &Live) {
     match (v["type"].as_str().unwrap_or(""), v["subtype"].as_str().unwrap_or("")) {
         ("control_response", _) if v["response"]["request_id"] == "hf-init" => {
             let r = &v["response"]["response"];
@@ -308,9 +388,44 @@ fn apply(h: &Hosted, v: &Value, last: &Mutex<Commands>) {
                 l.terminal_only = c.terminal_only.clone();
             }
         }
+        // 허락이 필요하거나 보기 질문이 생겼다: 답할 때까지 세션이 기다린다
+        ("control_request", _) => {
+            let id = v["request_id"].as_str().unwrap_or("").to_string();
+            let r = &v["request"];
+            if r["subtype"] != "can_use_tool" || id.is_empty() {
+                // 앱이 아직 다루지 못하는 요청은 바로 거절해 세션이 멈춰 있지 않게 한다
+                let _ = write_line(h, &json!({ "type": "control_response", "response": { "subtype": "error", "request_id": id, "error": "hudson-fleet 앱이 아직 다루지 못하는 요청이에요" } }));
+                return;
+            }
+            let tool = r["tool_name"].as_str().unwrap_or("").to_string();
+            let session_edits = r["permission_suggestions"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|p| p["type"] == "setMode" && p["mode"] == "acceptEdits" && p["destination"] == "session"));
+            let ask = Ask {
+                id,
+                question: tool == "AskUserQuestion",
+                tool,
+                input: r["input"].clone(),
+                description: r["description"].as_str().map(String::from),
+                blocked_path: r["blocked_path"].as_str().map(String::from),
+                session_edits,
+                at: now(),
+            };
+            let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
+            st.asks.push(ask);
+            live.set_asking(&st.sid, true);
+        }
+        // 멈추기 등으로 세션이 질문을 거뒀다
+        ("control_cancel_request", _) => {
+            let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
+            st.asks.retain(|a| v["request_id"] != a.id.as_str());
+            live.set_asking(&st.sid, !st.asks.is_empty());
+        }
         ("result", _) => {
             let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
             st.busy = false;
+            st.asks.clear();
+            live.set_asking(&st.sid, false);
             if v["is_error"].as_bool() == Some(true) {
                 st.error = Some(cut(v["result"].as_str().unwrap_or("오류로 끝났어요"), 400));
             }
@@ -324,7 +439,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// 가짜 claude: 시작 인사에 명령 목록으로 답하고, 받은 말마다 init·결과를 내보낸다. "/boom" 이면 오류로 끝난다
+    /// 가짜 claude: 시작 인사에 명령 목록으로 답하고, 받은 말마다 init·결과를 내보낸다. "/boom" 이면 오류로 끝난다.
+    /// "허락 시험" 이면 Write 허락을 묻고 답이 오면 결과를, "질문 시험" 이면 보기 질문, "취소 시험" 이면 묻고 멈추기에 질문을 거둔다
     const FAKE: &str = r#"#!/bin/sh
 d="$(dirname "$0")"
 printf '%s\n' "$*" > "$d/args.log"
@@ -333,7 +449,18 @@ while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
       echo '{"type":"control_response","response":{"subtype":"success","request_id":"hf-init","response":{"commands":[{"name":"model","description":"모델 바꾸기","argumentHint":"[model]"},{"name":"doctor","description":"점검"}],"current_permission_mode":"auto"}}}' ;;
-    *'"subtype":"interrupt"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{}}}' ;;
+    *'"subtype":"interrupt"'*)
+      echo '{"type":"control_cancel_request","request_id":"p3"}'
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"x","response":{}}}'
+      echo '{"type":"result","subtype":"error_during_execution","is_error":false}' ;;
+    *'"behavior":'*) echo '{"type":"result","subtype":"success","is_error":false,"result":"ok"}' ;;
+    *'허락 시험'*)
+      echo '{"type":"control_request","request_id":"hk","request":{"subtype":"hook_callback","callback_id":"x"}}'
+      echo '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/w/a.txt","content":"hi"},"description":"a.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"t1"}}' ;;
+    *'질문 시험'*)
+      echo '{"type":"control_request","request_id":"p2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"무슨 색?","header":"색","multiSelect":false,"options":[{"label":"빨강","description":""},{"label":"파랑","description":""}]}]},"requires_user_interaction":true}}' ;;
+    *'취소 시험'*)
+      echo '{"type":"control_request","request_id":"p3","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"},"blocked_path":"/w/x"}}' ;;
     *'/boom'*) echo "망가짐" >&2; exit 3 ;;
     *'"type":"user"'*)
       echo '{"type":"system","subtype":"init","model":"claude-haiku-5-5","permissionMode":"auto","terminal_slash_commands":["doctor"]}'
@@ -372,7 +499,7 @@ done
         let extra = crate::talk::model_args(Some("sonnet"), None).unwrap();
         let sid = host.start(Start { folder: &folder, resume: None, extra: &extra, text: Some("안녕") }).unwrap();
         let args = std::fs::read_to_string(dir.join("args.log")).unwrap();
-        assert!(args.starts_with(&format!("-p --input-format stream-json --output-format stream-json --verbose --session-id {sid} --model sonnet")), "{args}");
+        assert!(args.starts_with(&format!("-p --input-format stream-json --output-format stream-json --verbose --permission-prompt-tool stdio --session-id {sid} --model sonnet")), "{args}");
         assert!(live.is_hosted(&sid));
         // 시작 인사로 받은 명령 목록, 말을 보내면 init 으로 모델과 터미널 전용 명령
         assert_eq!(host.commands(Some(&sid)).commands.len(), 2);
@@ -385,7 +512,38 @@ done
         wait("두 번째 결과", || host.state(&sid).is_some_and(|s| !s.busy));
         let input = std::fs::read_to_string(dir.join("in.log")).unwrap();
         assert!(input.contains(r#"{"message":{"content":"/model opus","role":"user"},"type":"user"}"#), "{input}");
+        // 허락: 묻는 동안 기다림으로 보이고, 답하면 세션에 가고 질문이 사라진다. 다루지 못하는 요청은 바로 거절
+        host.send(&sid, "허락 시험").unwrap();
+        wait("허락 질문", || host.state(&sid).is_some_and(|s| s.asks.len() == 1));
+        let a = host.state(&sid).unwrap().asks[0].clone();
+        assert_eq!((a.id.as_str(), a.tool.as_str(), a.session_edits, a.question, a.description.as_deref()), ("p1", "Write", true, false, Some("a.txt")));
+        assert!(live.is_asking(&sid));
+        assert!(host.answer(&sid, "nope", Reply::Allow).is_err());
+        host.answer(&sid, "p1", Reply::AllowEdits).unwrap();
+        wait("허락 뒤 결과", || host.state(&sid).is_some_and(|s| !s.busy));
+        let st = host.state(&sid).unwrap();
+        assert!(st.asks.is_empty() && !live.is_asking(&sid));
+        assert_eq!(st.permission_mode.as_deref(), Some("acceptEdits"));
+        let input = std::fs::read_to_string(dir.join("in.log")).unwrap();
+        assert!(input.contains(r#"{"response":{"error":"hudson-fleet 앱이 아직 다루지 못하는 요청이에요","request_id":"hk","subtype":"error"},"type":"control_response"}"#), "{input}");
+        assert!(input.contains(r#"{"response":{"request_id":"p1","response":{"behavior":"allow","updatedInput":{"content":"hi","file_path":"/w/a.txt"},"updatedPermissions":[{"destination":"session","mode":"acceptEdits","type":"setMode"}]},"subtype":"success"},"type":"control_response"}"#), "{input}");
+        // 보기 질문: 고른 답을 입력에 더해 돌려준다. 허락 질문이 아니라 세션 동안 허락은 고를 수 없다
+        host.send(&sid, "질문 시험").unwrap();
+        wait("보기 질문", || host.state(&sid).is_some_and(|s| s.asks.len() == 1));
+        assert!(host.state(&sid).unwrap().asks[0].question);
+        assert!(host.answer(&sid, "p2", Reply::AllowEdits).is_err());
+        host.answer(&sid, "p2", Reply::Answers(json!({ "무슨 색?": "파랑" }))).unwrap();
+        wait("답 뒤 결과", || host.state(&sid).is_some_and(|s| !s.busy && s.asks.is_empty()));
+        let input = std::fs::read_to_string(dir.join("in.log")).unwrap();
+        assert!(input.contains(r#""answers":{"무슨 색?":"파랑"}"#), "{input}");
+        // 묻는 중에 멈추면 세션이 질문을 거두고, 거절은 남긴 말을 붙여 전한다
+        host.send(&sid, "취소 시험").unwrap();
+        wait("취소할 질문", || host.state(&sid).is_some_and(|s| s.asks.len() == 1));
+        assert_eq!(host.state(&sid).unwrap().asks[0].blocked_path.as_deref(), Some("/w/x"));
         host.interrupt(&sid).unwrap();
+        wait("거둔 질문", || host.state(&sid).is_some_and(|s| s.asks.is_empty() && !s.busy));
+        assert!(!live.is_asking(&sid));
+        assert!(host.answer(&sid, "p3", Reply::Deny("")).is_err());
         assert_eq!(host.list().len(), 1);
         // 닫으면 끝나고 목록에서 빠진다
         host.stop(&sid).unwrap();

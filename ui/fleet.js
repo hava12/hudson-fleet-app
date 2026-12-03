@@ -630,11 +630,11 @@ window.HFViews = (() => {
         h('a', { class: 'btn ghost sm linkbtn', href: `#run-${src.id}` }, '진행 기록 전체')]
     } else {
       const [cls, label] = GP[d.group] || GP.closed
-      const where = d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? '터미널에 열린 세션' : '끝난 세션'
+      const where = d.kind === 'app' ? '앱 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? '터미널에 열린 세션' : '끝난 세션'
       head = [h('span', { class: `pill ${cls}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label),
         h('span', { class: 'sub' }, `${where}${d.cwd ? `, ${tilde(d.cwd, st.graph?.home)}` : ''}${d.model ? `, ${modelLine(d)}` : ''}`),
         h('a', { class: 'btn ghost sm linkbtn', href: `#session-${src.sid}` }, '대화 열기')]
-      if (d.group === 'wait') note = h('p', { class: 'actnote' }, `이 세션이 입력(권한 허락이나 답)을 기다려요. ${d.app ? `${d.app} 창` : '그 세션이 열린 창'}에서 답해 주세요.`)
+      if (d.group === 'wait') note = h('p', { class: 'actnote' }, d.kind === 'app' ? '이 앱 세션이 허락이나 답을 기다려요. [대화 열기]를 눌러 답해 주세요.' : `이 세션이 입력(권한 허락이나 답)을 기다려요. ${d.app ? `${d.app} 창` : '그 세션이 열린 창'}에서 답해 주세요.`)
     }
     HF.fill(act.el, h('div', { class: 'bbhead' }, h('h3', {}, '진행'), head), note, eventList(d.events))
     const list = act.el.querySelector('ol.events')
@@ -1195,7 +1195,9 @@ window.HFViews = (() => {
     const form = h('form', { class: 'scomp', onsubmit: (e) => { e.preventDefault(); sendSay() } }, ac, h('div', { class: 'srow' }, ta, btn), opts, hint)
     const head = h('div', { class: 'chead' })
     const msgs = h('div', { class: 'smsgs', onscroll: () => { sst.stick = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 } })
-    sst.el = { head, msgs, form, ta, btn, hint, opts, model, effort, ac }
+    // 앱 세션이 묻는 것 (허락, 보기 질문): 대화 아래, 입력창 위에 늘 보이게
+    const asks = h('div', { class: 'sasks', role: 'region', 'aria-label': '세션이 묻는 것', hidden: true })
+    sst.el = { head, msgs, asks, form, ta, btn, hint, opts, model, effort, ac }
     return sst.el
   }
 
@@ -1240,7 +1242,7 @@ window.HFViews = (() => {
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.form)
+    if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form)
     if (!d) { el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
@@ -1252,7 +1254,7 @@ window.HFViews = (() => {
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
-        app && d.group === 'work' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
+        app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
         app ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
           hostAct('stop', '세션을 닫았어요')
@@ -1272,6 +1274,7 @@ window.HFViews = (() => {
       el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app) : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : '아직 대화가 없어요.')]))
       if (stick) el.msgs.scrollTop = el.msgs.scrollHeight
     }
+    renderAsks(d)
     const can = d.kind !== 'auto'
     el.ta.disabled = !can
     el.btn.disabled = !can
@@ -1281,9 +1284,102 @@ window.HFViews = (() => {
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
     const err = d.host?.error || d.host_error
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
-      : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
+      : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. 허락이 필요한 일은 이 위에 카드로 물어요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
         : `끝난 세션이에요. 보내면 같은 번호를 앱 세션으로 이어서 열어요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
+  }
+
+  // ── 앱 세션이 묻는 것: 허락 카드와 보기 질문 ──
+  const ASK_TITLE = {
+    Bash: '이 명령을 실행해도 될까요?', Write: '이 파일을 써도 될까요?', Edit: '이 파일을 고쳐도 될까요?', MultiEdit: '이 파일을 고쳐도 될까요?',
+    NotebookEdit: '이 노트북을 고쳐도 될까요?', WebFetch: '이 주소를 열어도 될까요?', WebSearch: '웹에서 검색해도 될까요?',
+  }
+  const cutLines = (t, n) => { const l = String(t ?? '').split('\n'); return l.length > n ? `${l.slice(0, n).join('\n')}\n… (${l.length - n}줄 더)` : l.join('\n') }
+
+  function askBody(a) {
+    const { h } = HF
+    const i = a.input || {}
+    const path = (f) => h('p', { class: 'saskpath' }, tilde(f || '', st.graph?.home))
+    const pre = (t) => h('pre', { class: 'saskpre' }, t)
+    const diff = (o, n) => h('pre', { class: 'saskpre' }, cutLines(o, 12).split('\n').map((l) => h('span', { class: 'a-del' }, `- ${l}\n`)), cutLines(n, 12).split('\n').map((l) => h('span', { class: 'a-add' }, `+ ${l}\n`)))
+    if (a.tool === 'Bash') return [pre(i.command || ''), i.description ? h('p', { class: 'sub' }, i.description) : null]
+    if (a.tool === 'Write') return [path(i.file_path), pre(cutLines(i.content, 24))]
+    if (a.tool === 'Edit') return [path(i.file_path), diff(i.old_string, i.new_string)]
+    if (a.tool === 'MultiEdit') return [path(i.file_path), ...(i.edits || []).slice(0, 4).map((e) => diff(e.old_string, e.new_string))]
+    if (a.tool === 'WebFetch') return [path(i.url), i.prompt ? h('p', { class: 'sub' }, short(i.prompt, 200)) : null]
+    if (a.tool === 'WebSearch') return [pre(i.query || '')]
+    return [pre(short(JSON.stringify(i, null, 2), 1500))]
+  }
+
+  function askCard(a) {
+    const { h } = HF
+    const card = h('div', { class: 'sask' })
+    const busy = (on) => card.querySelectorAll('button, input').forEach((b) => { b.disabled = on })
+    const send = async (reply, extra, done) => {
+      busy(true)
+      try {
+        await HF.api('/api/host/answer', { sid: sst.sid, id: a.id, reply, ...extra })
+        HF.toast(done)
+        if (sst.data?.host?.asks) sst.data.host.asks = sst.data.host.asks.filter((x) => x.id !== a.id)
+        sst.askSig = null
+        renderChat()
+      } catch (e) { busy(false); HF.toast(e.message) }
+    }
+    if (a.question) {
+      // 보기 질문: 질문마다 보기를 고르거나 직접 적는다
+      const qs = a.input?.questions || []
+      const picked = qs.map(() => new Set())
+      const others = qs.map((q, qi) => h('input', { type: 'text', class: 'saskmsg', id: `sask-${a.id}-o${qi}`, placeholder: '다른 답 (직접 적기)', 'aria-label': `${q.question} 다른 답`, oninput: () => sync() }))
+      const ok = h('button', { class: 'btn sm', type: 'button', disabled: true, onclick: () => {
+        const answers = {}
+        qs.forEach((q, qi) => {
+          const mine = others[qi].value.trim()
+          const sel = [...picked[qi]]
+          answers[q.question] = q.multiSelect ? [...sel, ...(mine ? [mine] : [])].join(', ') : mine || sel[0] || ''
+        })
+        send('answers', { answers }, '답을 보냈어요')
+      } }, '답 보내기')
+      const sync = () => { ok.disabled = !qs.every((q, qi) => picked[qi].size || others[qi].value.trim()) }
+      card.append(h('p', { class: 'sasktitle' }, 'Claude 가 묻고 있어요'),
+        ...qs.map((q, qi) => h('div', { class: 'saskq' },
+          h('p', { class: 'saskqt' }, q.header ? h('span', { class: 'saskchip' }, q.header) : null, q.question, q.multiSelect ? h('span', { class: 'sub' }, ' (여럿 고를 수 있어요)') : null),
+          h('div', { class: 'saskopts' }, (q.options || []).map((o) => {
+            const b = h('button', { class: 'saskopt', type: 'button', 'aria-pressed': 'false', title: o.description || '', onclick: () => {
+              const set = picked[qi]
+              if (set.has(o.label)) set.delete(o.label)
+              else { if (!q.multiSelect) { set.clear(); b.parentNode.querySelectorAll('.saskopt').forEach((x) => x.setAttribute('aria-pressed', 'false')) } set.add(o.label) }
+              b.setAttribute('aria-pressed', String(set.has(o.label)))
+              sync()
+            } }, h('b', {}, o.label), o.description ? h('span', {}, o.description) : null)
+            return b
+          })),
+          others[qi])),
+        h('div', { class: 'saskacts' }, ok, h('button', { class: 'btn ghost sm', type: 'button', onclick: () => send('deny', { message: '답하지 않았어요' }, '답하지 않고 넘겼어요') }, '답하지 않기')))
+      return card
+    }
+    const msg = h('input', { type: 'text', class: 'saskmsg', id: `sask-${a.id}-m`, placeholder: '거절할 때 할 말 (선택, 예: 대신 이렇게 해 줘)', 'aria-label': '거절할 때 할 말' })
+    // DOM append 는 null 을 글자로 넣으므로 빈 것은 뺀다
+    card.append(...[h('p', { class: 'sasktitle' }, ASK_TITLE[a.tool] || `${a.tool} 도구를 써도 될까요?`),
+      ...askBody(a),
+      a.blocked_path && !['Write', 'Edit', 'MultiEdit'].includes(a.tool) ? h('p', { class: 'sub' }, `대상: ${tilde(a.blocked_path, st.graph?.home)}`) : null,
+      h('div', { class: 'saskacts' },
+        h('button', { class: 'btn sm', type: 'button', onclick: () => send('allow', {}, '허락했어요') }, '허락'),
+        a.session_edits ? h('button', { class: 'btn ghost sm', type: 'button', title: '이 세션이 끝날 때까지 이 폴더 안의 파일 만들기·고치기(파일에 쓰는 명령 포함)는 묻지 않아요. 설정 파일은 바꾸지 않아요.', onclick: () => send('allow_edits', {}, '허락했어요. 이 세션이 끝날 때까지 파일 고치기는 묻지 않아요') }, '이 세션 동안 파일 고치기 허락') : null,
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => send('deny', { message: msg.value }, '거절했어요') }, '거절')),
+      msg].filter(Boolean))
+    return card
+  }
+
+  function renderAsks(d) {
+    const el = sst.el
+    const list = d.kind === 'app' ? d.host?.asks || [] : []
+    const sig = JSON.stringify(list.map((a) => a.id))
+    if (sig === sst.askSig) return
+    sst.askSig = sig
+    el.asks.hidden = !list.length
+    el.asks.replaceChildren(...list.map(askCard))
+    // 카드만큼 대화 칸이 줄어드니, 맨 아래를 보고 있었으면 계속 맨 아래로
+    if (sst.stick) el.msgs.scrollTop = el.msgs.scrollHeight
   }
 
   async function hostAct(what, done) {
@@ -1327,6 +1423,7 @@ window.HFViews = (() => {
         sst.sid = sid
         sst.data = null
         sst.sig = ''
+        sst.askSig = null
         sst.stick = true
         HF.changed('sess-head', null)
         if (sid) { renderChat(); sst.el.ta.value = sst.drafts[sid] || ''; sst.el.model.value = ''; sst.el.effort.value = '' } else renderChatEmpty()

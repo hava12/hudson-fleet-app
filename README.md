@@ -230,7 +230,11 @@ job = "summarize"
 - 상태(작업 중·쉬는 중)와 모델은 출력 통로로 바로 받고, 대화는 Claude Code 가 평소처럼 대화 기록 파일에 남겨 화면이 그 파일을 읽습니다.
 - **[멈추기]** 는 하던 일을 멈추고(Esc 와 같음), **[세션 닫기]** 는 세션을 끝냅니다. 대화는 남아서 다시 보내면 같은 번호로 이어서 엽니다.
 - 앱을 끄면 앱 세션도 끝납니다 (입력 통로가 닫힘). 대화는 남습니다.
-- 권한은 아직 Claude Code 설정(권한 모드)대로만 돕니다. 사람에게 물어야 하는 일은 거절됩니다 (허락 버튼은 다음 단계).
+- **허락 묻기:** 앱 세션은 `--permission-prompt-tool stdio` 로 띄워, 허락이 필요한 일(파일 쓰기·고치기, 명령 실행 등)을 앱에 묻습니다. 세션은 답이 올 때까지 기다리고, 대화 아래(입력창 위)에 카드가 뜹니다. 세션 목록·현황에는 주황색 **입력 대기**로 보입니다.
+  - **[허락]** · **[거절]** (거절할 때 할 말을 적으면 세션에 그대로 전함). 파일 쓰기·고치기 질문에는 **[이 세션 동안 파일 고치기 허락]** 도 뜹니다: 그 세션이 끝날 때까지 폴더 안 파일 만들기·고치기(파일에 쓰는 명령 포함)는 묻지 않습니다 (Claude Code 의 acceptEdits 모드, 설정 파일은 바꾸지 않음).
+  - "항상 허락"은 두지 않았습니다. Claude Code 가 제안하는 규칙은 그 폴더의 `.claude/settings.local.json` 에 쓰이고, 써도 같은 명령을 또 묻는 경우가 있어서입니다.
+  - **보기 질문**(Claude 가 보기를 주고 고르라고 할 때, AskUserQuestion)도 같은 카드로 뜹니다. 보기를 고르거나 직접 적어 [답 보내기], 또는 [답하지 않기].
+  - 묻는 중에 [멈추기] 하면 세션이 질문을 거두고 카드도 사라집니다. 읽기만 하는 일(`ls`, 파일 읽기)은 묻지 않습니다. 앱이 다루지 못하는 다른 요청은 바로 거절해 세션이 멈춰 있지 않게 합니다.
 
 ### 다른 세션
 
@@ -271,6 +275,7 @@ job = "summarize"
 | `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 앱 세션은 사람의 말로(`via: app`), 다른 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 같은 번호를 앱 세션으로 열고 보냄(`via: app, started: true`). model·effort 는 끝난 세션을 열 때만 |
 | `POST /api/host/start` `{folder, model?, effort?, text?}` | 새 앱 세션 → `{sid}` |
 | `POST /api/host/interrupt` `{sid}` · `POST /api/host/stop` `{sid}` | 앱 세션의 하던 일 멈추기 · 세션 닫기 |
+| `POST /api/host/answer` `{sid, id, reply, message?, answers?}` | 앱 세션이 물은 것에 답하기. `reply`: `allow` · `allow_edits`(이 세션 동안 파일 고치기 허락) · `deny`(`message` 를 전함) · `answers`(보기 질문, `answers: {질문: 고른 보기}`). 묻는 것은 `GET /api/session/activity` 의 `host.asks` `[{id, tool, input, description, blocked_path, session_edits, question, at}]` |
 | `GET /api/host/commands?sid=` | 그 세션에서 쓸 수 있는 `/` 명령 `{commands: [{name, description, argumentHint, aliases}], terminal_only}` (앱 세션이 아니면 가장 최근에 받은 목록) |
 | `GET /api/folders` | 새 세션 창의 폴더 후보 (앱 세션·열린 세션·최근 세션의 폴더) |
 | `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |

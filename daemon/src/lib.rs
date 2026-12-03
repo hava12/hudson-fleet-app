@@ -22,7 +22,7 @@ use fleet_core::{
     engine::Engine,
     events, flow,
     job::{self, expand},
-    host::{Host, Start as HostStart},
+    host::{Host, Reply as HostReply, Start as HostStart},
     live::{Live, Watcher},
 };
 use serde::Deserialize;
@@ -297,6 +297,7 @@ impl Server {
             .route("/api/host/start", post(host_start))
             .route("/api/host/interrupt", post(host_interrupt))
             .route("/api/host/stop", post(host_stop))
+            .route("/api/host/answer", post(host_answer))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
@@ -713,9 +714,10 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
             let m = st.live.model_of(&q.sid).unwrap_or_default();
             // 앱 세션: 이 앱이 붙잡고 있는 상태가 가장 정확하다 (목록에 아직 안 나타났어도)
             if let Some(h) = st.host.state(&q.sid).filter(|h| h.alive) {
+                let (status, group) = if !h.asks.is_empty() { ("waiting", "wait") } else if h.busy { ("busy", "work") } else { ("idle", "idle") };
                 return json!({
-                    "sid": q.sid, "live": true, "status": if h.busy { "busy" } else { "idle" },
-                    "group": if h.busy { "work" } else { "idle" }, "bg_id": null, "app": null, "kind": "app",
+                    "sid": q.sid, "live": true, "status": status,
+                    "group": group, "bg_id": null, "app": null, "kind": "app",
                     "cwd": h.folder, "folder": h.folder,
                     "title": Some(st.live.title_of(&q.sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into()),
                     "model": h.model.clone().map(Value::from).unwrap_or(m["model"].clone()),
@@ -768,7 +770,8 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 }
                 out.push(json!({
                     "sid": h.sid, "title": title, "name": null, "cwd": h.folder,
-                    "live": true, "group": if h.busy { "work" } else { "idle" }, "kind": "app", "app": null, "last": null,
+                    "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
+                    "kind": "app", "app": null, "last": null,
                 }));
             }
             for a in live_agents(&st.live).into_iter().filter(|s| s["kind"] != "auto") {
@@ -887,6 +890,39 @@ async fn host_interrupt(State(st): S, Json(b): Json<SidQuery>) -> Response {
 /// [세션 닫기]: 앱 세션을 끝낸다 (대화는 남아 이어 갈 수 있다)
 async fn host_stop(State(st): S, Json(b): Json<SidQuery>) -> Response {
     reply(blocking(move || st.host.stop(&b.sid).map(|_| json!({ "ok": true }))).await)
+}
+
+#[derive(Deserialize)]
+struct HostAnswerBody {
+    sid: String,
+    /// 질문 번호 (host 상태의 asks[].id)
+    id: String,
+    /// allow · allow_edits (이 세션 동안 파일 고치기 허락) · deny · answers (보기 질문)
+    reply: String,
+    /// 거절하며 남길 말 (선택)
+    #[serde(default)]
+    message: Option<String>,
+    /// 보기 질문의 답 {질문: 고른 보기}
+    #[serde(default)]
+    answers: Option<Value>,
+}
+
+/// 앱 세션이 물은 것(허락, 보기 질문)에 답한다
+async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let r = match b.reply.as_str() {
+                "allow" => HostReply::Allow,
+                "allow_edits" => HostReply::AllowEdits,
+                "deny" => HostReply::Deny(b.message.as_deref().unwrap_or("")),
+                "answers" => HostReply::Answers(b.answers.clone().ok_or("답이 비었어요")?),
+                _ => return Err("reply 는 allow, allow_edits, deny, answers 중 하나예요".into()),
+            };
+            st.host.answer(&b.sid, &b.id, r)?;
+            Ok(json!({ "ok": true }))
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]
