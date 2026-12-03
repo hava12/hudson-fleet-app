@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 struct JobFile {
     name: String,
+    /// 부를 세션이 있으면 비워도 된다 (그 세션의 폴더에서 일함)
+    #[serde(default)]
     folder: String,
     prompt: String,
     check: Option<String>,
@@ -35,7 +37,7 @@ pub struct Job {
     pub id: String,
     pub file: String,
     pub name: String,
-    /// `~` 를 풀어 쓴 절대 경로
+    /// `~` 를 풀어 쓴 절대 경로. 비어 있으면 부를 세션의 폴더에서 일한다 (실행할 때 정함)
     pub folder: String,
     pub prompt: String,
     /// 에이전트가 끝난 뒤 이 명령이 0 으로 끝나야 성공
@@ -181,6 +183,10 @@ pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, Stri
     {
         return Err(format!("session \"{s}\" 은 Claude Code 세션 id 모양이 아니에요"));
     }
+    let folder = f.folder.trim();
+    if folder.is_empty() && session.is_none() {
+        return Err("folder 가 비어 있음. 일할 폴더를 적거나 부를 세션(session)을 적어요".into());
+    }
     let schedule = f.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(s) = &schedule {
         crate::schedule::parse(s)?;
@@ -189,7 +195,7 @@ pub(crate) fn parse_job(text: &str, id: String, path: &Path) -> Result<Job, Stri
         id,
         file: path.to_string_lossy().into_owned(),
         name: f.name,
-        folder: expand(&f.folder).to_string_lossy().into_owned(),
+        folder: if folder.is_empty() { String::new() } else { expand(folder).to_string_lossy().into_owned() },
         prompt: f.prompt,
         check: f.check.filter(|c| !c.trim().is_empty()),
         tools: f.tools,
@@ -229,6 +235,10 @@ mod tests {
         let j = parse_job(&format!("{base}session = \"\"\neffort = \"\"\nmodel = \"\"\n"), "x".into(), p).unwrap();
         assert!(j.session.is_none() && j.effort.is_none() && j.model.is_none());
         assert!(parse_job(&format!("{base}effort = \"turbo\"\n"), "x".into(), p).err().unwrap().contains("effort"));
+        // 부를 세션이 있으면 폴더를 비워도 되고, 없으면 안 된다
+        let j = parse_job("name = \"x\"\nprompt = \"hi\"\nsession = \"2f5f59f1-1272-471a-8988-e5a07524cc80\"\n", "x".into(), p).unwrap();
+        assert!(j.folder.is_empty());
+        assert!(parse_job("name = \"x\"\nfolder = \"\"\nprompt = \"hi\"\n", "x".into(), p).err().unwrap().contains("folder"));
         assert!(parse_job(&format!("{base}session = \"../etc\"\n"), "x".into(), p).err().unwrap().contains("session"));
     }
 

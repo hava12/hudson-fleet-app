@@ -113,6 +113,7 @@
     const helper = {
       value: (j) => inputs[j]?.value,
       set: (j, v) => { if (inputs[j]) inputs[j].value = v },
+      el: (j) => inputs[j],
       options: (j, list, value = '') => {
         const sel = inputs[j]
         if (!sel || sel.tagName !== 'SELECT') return
@@ -706,7 +707,7 @@
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
           h('div', { class: 'title' }, job.name),
-          h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder}`),
+          h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder || '부를 세션의 폴더에서 일해요'}`),
           jobRunLine(job, ses),
           job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null,
           schedLine(sc, () => runJob(job.id))),

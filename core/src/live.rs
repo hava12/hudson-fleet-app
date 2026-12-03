@@ -410,6 +410,18 @@ pub fn find_transcript(sid: &str) -> Option<PathBuf> {
     std::fs::read_dir(Live::projects_dir()).ok()?.flatten().map(|d| d.path().join(&name)).find(|p| p.is_file())
 }
 
+/// 그 세션이 일하던 폴더 (대화 기록 줄의 cwd). Job 이 그 세션을 부르고 일할 폴더를 비워 두면 여기서 일한다
+pub fn session_cwd(sid: &str) -> Option<String> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(find_transcript(sid)?).ok()?;
+    std::io::BufReader::new(f)
+        .lines()
+        .take(200)
+        .map_while(Result::ok)
+        .filter(|l| l.contains("\"cwd\""))
+        .find_map(|l| serde_json::from_str::<Value>(&l).ok()?["cwd"].as_str().filter(|c| !c.is_empty()).map(String::from))
+}
+
 /// 그 세션이 마지막으로 쓴 모델과 effort (claude-opus-5-5, xhigh 같은). Job 이 그 세션을 부를 때 같은 모델로 이어 가려고
 pub fn last_model(sid: &str) -> Option<(String, Option<String>)> {
     let v = model_in(&find_transcript(sid)?)?;

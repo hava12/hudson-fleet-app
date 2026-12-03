@@ -111,6 +111,8 @@ pub struct FlowStep {
     pub ended_at: Option<i64>,
     /// None 이면 앞 단계 대화를 이어 감, "fresh" 면 새 대화
     pub context: Option<String>,
+    /// 이 단계에서만 Job 설정 대신 쓸 부를 세션·폴더·모델·effort
+    pub opts: crate::flow::StepOpts,
 }
 
 /// 사람의 승인을 기다리는 단계 (사이드바의 "나를 기다리는 일").
@@ -183,7 +185,7 @@ fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
     })
 }
 
-const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at, context";
+const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at, context, opts";
 
 fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
     let needs: String = r.get(5)?;
@@ -200,6 +202,7 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
         started_at: r.get(9)?,
         ended_at: r.get(10)?,
         context: r.get(11)?,
+        opts: r.get::<_, Option<String>>(12)?.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default(),
     })
 }
 
@@ -332,6 +335,7 @@ impl Db {
         for sql in [
             "ALTER TABLE runs ADD COLUMN resumed_from TEXT",
             "ALTER TABLE flow_steps ADD COLUMN context TEXT",
+            "ALTER TABLE flow_steps ADD COLUMN opts TEXT",
             "ALTER TABLE session_tasks ADD COLUMN brief TEXT",
             "ALTER TABLE runs ADD COLUMN trigger TEXT",
             "ALTER TABLE flow_runs ADD COLUMN trigger TEXT",
@@ -500,9 +504,9 @@ impl Db {
         for (i, s) in flow.steps.iter().enumerate() {
             let needs = serde_json::to_string(&s.needs).unwrap_or_else(|_| "[]".into());
             tx.execute(
-                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status, context)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-                params![id, s.id, i as i64, s.kind, s.job, s.message, needs, s.context],
+                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status, context, opts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+                params![id, s.id, i as i64, s.kind, s.job, s.message, needs, s.context, (!s.opts.is_empty()).then(|| serde_json::to_string(&s.opts).unwrap_or_default())],
             )
             .map_err(e2s)?;
         }

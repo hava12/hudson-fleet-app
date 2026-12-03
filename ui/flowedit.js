@@ -35,42 +35,50 @@ window.HFEdit = (() => {
     try { claude = (await api('/api/agents')).find((a) => a.id === 'claude') } catch { /* 기본 목록 */ }
     const modelOpts = [{ value: '', label: '기본값' }, ...(claude?.models?.length ? claude.models.map((m) => ({ value: m.id, label: m.name })) : MODELS.slice(1).map(([value, label]) => ({ value, label })))]
     const effortOpts = [{ value: '', label: '기본값' }, ...(claude?.efforts?.length ? claude.efforts : EFFORTS).map((e) => ({ value: e, label: e }))]
-    // 사람이 고치지 않은 일할 폴더 값 (새 Job 의 추천 폴더). 부를 세션을 고르면 이 값일 때만 그 세션 폴더로 바꾼다
-    let autoFolder = form.folder ? null : suggest[0]?.value || ''
     const sesLabel = (x) => `${short(x.title || x.name || x.sid.slice(0, 8), 44)}${x.cwd ? ` · ${lastDir(x.cwd)}` : ''}`
+    const sesOf = (sid) => sessions.find((x) => x.sid === sid)
+    // 일할 폴더: 부를 세션을 고르면 비워 둬도 된다 (그 세션의 폴더에서 일함). 새 Job 에 세션이 없으면 추천 폴더를 넣어 둔다
+    const folderHint = (sid) => {
+      if (!sid) return '~/dev/my-project'
+      const x = sesOf(sid)
+      return x?.cwd ? `비워 두면 세션 폴더: ${tilde(x.cwd, home)}` : '비워 두면 그 세션의 폴더'
+    }
+    // 사람이 고치지 않은 폴더 값 (새 Job 의 추천 폴더나 빈칸). 부를 세션을 바꾸면 이 값일 때만 따라 바꾼다
+    let autoFolder = form.folder ? null : form.session ? '' : suggest[0]?.value || ''
     let error = ''
     for (;;) {
       const r = await ask({
         title: id ? `Job 고치기: ${form.name}` : '새 Job',
         wide: true,
         ok: '저장',
-        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}Job 은 Claude 에게 맡길 일 하나예요. 이 폴더에서 지시문대로 일하고, 확인 명령을 적으면 그 명령이 성공해야 성공으로 봐요. 허용 도구에 적은 도구만 묻지 않고 써요 (비우면 도구 없이 답만 해요).`,
+        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}Job 은 Claude 에게 맡길 일 하나예요. 지시문대로 일하고, 확인 명령을 적으면 그 명령이 성공해야 성공으로 봐요. 허용 도구에 적은 도구만 묻지 않고 써요 (비우면 도구 없이 답만 해요). 워크플로우에서는 단계마다 부를 세션·폴더·모델·effort 를 따로 정할 수 있어요.`,
         fields: [
           { label: '이름', value: form.name, placeholder: '예: 테스트 고치기' },
-          {
-            label: '일할 폴더', value: form.folder || suggest[0]?.value || '', placeholder: '~/dev/my-project', suggest,
-            pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { toast(e.message); return '' } } },
-          },
           { label: '지시문 (Claude 에게 할 말)', value: form.prompt, multiline: true, rows: 6, placeholder: '예: npm test 를 돌려 실패하는 테스트를 고쳐 줘. 고친 내용을 out/fix.md 에 정리해 줘.' },
           {
             label: '부를 세션 (선택)',
             value: form.session || '',
             options: [
               { value: '', label: '부르지 않음 (새로 시작)' },
-              ...(form.session && !sessions.some((x) => x.sid === form.session) ? [{ value: form.session, label: `세션 ${form.session.slice(0, 8)} (목록에 없음)` }] : []),
+              ...(form.session && !sesOf(form.session) ? [{ value: form.session, label: `세션 ${form.session.slice(0, 8)} (목록에 없음)` }] : []),
               ...sessions.filter((x) => x.live).map((x) => ({ value: x.sid, label: sesLabel(x), group: '열린 세션' })),
               ...sessions.filter((x) => !x.live).map((x) => ({ value: x.sid, label: sesLabel(x), group: '최근 세션' })),
             ],
-            note: '고르면 그 세션의 대화를 복사해 이어서 일해요. 그 세션이 알고 있는 내용과 쓰던 모델 그대로예요. 원래 세션은 건드리지 않아요. 세션이 끝났어도 대화 기록이 남아 있으면 돼요.',
-            // 일할 폴더를 아직 안 고쳤으면(비었거나 처음 넣어 둔 추천 폴더) 그 세션의 폴더로
+            note: '고르면 그 세션의 대화를 복사해 이어서 일해요. 그 세션이 알고 있는 내용과 쓰던 모델 그대로, 그 세션의 폴더에서요. 원래 세션은 건드리지 않아요. 세션이 끝났어도 대화 기록이 남아 있으면 돼요.',
             onchange: (v, f) => {
-              const x = sessions.find((s) => s.sid === v)
-              const cur = String(f.value(1) || '').trim()
-              if (x?.cwd && (!cur || cur === autoFolder)) { f.set(1, tilde(x.cwd, home)); autoFolder = tilde(x.cwd, home) }
+              const cur = String(f.value(3) || '').trim()
+              // 폴더를 아직 안 고쳤으면: 세션을 고르면 비우고(세션 폴더를 따름), 세션을 빼면 추천 폴더로
+              if (autoFolder !== null && (cur === autoFolder || !cur)) { autoFolder = v ? '' : suggest[0]?.value || ''; f.set(3, autoFolder) }
+              const inp = f.el(3)
+              if (inp) inp.placeholder = folderHint(v)
             },
           },
-          { label: '세션이 없을 때 모델', options: modelOpts, value: form.model || '', note: '부를 세션을 고르지 않았거나, 그 세션의 대화 기록이 없어졌을 때 새로 시작하며 써요.' },
-          { label: '세션이 없을 때 effort', options: effortOpts, value: form.effort || '' },
+          {
+            label: '세션이 없을 때 일할 폴더', value: form.folder || (id ? '' : autoFolder || ''), placeholder: folderHint(form.session), suggest,
+            pick: { label: 'Finder에서 고르기', run: async (cur) => { try { const q = await api('/api/pick-folder', { start: cur || undefined }); return q.path ? tilde(q.path.replace(/\/$/, ''), home) : '' } catch (e) { toast(e.message); return '' } } },
+          },
+          { label: '세션이 없을 때 모델', options: modelOpts, value: form.model || '' },
+          { label: '세션이 없을 때 effort', options: effortOpts, value: form.effort || '', note: '부를 세션을 고르지 않았거나 그 세션의 대화 기록이 없어졌을 때, 이 폴더에서 이 모델·effort 로 새로 시작해요. 부를 세션을 고르고 폴더를 적으면 세션을 불러도 이 폴더에서 일해요.' },
           { label: '성공 확인 명령 (선택)', value: form.check || '', placeholder: '예: npm test' },
           { label: '허용 도구 (쉼표로)', value: (form.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
           { label: '막을 도구 (선택, 쉼표로)', value: (form.deny || []).join(', '), placeholder: '예: Bash(git push:*)' },
@@ -81,7 +89,7 @@ window.HFEdit = (() => {
         ],
       })
       if (!r) return null
-      const [name, folder, prompt, session, model, effort, check, tools, deny, timeout, retry, artifacts, schedule] = r
+      const [name, prompt, session, folder, model, effort, check, tools, deny, timeout, retry, artifacts, schedule] = r
       form = { name, folder, prompt, session, check, model, effort, tools: splitList(tools), deny: splitList(deny), timeout, retry: Math.max(0, parseInt(retry, 10) || 0), artifacts: splitList(artifacts), schedule }
       try {
         const q = await api('/api/job/save', { id: id || undefined, form })
@@ -154,7 +162,14 @@ window.HFEdit = (() => {
     const { api } = HF()
     try { ed.jobs = (await api('/api/jobs')).jobs.map((x) => x.job) } catch { /* 그대로 */ }
     try { ed.flows = (await api("/api/flows")).flows.map((x) => ({ id: x.flow.id, name: x.flow.name, after: x.flow.after })) } catch { /* 그대로 */ }
+    // 단계에서 부를 세션 (Codex 세션은 빼고) 과 새로 시작할 때 고를 모델·effort
+    try { ed.sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.kind !== 'auto') } catch { /* 그대로 */ }
+    try { ed.claude = (await api('/api/agents')).find((a) => a.id === 'claude') || null } catch { /* 기본 목록 */ }
   }
+
+  // 단계가 어떻게 시작하나: prev(앞 단계 대화 이어받기) · job(Job 설정대로) · call(다른 세션 부르기) · new(세션 없이 새로)
+  const startMode = (st) => (st.session === 'none' ? 'new' : st.session ? 'call' : st.context === 'fresh' ? 'job' : 'prev')
+  const sesName = (sid) => { const x = (ed.sessions || []).find((s) => s.sid === sid); return x ? short(x.title || x.name || sid.slice(0, 8), 30) : `세션 ${String(sid).slice(0, 8)}` }
 
   // 편집기 열기: id 가 없으면 새 워크플로우. 같은 것을 다시 열면 저장하지 않은 편집이 남아 있다
   async function openFlow(id) {
@@ -176,6 +191,7 @@ window.HFEdit = (() => {
         ed.steps = (f.steps || []).map((s) => ({
           key: ++ed.seq, id: s.id || s.job || 'approve', kind: s.job ? 'job' : 'approve', job: s.job || null,
           message: s.approve || '', needs: s.needs || [], context: s.context || null, x: s.pos?.[0] ?? null, y: s.pos?.[1] ?? null,
+          session: s.session || null, folder: s.folder || '', model: s.model || '', effort: s.effort || '',
         }))
         autoLayout(ed.steps)
       } catch (e) { toast(e.message) }
@@ -316,7 +332,8 @@ window.HFEdit = (() => {
     for (const st of ed.steps) {
       const on = ed.sel?.type === 'node' && ed.sel.id === st.id
       const title = st.kind === 'approve' ? '승인' : jobName(st.job)
-      const sub = st.kind === 'approve' ? short(st.message || '다음으로 넘어가도 될까요?', 40) : `${st.job}${st.context === 'fresh' ? ' · 새 대화' : ''}`
+      const how = { prev: '', job: ' · Job 설정', call: ` · ${st.session ? sesName(st.session) : '세션'} 부름`, new: ' · 새로' }[startMode(st)]
+      const sub = st.kind === 'approve' ? short(st.message || '다음으로 넘어가도 될까요?', 40) : short(`${st.job}${how}`, 34)
       const node = h('div', {
         class: `fednode ${st.kind}${on ? ' on' : ''}`, style: `left:${st.x}px;top:${st.y}px;width:${W}px;height:${NH}px`,
         tabindex: '0', role: 'button', 'aria-label': `${title} 단계${st.needs.length ? `, 앞 단계 ${st.needs.length}개` : ''}`,
@@ -349,7 +366,7 @@ window.HFEdit = (() => {
         h('ul', { class: 'fedtips sub' },
           h('li', {}, '선으로 이어진 앞 단계가 성공하면 다음 단계가 돌아요.'),
           h('li', {}, '이어지지 않은 상자들은 동시에 돌아요.'),
-          h('li', {}, 'Job 단계는 앞 단계의 대화를 이어받아요 (새 대화로 바꿀 수 있어요).')))
+          h('li', {}, 'Job 단계는 앞 단계의 대화를 이어받아요. 단계마다 Job 설정대로·다른 세션 부르기·새로 시작으로 바꾸고, 세션이 없을 때 폴더·모델·effort 도 따로 정할 수 있어요.')))
       return
     }
     if (sel.type === 'edge') {
@@ -371,10 +388,9 @@ window.HFEdit = (() => {
       parts.push(h('label', { class: 'fedf col', for: 'fed-msg' }, '승인할 때 볼 질문', ta))
     } else {
       const job = ed.jobs.find((j) => j.id === st.job)
-      parts.push(h('p', { class: 'sub' }, job ? `${tilde(job.folder)}` : `Job "${st.job}" 이 없어요`))
+      if (!job) parts.push(h('p', { class: 'sub' }, `Job "${st.job}" 이 없어요`))
       if (job) parts.push(h('p', { class: 'fedprompt' }, short(job.prompt, 220)))
-      const ctx = (v, label) => h('label', { class: 'fedradio' }, h('input', { type: 'radio', name: 'fed-ctx', checked: (st.context || 'session') === v || null, onchange: () => { st.context = v === 'fresh' ? 'fresh' : null; touch(); renderCanvas() } }), label)
-      parts.push(h('fieldset', { class: 'fedset' }, h('legend', {}, '대화'), ctx('session', '앞 단계 대화를 이어받기'), ctx('fresh', '새 대화로 시작')))
+      parts.push(...startControls(st, job))
       parts.push(h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await editJob(st.job)) { await loadLists(); render() } } }, 'Job 고치기'))
     }
     parts.push(h('div', { class: 'fedlink' }, h('label', { class: 'fedf col', for: 'fed-link' }, '다음 단계로 잇기', linkSel),
@@ -384,11 +400,66 @@ window.HFEdit = (() => {
     el.insp.replaceChildren(...parts)
   }
 
+  // Job 단계: 어떻게 시작할지(앞 단계 이어받기·Job 설정대로·다른 세션 부르기·새로)와 세션이 없을 때 폴더·모델·effort.
+  // 비워 둔 값은 Job 설정을 따른다 (같은 Job 이라도 워크플로우마다 다르게)
+  function startControls(st, job) {
+    const { h } = HF()
+    const sessions = ed.sessions || []
+    const jobHow = job?.session ? `부를 세션: ${sesName(job.session)}` : '새로 시작'
+    const mode = startMode(st)
+    const set = (patch) => { Object.assign(st, patch); touch(); renderCanvas(); renderInspector() }
+    const modeSel = h('select', { id: 'fed-start', 'aria-label': '이 단계를 어떻게 시작할까요', onchange: (e) => {
+      const v = e.target.value
+      if (v === 'prev') set({ context: null, session: null })
+      else if (v === 'job') set({ context: 'fresh', session: null })
+      else if (v === 'new') set({ context: null, session: 'none' })
+      else set({ context: null, session: st.session && st.session !== 'none' ? st.session : job?.session || sessions[0]?.sid || null })
+    } }, [
+      ['prev', '앞 단계 대화를 이어받기'],
+      ['job', `Job 설정대로 (${jobHow})`],
+      ['call', '다른 세션 부르기'],
+      ['new', '세션 없이 새로 시작'],
+    ].map(([v, l]) => h('option', { value: v, selected: v === mode || null }, l)))
+    const out = [h('label', { class: 'fedf col', for: 'fed-start' }, '어떻게 시작할까요', modeSel)]
+    if (mode === 'call') {
+      const one = (x) => h('option', { value: x.sid, selected: x.sid === st.session || null }, `${short(x.title || x.name || x.sid.slice(0, 8), 34)}${x.cwd ? ` · ${lastDir(x.cwd)}` : ''}`)
+      const sesSel = h('select', { id: 'fed-ses', 'aria-label': '부를 세션', onchange: (e) => set({ session: e.target.value || null }) },
+        st.session && !sessions.some((x) => x.sid === st.session) ? h('option', { value: st.session, selected: true }, `세션 ${st.session.slice(0, 8)} (목록에 없음)`) : null,
+        sessions.some((x) => x.live) ? h('optgroup', { label: '열린 세션' }, sessions.filter((x) => x.live).map(one)) : null,
+        sessions.some((x) => !x.live) ? h('optgroup', { label: '최근 세션' }, sessions.filter((x) => !x.live).map(one)) : null)
+      out.push(h('label', { class: 'fedf col', for: 'fed-ses' }, '부를 세션', sesSel))
+    }
+    const hint = {
+      prev: '앞 단계의 대화를 복사해 이어 가요. 앞 단계가 없거나 폴더가 다르면 Job 설정대로 시작해요.',
+      job: job?.session ? 'Job 에 정한 세션의 대화를 복사해 이어 가요. 그 세션의 대화 기록이 없으면 아래 값으로 새로 시작해요. 앞 단계 결과는 지시문 앞에 붙어요.' : '아래 값(비우면 Job 설정)으로 새로 시작해요. 앞 단계 결과는 지시문 앞에 붙어요.',
+      call: '이 단계에서만 이 세션의 대화를 복사해 이어 가요 (원래 세션은 그대로). 대화 기록이 없으면 아래 값으로 새로 시작해요. 앞 단계 결과는 지시문 앞에 붙어요.',
+      new: 'Job 에 정한 세션도 부르지 않고 아래 값으로 새로 시작해요. 앞 단계 결과는 지시문 앞에 붙어요.',
+    }[mode]
+    out.push(h('p', { class: 'sub fedhow' }, hint))
+    // 세션이 없을 때 (새로 시작할 때) 값: 비우면 Job 설정
+    const models = ed.claude?.models?.length ? ed.claude.models.map((m) => [m.id, m.name]) : MODELS.slice(1)
+    const efforts = ed.claude?.efforts?.length ? ed.claude.efforts : EFFORTS
+    const nameOfModel = (id) => models.find(([v]) => v === id)?.[1] || id
+    const folderIn = h('input', { id: 'fed-folder', value: st.folder || '', placeholder: job ? `Job 설정: ${job.folder ? tilde(job.folder) : '부를 세션의 폴더'}` : '', autocomplete: 'off',
+      oninput: (e) => { st.folder = e.target.value; touch() } })
+    const modelSel = h('select', { id: 'fed-model', onchange: (e) => { st.model = e.target.value; touch() } },
+      h('option', { value: '' }, `Job 설정 (${job?.model ? nameOfModel(job.model) : '기본값'})`),
+      models.map(([v, l]) => h('option', { value: v, selected: v === st.model || null }, l)))
+    const effortSel = h('select', { id: 'fed-effort', onchange: (e) => { st.effort = e.target.value; touch() } },
+      h('option', { value: '' }, `Job 설정 (${job?.effort || '기본값'})`),
+      efforts.map((v) => h('option', { value: v, selected: v === st.effort || null }, v)))
+    out.push(h('fieldset', { class: 'fedset' }, h('legend', {}, '세션이 없을 때'),
+      h('label', { class: 'fedf col', for: 'fed-folder' }, '일할 폴더', folderIn),
+      h('label', { class: 'fedf col', for: 'fed-model' }, '모델', modelSel),
+      h('label', { class: 'fedf col', for: 'fed-effort' }, 'effort', effortSel)))
+    return out
+  }
+
   // ── 편집 ──
   function addStep(what, x, y) {
     const st = what.approve
       ? { key: ++ed.seq, id: freshId('approve'), kind: 'approve', job: null, message: '', needs: [], context: null }
-      : { key: ++ed.seq, id: freshId(what.job), kind: 'job', job: what.job, message: '', needs: [], context: null }
+      : { key: ++ed.seq, id: freshId(what.job), kind: 'job', job: what.job, message: '', needs: [], context: null, session: null, folder: '', model: '', effort: '' }
     if (x == null) {
       // 눌러서 넣으면: 고른 상자 오른쪽(그 다음 단계로 이어서), 없으면 빈 자리
       const prev = ed.sel?.type === 'node' ? stepOf(ed.sel.id) : null
@@ -507,6 +578,7 @@ window.HFEdit = (() => {
       steps: ed.steps.map((s) => ({
         id: s.id, job: s.kind === 'job' ? s.job : null, approve: s.kind === 'approve' ? s.message || '' : null,
         needs: s.needs, context: s.context || null, pos: [Math.round(s.x), Math.round(s.y)],
+        ...(s.kind === 'job' ? { session: s.session || null, folder: (s.folder || '').trim() || null, model: s.model || null, effort: s.effort || null } : {}),
       })),
     }
   }

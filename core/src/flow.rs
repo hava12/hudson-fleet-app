@@ -62,8 +62,52 @@ struct StepFile {
     #[serde(default)]
     needs: Vec<String>,
     context: Option<String>,
+    session: Option<String>,
+    folder: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
     /// 그래프 편집 화면에서 둔 상자 자리 [x, y] (실행과는 상관없음)
     pos: Option<[i32; 2]>,
+}
+
+/// 이 단계에서만 Job 설정 대신 쓸 값. 비어 있으면 Job 설정대로
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StepOpts {
+    /// 부를 Claude Code 세션 id. "none" 이면 Job 에 적힌 세션도 부르지 않고 새로
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// 세션이 없을 때(새로 시작할 때) 일할 폴더·모델·effort
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl StepOpts {
+    pub fn is_empty(&self) -> bool {
+        self == &StepOpts::default()
+    }
+
+    /// Job 설정 위에 이 단계의 값을 얹는다
+    pub fn apply(&self, mut job: Job) -> Job {
+        match self.session.as_deref() {
+            Some("none") => job.session = None,
+            Some(s) => job.session = Some(s.to_string()),
+            None => {}
+        }
+        if let Some(d) = &self.folder {
+            job.folder = crate::job::expand(d).to_string_lossy().into_owned();
+        }
+        if let Some(m) = &self.model {
+            job.model = Some(m.clone());
+        }
+        if let Some(e) = &self.effort {
+            job.effort = Some(e.clone());
+        }
+        job
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -117,6 +161,9 @@ pub struct Step {
     pub needs: Vec<String>,
     /// None 이면 앞 단계 대화를 이어 감, "fresh" 면 새 대화
     pub context: Option<String>,
+    /// 이 단계에서만 Job 설정 대신 쓸 부를 세션·폴더·모델·effort
+    #[serde(flatten)]
+    pub opts: StepOpts,
     /// 그래프 편집 화면의 상자 자리 [x, y]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<[i32; 2]>,
@@ -227,7 +274,18 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
             Some("fresh") => return Err(format!("{n}번째 단계: context 는 Job 단계에만 적어요")),
             Some(other) => return Err(format!("{n}번째 단계: context \"{other}\" 은 모름. \"session\" 이나 \"fresh\" 로 적어요")),
         };
-        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context, pos: s.pos });
+        let clean = |v: Option<String>| v.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+        let opts = StepOpts { session: clean(s.session), folder: clean(s.folder), model: clean(s.model), effort: clean(s.effort) };
+        if !opts.is_empty() && kind != "job" {
+            return Err(format!("{n}번째 단계: session·folder·model·effort 는 Job 단계에만 적어요"));
+        }
+        if let Some(x) = opts.session.as_deref().filter(|x| *x != "none" && !crate::records::valid_sid(x)) {
+            return Err(format!("{n}번째 단계: session \"{x}\" 은 Claude Code 세션 id 모양이 아니에요 (부르지 않으려면 \"none\")"));
+        }
+        if let Some(e) = opts.effort.as_deref().filter(|e| !crate::job::EFFORTS.contains(e)) {
+            return Err(format!("{n}번째 단계: effort \"{e}\" 은 없어요. {} 중 하나로 적어요", crate::job::EFFORTS.join(", ")));
+        }
+        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context, opts, pos: s.pos });
     }
     let mut seen = HashSet::new();
     for s in &steps {
@@ -281,6 +339,28 @@ mod tests {
 
     fn known() -> HashSet<&'static str> {
         ["a", "b", "c"].into_iter().collect()
+    }
+
+    #[test]
+    fn reads_step_overrides_and_applies_them_over_the_job() {
+        let text = "name = \"f\"\n[[steps]]\njob = \"a\"\nsession = \"2f5f59f1-1272-471a-8988-e5a07524cc80\"\nmodel = \"opus\"\n[[steps]]\njob = \"b\"\nneeds = [\"a\"]\nsession = \"none\"\nfolder = \"/tmp\"\neffort = \"max\"\n";
+        let p = parse(text, &known()).unwrap();
+        assert_eq!(p.steps[0].opts.session.as_deref(), Some("2f5f59f1-1272-471a-8988-e5a07524cc80"));
+        assert_eq!(p.steps[1].opts.session.as_deref(), Some("none"));
+        let job = Job {
+            id: "a".into(), file: String::new(), name: "a".into(), folder: "/w".into(), prompt: "p".into(), check: None, tools: vec![], deny: vec![],
+            model: Some("haiku".into()), effort: Some("low".into()), session: Some("11111111-1111-4111-8111-111111111111".into()),
+            timeout_secs: 60, retry: 0, artifacts: vec![], schedule: None,
+        };
+        let j = p.steps[0].opts.apply(job.clone());
+        assert_eq!((j.session.as_deref(), j.model.as_deref(), j.effort.as_deref(), j.folder.as_str()), (Some("2f5f59f1-1272-471a-8988-e5a07524cc80"), Some("opus"), Some("low"), "/w"));
+        let j = p.steps[1].opts.apply(job.clone());
+        assert_eq!((j.session.as_deref(), j.model.as_deref(), j.effort.as_deref(), j.folder.as_str()), (None, Some("haiku"), Some("max"), "/tmp"));
+        assert_eq!(StepOpts::default().apply(job.clone()).session, job.session);
+        // 승인 칸에는 못 적고, 세션 id·effort 모양을 본다
+        assert!(parse("name = \"f\"\n[[steps]]\napprove = \"ok?\"\nmodel = \"opus\"\n", &known()).is_err());
+        assert!(parse("name = \"f\"\n[[steps]]\njob = \"a\"\nsession = \"x/y\"\n", &known()).err().unwrap().contains("session"));
+        assert!(parse("name = \"f\"\n[[steps]]\njob = \"a\"\neffort = \"turbo\"\n", &known()).err().unwrap().contains("effort"));
     }
 
     #[test]

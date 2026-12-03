@@ -258,7 +258,7 @@ impl Engine {
                     self.count_changed();
                     continue;
                 }
-                let job = jobs.iter().find(|j| Some(&j.id) == s.job_id.as_ref()).cloned();
+                let job = jobs.iter().find(|j| Some(&j.id) == s.job_id.as_ref()).cloned().map(|j| s.opts.apply(j));
                 let started = job.ok_or_else(|| "Job 파일이 없음".to_string()).and_then(|j| {
                     let launch = self.launch_for(s, &steps, &j, upstream.as_deref());
                     self.runner.start_with(j, launch)
@@ -305,8 +305,9 @@ impl Engine {
             }
         }
         let runs: Vec<_> = parents.iter().filter_map(|p| p.run_id.and_then(|r| self.db.get(r))).collect();
-        let fresh = step.context.as_deref() == Some("fresh");
-        let pick = if fresh { None } else { runs.iter().position(|r| r.session_id.is_some() && r.folder == job.folder) };
+        // 새 대화로 정했거나 이 단계에서 부를 세션을 정했으면 앞 단계 대화를 잇지 않는다 (앞 단계 결과는 지시문 앞에 붙임)
+        let fresh = step.context.as_deref() == Some("fresh") || step.opts.session.is_some();
+        let pick = if fresh { None } else { runs.iter().position(|r| r.session_id.is_some() && (job.folder.is_empty() || r.folder == job.folder)) };
         let mut lines: Vec<String> = Vec::new();
         for (i, r) in runs.iter().enumerate() {
             if Some(i) != pick {

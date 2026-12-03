@@ -23,6 +23,8 @@ fn is_zero(n: &u32) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct JobForm {
     pub name: String,
+    /// 부를 세션이 있으면 비워도 된다 (파일에 적지 않음)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub folder: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +99,15 @@ pub struct StepForm {
     pub needs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// 이 단계에서만 Job 설정 대신: 부를 세션(세션 id, "none" 이면 부르지 않음)·세션이 없을 때 폴더·모델·effort
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[i32; 2]>,
 }
@@ -224,10 +235,10 @@ pub fn save_job(jobs_dir: &Path, id: Option<&str>, mut f: JobForm) -> Result<Str
     if f.name.is_empty() {
         return Err("이름을 적어 주세요".into());
     }
-    if f.folder.is_empty() {
-        return Err("일할 폴더를 골라 주세요".into());
+    if f.folder.is_empty() && f.session.is_none() {
+        return Err("일할 폴더를 골라 주세요 (부를 세션을 고르면 비워 둬도 돼요)".into());
     }
-    if !job::expand(&f.folder).is_dir() {
+    if !f.folder.is_empty() && !job::expand(&f.folder).is_dir() {
         return Err(format!("폴더가 없어요: {}", f.folder));
     }
     let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -277,6 +288,14 @@ pub fn save_flow(jobs_dir: &Path, id: Option<&str>, mut f: FlowForm, jobs: &[Job
         tidy(&mut s.id);
         tidy(&mut s.job);
         tidy(&mut s.context);
+        for v in [&mut s.session, &mut s.folder, &mut s.model, &mut s.effort] {
+            tidy(v);
+        }
+        if let Some(d) = s.folder.as_deref()
+            && !job::expand(d).is_dir()
+        {
+            return Err(format!("단계 \"{}\" 의 일할 폴더가 없어요: {d}", s.job.as_deref().unwrap_or("?")));
+        }
         tidy_list(&mut s.needs);
         if let Some(a) = &mut s.approve {
             *a = a.trim().to_string();
@@ -415,6 +434,7 @@ mod tests {
             needs: needs.iter().map(|s| s.to_string()).collect(),
             context: None,
             pos: Some(pos),
+            ..StepForm::default()
         };
         // 같은 Job 을 두 번(a, a-2), 승인 칸, 위치
         let form = FlowForm {

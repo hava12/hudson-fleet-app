@@ -203,11 +203,22 @@ impl Runner {
     }
 
     /// Job 을 정한 방식(앞 대화 이어 가기, 붙일 글)으로 돌리기 시작한다.
-    pub fn start_with(self: &Arc<Self>, job: Job, launch: Launch) -> Result<i64, String> {
+    pub fn start_with(self: &Arc<Self>, mut job: Job, launch: Launch) -> Result<i64, String> {
+        let (launch, mut said) = call_session(&job, launch);
+        // 일할 폴더를 비워 두면 이어 갈 세션(부른 세션·앞 단계)의 폴더에서 일한다
+        if job.folder.is_empty() {
+            let Some(cwd) = launch.resume.as_deref().and_then(crate::live::session_cwd) else {
+                return Err(match &job.session {
+                    Some(sid) => format!("일할 폴더를 정해 주세요: 부를 세션 {sid} 의 대화 기록이 없어 그 세션의 폴더를 알 수 없어요"),
+                    None => "일할 폴더를 정해 주세요".to_string(),
+                });
+            };
+            said = Some(format!("{}\n일할 폴더: 그 세션의 폴더 {cwd}", said.unwrap_or_default()).trim_start().to_string());
+            job.folder = cwd;
+        }
         if !Path::new(&job.folder).is_dir() {
             return Err(format!("폴더가 없습니다: {}", job.folder));
         }
-        let (launch, said) = call_session(&job, launch);
         std::fs::create_dir_all(self.data.join("logs")).map_err(|e| format!("기록 폴더를 만들지 못함: {e}"))?;
         let id = self.db.start(&job.id, &job.name, &job.folder, launch.resume.as_deref())?;
         let file = match OpenOptions::new().create(true).append(true).open(self.log_path(id)) {
