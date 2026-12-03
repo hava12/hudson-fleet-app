@@ -433,6 +433,9 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .trow2:hover .topen { color: var(--ink); }
 .todo-head .sub { margin-top: 2px; }
 
+.pact > summary { font-size: 14px; padding: 4px 0; }
+.pact .events { margin-top: 8px; }
+
 /* ── Sessions ── */
 .sess { display: grid; grid-template-columns: minmax(230px, 290px) minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (max-width: 900px) { .sess { grid-template-columns: 1fr; } }

@@ -369,8 +369,10 @@ window.HFViews = (() => {
         o.first ? h('div', {}, h('dt', {}, '시작'), h('dd', {}, String(o.first).slice(0, 16).replace('T', ' '))) : null,
         h('div', {}, h('dt', {}, '세션 id'), h('dd', { class: 'mono' }, sid))),
       HF.block(`작업 ${d.tasks.length}개`, d.tasks.length ? taskList(d.tasks, { edit: 'all', onChange: reload }) : h('p', { class: 'sub' }, '이 세션은 아직 기록한 작업이 없어요.')),
-      d.activity?.length ? HF.block('최근 활동', eventList(d.activity)) : null,
-      o.prompts?.length ? HF.block('내가 한 말', h('ol', { class: 'prompts' }, o.prompts.slice(-10).reverse().map((p) => h('li', {}, h('span', { class: 'sub' }, String(p.ts || '').slice(11, 16)), ` ${p.text}`)))) : null)
+      // 최근 활동은 접어 둔다 (펼친 상태는 새로 그려도 유지). 대화 전체는 Sessions 탭에서
+      d.activity?.length ? h('details', { class: 'tmore pact', open: st.actOpen || null, ontoggle: (e) => { st.actOpen = e.target.open } },
+        h('summary', {}, `최근 활동 ${d.activity.length}줄: 이 세션이 쓴 도구와 결과, 주고받은 말 (대화 전체는 [대화 열기])`),
+        eventList(d.activity)) : null)
   }
 
   const live = {
