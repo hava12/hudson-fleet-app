@@ -138,6 +138,20 @@ needs = ["hello", "files"]
 
 서버를 Claude Code 터미널에서 켜도 Job 세션은 그 세션과 별개로 돕니다 (Claude Code 가 넣는 세션 환경 변수를 빼고 실행).
 
+## Tasks (칸반)
+
+메뉴의 **Tasks** 는 모든 세션의 작업을 다섯 칸으로 보여 줍니다. 남은 일과 멈춘 일은 모두, 끝난 일은 고른 기간(오늘·7일·30일)만 보입니다.
+
+| 칸 | 들어가는 작업 | 여기로 끌어 놓으면 |
+| --- | --- | --- |
+| 남은 일 | 할 일 중 아무도 잡지 않은 것 | 남은 일로 되돌림. 맡긴 일이면 그만두기 |
+| 하는 중 | 열린 세션의 가장 최근 할 일, 맡겨서 도는 일 | 맡기기 창. 확인 대기 카드면 돌려보내기 |
+| 확인 대기 | 맡긴 일이 끝나 확인을 기다리는 것 | (놓을 수 없음, 저절로 옴) |
+| 멈춤 | 중단 | 멈춘 이유를 적고 중단으로 |
+| 끝남 | 완료·반려 | 완료나 반려를 고르고 비고를 적음. 확인 대기 카드면 승인 |
+
+카드를 누르면 옆 칸에 자세한 내용(할 일·한 일, 결과, 흐름도)과 같은 일을 하는 버튼이 나옵니다. 주소는 `#tasks`, 카드 하나는 `#task-<작업 번호>` 입니다.
+
 ## API
 
 모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
@@ -160,6 +174,7 @@ needs = ["hello", "files"]
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
+| `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, col, live, asg_id, asg_state, asg_result}]}` (col: todo · doing · review · stopped · done) |
 | `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |
 | `POST /api/assign` `{task_id, mode: "continue" \| "fresh", power: "edit" \| "read"}` | 남은 일 맡기기 |
 | `GET /api/assignments` | 도는 중·확인 대기인 맡긴 일 |

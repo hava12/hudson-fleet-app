@@ -279,6 +279,7 @@ impl Server {
             .route("/api/title", post(set_title))
             .route("/api/stop", post(stop_session))
             .route("/api/todo", get(todo))
+            .route("/api/board", get(board))
             .route("/api/projects", get(projects))
             .route("/api/para", get(para))
             .route("/api/project", post(save_project))
@@ -710,6 +711,30 @@ async fn todo(State(st): S) -> Json<Value> {
     Json(st.db.todo())
 }
 
+#[derive(Deserialize)]
+struct BoardQuery {
+    days: Option<i64>,
+}
+
+/// Tasks 칸반 {days, since, tasks: [{…, col, live, asg_id, asg_state}]}
+async fn board(State(st): S, axum::extract::Query(q): axum::extract::Query<BoardQuery>) -> Json<Value> {
+    blocking(move || {
+        const DEAD: [&str; 4] = ["stopped", "completed", "done", "failed"];
+        let live: std::collections::HashSet<String> = st
+            .live
+            .agents()
+            .iter()
+            .filter(|s| {
+                let status = s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()).unwrap_or("");
+                !DEAD.contains(&status)
+            })
+            .filter_map(|s| s["sessionId"].as_str().map(String::from))
+            .collect();
+        Json(st.db.board(q.days.unwrap_or(7), &|sid| live.contains(sid)))
+    })
+    .await
+}
+
 async fn projects(State(st): S) -> Json<Value> {
     Json(st.db.project_picker())
 }
@@ -731,7 +756,7 @@ async fn delete_resource(State(st): S, Json(b): Json<Value>) -> Response {
     if st.db.delete_resource(id) { Json(json!({ "ok": true })).into_response() } else { err(StatusCode::NOT_FOUND, "자료를 찾지 못했습니다") }
 }
 
-/// 작업 고치기 {id, status?, tag?, sort?, project?, delete?} · 옮기기 {id, to}
+/// 작업 고치기 {id, status?, tag?, sort?, project?, note?, delete?} · 옮기기 {id, to}
 async fn edit_task(State(st): S, Json(b): Json<Value>) -> Response {
     blocking(move || {
         let live = st.live.clone();

@@ -1024,6 +1024,45 @@ impl Db {
         ))
     }
 
+    /// Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 `days` 일. 칸(col)까지 정해 준다.
+    /// col: todo 남은 일 · doing 하는 중 (맡겨서 도는 중이거나, 살아 있는 세션의 가장 최근 작업) ·
+    /// review 맡긴 일 확인 대기 · stopped 중단 · done 완료·반려
+    pub fn board(&self, days: i64, is_live: &dyn Fn(&str) -> bool) -> Value {
+        let days = days.clamp(1, 365);
+        let since = iso_utc(crate::now() - days * 86400);
+        let mut rows = rows_json(
+            &self.conn(),
+            "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.flow, t.project_id, p.name AS project,
+                    coalesce(s.my_title, s.title) AS title, s.name, t.created_at, t.updated_at,
+                    t.id = (SELECT max(x.id) FROM session_tasks x WHERE x.sid = t.sid
+                              AND (x.project_id IS NULL OR x.project_id NOT IN (SELECT id FROM projects WHERE hidden_at IS NOT NULL))) AS last,
+                    a.id AS asg_id, a.state AS asg_state, a.result AS asg_result
+             FROM session_tasks t
+             LEFT JOIN sessions s ON s.sid = t.sid
+             LEFT JOIN projects p ON p.id = t.project_id
+             LEFT JOIN assignments a ON a.id = (SELECT max(id) FROM assignments WHERE task_id = t.id AND state IN ('running', 'review'))
+             WHERE s.deleted_at IS NULL
+               AND (t.project_id IS NULL OR p.hidden_at IS NULL)
+               AND (t.status IN ('todo', 'stopped') OR t.updated_at >= ?1 OR a.id IS NOT NULL)
+             ORDER BY t.updated_at DESC, t.id DESC",
+            params![since],
+        );
+        for r in &mut rows {
+            let live = is_live(r["sid"].as_str().unwrap_or(""));
+            let col = match (r["asg_state"].as_str(), r["status"].as_str().unwrap_or("")) {
+                (Some("running"), _) => "doing",
+                (Some("review"), _) => "review",
+                (_, "todo") if live && r["last"].as_i64() == Some(1) => "doing",
+                (_, "todo") => "todo",
+                (_, "stopped") => "stopped",
+                _ => "done",
+            };
+            r["col"] = json!(col);
+            r["live"] = json!(live);
+        }
+        json!({ "days": days, "since": since, "tasks": rows })
+    }
+
     pub fn my_title(&self, sid: &str) -> Option<String> {
         self.conn()
             .query_row("SELECT my_title FROM sessions WHERE sid = ?1", params![sid], |r| r.get::<_, Option<String>>(0))
@@ -1049,7 +1088,7 @@ impl Db {
         Ok(())
     }
 
-    /// 화면의 작업 고치기 `{id, status?, tag?, sort?, project?, delete?}` 와 옮기기 `{id, to}` (to 는 살아 있는 세션)
+    /// 화면의 작업 고치기 `{id, status?, tag?, sort?, project?, note?, delete?}` 와 옮기기 `{id, to}` (to 는 살아 있는 세션)
     pub fn web_task(&self, b: &Value, is_live: &dyn Fn(&str) -> bool) -> Result<(), String> {
         let id = as_int(b.get("id")).unwrap_or(-1);
         if let Some(to) = b.get("to") {
@@ -1080,7 +1119,7 @@ impl Db {
             b.get("sort").and_then(Value::as_f64),
             b.get("tag").and_then(Value::as_str),
             None,
-            None,
+            b.get("note").and_then(Value::as_str),
             project,
             None,
             truthy(b.get("delete")),
@@ -1320,6 +1359,45 @@ mod tests {
         assert_eq!(db.todo().as_array().unwrap().len(), 1);
         db.set_title(to, "  내 제목 ").unwrap();
         assert_eq!(db.my_title(to).as_deref(), Some("내 제목"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn board_puts_tasks_in_columns() {
+        let (db, path) = db("board");
+        let other = "bbbbbbbb-2222-3333-4444-555555555555";
+        let old = db.add_task(SID, "예전 남은 일", "agent", None, None, None);
+        let now = db.add_task(SID, "지금 하는 일", "agent", None, None, None);
+        let left = db.add_task(other, "끝난 세션의 남은 일", "agent", None, None, None);
+        let stop = db.add_task(other, "멈춘 일", "agent", None, None, None);
+        let fin = db.add_task(other, "끝낸 일", "agent", None, None, None);
+        let gone = db.add_task(other, "오래전에 끝낸 일", "agent", None, None, None);
+        let asg = db.add_task(other, "맡긴 일", "agent", None, None, None);
+        db.web_task(&json!({ "id": stop, "status": "stopped", "note": " 결정 필요 " }), &|_| false).unwrap();
+        db.web_task(&json!({ "id": fin, "status": "done", "note": "됐음" }), &|_| false).unwrap();
+        db.web_task(&json!({ "id": gone, "status": "done" }), &|_| false).unwrap();
+        let c = db.conn();
+        c.execute("UPDATE session_tasks SET updated_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1", params![gone]).unwrap();
+        c.execute(
+            "INSERT INTO assignments (task_id, mode, power, folder, state, rounds, created_at, updated_at) VALUES (?1, 'fresh', 'edit', '/tmp', 'review', 1, 0, 0)",
+            params![asg],
+        )
+        .unwrap();
+        drop(c);
+        // SID 만 살아 있다: 그 세션의 가장 최근 일만 하는 중
+        let b = db.board(7, &|sid| sid == SID);
+        let col = |id: i64| b["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).map(|t| t["col"].as_str().unwrap().to_string());
+        assert_eq!(col(old).as_deref(), Some("todo"));
+        assert_eq!(col(now).as_deref(), Some("doing"));
+        assert_eq!(col(left).as_deref(), Some("todo"));
+        assert_eq!(col(stop).as_deref(), Some("stopped"));
+        assert_eq!(col(fin).as_deref(), Some("done"));
+        assert_eq!(col(gone), None, "기간 밖 완료는 빠진다");
+        assert_eq!(col(asg).as_deref(), Some("review"));
+        let t = b["tasks"].as_array().unwrap().iter().find(|t| t["id"] == stop).unwrap().clone();
+        assert_eq!(t["note"], "결정 필요");
+        assert_eq!(b["days"], 7);
+        assert_eq!(db.board(9999, &|_| false)["days"], 365);
         let _ = std::fs::remove_file(&path);
     }
 }

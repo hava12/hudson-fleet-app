@@ -96,14 +96,15 @@ window.HFViews = (() => {
     st.asg = Object.fromEntries(list.map((a) => [a.task_id, a]))
     if (sig === st.asgSig) return false
     st.asgSig = sig
-    for (const k of ['todo', 'panel', 'para']) HF.changed(k, null)
+    for (const k of ['todo', 'panel', 'para', 'board']) HF.changed(k, null)
     return true
   }
 
-  async function assignTask(t) {
+  // stay: 칸반처럼 지금 화면에 머무를 때 (맡긴 일 화면으로 옮기지 않는다). 맡겼으면 true
+  async function assignTask(t, { stay = false } = {}) {
     let pv
-    try { pv = await HF.api(`/api/assign/preview?task_id=${t.id}`) } catch (e) { HF.toast(e.message); return }
-    if (pv.active) { location.hash = `#assign-${pv.active}`; return }
+    try { pv = await HF.api(`/api/assign/preview?task_id=${t.id}`) } catch (e) { HF.toast(e.message); return false }
+    if (pv.active) { if (stay) HF.toast('이미 맡긴 일이에요'); else location.hash = `#assign-${pv.active}`; return false }
     const home = st.graph?.home
     const opt = (k, label) => {
       const p = pv[k]
@@ -113,7 +114,7 @@ window.HFViews = (() => {
     }
     const modes = [opt('continue', pv.session ? `"${short(pv.session, 24)}" 세션 이어서` : '그 일을 남긴 세션 이어서'), opt('fresh', '새로 시작')]
     const first = modes.find((m) => !m.disabled)
-    if (!first) { HF.toast(pv.fresh.error || '맡길 수 없어요'); return }
+    if (!first) { HF.toast(pv.fresh.error || '맡길 수 없어요'); return false }
     const r = await HF.ask({
       title: '이 일을 Claude 에게 맡길까요?',
       body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요. 커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
@@ -123,13 +124,14 @@ window.HFViews = (() => {
         { label: '권한', options: [{ value: 'edit', label: '고치기: 파일 수정과 명령 실행' }, { value: 'read', label: '조사만: 파일을 바꾸지 않음' }], value: 'edit' },
       ],
     })
-    if (!r) return
+    if (!r) return false
     try {
       const a = await HF.api('/api/assign', { task_id: t.id, mode: r[0], power: r[1] })
       HF.toast(a.note || '맡겼어요. 끝나면 알려 드려요')
       await loadAssignments()
-      location.hash = `#assign-${a.id}`
-    } catch (e) { HF.toast(e.message) }
+      if (!stay) location.hash = `#assign-${a.id}`
+      return true
+    } catch (e) { HF.toast(e.message); return false }
   }
 
   const ast = { id: null, detail: null, scrolled: null }
@@ -148,7 +150,7 @@ window.HFViews = (() => {
     if (!list.length && !selId) { box.hidden = true; return }
     box.hidden = false
     if (HF.changed('assign', [list, ast.detail, selId])) {
-      box.replaceChildren(
+      HF.fill(box,
         h('h2', {}, '맡긴 일'),
         list.length
           ? h('div', { class: 'alist' }, list.map((a) => h('a', { class: `arow${a.id === selId ? ' sel' : ''}`, href: `#assign-${a.id}` },
@@ -200,15 +202,16 @@ window.HFViews = (() => {
       acts.length ? h('div', { class: 'acts' }, acts) : null)
   }
 
+  // 맡긴 일 승인·돌려보내기·그만두기. 했으면 true
   async function decideAssign(d, action) {
     let feedback = null
     if (action === 'approve') {
-      if (!(await HF.ask({ title: '승인할까요?', body: `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`, ok: '승인' }))) return
+      if (!(await HF.ask({ title: '승인할까요?', body: `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`, ok: '승인' }))) return false
     } else if (action === 'return') {
       const r = await HF.ask({ title: '돌려보낼까요?', body: '의견을 붙여 같은 대화를 이어 다시 맡겨요.', ok: '돌려보내기', fields: [{ label: '의견', value: '', multiline: true, placeholder: '예: 버튼 색은 그대로 두고 글자만 바꿔 줘' }] })
-      if (!r) return
+      if (!r) return false
       feedback = r[0]
-    } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않아요.`, ok: '그만두기', danger: true }))) return
+    } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않아요.`, ok: '그만두기', danger: true }))) return false
     try {
       await HF.api(`/api/assignments/${d.id}/decide`, { action, feedback })
       HF.toast({ approve: '승인했어요. 작업을 완료로 닫았어요', return: '돌려보냈어요. 다시 돌아요', cancel: '그만뒀어요' }[action])
@@ -216,7 +219,8 @@ window.HFViews = (() => {
       HF.changed('assign', null)
       await loadAssignments()
       await refreshAssign(ast.id)
-    } catch (e) { HF.toast(e.message) }
+      return true
+    } catch (e) { HF.toast(e.message); return false }
   }
 
   // 분류별로 묶기 (남은 일·중단은 펼친 채로)
@@ -316,7 +320,7 @@ window.HFViews = (() => {
     const o = d.overview || {}
     const sid = st.panel
     const reload = () => { HF.changed('panel', null); refreshPanel(); HF.changed('todo', null); refreshTodo() }
-    box.replaceChildren(
+    HF.fill(box,
       h('div', { class: 'dhead' },
         h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
         node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
@@ -524,6 +528,284 @@ window.HFViews = (() => {
     },
   }
 
+  // ── Tasks 칸반 ──
+  // 칸: 남은 일 · 하는 중 · 확인 대기 · 멈춤 · 끝남. 칸은 서버(/api/board)가 정한다.
+  // 카드를 끌어 다른 칸에 놓으면 상태가 바뀐다. 하는 중에 놓으면 맡기기, 확인 대기 카드는 승인·돌려보내기·그만두기.
+
+  const COLS = [
+    { k: 'todo', name: '남은 일', hint: '아직 아무도 잡지 않은 일', empty: '남은 일이 없어요.' },
+    { k: 'doing', name: '하는 중', hint: '열린 세션이 하고 있거나, 맡겨서 도는 일', empty: '지금 하는 일이 없어요.' },
+    { k: 'review', name: '확인 대기', hint: '맡긴 일이 끝나 내 확인을 기다려요', empty: '확인할 일이 없어요.' },
+    { k: 'stopped', name: '멈춤', hint: '끝내지 못하고 멈춘 일', empty: '멈춘 일이 없어요.' },
+    { k: 'done', name: '끝남', hint: '', empty: '' },
+  ]
+  const COLNAME = Object.fromEntries(COLS.map((c) => [c.k, c.name]))
+  const DONE_MAX = 60
+  const bst = { data: null, sel: null, q: store.get('boardq', ''), project: store.get('boardproj', ''), days: Number(store.get('boarddays', '7')) || 7, drag: null, qInput: null }
+
+  const pad2 = (n) => String(n).padStart(2, '0')
+  function day(iso) {
+    const d = iso ? new Date(iso) : null
+    if (!d || Number.isNaN(d.getTime())) return ''
+    return d.toDateString() === new Date().toDateString() ? `오늘 ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : `${d.getMonth() + 1}/${d.getDate()}`
+  }
+  const sessName = (t) => short(t.title || t.name || (t.sid || '').slice(0, 8), 26)
+  const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id } : null)
+
+  // 이 카드를 그 칸에 놓을 수 있나. 안 되면 까닭, 되면 ''
+  function whyNot(t, to) {
+    if (to === t.col) return ''
+    if (to === 'review') return '확인 대기는 맡긴 일이 끝나면 저절로 와요'
+    if (t.col === 'review') return to === 'stopped' ? '확인 대기는 승인(끝남), 돌려보내기(하는 중), 그만두기(남은 일)로만 옮겨요' : ''
+    if (t.asg_state === 'running') return to === 'todo' ? '' : '맡겨서 도는 일은 남은 일로 옮겨 그만두거나, 끝날 때까지 기다려요'
+    if (t.col === 'done' && to === 'doing') return '끝난 일은 먼저 남은 일로 되돌린 뒤 맡겨요'
+    if (t.col === 'doing' && to === 'doing') return ''
+    return ''
+  }
+
+  async function setStatus(t, status, note) {
+    try {
+      await HF.api('/api/task', { id: t.id, status, note: note || undefined })
+      HF.toast(`#${t.id} 을 ${status === 'rejected' ? '반려' : status === 'done' ? '완료' : status === 'stopped' ? '멈춤' : '남은 일'}로 옮겼어요`)
+      return true
+    } catch (e) { HF.toast(e.message); return false }
+  }
+
+  // 카드를 칸으로 옮긴다 (끌어 놓기와 옆 칸의 버튼이 같이 쓴다)
+  async function moveTask(t, to) {
+    if (to === t.col) return
+    const why = whyNot(t, to)
+    if (why) { HF.toast(why); return }
+    const asg = asgOf(t)
+    if (asg) {
+      await decideAssign(asg, { todo: 'cancel', doing: 'return', done: 'approve' }[to])
+    } else if (to === 'doing') {
+      await assignTask(t, { stay: true })
+    } else if (to === 'todo') {
+      await setStatus(t, 'todo')
+    } else if (to === 'stopped') {
+      const r = await HF.ask({ title: '멈춤으로 옮길까요?', body: `#${t.id} ${t.text}`, ok: '옮기기', fields: [{ label: '멈춘 이유 (선택)', value: '', placeholder: '예: 디자인 시안을 받아야 함' }] })
+      if (r) await setStatus(t, 'stopped', r[0])
+    } else if (to === 'done') {
+      const r = await HF.ask({
+        title: '끝남으로 옮길까요?', body: `#${t.id} ${t.text}`, ok: '옮기기',
+        fields: [
+          { label: '어떻게 끝났나요', options: [{ value: 'done', label: '완료: 다 했음' }, { value: 'rejected', label: '반려: 하지 않기로 함' }], value: 'done' },
+          { label: '비고 (선택)', value: '', placeholder: '완료면 결과, 반려면 이유' },
+        ],
+      })
+      if (r) await setStatus(t, r[0], r[1])
+    }
+    HF.changed('board', null)
+    await tasks.tick(bst.sel)
+  }
+
+  // 끌어 놓기 (포인터로 직접. 웹뷰의 파일 끌어 놓기와 섞이지 않게 HTML 끌어 놓기는 쓰지 않는다)
+  function draggable(el, t) {
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('a, button, select, input')) return
+      const sx = e.clientX, sy = e.clientY
+      let ghost = null, over = null, ox = 0, oy = 0
+      const end = () => {
+        el.removeEventListener('pointermove', move)
+        el.removeEventListener('pointerup', up)
+        el.removeEventListener('pointercancel', cancel)
+        if (!ghost) return
+        ghost.remove()
+        el.classList.remove('lifted')
+        document.body.classList.remove('dragging')
+        for (const c of document.querySelectorAll('.bcol')) c.classList.remove('over', 'nodrop')
+        bst.drag = null
+      }
+      const move = (ev) => {
+        if (!ghost) {
+          if (Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return
+          const r = el.getBoundingClientRect()
+          ox = sx - r.left; oy = sy - r.top
+          ghost = el.cloneNode(true)
+          ghost.classList.add('ghost')
+          ghost.style.width = `${r.width}px`
+          document.body.append(ghost)
+          el.classList.add('lifted')
+          document.body.classList.add('dragging')
+          bst.drag = t
+          for (const c of document.querySelectorAll('.bcol')) c.classList.toggle('nodrop', c.dataset.col !== t.col && !!whyNot(t, c.dataset.col))
+        }
+        ghost.style.transform = `translate(${ev.clientX - ox}px, ${ev.clientY - oy}px) rotate(1.5deg)`
+        const col = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('.bcol') || null
+        if (col !== over) { over?.classList.remove('over'); over = col; if (over && over.dataset.col !== t.col) over.classList.add('over') }
+      }
+      const up = () => {
+        const dragged = !!ghost
+        const to = over?.dataset.col
+        end()
+        if (!dragged) { openTask(t.id); return }
+        if (to && to !== t.col) moveTask(t, to)
+        else { HF.changed('board', null); renderBoard() }
+      }
+      const cancel = () => { end(); HF.changed('board', null); renderBoard() }
+      el.setPointerCapture(e.pointerId)
+      el.addEventListener('pointermove', move)
+      el.addEventListener('pointerup', up)
+      el.addEventListener('pointercancel', cancel)
+    })
+  }
+
+  const openTask = (id) => HF.go(`#task-${id}`)
+
+  function bcard(t) {
+    const { h } = HF
+    const a = asgOf(t)
+    let state = null
+    if (a?.state === 'running') state = h('span', { class: 'pill asg-running' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '맡김: 도는 중')
+    else if (a?.state === 'review') state = h('span', { class: 'pill asg-review' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '확인 대기')
+    else if (t.col === 'doing') state = h('span', { class: 'pill g-work' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '세션에서 하는 중')
+    const note = (t.col === 'done' || t.col === 'stopped') && t.note ? h('p', { class: 'bnote' }, t.note) : null
+    const el = h('article', {
+      class: `bcard c-${t.col} s-${t.status}${bst.sel === t.id ? ' sel' : ''}`,
+      tabindex: 0,
+      role: 'button',
+      'data-id': t.id,
+      'aria-label': `#${t.id} ${t.text}, ${COLNAME[t.col]}`,
+      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openTask(t.id) } },
+    },
+      h('p', { class: 'btext' }, t.text),
+      state,
+      note,
+      h('div', { class: 'bmeta' },
+        h('span', { class: 'bid' }, `#${t.id}`),
+        t.tag ? h('span', { class: 'btag' }, t.tag) : null,
+        t.status === 'rejected' ? h('span', { class: 'btag rej' }, '반려') : null,
+        t.project ? h('span', { class: 'bproj', title: t.project }, short(t.project, 16)) : null),
+      h('div', { class: 'bfoot' },
+        h('span', { class: `bsess${t.live ? ' live' : ''}`, title: t.live ? '열려 있는 세션' : '끝난 세션' }, sessName(t)),
+        h('span', {}, day(t.col === 'done' || t.col === 'stopped' ? t.updated_at : t.created_at))))
+    draggable(el, t)
+    return el
+  }
+
+  function boardBar(all) {
+    const { h } = HF
+    const counts = {}
+    for (const t of all) counts[t.project_id || 0] = (counts[t.project_id || 0] || 0) + 1
+    const names = Object.fromEntries(st.projects.map((p) => [p.id, p.name]))
+    if (bst.project && bst.project !== '0' && !names[bst.project]) bst.project = ''
+    if (!bst.qInput) {
+      bst.qInput = h('input', { id: 'board-q', type: 'search', 'aria-label': '작업 찾기', placeholder: '낱말이나 #번호로 찾기', value: bst.q,
+        oninput: (e) => { bst.q = e.target.value; store.set('boardq', bst.q); HF.changed('board', null); renderBoard() } })
+    }
+    if (!HF.changed('board-bar', [counts, names, bst.project, bst.days])) return
+    $('board-bar').replaceChildren(
+      h('select', { id: 'board-proj', 'aria-label': '프로젝트로 보기', onchange: (e) => { bst.project = e.target.value; store.set('boardproj', bst.project); HF.changed('board', null); renderBoard() } },
+        h('option', { value: '' }, `모든 프로젝트 ${all.length}`),
+        Object.keys(counts).filter((k) => k !== '0' && names[k]).map((k) => h('option', { value: k, selected: bst.project === k }, `${names[k]} ${counts[k]}`)),
+        counts[0] ? h('option', { value: '0', selected: bst.project === '0' }, `프로젝트 없음 ${counts[0]}`) : null),
+      bst.qInput,
+      h('select', { id: 'board-days', 'aria-label': '끝남 칸에 보일 기간', onchange: (e) => { bst.days = Number(e.target.value); store.set('boarddays', String(bst.days)); HF.changed('board', null); tasks.tick(bst.sel) } },
+        [[1, '끝남: 오늘까지'], [7, '끝남: 최근 7일'], [30, '끝남: 최근 30일']].map(([v, l]) => h('option', { value: v, selected: bst.days === v }, l))))
+  }
+
+  function renderBoard() {
+    const { h } = HF
+    const d = bst.data
+    if (!d || bst.drag) return
+    const all = d.tasks
+    boardBar(all)
+    const words = bst.q.toLowerCase().split(/\s+/).filter(Boolean)
+    const shown = all.filter((t) => (bst.project === '' || String(t.project_id || 0) === bst.project)
+      && words.every((w) => `#${t.id} ${t.text} ${t.project || ''} ${t.title || ''} ${t.tag || ''} ${t.note || ''}`.toLowerCase().includes(w)))
+    const by = Object.fromEntries(COLS.map((c) => [c.k, []]))
+    for (const t of shown) by[t.col]?.push(t)
+    const daysText = bst.days === 1 ? '오늘' : `최근 ${bst.days}일`
+    $('board').replaceChildren(...COLS.map((c) => {
+      const list = by[c.k]
+      const cut2 = c.k === 'done' ? list.slice(0, DONE_MAX) : list
+      return h('section', { class: `bcol c-${c.k}`, 'data-col': c.k, 'aria-label': `${c.name} ${list.length}건` },
+        h('header', { class: 'bhead' },
+          h('h2', {}, c.name),
+          h('span', { class: `bcount${c.k === 'review' && list.length ? ' hot' : ''}` }, String(list.length))),
+        h('p', { class: 'bhint' }, c.k === 'done' ? `${daysText} 완료·반려` : c.hint),
+        h('div', { class: 'bcards' },
+          cut2.length ? cut2.map(bcard) : h('p', { class: 'bempty' }, c.k === 'done' ? `${daysText} 끝낸 일이 없어요.` : c.empty),
+          list.length > cut2.length ? h('p', { class: 'bempty' }, `최근 ${DONE_MAX}개만 보여요.`) : null))
+    }))
+    renderTaskDetail(all)
+  }
+
+  // 옆 칸: 고른 카드의 자세한 내용과 옮기기 버튼 (끌어 놓기를 못 쓸 때도 같은 일을 한다)
+  function renderTaskDetail(all) {
+    const { h } = HF
+    const box = $('board-detail')
+    const t = bst.sel ? all.find((x) => x.id === bst.sel) : null
+    if (!bst.sel) { box.hidden = true; return }
+    box.hidden = false
+    const close = h('button', { class: 'btn ghost sm bclose', type: 'button', 'aria-label': '닫기', onclick: () => HF.go('#tasks') }, '닫기')
+    if (!t) {
+      box.replaceChildren(h('div', { class: 'dhead' }, h('h2', {}, `작업 #${bst.sel}`), close),
+        h('p', { class: 'sub' }, '이 작업은 지금 보드에 없어요. 끝난 지 오래됐거나 숨긴 프로젝트의 일일 수 있어요.'))
+      return
+    }
+    let details = [], flow = null
+    try { details = JSON.parse(t.details || '[]') } catch { /* 빈 것으로 */ }
+    try { flow = t.flow ? JSON.parse(t.flow) : null } catch { /* 없음 */ }
+    const a = asgOf(t)
+    const mv = (to, label, cls = 'btn ghost') => h('button', { class: cls, type: 'button', onclick: () => moveTask(t, to) }, label)
+    let acts
+    if (a?.state === 'review') acts = [mv('done', '승인', 'btn'), mv('doing', '돌려보내기'), mv('todo', '그만두기'), h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '바뀐 내용 보기')]
+    else if (a?.state === 'running') acts = [h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '맡긴 일 보기'), mv('todo', '멈추고 그만두기')]
+    else if (t.col === 'done') acts = [mv('todo', '남은 일로 되돌리기')]
+    else {
+      acts = [
+        t.col !== 'doing' ? mv('doing', '맡기기', 'btn') : null,
+        mv('done', '끝남으로'),
+        t.col !== 'stopped' ? mv('stopped', '멈춤으로') : null,
+        t.col !== 'todo' ? mv('todo', '남은 일로') : null,
+      ]
+    }
+    const row = (k, v) => (v ? h('div', {}, h('dt', {}, k), h('dd', {}, v)) : null)
+    const NOTE = { done: '결과', stopped: '멈춘 이유', rejected: '반려 이유' }
+    const proj = st.projects.length
+      ? h('select', { 'aria-label': '프로젝트', onchange: async (e) => { try { await HF.api('/api/task', { id: t.id, project: Number(e.target.value) }); HF.changed('board', null); tasks.tick(bst.sel) } catch (err) { HF.toast(err.message) } } },
+          h('option', { value: 0 }, '프로젝트 없음'),
+          st.projects.filter((p) => p.status !== 'done' || p.id === t.project_id).map((p) => h('option', { value: p.id, selected: p.id === t.project_id }, p.name)))
+      : null
+    box.replaceChildren(...[
+      h('div', { class: 'dhead' }, h('span', { class: 'sub' }, `작업 #${t.id}`), close),
+      h('h2', { class: 'btitle' }, t.text),
+      h('div', { class: 'chips' },
+        h('span', { class: `pill bc-${t.col}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), COLNAME[t.col]),
+        t.tag ? h('span', { class: 'pill' }, t.tag) : null,
+        t.status !== 'todo' ? h('span', { class: 'pill' }, TASK[t.status] || t.status) : null),
+      h('div', { class: 'acts' }, acts),
+      h('dl', { class: 'bmetas' },
+        h('div', {}, h('dt', {}, '프로젝트'), h('dd', {}, proj || t.project || '없음')),
+        row('세션', `${sessName(t)}${t.live ? ' (열려 있음)' : ''}`),
+        row('만든 때', day(t.created_at)),
+        row('바뀐 때', day(t.updated_at)),
+        row('기록한 쪽', t.source === 'human' ? '사람' : '에이전트')),
+      a?.state === 'review' ? h('p', { class: 'aresult' }, h('b', {}, '맡긴 일 결과 '), t.asg_result || '결과 한 줄을 받지 못했어요. [바뀐 내용 보기]에서 확인하세요.') : null,
+      t.note && t.status !== 'todo' ? h('p', { class: 'aresult' }, h('b', {}, `${NOTE[t.status] || '비고'} `), t.note) : null,
+      details.length ? HF.block(t.status === 'todo' ? '할 일' : '한 일', h('ul', { class: 'adone' }, details.map((x) => h('li', {}, x)))) : null,
+      flow ? HF.block('흐름도', flowView(flow)) : null,
+      t.live ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { st.panel = t.sid; HF.changed('panel', null); HF.go('#live') } }, '이 세션 보기') : null,
+    ].filter(Boolean))
+  }
+
+  const tasks = {
+    async tick(selId) {
+      await Promise.all([loadProjects(), loadAssignments()])
+      let d
+      try { d = await HF.api(`/api/board?days=${bst.days}`) } catch { return }
+      bst.data = d
+      if (bst.drag) return
+      if (HF.changed('board', [d, st.projects, selId])) { bst.sel = selId || null; renderBoard() }
+    },
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && bst.sel && !$('board-detail').hidden && !document.getElementById('ask')?.open) HF.go('#tasks')
+  })
+
   // ── 설정 ──
   // [MCP 연결]: Claude Code 에 이 앱의 작업 기록 도구를 MCP 서버로 등록한다 (claude mcp add / remove).
   let mcp = null // 마지막으로 읽은 연결 상태
@@ -640,5 +922,5 @@ window.HFViews = (() => {
     },
   }
 
-  return { live, para, settings, mcpDot }
+  return { live, para, tasks, settings, mcpDot }
 })()

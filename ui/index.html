@@ -23,6 +23,16 @@
       <section class="card"><div id="todo-head" class="todo-head"></div><div id="todo-list" class="list"></div></section>
     </div>
 
+    <div id="view-tasks" class="view" hidden>
+      <header class="head">
+        <h1>Tasks</h1>
+        <p class="lead">모든 세션의 작업을 상태별로 봐요. 카드를 끌어 다른 칸에 놓으면 상태가 바뀌고, 하는 중에 놓으면 Claude 에게 맡겨요.</p>
+      </header>
+      <div id="board-bar" class="bbar"></div>
+      <div class="board-wrap"><div id="board" class="board"></div></div>
+      <aside id="board-detail" class="bdetail" aria-label="고른 작업" hidden></aside>
+    </div>
+
     <div id="view-para" class="view" hidden>
       <header class="head">
         <h1>PARA</h1>
@@ -88,6 +98,7 @@
     </div>
     <div class="menu">
       <a class="item" href="#live" data-view="live">현황</a>
+      <a class="item" href="#tasks" data-view="tasks">Tasks</a>
       <a class="item" href="#flows" data-view="flows">워크플로우</a>
       <a class="item" href="#jobs" data-view="jobs">Job</a>
       <a class="item" href="#para" data-view="para">PARA</a>

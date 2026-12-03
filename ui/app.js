@@ -1,7 +1,7 @@
 // hudson-fleet 화면: 워크플로우(DAG)와 Job 을 보여 주고, 실행하고, 승인하고, 진행 출력을 본다.
 // 서버에서 온 값은 모두 글자로만 넣는다 (textContent). innerHTML 은 쓰지 않는다.
 //
-// 주소 뒤 # 로 보는 곳을 정한다: #live(현황) · #assign-<맡긴 일 번호> · #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호> · #para · #para-<프로젝트 번호>
+// 주소 뒤 # 로 보는 곳을 정한다: #live(현황) · #assign-<맡긴 일 번호> · #tasks(칸반) · #task-<작업 번호> · #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호> · #para · #para-<프로젝트 번호>
 {
   const $ = (id) => document.getElementById(id)
 
@@ -17,6 +17,8 @@
     for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid)
     return el
   }
+  // el 의 내용을 바꾼다. null·false 는 건너뛴다 (replaceChildren 은 null 을 "null" 글자로 넣는다)
+  const fill = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k != null && k !== false))
   // SVG 요소 만들기
   const NS = 'http://www.w3.org/2000/svg'
   function s(tag, attrs = {}, ...kids) {
@@ -250,7 +252,7 @@
 
   // ── 보는 곳 ──
 
-  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null }
+  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null, task: null }
   let shownFlow = null // 지금 보이는 워크플로우 실행 (도는 중이면 계속 새로 읽는다)
   let shownStep = null // 지금 보이는 단계의 Job 실행
   let shownRun = null // Job 화면에서 보이는 실행
@@ -264,11 +266,12 @@
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
     else if (hash === '#settings') Object.assign(sel, { view: 'settings' })
+    else if ((m = hash.match(/^#tasks?(?:-(\d+))?$/))) Object.assign(sel, { view: 'tasks', task: m[1] ? Number(m[1]) : null })
     else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
     else Object.assign(sel, { view: 'live', assign: null })
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
-    for (const v of ['live', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
+    for (const v of ['live', 'tasks', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
       const on = a.dataset.view === sel.view
       a.classList.toggle('on', on)
@@ -497,7 +500,7 @@
     const kept = {}
     for (const t of box.querySelectorAll('textarea[data-step]')) kept[t.dataset.step] = { v: t.value, f: document.activeElement === t }
     box.hidden = false
-    box.replaceChildren(
+    fill(box,
       h('div', { class: 'dhead' },
         h('h2', {}, fr.flow_name),
         pill(waiting.length ? 'waiting' : fr.status),
@@ -659,6 +662,8 @@
         if (sel.run && (!shownRun || shownRun.status === 'running')) jobs.push(refreshDetail())
       } else if (sel.view === 'live') {
         jobs.push(window.HFViews.live.tick(sel.assign))
+      } else if (sel.view === 'tasks') {
+        jobs.push(window.HFViews.tasks.tick(sel.task))
       } else if (sel.view === 'para') {
         jobs.push(window.HFViews.para.tick(sel.paraProject))
       } else if (sel.view === 'settings') {
@@ -672,7 +677,7 @@
   }
 
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
-  window.HF = { h, s, api, toast, changed, block, md, go, ask }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask }
 
   route()
   setInterval(tick, 2000)
