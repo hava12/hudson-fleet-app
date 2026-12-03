@@ -250,6 +250,17 @@ impl Live {
         app
     }
 
+    /// 이 세션을 띄운 앱의 이름과 앱 폴더 (/Applications/iTerm.app 같은). 앱 없이 뒤에서 도는 세션이면 None
+    pub fn host_bundle(pid: i64) -> Option<(String, String)> {
+        Self::proc_chain(pid).into_iter().find_map(|p| {
+            let path = p["path"].as_str()?;
+            let i = path.find(".app/")?;
+            let bundle = &path[..i + 4];
+            let name = Path::new(bundle).file_stem().and_then(|n| n.to_str())?.to_string();
+            Some((name, bundle.to_string()))
+        })
+    }
+
     /// 현황 그림: 프로젝트(폴더) → 세션 → 서브에이전트
     pub fn graph(&self, db: &Db) -> Value {
         let mut nodes: Vec<Value> = Vec::new();
@@ -303,7 +314,23 @@ impl Live {
         if let Some(t) = db.my_title(sid) {
             overview["title"] = json!(t);
         }
-        json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid) })
+        json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid), "activity": self.activity(sid, 30) })
+    }
+
+    /// 세션의 최근 활동: 대화 기록 끝부분(최대 400KB)에서 사람이 한 말, 에이전트의 말, 쓴 도구, 도구 결과
+    pub fn activity(&self, sid: &str, max: usize) -> Vec<crate::events::Event> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(path) = self.transcript(sid) else { return Vec::new() };
+        let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let from = len.saturating_sub(400_000);
+        let _ = f.seek(SeekFrom::Start(from));
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
+        // 중간부터 읽었으면 잘린 첫 줄은 버린다
+        let text = if from > 0 { text.split_once('\n').map(|(_, r)| r).unwrap_or("") } else { &text };
+        crate::events::from_log(text, max)
     }
 
     /// 살아 있는(목록에 있는) 세션인지

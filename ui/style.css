@@ -365,6 +365,17 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .pill.bc-review { background: var(--orange); color: var(--ink); font-weight: 600; }
 .pill.bc-stopped .pdot, .pill.bc-todo .pdot { background: #8d9299; }
 
+.bact { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; background: #fff; border: 1px solid #c4c8ce; transition: box-shadow .3s; }
+.bact .bbhead { flex-wrap: wrap; }
+.bact .bbhead h3 { margin-right: 4px; }
+.bact .bbhead .sub { margin-right: auto; }
+.bact.flash { box-shadow: 0 0 0 3px var(--blue); }
+.events.act { max-height: 340px; }
+.events.act .ev { grid-template-columns: 68px minmax(0, 1fr); padding: 6px 10px; font-size: 13.5px; }
+.events.act .kind small { display: block; font-size: 11.5px; color: var(--ink3); }
+.ev.user .etext { font-weight: 500; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.ev.bad .etext { color: var(--fail); }
+.actnote { padding: 8px 10px; border-radius: 8px; background: #fff1e8; color: #7a2e00; font-size: 13.5px; }
 .bbrief { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; background: #f6f7f8; border: 1px solid var(--line2); }
 .bbrief.empty { align-items: flex-start; }
 .bbhead { display: flex; align-items: center; gap: 8px; }

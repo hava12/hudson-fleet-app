@@ -276,6 +276,8 @@ impl Server {
             .route("/api/waiting", get(waiting))
             .route("/api/live", get(live_graph))
             .route("/api/session", get(session_detail))
+            .route("/api/session/activity", get(session_activity))
+            .route("/api/session/show", post(session_show))
             .route("/api/title", post(set_title))
             .route("/api/stop", post(stop_session))
             .route("/api/todo", get(todo))
@@ -536,6 +538,70 @@ fn live_agents(live: &Live) -> Vec<Value> {
             !DEAD.contains(&status)
         })
         .collect()
+}
+
+/// 세션 하나의 최근 활동과 지금 상태 {sid, live, status, group, app, bg_id, kind, cwd, events}
+async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::Query<SidQuery>) -> Json<Value> {
+    Json(
+        blocking(move || {
+            let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
+            let status = agent
+                .as_ref()
+                .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
+                .unwrap_or("")
+                .to_string();
+            json!({
+                "sid": q.sid,
+                "live": agent.is_some(),
+                "status": status,
+                "group": if agent.is_some() { fleet_core::live::group(&status) } else { "closed" },
+                "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
+                // 이 세션이 돌고 있는 앱 (iTerm2, Code 등). [앱에서 보기] 이름에 쓴다
+                "app": agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)),
+                "kind": agent.as_ref().and_then(|s| s["kind"].as_str()),
+                "cwd": agent.as_ref().and_then(|s| s["cwd"].as_str()),
+                "events": st.live.activity(&q.sid, 40),
+            })
+        })
+        .await,
+    )
+}
+
+/// [앱에서 보기]: 세션이 돌고 있는 앱(iTerm, VS Code, Claude 앱 등)을 앞으로 띄운다 (macOS).
+/// 앱 없이 뒤에서만 도는 세션이면 Terminal 에서 `claude attach <번호>` 로 연다.
+async fn session_show(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    let r = blocking(move || -> Result<Value, String> {
+        let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str()).ok_or("지금 열려 있는 세션이 아니에요")?;
+        if let Some((name, bundle)) = agent["pid"].as_i64().and_then(Live::host_bundle) {
+            let ok = std::path::Path::new(&bundle).is_dir()
+                && std::process::Command::new("open").arg(&bundle).status().map(|s| s.success()).unwrap_or(false);
+            return if ok { Ok(json!({ "ok": true, "app": name })) } else { Err(format!("{name} 을 띄우지 못했어요")) };
+        }
+        if agent["kind"] != "background" {
+            return Err("이 세션을 띄운 앱을 찾지 못했어요".into());
+        }
+        let id = agent["id"].as_str().unwrap_or("");
+        // 목록에서 받은 짧은 번호만 쓴다 (글자·숫자·- 만)
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("세션 번호를 알 수 없어요".into());
+        }
+        let dir = st.data_dir.join("tmp");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("attach-{id}.command"));
+        std::fs::write(&file, format!("#!/bin/zsh -l\nclaude attach {id}\n")).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755));
+        }
+        let ok = std::process::Command::new("open").args(["-a", "Terminal"]).arg(&file).status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            return Err(format!("Terminal 을 열지 못했어요. 터미널에서 직접 claude attach {id} 를 실행하세요"));
+        }
+        Ok(json!({ "ok": true, "app": "Terminal", "attach": format!("claude attach {id}") }))
+    })
+    .await;
+    reply(r)
 }
 
 /// 세션에 요청 창: 고를 수 있는 세션들과 새 세션

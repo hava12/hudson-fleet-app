@@ -131,6 +131,7 @@ window.HFViews = (() => {
       HF.toast(a.note || '맡겼어요. 끝나면 알려 드려요')
       await loadAssignments()
       if (!stay) location.hash = `#assign-${a.id}`
+      else { bst.focus = t.id; HF.changed('board', null); HF.go(`#task-${t.id}`) }
       return true
     } catch (e) { HF.toast(e.message); return false }
   }
@@ -331,6 +332,7 @@ window.HFViews = (() => {
           const t = r[0]
           try { await HF.api('/api/title', { sid, title: t }); reload() } catch (e) { HF.toast(e.message) }
         } }, '제목 바꾸기'),
+        node && (node.app || node.kind === 'background') ? showAppBtn(sid, node.app) : null,
         node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 세션을 끝낼까요?', body: '하던 일이 멈춥니다.', ok: '세션 끝내기', danger: true }))) return
           try { const r = await HF.api('/api/stop', { sid }); HF.toast(r.text || '종료 신호를 보냈어요') } catch (e) { HF.toast(e.message) }
@@ -341,6 +343,7 @@ window.HFViews = (() => {
         o.first ? h('div', {}, h('dt', {}, '시작'), h('dd', {}, String(o.first).slice(0, 16).replace('T', ' '))) : null,
         h('div', {}, h('dt', {}, '세션 id'), h('dd', { class: 'mono' }, sid))),
       HF.block(`작업 ${d.tasks.length}개`, d.tasks.length ? taskList(d.tasks, { edit: 'all', onChange: reload }) : h('p', { class: 'sub' }, '이 세션은 아직 기록한 작업이 없어요.')),
+      d.activity?.length ? HF.block('최근 활동', eventList(d.activity)) : null,
       o.prompts?.length ? HF.block('내가 한 말', h('ol', { class: 'prompts' }, o.prompts.slice(-10).reverse().map((p) => h('li', {}, h('span', { class: 'sub' }, String(p.ts || '').slice(11, 16)), ` ${p.text}`)))) : null)
   }
 
@@ -551,6 +554,79 @@ window.HFViews = (() => {
     return d.toDateString() === new Date().toDateString() ? `오늘 ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : `${d.getMonth() + 1}/${d.getDate()}`
   }
   const sessName = (t) => short(t.title || t.name || (t.sid || '').slice(0, 8), 26)
+
+  // ── 진행: 세션에 요청한 일·맡긴 일·세션이 하는 일이 어디서 어떻게 도는지 ──
+  const EVK = { start: '시작', user: '요청', text: 'Claude', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류' }
+  const hm = (iso) => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : '' }
+  function eventList(events) {
+    const { h } = HF
+    if (!events?.length) return h('p', { class: 'sub' }, '아직 활동이 없어요.')
+    return h('ol', { class: 'events act' }, events.map((e) => h('li', { class: `ev ${e.kind}${e.ok === false ? ' bad' : ''}` },
+      h('span', { class: 'kind' }, EVK[e.kind] || e.kind, e.at ? h('small', {}, hm(e.at)) : null), h('span', { class: 'etext' }, e.text))))
+  }
+  const act = { key: null, el: null, sig: '' }
+  // 세션이 돌고 있는 앱을 앞으로 띄운다. 앱 없이 뒤에서만 도는 세션이면 Terminal 에서 claude attach 로 연다
+  function showAppBtn(sid, app) {
+    return HF.h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
+      try {
+        const r = await HF.api('/api/session/show', { sid })
+        HF.toast(r.attach ? `Terminal 에서 ${r.attach} 로 열었어요` : `${r.app} 을 앞으로 띄웠어요`)
+      } catch (e) { HF.toast(e.message) }
+    } }, app ? `${app}에서 보기` : '터미널에서 열기')
+  }
+  // 진행을 어디서 읽나: 맡긴 일은 Job 실행 기록, 세션에 요청한 일은 그 세션, 열린 세션이 하는 일은 그 세션의 대화 기록
+  function actSource(t) {
+    if (!t) return null
+    if (t.asg_run && (t.asg_state === 'running' || t.asg_state === 'review')) return { kind: 'run', id: t.asg_run, key: `run-${t.asg_run}` }
+    if (t.req_sid) return { kind: 'session', sid: t.req_sid, key: `s-${t.req_sid}`, requested: true }
+    if (t.col === 'doing' && t.live) return { kind: 'session', sid: t.sid, key: `s-${t.sid}` }
+    return null
+  }
+  async function refreshActivity() {
+    const t = bst.sel && bst.data ? bst.data.tasks.find((x) => x.id === bst.sel) : null
+    const src = actSource(t)
+    if (!src) { act.key = null; return }
+    if (!act.el) act.el = HF.h('div', { class: 'bact' })
+    if (act.key !== src.key) { act.key = src.key; act.sig = ''; act.el.replaceChildren(HF.h('p', { class: 'sub' }, '진행을 불러오는 중…')) }
+    let d
+    try {
+      if (src.kind === 'run') { const r = await HF.api(`/api/runs/${src.id}`); d = { run: r.run, events: r.events.slice(-40) } }
+      else d = await HF.api(`/api/session/activity?sid=${encodeURIComponent(src.sid)}`)
+    } catch { return }
+    if (act.key !== src.key) return
+    const sig = JSON.stringify(d)
+    if (sig !== act.sig) { act.sig = sig; renderActivity(t, src, d) }
+    if (bst.focus === t.id && act.el.isConnected) {
+      bst.focus = null
+      act.el.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      act.el.classList.add('flash')
+      setTimeout(() => act.el.classList.remove('flash'), 1600)
+    }
+  }
+  function renderActivity(t, src, d) {
+    const { h } = HF
+    const old = act.el.querySelector('ol.events')
+    const atBottom = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 40
+    const GP = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
+    let head, note = null
+    if (src.kind === 'run') {
+      const RUN = { running: '도는 중', success: '끝남', failed: '실패', stopped: '멈춤' }
+      head = [h('span', { class: `pill ${d.run?.status === 'running' ? 'running' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), RUN[d.run?.status] || d.run?.status || ''),
+        h('span', { class: 'sub' }, `맡긴 일, Job 실행 #${src.id}`),
+        h('a', { class: 'btn ghost sm linkbtn', href: `#run-${src.id}` }, '진행 기록 전체')]
+    } else {
+      const [cls, label] = GP[d.group] || GP.closed
+      const where = d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? '터미널에 열린 세션' : '끝난 세션'
+      head = [h('span', { class: `pill ${cls}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label),
+        h('span', { class: 'sub' }, `${where}${d.cwd ? `, ${tilde(d.cwd, st.graph?.home)}` : ''}`),
+        d.live && (d.app || d.bg_id) ? showAppBtn(src.sid, d.app) : null,
+        d.live ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { st.panel = src.sid; HF.changed('panel', null); HF.go('#live') } }, '현황에서 보기') : null]
+      if (d.group === 'wait') note = h('p', { class: 'actnote' }, `이 세션이 입력(권한 허락이나 답)을 기다려요. [${d.app ? `${d.app}에서 보기` : '터미널에서 열기'}]로 열어 답해 주세요.`)
+    }
+    HF.fill(act.el, h('div', { class: 'bbhead' }, h('h3', {}, '진행'), head), note, eventList(d.events))
+    const list = act.el.querySelector('ol.events')
+    if (list && atBottom) list.scrollTop = list.scrollHeight
+  }
   const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id } : null)
 
   // ── 남은 일 형식: 제목 2 다섯 개 아래에 적는 마크다운 ──
@@ -633,7 +709,11 @@ window.HFViews = (() => {
     try {
       const q = await HF.api('/api/request', { task_id: t.id, sid: r[0] || null, message: r[1] })
       const where = q.kind === 'copy' ? '열려 있는 세션이라 복사본에' : q.kind === 'new' ? '새 세션에' : '그 세션에'
-      HF.toast(`${where} 보냈어요. 터미널에서 ${q.attach} 로 열 수 있어요`)
+      HF.toast(`${where} 보냈어요. 오른쪽 패널의 진행에서 볼 수 있어요`)
+      // 시작한 일로 바로 옮겨 진행 칸을 보여 준다
+      bst.focus = t.id
+      HF.changed('board', null)
+      HF.go(`#task-${t.id}`)
       return true
     } catch (e) { HF.toast(e.message); return false }
   }
@@ -699,10 +779,12 @@ window.HFViews = (() => {
       if (e.button !== 0 || e.target.closest('a, button, select, input')) return
       const sx = e.clientX, sy = e.clientY
       let ghost = null, over = null, ox = 0, oy = 0
+      bst.press = Date.now() // 누르고 있는 동안은 보드를 다시 그리지 않는다 (누른 카드가 바뀌어 클릭이 사라지지 않게)
       const end = () => {
         el.removeEventListener('pointermove', move)
         el.removeEventListener('pointerup', up)
         el.removeEventListener('pointercancel', cancel)
+        bst.press = 0
         if (!ghost) return
         ghost.remove()
         el.classList.remove('lifted')
@@ -745,6 +827,8 @@ window.HFViews = (() => {
   }
 
   const openTask = (id) => HF.go(`#task-${id}`)
+  // 카드를 누르고 있는 중 (3초가 넘으면 놓친 것으로 본다)
+  const pressing = () => bst.press && Date.now() - bst.press < 3000
 
   function bcard(t) {
     const { h } = HF
@@ -804,7 +888,7 @@ window.HFViews = (() => {
   function renderBoard() {
     const { h } = HF
     const d = bst.data
-    if (!d || bst.drag) return
+    if (!d || bst.drag || pressing()) return
     const all = d.tasks
     boardBar(all)
     const words = bst.q.toLowerCase().split(/\s+/).filter(Boolean)
@@ -923,6 +1007,7 @@ window.HFViews = (() => {
         h('b', {}, t.req_live ? '요청한 세션 ' : '요청했던 세션 '),
         `${t.req_title || (t.req_sid ? t.req_sid.slice(0, 8) : '새 세션')}${t.req_live ? ' (도는 중)' : ' (끝남)'}. 열어 보려면 터미널에서 `,
         h('code', {}, `claude attach ${t.req_bg}`)) : null,
+      actSource(t) ? (act.el || (act.el = h('div', { class: 'bact' }))) : null,
       briefBox(t),
       h('dl', { class: 'bmetas' },
         h('div', {}, h('dt', {}, '프로젝트'), h('dd', {}, proj || t.project || '없음')),
@@ -944,8 +1029,9 @@ window.HFViews = (() => {
       let d
       try { d = await HF.api(`/api/board?days=${bst.days}`) } catch { return }
       bst.data = d
-      if (bst.drag) return
+      if (bst.drag || pressing()) return
       if (HF.changed('board', [d, st.projects, selId])) { bst.sel = selId || null; renderBoard() }
+      await refreshActivity()
     },
   }
 

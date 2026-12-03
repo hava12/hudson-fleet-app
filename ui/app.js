@@ -655,8 +655,9 @@
   // ── 2초마다 새로 읽기 ──
 
   let busy = false
+  let again = false // 새로 읽는 중에 주소가 바뀌면, 끝나자마자 한 번 더 읽는다 (바뀐 화면이 2초 늦게 보이지 않게)
   async function tick() {
-    if (busy) return
+    if (busy) { again = true; return }
     busy = true
     try {
       const jobs = [refreshStatus(), refreshWaiting()]
@@ -679,6 +680,7 @@
       await Promise.all(jobs)
     } finally {
       busy = false
+      if (again) { again = false; tick() }
     }
   }
 

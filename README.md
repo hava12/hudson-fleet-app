@@ -174,6 +174,15 @@ needs = ["hello", "files"]
 - Claude Code 에서 한 번은 열어 신뢰를 허락한 폴더여야 합니다.
 - 그 세션이 살아 있는 동안 카드는 하는 중에 있고, 세션이 task_update 로 닫으면 끝남으로 갑니다.
 
+### 진행 보기
+
+요청하거나 맡기면 그 카드의 옆 칸이 바로 열리고 **진행** 칸으로 옮겨 갑니다. 진행 칸은 2초마다 새로 읽습니다.
+
+- 세션에 요청한 일, 열린 세션이 하는 일: 그 세션의 대화 기록 끝부분에서 요청·Claude 의 말·쓴 도구·결과를 시각과 함께 보여 줍니다. 상태(작업 중·입력 대기·쉬는 중·끝남)와 폴더도 보입니다.
+- 맡긴 일: Job 실행 기록의 끝부분 ([진행 기록 전체]는 Job 화면).
+- **[앱에서 보기]**: 세션이 돌고 있는 앱(Ghostty, iTerm, VS Code, Claude 앱 등)을 앞으로 띄웁니다. 앱 없이 뒤에서만 도는 세션이면 **[터미널에서 열기]** 로 Terminal 에서 `claude attach <번호>` 를 엽니다.
+- 현황의 세션 옆 칸에도 같은 최근 활동과 [앱에서 보기]가 있습니다.
+
 ## API
 
 모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
@@ -197,6 +206,8 @@ needs = ["hello", "files"]
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
+| `GET /api/session/activity?sid=` | 세션의 최근 활동과 상태 `{live, group, app, bg_id, kind, cwd, events: [{kind, text, at}]}` |
+| `POST /api/session/show` `{sid}` | 세션이 돌고 있는 앱을 앞으로 띄움. 뒤에서만 도는 세션이면 Terminal 에서 `claude attach` |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
 | `POST /api/request` `{task_id, sid?, message?}` | 세션에 요청 (`claude --bg [--resume sid]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |
 | `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |
