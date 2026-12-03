@@ -41,6 +41,11 @@ a { color: var(--ink); }
 .sidetog:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
 .sidetog.light { margin-left: 0; color: var(--ink3); border: 1px solid #c4c8ce; background: #fff; }
 .sidetog.light:hover, .sidetog.light:focus-visible { background: var(--soft); color: var(--ink); }
+/* 세션 창(새 창): 메뉴·목록·도구 줄 없이 그 세션만 */
+body.solo .side, body.solo .sideopen, body.solo #sess-side, body.solo #sess-bar { display: none !important; }
+body.solo[data-view="sessions"] .main { padding: 8px !important; }
+.iconbtn { width: 34px; padding: 0; display: inline-grid; place-items: center; }
+.pbtn svg { vertical-align: middle; }
 /* 메뉴를 숨겼을 때: 왼쪽에 얇은 띠(hudson-fleet 표시)만 남고, 띠를 누르면 메뉴가 다시 보인다 */
 .sideopen { display: none; }
 body.noside .side { display: none; }

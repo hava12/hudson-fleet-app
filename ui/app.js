@@ -307,6 +307,9 @@
   }
   window.addEventListener('hashchange', route)
 
+  // 세션 창(새 창, 주소에 ?solo): 메뉴·목록·도구 줄 없이 그 세션만
+  document.body.classList.toggle('solo', new URLSearchParams(location.search).has('solo'))
+
   // 앱 메뉴 숨기기: 메뉴 위 hudson-fleet 옆 아이콘으로 숨기고, 왼쪽 위 hudson-fleet 표시로 다시 보인다 (이 브라우저에 기억)
   function setSide(hide, moveFocus) {
     document.body.classList.toggle('noside', hide)

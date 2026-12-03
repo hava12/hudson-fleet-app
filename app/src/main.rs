@@ -5,13 +5,18 @@
 //! - 끝내기(⌘Q 또는 메뉴 막대)를 하면 도는 claude 도 끈다.
 //! - 터미널에서 켠 hudson-fleet 서버가 이미 있으면 그 서버를 그대로 보여 준다.
 //! - 워크플로우가 승인을 기다리면 macOS 알림을 띄우고, 기다리는 수를 Dock 배지와 메뉴 막대에 보인다.
+//! - 화면이 새 창을 열면(세션 [새 창]) 앱 창을 하나 더 띄운다. 같은 세션이면 있던 창을 앞으로. 바깥 주소는 기본 브라우저로 연다.
 
 use hudson_fleet::{ApprovalHook, Config, CountHook, Hooks, Runner, Start};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use tauri::{
-    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
+    webview::NewWindowResponse,
 };
 use tauri_plugin_notification::NotificationExt;
 
@@ -24,6 +29,48 @@ fn show(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// 화면의 새 창 열기(window.open): 이 앱 화면 주소면 앱 창을 하나 더 띄우고(같은 세션이면 있던 창을 앞으로),
+/// 바깥 http(s) 주소는 기본 브라우저로 연다. 화면에는 늘 "열지 않음"으로 답한다 (창은 여기서 따로 만든다)
+fn open_from_page(app: &AppHandle, url: Url, base: &Url) -> NewWindowResponse<tauri::Wry> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mine = url.scheme() == base.scheme() && url.host_str() == base.host_str() && url.port_or_known_default() == base.port_or_known_default();
+    if !mine {
+        if matches!(url.scheme(), "http" | "https") {
+            let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
+        }
+        return NewWindowResponse::Deny;
+    }
+    // 세션 창은 세션마다 하나: 주소 끝 #session-<id> 로 창 이름을 정한다
+    let label = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("session-"))
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .map(|s| format!("s-{s}"))
+        .unwrap_or_else(|| format!("w-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return NewWindowResponse::Deny;
+    }
+    let (handle, page) = (app.clone(), base.clone());
+    let built = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("hudson-fleet")
+        // 세션 창 안에서 연 링크도 같은 규칙으로
+        .on_new_window(move |u, _features| open_from_page(&handle, u, &page))
+        .inner_size(1000.0, 720.0)
+        .min_inner_size(480.0, 360.0)
+        // 창 제목은 화면의 제목(세션 이름)을 따른다
+        .on_document_title_changed(|w, title| {
+            let _ = w.set_title(&title);
+        })
+        .build();
+    if let Err(e) = built {
+        eprintln!("새 창을 열지 못했습니다: {e}");
+    }
+    NewWindowResponse::Deny
 }
 
 /// 승인 알림과 기다리는 수 표시를 앱에 잇는다.
@@ -77,10 +124,14 @@ fn main() {
             };
             app.manage(Owned(runner));
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
+            let base: Url = url.parse()?;
+            let handle = app.handle().clone();
+            let page = base.clone();
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(base))
                 .title("hudson-fleet")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 520.0)
+                .on_new_window(move |u, _features| open_from_page(&handle, u, &page))
                 .build()?;
 
             let open = MenuItem::with_id(app, "open", "창 열기", true, None::<&str>)?;
@@ -102,8 +153,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 창을 닫으면 숨기기만 한다. Job 은 계속 돈다.
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            // 큰 창을 닫으면 숨기기만 한다. Job 은 계속 돈다. 세션 창(새 창)은 그대로 닫는다
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }

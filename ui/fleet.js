@@ -1127,6 +1127,7 @@ window.HFViews = (() => {
     if (x.live && x.movable) items.push(['앱 터미널로 옮기기', () => moveSession(x)])
     if (x.live && x.closable) items.push(['세션 닫기', () => closeSession(x)])
     if (!x.live && x.kind !== 'auto') items.push(['앱 터미널로 이어 열기', () => openClosedInTerm(x.sid)])
+    if (x.kind !== 'auto' && !SOLO) items.push(['새 창으로 열기', () => openWindow(x.sid)])
     showMenu(e, x.title || x.name || '세션', items)
   }
   // 현황 카드 우클릭: 세션 목록과 같은 [세션 닫기]
@@ -1208,6 +1209,14 @@ window.HFViews = (() => {
     HF.changed('live', null)
     HF.changed('panel', null)
   }
+
+  // [새 창]: 그 세션만 보이는 창을 띄운다 (Mac 앱은 앱 창을 하나 더, 같은 세션이면 있던 창을 앞으로. 브라우저는 새 창)
+  function openWindow(sid) {
+    if (!sid) return
+    window.open(`${location.origin}/?solo=1#session-${sid}`, `hf-${sid}`, 'popup,width=1000,height=720')
+  }
+  const winIcon = () => HF.s('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' },
+    HF.s('rect', { x: 3, y: 7, width: 14, height: 14, rx: 2 }), HF.s('path', { d: 'M10 3h11v11' }), HF.s('path', { d: 'M21 3l-8 8' }))
 
   async function openClosedInTerm(sid) {
     try {
@@ -1371,12 +1380,14 @@ window.HFViews = (() => {
     const termId = d.term || null
     const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
+    if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
     if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
+        SOLO ? null : h('button', { class: 'btn ghost sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
         app ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
@@ -1598,6 +1609,8 @@ window.HFViews = (() => {
       if (me.gone) return
       T.open(inner)
       refit()
+      // 같은 터미널을 여러 창에서 볼 때: 누른(초점이 간) 창의 크기로 맞춘다
+      T.textarea?.addEventListener('focus', () => { refit(); send({ t: 'r', c: T.cols, r: T.rows }) })
       me.ro = new ResizeObserver(refit)
       me.ro.observe(inner)
       connect()
@@ -1690,14 +1703,16 @@ window.HFViews = (() => {
   const LAYOUTS = Object.fromEntries(LAYOUT_LIST)
   const GAP = 8 // 칸 사이 (= 경계 손잡이 두께)
   const readJSON = (k, d) => { try { return JSON.parse(store.get(k, '')) ?? d } catch { return d } }
+  // 세션 창(새 창, 주소에 ?solo): 한 칸으로만 보고, 큰 창의 배치·목록 기억은 건드리지 않는다
+  const SOLO = new URLSearchParams(location.search).has('solo')
   const lay = {
-    kind: LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
+    kind: SOLO ? '1' : LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
     panes: readJSON('spanes', []), // 칸마다 세션 id (빈 칸은 null)
     sizes: readJSON('ssizes', {}), // 배치마다 { c: 열 비율, r: 줄 비율 }
     active: 0, // 고른 칸
     zoom: -1, // 잠깐 크게 본 칸
-    focus: store.get('sfocus', '0') === '1',
-    list: store.get('slist', '1') !== '0',
+    focus: !SOLO && store.get('sfocus', '0') === '1',
+    list: !SOLO && store.get('slist', '1') !== '0',
     els: [], splits: [], built: '', init: false,
   }
   const multi = () => lay.kind !== '1'
@@ -1710,7 +1725,7 @@ window.HFViews = (() => {
     const ok = (a, n) => Array.isArray(a) && a.length === n && a.every((v) => v > 0)
     return { c: ok(s.c, info.cols) ? s.c : Array(info.cols).fill(1), r: ok(s.r, info.rows) ? s.r : Array(info.rows).fill(1) }
   }
-  const saveLay = () => { store.set('slayout', lay.kind); store.set('spanes', JSON.stringify(lay.panes)); store.set('ssizes', JSON.stringify(lay.sizes)) }
+  const saveLay = () => { if (SOLO) return; store.set('slayout', lay.kind); store.set('spanes', JSON.stringify(lay.panes)); store.set('ssizes', JSON.stringify(lay.sizes)) }
   const sum = (a, i = 0, j = a.length) => a.slice(i, j).reduce((m, v) => m + v, 0)
 
   // 크게 보기(앱 메뉴·세션 목록을 숨김), 목록 숨기기, 한 칸/여러 칸 자리
@@ -1928,6 +1943,7 @@ window.HFViews = (() => {
         termId ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
           ['term', 'chat'].map((v) => h('button', { type: 'button', class: mode === v ? 'on' : null, 'aria-pressed': String(mode === v),
             onclick: () => { sst.view[sid] = v; renderPane(p, i); if (v === 'chat') gridTick(null) } }, v === 'term' ? '터미널' : '대화'))) : null,
+        sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,
         h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
     }
     // 본문: 앱 터미널 화면, 대화(말풍선+입력창), 또는 안내
