@@ -17,6 +17,7 @@ use axum::{
 };
 use fleet_core::{
     Clock,
+    assign::Assigner,
     db::{Db, FlowRun, Run},
     engine::Engine,
     events, flow,
@@ -82,6 +83,8 @@ struct AppState {
     db: Arc<Db>,
     runner: Arc<Runner>,
     engine: Arc<Engine>,
+    /// 남은 일 맡기기
+    assigner: Arc<Assigner>,
     /// 현황: 살아 있는 Claude Code 세션
     live: Arc<Live>,
     watcher: std::sync::Mutex<Watcher>,
@@ -176,6 +179,11 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     db.recover().map_err(|e| format!("실행 기록 DB 를 정리하지 못했습니다: {e}"))?;
     let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.clone()));
     let on_session = hooks.on_session.clone();
+    // 꺼질 때 확인 대기로 남은 맡긴 일이 있으면 처음부터 배지에 보인다
+    if let Some(h) = &hooks.on_waiting_count {
+        h(db.waiting_count());
+    }
+    let assigner = Arc::new(Assigner::new(db.clone(), runner.clone(), hooks.clone()));
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
@@ -187,6 +195,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         db,
         runner,
         engine,
+        assigner,
         live: Arc::new(Live::new()),
         watcher,
         on_session,
@@ -225,6 +234,8 @@ impl Server {
     pub async fn run(self, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), String> {
         let state = self.state;
         let runner = state.runner.clone();
+        // 맡긴 일의 실행이 끝나면 확인 대기로 옮긴다
+        tokio::spawn(state.assigner.clone().listen());
         // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
         let watch_state = state.clone();
         tokio::spawn(async move {
@@ -276,6 +287,11 @@ impl Server {
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
+            .route("/api/assign", post(assign))
+            .route("/api/assign/preview", get(assign_preview))
+            .route("/api/assignments", get(assignments))
+            .route("/api/assignments/{id}", get(assignment_detail))
+            .route("/api/assignments/{id}/decide", post(assignment_decide))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
@@ -471,7 +487,59 @@ async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>)
 }
 
 async fn waiting(State(st): S) -> Json<Value> {
-    Json(json!({ "waiting": st.db.waiting() }))
+    let reviews: Vec<Value> = st.assigner.active().into_iter().filter(|a| a["state"] == "review").collect();
+    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews }))
+}
+
+// ── 남은 일 맡기기 ──
+
+fn reply(r: Result<Value, String>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskQuery {
+    task_id: i64,
+}
+
+/// 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지
+async fn assign_preview(State(st): S, axum::extract::Query(q): axum::extract::Query<TaskQuery>) -> Response {
+    reply(blocking(move || st.assigner.preview(q.task_id)).await)
+}
+
+#[derive(Deserialize)]
+struct AssignRequest {
+    task_id: i64,
+    /// continue(그 일을 남긴 세션 이어서) · fresh
+    mode: String,
+    /// edit(고치기) · read(조사만)
+    power: String,
+}
+
+async fn assign(State(st): S, Json(b): Json<AssignRequest>) -> Response {
+    reply(blocking(move || st.assigner.assign(b.task_id, &b.mode, &b.power)).await)
+}
+
+async fn assignments(State(st): S) -> Json<Value> {
+    Json(json!(blocking(move || st.assigner.active()).await))
+}
+
+async fn assignment_detail(State(st): S, Path(id): Path<i64>) -> Response {
+    reply(blocking(move || st.assigner.detail(id)).await)
+}
+
+#[derive(Deserialize)]
+struct DecideRequest {
+    /// approve · return · cancel
+    action: String,
+    feedback: Option<String>,
+}
+
+async fn assignment_decide(State(st): S, Path(id): Path<i64>, Json(b): Json<DecideRequest>) -> Response {
+    reply(blocking(move || st.assigner.decide(id, &b.action, b.feedback.as_deref())).await)
 }
 
 // ── 결과물 ──

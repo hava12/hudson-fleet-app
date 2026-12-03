@@ -304,6 +304,9 @@ impl Runner {
         // 결과물 경로에는 쓸 수 있게 허락한다 (Edit 규칙은 Write 에도 적용되고, 경로는 Job 폴더 기준)
         let mut allowed = job.tools.clone();
         allowed.extend(job.artifacts.iter().map(|p| format!("Edit({p})")));
+        if !job.deny.is_empty() {
+            cmd.arg("--disallowedTools").args(&job.deny);
+        }
         if !allowed.is_empty() {
             // 여러 값을 받는 옵션이라 맨 뒤에 둔다
             cmd.arg("--allowedTools").args(&allowed);
@@ -488,6 +491,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었�
             prompt: "보고서 만들어 줘".into(),
             check: None,
             tools: vec!["Read".into()],
+            deny: vec!["Bash(git push:*)".into()],
             model: None,
             timeout_secs: 60,
             retry: 0,
@@ -503,7 +507,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었�
         assert_eq!(db.get(id).unwrap().status, "success");
         // 결과물 경로에 쓸 수 있게 허락하고, 지시문에 저장할 경로를 알린다
         let call = std::fs::read_to_string(work.join("call.log")).unwrap();
-        assert!(call.contains("--allowedTools Read Edit(out/*.html)"), "{call}");
+        assert!(call.contains("--disallowedTools Bash(git push:*) --allowedTools Read Edit(out/*.html)"), "{call}");
         assert!(call.contains("[결과물]") && call.contains("- out/*.html"), "{call}");
         // 이번에 만든 파일만 모으고, 예전 파일은 모으지 않는다
         let arts = db.artifacts_for_run(id);

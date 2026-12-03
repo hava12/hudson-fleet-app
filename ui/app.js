@@ -1,7 +1,7 @@
 // hudson-fleet 화면: 워크플로우(DAG)와 Job 을 보여 주고, 실행하고, 승인하고, 진행 출력을 본다.
 // 서버에서 온 값은 모두 글자로만 넣는다 (textContent). innerHTML 은 쓰지 않는다.
 //
-// 주소 뒤 # 로 보는 곳을 정한다: #live(현황) · #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호> · #para · #para-<프로젝트 번호>
+// 주소 뒤 # 로 보는 곳을 정한다: #live(현황) · #assign-<맡긴 일 번호> · #flows · #flow-<실행 번호> · #jobs · #run-<실행 번호> · #para · #para-<프로젝트 번호>
 {
   const $ = (id) => document.getElementById(id)
 
@@ -77,7 +77,11 @@
     $('ask-title').textContent = title
     $('ask-body').textContent = body
     $('ask-body').hidden = !body
-    const inputs = fields.map((f, i) => h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '' }))
+    const inputs = fields.map((f, i) => f.options
+      ? h('select', { id: `ask-f${i}` }, f.options.map((o) => h('option', { value: o.value, selected: o.value === f.value, disabled: !!o.disabled }, o.label)))
+      : f.multiline
+        ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
+        : h('input', { id: `ask-f${i}`, value: f.value ?? '', placeholder: f.placeholder || '' }))
     $('ask-fields').replaceChildren(...fields.map((f, i) => h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), inputs[i])))
     $('ask-ok').textContent = ok
     $('ask-ok').classList.toggle('danger', danger)
@@ -246,7 +250,7 @@
 
   // ── 보는 곳 ──
 
-  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null }
+  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null }
   let shownFlow = null // 지금 보이는 워크플로우 실행 (도는 중이면 계속 새로 읽는다)
   let shownStep = null // 지금 보이는 단계의 Job 실행
   let shownRun = null // Job 화면에서 보이는 실행
@@ -260,7 +264,8 @@
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
     else if (hash === '#settings') Object.assign(sel, { view: 'settings' })
-    else Object.assign(sel, { view: 'live' })
+    else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
+    else Object.assign(sel, { view: 'live', assign: null })
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
     for (const v of ['live', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
@@ -296,13 +301,20 @@
     let data
     try { data = await api('/api/waiting') } catch { return }
     const list = data.waiting
+    const reviews = data.reviews || []
+    const n = list.length + reviews.length
     const badge = $('waiting-count')
-    badge.hidden = list.length === 0
-    badge.textContent = String(list.length)
-    $('waiting').replaceChildren(...(list.length
-      ? list.map((w) => h('a', { class: 'wait', href: `#flow-${w.flow_run_id}` },
-          h('span', { class: 'wdot', 'aria-hidden': 'true' }),
-          h('span', {}, h('b', {}, w.flow_name), h('span', { class: 'wsub' }, cut(w.message || '승인', 40)))))
+    badge.hidden = n === 0
+    badge.textContent = String(n)
+    $('waiting').replaceChildren(...(n
+      ? [
+          ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
+            h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+            h('span', {}, h('b', {}, '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),
+          ...list.map((w) => h('a', { class: 'wait', href: `#flow-${w.flow_run_id}` },
+            h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+            h('span', {}, h('b', {}, w.flow_name), h('span', { class: 'wsub' }, cut(w.message || '승인', 40))))),
+        ]
       : [h('p', { class: 'wnone' }, '없어요')]))
   }
 
@@ -646,7 +658,7 @@
         jobs.push(refreshJobs(), refreshRuns())
         if (sel.run && (!shownRun || shownRun.status === 'running')) jobs.push(refreshDetail())
       } else if (sel.view === 'live') {
-        jobs.push(window.HFViews.live.tick())
+        jobs.push(window.HFViews.live.tick(sel.assign))
       } else if (sel.view === 'para') {
         jobs.push(window.HFViews.para.tick(sel.paraProject))
       } else if (sel.view === 'settings') {

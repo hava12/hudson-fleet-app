@@ -17,7 +17,7 @@ window.HFViews = (() => {
   const short = (t, n) => (t && t.length > n ? `${t.slice(0, n)}…` : t || '')
   const $ = (id) => document.getElementById(id)
 
-  const st = { graph: null, panel: null, projects: [], todoProject: store.get('todoproj', '') }
+  const st = { graph: null, panel: null, projects: [], todoProject: store.get('todoproj', ''), asg: {}, asgList: [], asgSig: '' }
   const isLive = (sid) => !!st.graph?.nodes.some((n) => n.type === 'session' && n.sessionId === sid && !DEAD.includes(n.status))
   const liveSessions = () => (st.graph?.nodes || []).filter((n) => n.type === 'session' && !DEAD.includes(n.status) && n.kind !== 'auto')
 
@@ -69,7 +69,154 @@ window.HFViews = (() => {
       status,
       edit === 'all' ? h('select', { 'aria-label': '종류', onchange: (e) => upd({ tag: e.target.value }) }, TAGS.map((x) => h('option', { value: x, selected: x === t.tag }, x))) : null,
       projects,
+      assignCtl(t, edit),
       edit === 'all' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: '이 작업 기록을 지울까요?', body: t.text, ok: '지우기', danger: true })) upd({ delete: true }) } }, '지우기') : null)
+  }
+
+  // ── 남은 일 맡기기 ──
+  // 남은 일(할 일·중단)을 Claude 에게 넘겨 뒤에서 돌리고, 끝나면 확인 대기로 받아 승인·돌려보내기·그만두기.
+
+  const ASTATE = { running: '도는 중', review: '확인 대기', done: '승인함', cancelled: '그만둠' }
+  const apill = (state) => HF.h('span', { class: `pill asg-${state}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), ASTATE[state] || state)
+
+  function assignCtl(t, edit) {
+    const { h } = HF
+    const a = st.asg[t.id]
+    if (a) return h('a', { class: `pill asg-${a.state}`, href: `#assign-${a.id}`, title: '맡긴 일 보기' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), a.state === 'review' ? '확인 대기' : '맡김: 도는 중')
+    if (edit !== false && (t.status === 'todo' || t.status === 'stopped')) return h('button', { class: 'btn ghost sm', type: 'button', onclick: () => assignTask(t) }, '맡기기')
+    return null
+  }
+
+  // 도는 중·확인 대기인 맡긴 일. 바뀌었으면 true (작업 줄을 다시 그린다)
+  async function loadAssignments() {
+    let list
+    try { list = await HF.api('/api/assignments') } catch { return false }
+    const sig = JSON.stringify(list.map((a) => [a.id, a.state, a.updated_at, a.run_status]))
+    st.asgList = list
+    st.asg = Object.fromEntries(list.map((a) => [a.task_id, a]))
+    if (sig === st.asgSig) return false
+    st.asgSig = sig
+    for (const k of ['todo', 'panel', 'para']) HF.changed(k, null)
+    return true
+  }
+
+  async function assignTask(t) {
+    let pv
+    try { pv = await HF.api(`/api/assign/preview?task_id=${t.id}`) } catch (e) { HF.toast(e.message); return }
+    if (pv.active) { location.hash = `#assign-${pv.active}`; return }
+    const home = st.graph?.home
+    const opt = (k, label) => {
+      const p = pv[k]
+      if (!p.ok) return { value: k, label: `${label}: 할 수 없음 (${p.error})`, disabled: true }
+      const fallback = k === 'continue' && p.mode !== 'continue' ? ' (대화를 찾지 못해 새로 시작)' : ''
+      return { value: k, label: `${label}${fallback}, ${tilde(p.folder, home)}` }
+    }
+    const modes = [opt('continue', pv.session ? `"${short(pv.session, 24)}" 세션 이어서` : '그 일을 남긴 세션 이어서'), opt('fresh', '새로 시작')]
+    const first = modes.find((m) => !m.disabled)
+    if (!first) { HF.toast(pv.fresh.error || '맡길 수 없어요'); return }
+    const r = await HF.ask({
+      title: '이 일을 Claude 에게 맡길까요?',
+      body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요. 커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
+      ok: '맡기기',
+      fields: [
+        { label: '어떻게', options: modes, value: first.value },
+        { label: '권한', options: [{ value: 'edit', label: '고치기: 파일 수정과 명령 실행' }, { value: 'read', label: '조사만: 파일을 바꾸지 않음' }], value: 'edit' },
+      ],
+    })
+    if (!r) return
+    try {
+      const a = await HF.api('/api/assign', { task_id: t.id, mode: r[0], power: r[1] })
+      HF.toast(a.note || '맡겼어요. 끝나면 알려 드려요')
+      await loadAssignments()
+      location.hash = `#assign-${a.id}`
+    } catch (e) { HF.toast(e.message) }
+  }
+
+  const ast = { id: null, detail: null, scrolled: null }
+
+  async function refreshAssign(selId) {
+    const { h } = HF
+    const box = document.getElementById('assign-box')
+    if (!box) return
+    if (ast.id !== selId) { ast.id = selId; ast.detail = null }
+    if (selId) {
+      const inList = st.asgList.find((a) => a.id === selId)
+      const stale = !ast.detail || ast.detail.state === 'running' || (inList && inList.updated_at !== ast.detail.updated_at)
+      if (stale) { try { ast.detail = await HF.api(`/api/assignments/${selId}`) } catch (e) { ast.detail = { error: e.message } } }
+    }
+    const list = st.asgList
+    if (!list.length && !selId) { box.hidden = true; return }
+    box.hidden = false
+    if (HF.changed('assign', [list, ast.detail, selId])) {
+      box.replaceChildren(
+        h('h2', {}, '맡긴 일'),
+        list.length
+          ? h('div', { class: 'alist' }, list.map((a) => h('a', { class: `arow${a.id === selId ? ' sel' : ''}`, href: `#assign-${a.id}` },
+              apill(a.state), h('span', { class: 'grow' }, a.text), h('span', { class: 'sub' }, `${a.project ? `${a.project}, ` : ''}작업 #${a.task_id}`))))
+          : h('p', { class: 'sub' }, '도는 중이거나 확인을 기다리는 맡긴 일이 없어요.'),
+        ast.detail ? assignDetail(ast.detail) : null)
+    }
+    if (selId && ast.scrolled !== selId) { ast.scrolled = selId; box.scrollIntoView({ block: 'start' }) }
+    if (!selId) ast.scrolled = null
+  }
+
+  function changesView(ch) {
+    const { h } = HF
+    if (!ch || !ch.git) return h('p', { class: 'sub' }, 'git 저장소가 아니라 바뀐 내용을 비교할 수 없어요. 진행 기록에서 확인하세요.')
+    const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'dh' : l.startsWith('+') ? 'da' : l.startsWith('-') ? 'dd' : l.startsWith('@@') ? 'dk' : '')
+    return HF.block('바뀐 내용 (맡긴 뒤, 아직 커밋 안 됨)', h('div', { class: 'changes' },
+      ch.stat ? h('pre', { class: 'stat' }, ch.stat) : h('p', { class: 'sub' }, '고친 파일이 없어요.'),
+      ch.new_files?.length ? h('p', {}, h('b', {}, '새 파일 '), ch.new_files.join(', ')) : null,
+      ch.diff ? h('details', { class: 'diffbox' }, h('summary', {}, '바뀐 줄 보기'),
+        h('pre', { class: 'diff' }, ch.diff.split('\n').map((l) => h('span', { class: cls(l) }, `${l}\n`))),
+        ch.truncated ? h('p', { class: 'sub' }, '너무 길어서 앞부분만 보여요.') : null) : null,
+      h('p', { class: 'sub' }, '맡긴 뒤 이 폴더에서 직접 바꾼 것도 섞여 보일 수 있어요.')))
+  }
+
+  function assignDetail(d) {
+    const { h } = HF
+    if (d.error) return h('p', { class: 'error' }, d.error)
+    const row = (k, v) => h('div', {}, h('dt', {}, k), h('dd', {}, v))
+    const RUN = { running: '도는 중', success: '끝남', failed: '실패', stopped: '멈춤' }
+    const btn = (action, label, cls) => h('button', { class: cls, type: 'button', onclick: () => decideAssign(d, action) }, label)
+    const acts = d.state === 'review'
+      ? [btn('approve', '승인', 'btn'), btn('return', '돌려보내기', 'btn ghost'), btn('cancel', '그만두기', 'btn ghost')]
+      : d.state === 'running' ? [btn('cancel', '멈추고 그만두기', 'btn ghost')] : []
+    return h('div', { class: 'adetail' },
+      h('div', { class: 'dhead' }, h('h3', {}, d.text), apill(d.state), d.run_id ? h('a', { class: 'more', href: `#run-${d.run_id}` }, '진행 기록 보기') : null),
+      h('dl', { class: 'meta' },
+        row('작업', `#${d.task_id}${d.project ? `, ${d.project}` : ''}`),
+        row('방식', d.mode === 'continue' ? '그 일을 남긴 세션 이어서' : '새로 시작'),
+        row('권한', d.power === 'edit' ? '고치기' : '조사만'),
+        row('폴더', tilde(d.folder, st.graph?.home)),
+        row('회차', `${d.rounds}번째`),
+        d.run_status ? row('실행', RUN[d.run_status] || d.run_status) : null),
+      d.result ? h('p', { class: 'aresult' }, h('b', {}, '결과 '), d.result)
+        : d.state === 'running' ? h('p', { class: 'sub' }, '도는 중이에요. 끝나면 결과가 여기에 나오고 알림이 와요.')
+        : d.state === 'review' ? h('p', { class: 'sub' }, '결과 한 줄을 받지 못했어요. 진행 기록에서 마지막 답을 확인하세요.') : null,
+      d.details?.length ? h('ul', { class: 'adone' }, d.details.map((x) => h('li', {}, x))) : null,
+      d.feedback ? HF.block('보낸 의견', h('ul', {}, d.feedback.split('\n').map((f) => h('li', {}, f)))) : null,
+      d.state === 'running' && d.rounds === 1 ? null : changesView(d.changes),
+      acts.length ? h('div', { class: 'acts' }, acts) : null)
+  }
+
+  async function decideAssign(d, action) {
+    let feedback = null
+    if (action === 'approve') {
+      if (!(await HF.ask({ title: '승인할까요?', body: `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`, ok: '승인' }))) return
+    } else if (action === 'return') {
+      const r = await HF.ask({ title: '돌려보낼까요?', body: '의견을 붙여 같은 대화를 이어 다시 맡겨요.', ok: '돌려보내기', fields: [{ label: '의견', value: '', multiline: true, placeholder: '예: 버튼 색은 그대로 두고 글자만 바꿔 줘' }] })
+      if (!r) return
+      feedback = r[0]
+    } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않아요.`, ok: '그만두기', danger: true }))) return
+    try {
+      await HF.api(`/api/assignments/${d.id}/decide`, { action, feedback })
+      HF.toast({ approve: '승인했어요. 작업을 완료로 닫았어요', return: '돌려보냈어요. 다시 돌아요', cancel: '그만뒀어요' }[action])
+      ast.detail = null
+      HF.changed('assign', null)
+      await loadAssignments()
+      await refreshAssign(ast.id)
+    } catch (e) { HF.toast(e.message) }
   }
 
   // 분류별로 묶기 (남은 일·중단은 펼친 채로)
@@ -193,13 +340,13 @@ window.HFViews = (() => {
   }
 
   const live = {
-    async tick() {
-      await loadProjects()
+    async tick(assignId) {
+      await Promise.all([loadProjects(), loadAssignments()])
       let g
       try { g = await HF.api('/api/live') } catch { return }
       st.graph = g
       if (HF.changed('live', [g, st.panel])) renderLive()
-      await Promise.all([refreshTodo(), refreshPanel()])
+      await Promise.all([refreshTodo(), refreshPanel(), refreshAssign(assignId || null)])
     },
   }
 
@@ -369,7 +516,7 @@ window.HFViews = (() => {
   const para = {
     async tick(projectId) {
       if (projectId && !pst.open.has(projectId)) { pst.open.add(projectId); pst.tab = 'p' }
-      await loadProjects()
+      await Promise.all([loadProjects(), loadAssignments()])
       let d
       try { d = await HF.api('/api/para') } catch { return }
       pst.data = d

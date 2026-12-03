@@ -14,6 +14,8 @@ struct JobFile {
     check: Option<String>,
     #[serde(default)]
     tools: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
     model: Option<String>,
     timeout: Option<String>,
     #[serde(default)]
@@ -34,6 +36,8 @@ pub struct Job {
     pub check: Option<String>,
     /// 묻지 않고 쓸 수 있는 도구. 여기에 없는 도구는 막힌다
     pub tools: Vec<String>,
+    /// tools 에 있어도 막을 것 (예: "Bash(git push:*)")
+    pub deny: Vec<String>,
     pub model: Option<String>,
     pub timeout_secs: u64,
     /// 실패하면 다시 해 볼 횟수
@@ -146,6 +150,7 @@ fn load_one(path: &Path, id: String) -> Result<Job, String> {
         prompt: f.prompt,
         check: f.check.filter(|c| !c.trim().is_empty()),
         tools: f.tools,
+        deny: f.deny,
         model: f.model,
         timeout_secs,
         retry: f.retry,

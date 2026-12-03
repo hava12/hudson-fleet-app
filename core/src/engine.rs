@@ -100,7 +100,7 @@ impl Engine {
 
     fn count_changed(&self) {
         if let Some(hook) = &self.hooks.on_waiting_count {
-            hook(self.db.waiting().len());
+            hook(self.db.waiting_count());
         }
     }
 

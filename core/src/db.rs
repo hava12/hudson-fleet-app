@@ -266,7 +266,27 @@ impl Db {
                created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts (run_id);
-             CREATE INDEX IF NOT EXISTS artifacts_versions ON artifacts (job_id, path, run_id);",
+             CREATE INDEX IF NOT EXISTS artifacts_versions ON artifacts (job_id, path, run_id);
+             -- 남은 일 맡기기 (assign.rs): 작업 하나를 Claude 에게 넘긴 기록. state: running · review · done · cancelled
+             CREATE TABLE IF NOT EXISTS assignments (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               task_id INTEGER NOT NULL,
+               run_id INTEGER,
+               mode TEXT NOT NULL,
+               power TEXT NOT NULL,
+               from_sid TEXT,
+               folder TEXT NOT NULL,
+               base TEXT,
+               state TEXT NOT NULL,
+               result TEXT,
+               details TEXT,
+               feedback TEXT,
+               rounds INTEGER NOT NULL DEFAULT 1,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS assignments_task ON assignments (task_id);
+             CREATE INDEX IF NOT EXISTS assignments_run ON assignments (run_id);",
         )?;
         // 예전 DB 에 나중에 생긴 칸을 더한다 (이미 있으면 오류가 나므로 무시)
         for sql in ["ALTER TABLE runs ADD COLUMN resumed_from TEXT", "ALTER TABLE flow_steps ADD COLUMN context TEXT"] {
@@ -293,6 +313,12 @@ impl Db {
         c.execute(
             "UPDATE flow_runs SET status = 'stopped', ended_at = ?1, error = coalesce(error, '서버가 꺼져서 멈춤')
              WHERE status = 'running'",
+            params![t],
+        )?;
+        // 맡긴 일의 실행이 서버와 함께 꺼졌으면 사람이 보고 정하게 확인 대기로 둔다
+        c.execute(
+            "UPDATE assignments SET state = 'review', updated_at = ?1
+             WHERE state = 'running' AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM runs WHERE status = 'running'))",
             params![t],
         )?;
         Ok(())
@@ -498,6 +524,13 @@ impl Db {
     }
 
     /// 도는 워크플로우에서 승인을 기다리는 단계, 오래된 것부터.
+    /// 나를 기다리는 일의 수: 워크플로우 승인 칸 + 확인을 기다리는 맡긴 일 (Dock 배지·메뉴 막대)
+    pub fn waiting_count(&self) -> usize {
+        let reviews: i64 =
+            self.conn().query_row("SELECT count(*) FROM assignments WHERE state = 'review'", [], |r| r.get(0)).unwrap_or(0);
+        self.waiting().len() + reviews as usize
+    }
+
     pub fn waiting(&self) -> Vec<Waiting> {
         self.query(
             "SELECT s.flow_run_id, r.flow_name, s.step_id, s.message, s.started_at

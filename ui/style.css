@@ -277,6 +277,34 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .btn.danger { background: #b3261e; border-color: #b3261e; color: #fff; }
 .meta dd.mono { font-weight: 400; overflow-wrap: anywhere; }
 
+/* ── 남은 일 맡기기 ── */
+a.pill { color: inherit; text-decoration: none; }
+a.pill:hover { outline: 1px solid #8d9299; }
+.pill.asg-running .pdot { background: var(--blue); animation: pulse 1.2s ease-in-out infinite; }
+.pill.asg-review { background: var(--orange); color: var(--ink); font-weight: 600; }
+.pill.asg-done .pdot { background: var(--ink); }
+.pill.asg-cancelled .pdot { background: #8d9299; }
+.alist { display: flex; flex-direction: column; }
+.arow { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 4px; border-top: 1px solid var(--line2); color: inherit; text-decoration: none; }
+.arow:first-child { border-top: 0; }
+.arow:hover { background: #f6f7f8; }
+.arow.sel { font-weight: 600; }
+.arow .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.adetail { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.adetail h3 { font-size: 17px; font-weight: 600; margin: 0; }
+.aresult { margin: 0; font-size: 15px; }
+.adone { margin: 0; padding-left: 20px; font-size: 14px; display: flex; flex-direction: column; gap: 2px; }
+.changes { display: flex; flex-direction: column; gap: 8px; }
+.changes p { margin: 0; font-size: 14px; }
+.changes pre { margin: 0; padding: 10px 12px; border-radius: 10px; background: #f6f7f8; border: 1px solid var(--line2); font-size: 12.5px; line-height: 1.45; overflow-x: auto; }
+.diffbox > summary { cursor: pointer; font-size: 14px; }
+.diffbox pre.diff { max-height: 480px; overflow: auto; margin-top: 8px; }
+.diff span { display: block; white-space: pre; }
+.diff .da { background: #e6f4ea; color: #14532d; }
+.diff .dd { background: #fbeceb; color: #7f1d1d; }
+.diff .dh { font-weight: 600; }
+.diff .dk { color: var(--blue); }
+
 /* 확인·입력 창 (confirm·prompt 대신) */
 .ask { width: min(460px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); color: var(--ink); box-shadow: 0 20px 50px rgba(17, 18, 20, .25); }
 .ask::backdrop { background: rgba(17, 18, 20, .35); }
@@ -286,7 +314,8 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .ask-fields { display: flex; flex-direction: column; gap: 10px; }
 .ask-fields:empty { display: none; }
 .ask-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--ink2); }
-.ask-field input { min-height: 38px; border-radius: 8px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 15px; color: var(--ink); padding: 0 10px; }
+.ask-field input, .ask-field select, .ask-field textarea { min-height: 38px; border-radius: 8px; border: 1px solid #8d9299; background: #fff; font: inherit; font-size: 15px; color: var(--ink); padding: 0 10px; }
+.ask-field textarea { padding: 8px 10px; resize: vertical; min-height: 72px; }
 .ask-acts { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 
 @media (prefers-reduced-motion: reduce) {

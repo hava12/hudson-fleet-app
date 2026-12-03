@@ -23,6 +23,18 @@ cd app && cargo tauri build      # → target/release/bundle/macos/hudson-fleet.
 - 개발 중에는 `cargo run -p hudson-fleet-app` 으로 바로 띄울 수 있습니다 (이때 권한은 터미널 것을 빌려 씁니다).
 - 처음 한 번 `cargo install tauri-cli --version "^2" --locked` 가 필요합니다. 아이콘 원본은 `app/icon-source.png` 이고, 바꾸면 `cd app && cargo tauri icon icon-source.png -o icons` 로 다시 만듭니다 (Mac 에 필요한 것만 남깁니다).
 
+## 남은 일 맡기기
+
+작업 기록의 남은 일(할 일·중단) 줄마다 **[맡기기]** 가 있습니다. Jira 에서 이슈를 담당자에게 배정하듯 Claude 에게 넘기는데, 배정하는 순간 바로 일을 시작합니다.
+
+1. **어떻게:** "그 일을 남긴 세션 이어서"(그 세션의 대화를 복사해 `--resume <sid> --fork-session`, 그 세션의 폴더에서) 또는 "새로 시작"(프로젝트 코드 폴더, 없으면 세션 폴더). 대화 기록을 찾지 못하면 새로 시작합니다.
+2. **권한:** 고치기(파일 수정·명령 실행) 또는 조사만(파일을 바꾸지 않음). 어느 쪽이든 커밋·push·되돌리기와 작업 기록 도구는 막습니다.
+3. 뒤에서 Job 처럼 돕니다(Job id `task-<작업 번호>`, 진행 기록은 Job 화면). 끝나면 **나를 기다리는 일**에 확인 대기로 올라오고 알림이 옵니다.
+4. 현황의 **맡긴 일**에서 결과 한 줄, 한 일, 바뀐 내용(맡길 때의 git 상태와 비교, 새 파일 포함)을 보고 정합니다.
+   - **승인:** 작업을 완료로 닫고 결과를 비고로 남깁니다. 바뀐 내용은 직접 커밋합니다.
+   - **돌려보내기:** 의견을 붙여 그 실행의 대화를 이어 다시 돌립니다.
+   - **그만두기:** 작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않습니다.
+
 ## Claude Code 에 MCP 연결 (작업 기록)
 
 세션 안의 Claude 가 "이 일 시작, 끝"을 이 앱에 적으려면 작업 기록 도구를 Claude Code 에 MCP 서버로 등록해야 합니다.
@@ -144,10 +156,15 @@ needs = ["hello", "files"]
 | `GET /api/flow-runs/{id}` | 실행 하나와 단계들 `{flow_run, steps: [{step_id, kind, needs, status, title, run, note, …}]}` |
 | `POST /api/flow-runs/{id}/stop` | 워크플로우 멈추기 (도는 Job 은 끄고, 기다리던 승인은 멈춤, 남은 단계는 건너뜀) |
 | `POST /api/flow-runs/{id}/decide` `{step, ok, note?}` | 승인(ok: true)·거절(ok: false) |
-| `GET /api/waiting` | 승인을 기다리는 단계 전부 |
+| `GET /api/waiting` | 나를 기다리는 일: 승인을 기다리는 워크플로우 단계(`waiting`)와 확인을 기다리는 맡긴 일(`reviews`) |
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
+| `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |
+| `POST /api/assign` `{task_id, mode: "continue" \| "fresh", power: "edit" \| "read"}` | 남은 일 맡기기 |
+| `GET /api/assignments` | 도는 중·확인 대기인 맡긴 일 |
+| `GET /api/assignments/{id}` | 맡긴 일 하나: 결과, 한 일, 실행들, 바뀐 내용 |
+| `POST /api/assignments/{id}/decide` `{action: "approve" \| "return" \| "cancel", feedback?}` | 승인·돌려보내기(의견 필수)·그만두기 |
 | `GET /api/mcp` | Claude Code MCP 연결 상태: `connected` · `elsewhere`(다른 실행 파일을 가리킴) · `none` · `no_claude` |
 | `POST /api/mcp` `{action: "connect" \| "disconnect"}` | MCP 등록·해제 (`claude mcp add` / `remove`) |
 
