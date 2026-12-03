@@ -98,8 +98,14 @@ pub fn model_args(model: Option<&str>, effort: Option<&str>) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// 끝난 세션을 같은 번호로 뒤에서 다시 띄워 이어서 말한다. extra: model_args 로 만든 모델·effort. 뒤의 세션 짧은 번호를 돌려준다
-pub fn resume(claude: &str, sid: &str, folder: &str, text: &str, extra: &[String]) -> Result<String, String> {
+/// 다시 띄운 결과. copy: 뒤에서 돌던 세션은 자기 설정을 지켜서, 모델·effort 를 바꾸면 Claude Code 가 복사본(새 세션)을 띄운다
+pub struct Resumed {
+    pub bg_id: String,
+    pub copy: bool,
+}
+
+/// 끝난 세션을 같은 번호로 뒤에서 다시 띄워 이어서 말한다. extra: model_args 로 만든 모델·effort
+pub fn resume(claude: &str, sid: &str, folder: &str, text: &str, extra: &[String]) -> Result<Resumed, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("그 세션의 폴더가 없어요: {folder}"));
     }
@@ -113,7 +119,8 @@ pub fn resume(claude: &str, sid: &str, folder: &str, text: &str, extra: &[String
             "이 폴더는 아직 Claude Code 가 신뢰하지 않아요: {folder}\n터미널에서 그 폴더로 가 claude 를 한 번 열고 신뢰를 허락한 뒤 다시 보내세요"
         ));
     }
-    crate::assign::parse_bg_id(&all).ok_or_else(|| format!("세션을 띄우지 못했어요: {}", cut(all.trim(), 300)))
+    let bg_id = crate::assign::parse_bg_id(&all).ok_or_else(|| format!("세션을 띄우지 못했어요: {}", cut(all.trim(), 300)))?;
+    Ok(Resumed { copy: all.contains("started a copy"), bg_id })
 }
 
 #[cfg(test)]
@@ -124,7 +131,11 @@ mod tests {
     /// 가짜 claude: 받은 인자와 입력을 적고, 입력에 "실패" 가 있으면 failed 로 답한다
     const FAKE: &str = r#"#!/bin/sh
 d="$(dirname "$0")"
-if [ "$1" = "--bg" ]; then printf '%s\n' "$*" > "$d/bg.log"; echo "backgrounded · abc12345"; exit 0; fi
+if [ "$1" = "--bg" ]; then
+  printf '%s\n' "$*" > "$d/bg.log"
+  case "$*" in *--model*) echo "note: background session abc keeps its own saved options, so the flags you passed started a copy as def67890."; echo "backgrounded · def67890"; exit 0 ;; esac
+  echo "backgrounded · abc12345"; exit 0
+fi
 p=$(cat)
 printf 'ARGS %s\n%s\n' "$*" "$p" > "$d/relay.log"
 case "$p" in *실패*) r='failed: 같은 이름이 여럿' ;; *) r='sent' ;; esac
@@ -154,11 +165,14 @@ printf '{"type":"result","result":"%s"}\n' "$r"
         assert!(relay(&claude, "x", "background", "실패해 봐").unwrap_err().contains("같은 이름이 여럿"));
         assert!(relay(&claude, " ", "interactive", "x").is_err());
         let folder = dir.to_string_lossy().into_owned();
-        assert_eq!(resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "이어서 해 줘", &[]).unwrap(), "abc12345");
+        let r = resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "이어서 해 줘", &[]).unwrap();
+        assert_eq!((r.bg_id.as_str(), r.copy), ("abc12345", false));
         assert!(std::fs::read_to_string(dir.join("bg.log")).unwrap().starts_with("--bg --resume 11111111-2222-3333-4444-555555555555 이어서 해 줘"));
         // 모델·effort 를 고르면 같이 넘긴다
         let extra = model_args(Some("haiku"), Some("low")).unwrap();
-        resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "가볍게", &extra).unwrap();
+        // 뒤에서 돌던 세션은 복사본으로 이어진다
+        let r = resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "가볍게", &extra).unwrap();
+        assert_eq!((r.bg_id.as_str(), r.copy), ("def67890", true));
         assert!(std::fs::read_to_string(dir.join("bg.log")).unwrap().starts_with("--bg --resume 11111111-2222-3333-4444-555555555555 --model haiku --effort low 가볍게"));
         assert!(resume(&claude, "x", "/no/such/folder", "x", &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);

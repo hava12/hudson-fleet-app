@@ -800,8 +800,10 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             return Ok(json!({ "via": "message" }));
         }
         let folder = st.live.cwd_of(&b.sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
-        let bg = fleet_core::talk::resume(&claude, &b.sid, &folder, &text, &extra)?;
-        Ok(json!({ "via": "resume", "bg_id": bg }))
+        let r = fleet_core::talk::resume(&claude, &b.sid, &folder, &text, &extra)?;
+        // 복사본으로 이어졌으면 그 세션 id 도 알려 준다 (화면이 그 세션으로 옮겨 간다)
+        let copy_sid = if r.copy { st.assigner.find_session(&r.bg_id) } else { None };
+        Ok(json!({ "via": "resume", "bg_id": r.bg_id, "copy": r.copy, "copy_sid": copy_sid }))
     })
     .await;
     reply(r)
@@ -970,8 +972,19 @@ struct TitleRequest {
     title: String,
 }
 
+/// 이름 바꾸기: Claude Code 의 세션 이름을 바꾼다 (끝난 세션만). 이 앱도 그 이름을 그대로 보여 준다
 async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
-    done(st.db.set_title(&b.sid, &b.title))
+    let r = blocking(move || -> Result<Value, String> {
+        if live_agents(&st.live).iter().any(|s| s["sessionId"] == b.sid.as_str()) {
+            return Err("열린 세션은 밖에서 이름을 바꿀 수 없어요. 그 세션 창에서 /rename 새 이름 을 치면 이 앱에도 바로 바뀌어요".into());
+        }
+        let t = st.live.rename(&b.sid, &b.title)?;
+        // 예전에 이 앱에만 붙인 제목은 지운다 (이름은 Claude Code 것 하나)
+        st.db.set_title(&b.sid, "")?;
+        Ok(json!({ "title": t }))
+    })
+    .await;
+    reply(r)
 }
 
 /// 세션 끝내기: 백그라운드는 claude stop, 나머지는 SIGTERM

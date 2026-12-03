@@ -224,7 +224,8 @@ job = "summarize"
   받는 세션은 "다른 세션이 보낸 메시지"로 받아 동료의 요청처럼 자기 권한 안에서 처리합니다. 일하는 중이면 지금 일을 마친 뒤 받습니다. 권한 모드가 다른 세션은 그 세션 사용자의 허락을 기다릴 수 있습니다.
 - **끝난 세션:** `claude --bg --resume <세션 id> "<말>"` 로 같은 번호를 뒤에서 다시 띄워 이어서 말합니다.
 - 앱에서 보낸 말은 대화에 "나 (앱에서)", 터미널에서 친 말은 "사용자", 다른 세션의 메시지는 노란 칸으로 보입니다.
-- **모델·effort:** 대화 위쪽에 그 세션의 마지막 답을 쓴 모델·effort 가 보입니다 (현황 옆 칸, Tasks 진행 칸에도). 끝난 세션은 입력창 아래에서 모델(Opus·Sonnet·Haiku·Fable)과 effort(low~max)를 고르면 그걸로 다시 띄웁니다 (`--model`·`--effort`). 열린 세션은 밖에서 바꿀 수 없어 그 세션 창에서 `/model`·`/effort` 로 바꿉니다.
+- **모델·effort:** 대화 위쪽에 그 세션의 마지막 답을 쓴 모델·effort 가 보입니다 (현황 옆 칸, Tasks 진행 칸에도). 끝난 세션은 입력창 아래에서 모델(Opus·Sonnet·Haiku·Fable)과 effort(low~max)를 고르면 그걸로 다시 띄웁니다 (`--model`·`--effort`). 한 번 뒤에서 돌았던 세션은 자기 설정을 지켜서, 바꿔 띄우면 Claude Code 가 복사본(새 세션)을 띄우고 화면도 그 세션으로 옮겨 갑니다. 열린 세션은 밖에서 바꿀 수 없어 그 세션 창에서 `/model`·`/effort` 로 바꿉니다.
+- **이름 바꾸기:** 이름은 Claude Code 의 세션 이름 하나를 앱·터미널 제목·`/resume` 목록이 같이 씁니다. 끝난 세션은 대화 위쪽이나 현황 옆 칸의 [이름 바꾸기]로 바꿉니다 (대화 기록에 `/rename` 과 같은 줄을 덧붙임, 다음에 열면 그 이름). 열린 세션은 밖에서 바꿀 수 없어 그 창에서 `/rename 새 이름` 을 치면 앱에도 바로 바뀝니다.
 - Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
 
 ## API
@@ -252,7 +253,8 @@ job = "summarize"
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
-| `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`). model·effort 는 끝난 세션을 다시 띄울 때만 (열린 세션에 주면 오류) |
+| `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`). model·effort 는 끝난 세션을 다시 띄울 때만 (열린 세션에 주면 오류). 복사본으로 이어졌으면 `copy: true`, `copy_sid` |
+| `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |
 | `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, model, effort, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
 | `POST /api/request` `{task_id, sid?, message?, model?, effort?}` | 세션에 요청 (`claude --bg [--resume sid] [--model] [--effort]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |

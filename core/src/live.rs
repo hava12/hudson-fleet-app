@@ -10,7 +10,7 @@ use crate::{db::Db, job::home};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
@@ -160,6 +160,29 @@ impl Live {
             entry.0 += pos as u64;
         }
         if entry.1.is_empty() { entry.2.clone() } else { entry.1.clone() }
+    }
+
+    /// 끝난 세션의 Claude Code 이름을 바꾼다: `/rename` 이 남기는 것과 같은 줄을 대화 기록 끝에 덧붙인다.
+    /// 다음에 이 세션을 열면 터미널 제목·/resume 목록에도 이 이름이 보인다.
+    /// 열린 세션은 자기 이름을 기억하고 다시 적어서 바뀌지 않으므로 부르지 않는다. 바꾼 이름을 돌려준다
+    pub fn rename(&self, sid: &str, title: &str) -> Result<String, String> {
+        let t = crate::records::cut(&title.split_whitespace().collect::<Vec<_>>().join(" "), 100);
+        if t.is_empty() {
+            return Err("이름을 적어 주세요".into());
+        }
+        let path = self.transcript(sid).ok_or("그 세션의 대화 기록을 찾지 못했어요")?;
+        let mut f = std::fs::OpenOptions::new().read(true).append(true).open(&path).map_err(|e| e.to_string())?;
+        // 마지막 줄이 줄바꿈으로 끝나지 않았으면 먼저 줄을 바꾼다
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut last = *b"\n";
+        if len > 0 {
+            f.seek(SeekFrom::Start(len - 1)).and_then(|_| f.read_exact(&mut last)).map_err(|e| e.to_string())?;
+        }
+        // Claude Code 가 적는 것과 같은 순서로
+        let line = format!(r#"{{"type":"custom-title","customTitle":{},"sessionId":"{sid}"}}"#, Value::from(t.as_str()));
+        let lead = if last[0] == b'\n' { "" } else { "\n" };
+        f.write_all(format!("{lead}{line}\n").as_bytes()).map_err(|e| e.to_string())?;
+        Ok(t)
     }
 
     /// 모델·생각 깊이·컨텍스트: 대화 기록 끝 256KB 에서 마지막 assistant 줄
@@ -534,6 +557,31 @@ fn prompt_text(rec: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renames_a_closed_session() {
+        let live = Live::new();
+        let sid = "11111111-2222-3333-4444-777777777777";
+        let dir = std::env::temp_dir().join(format!("fleet-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{sid}.jsonl"));
+        // 마지막 줄이 줄바꿈 없이 끝난 기록
+        std::fs::write(&p, r#"{"type":"ai-title","aiTitle":"처음 제목"}"#).unwrap();
+        live.paths.lock().unwrap().insert(sid.into(), p.clone());
+        // /rename 과 같은 줄을 덧붙이고, 이 앱도 그 이름을 읽는다
+        assert_eq!(live.rename(sid, "  새\n 이름 ").unwrap(), "새 이름");
+        assert_eq!(live.title_of(sid), "새 이름");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last, json!({ "type": "custom-title", "customTitle": "새 이름", "sessionId": sid }));
+        assert!(text.lines().last().unwrap().starts_with(r#"{"type":"custom-title","customTitle":"새 이름""#));
+        assert!(text.ends_with('\n'));
+        assert!(live.rename(sid, "   ").is_err());
+        assert!(live.rename("not-a-sid", "x").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn groups_and_context() {

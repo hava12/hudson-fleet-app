@@ -351,12 +351,7 @@ window.HFViews = (() => {
       h('div', { class: 'dhead' },
         h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
         node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
-          const r = await HF.ask({ title: '세션 제목 바꾸기', body: '이 앱 화면에서만 쓰는 제목이에요. 비우면 원래 제목으로 돌아가요.', ok: '바꾸기', fields: [{ label: '제목', value: o.title || '' }] })
-          if (!r) return
-          const t = r[0]
-          try { await HF.api('/api/title', { sid, title: t }); reload() } catch (e) { HF.toast(e.message) }
-        } }, '제목 바꾸기'),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sid, o.title || node?.label || '', !!node, reload) }, '이름 바꾸기'),
         h('a', { class: 'btn ghost sm linkbtn', href: `#session-${sid}` }, '대화 열기'),
         node ? h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 세션을 끝낼까요?', body: '하던 일이 멈춥니다.', ok: '세션 끝내기', danger: true }))) return
@@ -706,6 +701,18 @@ window.HFViews = (() => {
   }
 
   // ── 세션에 요청: 고른 세션이 이어서 한다 (claude --bg --resume) ──
+  // 이름 바꾸기: Claude Code 의 세션 이름 하나를 앱·터미널 제목·/resume 목록이 같이 쓴다.
+  // 끝난 세션은 앱에서 바꾸고, 열린 세션은 밖에서 바꿀 수 없어 그 창에서 /rename 하도록 안내한다 (바꾸면 앱에도 바로 보임)
+  async function renameSession(sid, cur, live, after) {
+    if (live) {
+      await HF.ask({ title: '열린 세션의 이름 바꾸기', body: `열린 세션은 밖에서 이름을 바꿀 수 없어요.\n그 세션 창(Ghostty 등)에서 아래처럼 치면 터미널 제목과 이 앱의 이름이 함께 바뀌어요.\n\n/rename 새 이름\n\n지금 이름: ${cur || '없음'}`, ok: '확인' })
+      return
+    }
+    const r = await HF.ask({ title: '세션 이름 바꾸기', body: 'Claude Code 의 세션 이름을 바꿔요 (/rename 과 같아요). 다음에 이 세션을 열면 터미널 제목과 /resume 목록에도 이 이름이 보여요.', ok: '바꾸기', fields: [{ label: '이름', value: cur }] })
+    if (!r) return
+    try { const q = await HF.api('/api/title', { sid, title: r[0] }); HF.toast(`이름을 "${q.title}" 로 바꿨어요`); after?.() } catch (e) { HF.toast(e.message) }
+  }
+
   // 모델·effort: 앱이 세션을 띄울 때 고른다. 비우면 그대로 (세션이 쓰던 것, 새 세션은 Claude Code 기본)
   const MODELS = [['', '그대로'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['fable', 'Fable']]
   const EFFORTS = [['', '그대로'], ['low', 'low (가볍게)'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max (가장 깊게)']]
@@ -1164,6 +1171,7 @@ window.HFViews = (() => {
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         gpill2(d.live ? d.group : 'closed'),
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`))
     }
     // 앱에서 보낸 말이 대화 기록에 나타나면 기다리던 말풍선은 지운다
@@ -1188,7 +1196,7 @@ window.HFViews = (() => {
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
-        : '끝난 세션이에요. 보내면 같은 번호로 뒤에서 다시 띄워 이어서 말해요. 모델·effort 를 고르면 그걸로 띄워요.'
+        : '끝난 세션이에요. 보내면 같은 번호로 뒤에서 다시 띄워 이어서 말해요. 모델·effort 를 고르면 그걸로 띄워요 (한 번 뒤에서 돌았던 세션은 복사본으로 이어져요).'
   }
 
   async function sendSay() {
@@ -1209,7 +1217,12 @@ window.HFViews = (() => {
       const r = await HF.api('/api/session/say', { sid, text, model: (closed && el.model.value) || undefined, effort: (closed && el.effort.value) || undefined })
       p.state = 'sent'
       p.via = r.via
-      if (r.via === 'resume') HF.toast(`끝난 세션을 뒤에서 다시 띄웠어요. 터미널에서 claude attach ${r.bg_id} 로도 열 수 있어요`)
+      if (r.copy) {
+        // 뒤에서 돌던 세션은 자기 설정을 지켜서, 모델·effort 를 바꾸면 복사본(새 세션)으로 이어진다
+        sst.pending[sid] = (sst.pending[sid] || []).filter((x) => x !== p)
+        HF.toast('뒤에서 돌던 세션이라 고른 모델·effort 로는 복사본(새 세션)으로 이어졌어요. 그 세션으로 옮겨요')
+        if (r.copy_sid && sst.sid === sid) { HF.go(`#session-${r.copy_sid}`); return }
+      } else if (r.via === 'resume') HF.toast(`끝난 세션을 뒤에서 다시 띄웠어요. 터미널에서 claude attach ${r.bg_id} 로도 열 수 있어요`)
     } catch (e) {
       p.state = 'failed'
       p.error = e.message
