@@ -358,7 +358,8 @@ impl Assigner {
     }
 
     /// 고른 세션(sid, 없으면 새 세션)에 작업 하나를 요청한다. `claude --bg [--resume <sid>] "요청"` 을 그 세션의 폴더에서 돌린다.
-    pub fn request(&self, task_id: i64, sid: Option<&str>, message: &str, is_live: &dyn Fn(&str) -> bool) -> Result<Value, String> {
+    /// extra: 고른 모델·effort (talk::model_args)
+    pub fn request(&self, task_id: i64, sid: Option<&str>, message: &str, extra: &[String], is_live: &dyn Fn(&str) -> bool) -> Result<Value, String> {
         let _g = self.lock();
         let t = self.task(task_id)?;
         if !["todo", "stopped"].contains(&t.status.as_str()) {
@@ -380,7 +381,7 @@ impl Assigner {
         if let Some(r) = &resume {
             cmd.args(["--resume", r]);
         }
-        cmd.arg(Self::request_prompt(&t, message)).current_dir(&folder).stdin(Stdio::null());
+        cmd.args(extra).arg(Self::request_prompt(&t, message)).current_dir(&folder).stdin(Stdio::null());
         // 이 앱이 Claude Code 세션 안에서 떴어도 바깥 세션으로 띄운다
         for v in SESSION_VARS {
             cmd.env_remove(v);
@@ -863,7 +864,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert_eq!(pv["sessions"][0]["folder"], work);
         assert_eq!(pv["fresh"]["ok"], true);
         // 끝난 세션: 같은 세션 번호로 이어서
-        let r = b.asg.request(task, Some(SID), "표 2 도 봐 줘", &|_| false).unwrap();
+        let r = b.asg.request(task, Some(SID), "표 2 도 봐 줘", &[], &|_| false).unwrap();
         assert_eq!((r["kind"].as_str(), r["bg_id"].as_str(), r["sid"].as_str()), (Some("continue"), Some("fakebg01"), Some(SID)));
         assert_eq!(r["attach"], "claude attach fakebg01");
         let log = std::fs::read_to_string(b.dir.join("bg.log")).unwrap();
@@ -876,20 +877,21 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         // 멈춘 일은 요청하면 남은 일로 돌아온다
         assert_eq!(b.db.saved_tasks(SID)[0]["status"], "todo");
         // 열려 있는 세션: 복사본, 세션 id 는 claude agents 목록에서 찾는다
-        let r = b.asg.request(task, Some(SID), "", &|_| true).unwrap();
+        let r = b.asg.request(task, Some(SID), "", &[], &|_| true).unwrap();
         assert_eq!((r["kind"].as_str(), r["sid"].as_str()), (Some("copy"), Some("99999999-2222-3333-4444-555555555555")));
-        // 새 세션
-        let r = b.asg.request(task, None, "", &|_| false).unwrap();
+        // 새 세션, 모델·effort 를 골라서
+        let extra = crate::talk::model_args(Some("sonnet"), Some("high")).unwrap();
+        let r = b.asg.request(task, None, "", &extra, &|_| false).unwrap();
         assert_eq!(r["kind"], "new");
-        assert!(std::fs::read_to_string(b.dir.join("bg.log")).unwrap().starts_with("ARGS --bg [hudson-fleet 요청]"));
+        assert!(std::fs::read_to_string(b.dir.join("bg.log")).unwrap().starts_with("ARGS --bg --model sonnet --effort high [hudson-fleet 요청]"));
         assert_eq!(rows_json(&b.db.conn(), "SELECT kind FROM requests ORDER BY id", []).len(), 3);
         // 신뢰하지 않은 폴더
         std::fs::write(b.dir.join("untrusted"), "").unwrap();
-        assert!(b.asg.request(task, Some(SID), "", &|_| false).unwrap_err().contains("신뢰하지 않아요"));
+        assert!(b.asg.request(task, Some(SID), "", &[], &|_| false).unwrap_err().contains("신뢰하지 않아요"));
         // 대화 기록이 없는 세션, 끝난 일
-        assert!(b.asg.request(task, Some("99999999-2222-3333-4444-000000000000"), "", &|_| false).is_err());
+        assert!(b.asg.request(task, Some("99999999-2222-3333-4444-000000000000"), "", &[], &|_| false).is_err());
         b.db.web_task(&json!({ "id": task, "status": "done" }), &|_| false).unwrap();
-        assert!(b.asg.request(task, None, "", &|_| false).unwrap_err().contains("남은 일"));
+        assert!(b.asg.request(task, None, "", &[], &|_| false).unwrap_err().contains("남은 일"));
         assert_eq!(parse_bg_id("x\nbackgrounded · a3ecd4b0\n"), Some("a3ecd4b0".into()));
         assert_eq!(parse_bg_id("  claude attach 1f2e3d4c    open"), Some("1f2e3d4c".into()));
         assert_eq!(parse_bg_id("nothing"), None);

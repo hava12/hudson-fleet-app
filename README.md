@@ -203,6 +203,7 @@ job = "summarize"
 - 앱이 그 세션의 폴더에서 `claude --bg --resume <세션 id> "<요청>"` 을 실행합니다. 요청에는 작업 내용·남은 일 형식·덧붙인 말과 "끝나면 task_update(id=…) 로 닫으라"는 안내가 들어갑니다.
 - 그 세션이 끝나 있으면 같은 세션 id 로 뒤에서 이어지고, 열려 있으면 Claude Code 가 복사본을 띄웁니다. 열린 터미널 대화창에 직접 넣는 방법은 없습니다.
 - 뒤에서 도는 진짜 세션이라 터미널에서 `claude attach <짧은 번호>` 로 열어 대화할 수 있습니다. 권한은 Claude Code 설정 그대로입니다 (맡기기와 달리 커밋을 막지 않음).
+- 요청 창에서 모델·effort 를 고를 수 있습니다. 그대로 두면 그 세션이 쓰던 것(새 세션은 Claude Code 기본값)으로 합니다. 열린 세션의 복사본에도 고른 것이 쓰입니다.
 - Claude Code 에서 한 번은 열어 신뢰를 허락한 폴더여야 합니다.
 - 그 세션이 살아 있는 동안 카드는 하는 중에 있고, 세션이 task_update 로 닫으면 끝남으로 갑니다.
 
@@ -223,6 +224,7 @@ job = "summarize"
   받는 세션은 "다른 세션이 보낸 메시지"로 받아 동료의 요청처럼 자기 권한 안에서 처리합니다. 일하는 중이면 지금 일을 마친 뒤 받습니다. 권한 모드가 다른 세션은 그 세션 사용자의 허락을 기다릴 수 있습니다.
 - **끝난 세션:** `claude --bg --resume <세션 id> "<말>"` 로 같은 번호를 뒤에서 다시 띄워 이어서 말합니다.
 - 앱에서 보낸 말은 대화에 "나 (앱에서)", 터미널에서 친 말은 "사용자", 다른 세션의 메시지는 노란 칸으로 보입니다.
+- **모델·effort:** 대화 위쪽에 그 세션의 마지막 답을 쓴 모델·effort 가 보입니다 (현황 옆 칸, Tasks 진행 칸에도). 끝난 세션은 입력창 아래에서 모델(Opus·Sonnet·Haiku·Fable)과 effort(low~max)를 고르면 그걸로 다시 띄웁니다 (`--model`·`--effort`). 열린 세션은 밖에서 바꿀 수 없어 그 세션 창에서 `/model`·`/effort` 로 바꿉니다.
 - Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
 
 ## API
@@ -250,10 +252,10 @@ job = "summarize"
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
-| `POST /api/session/say` `{sid, text}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`) |
-| `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
+| `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 `--bg --resume`(`via: resume`, `bg_id`). model·effort 는 끝난 세션을 다시 띄울 때만 (열린 세션에 주면 오류) |
+| `GET /api/session/activity?sid=&max=` | 세션의 최근 활동과 상태 `{title, live, group, app, bg_id, kind, cwd, folder, model, effort, events: [{kind: user·app·peer·text·tool·tool_result…, text, at}]}` (max 기본 40, 많아야 300) |
 | `GET /api/request/preview?task_id=` | 세션에 요청 창: 고를 수 있는 세션(`why`: left·project·live, `how`: continue·copy)과 새 세션 폴더 |
-| `POST /api/request` `{task_id, sid?, message?}` | 세션에 요청 (`claude --bg [--resume sid]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |
+| `POST /api/request` `{task_id, sid?, message?, model?, effort?}` | 세션에 요청 (`claude --bg [--resume sid] [--model] [--effort]`) → `{bg_id, sid, kind: continue·copy·new, attach}` |
 | `GET /api/assign/preview?task_id=` | 맡기기 창: 이어서·새로 각각 어느 폴더에서 어떻게 도는지 |
 | `POST /api/assign` `{task_id, mode: "continue" \| "fresh", power: "edit" \| "read"}` | 남은 일 맡기기 |
 | `GET /api/assignments` | 도는 중·확인 대기인 맡긴 일 |

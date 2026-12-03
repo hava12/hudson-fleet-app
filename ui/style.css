@@ -502,6 +502,10 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .scomp textarea { flex: 1; min-height: 46px; max-height: 220px; resize: vertical; border-radius: 10px; border: 1px solid #8d9299; padding: 10px 12px; font: inherit; font-size: 14.5px; line-height: 1.45; }
 .scomp textarea:disabled { background: var(--soft); }
 .shint { font-size: 12.5px; }
+.sopts { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; font-size: 13px; }
+.sopt { display: inline-flex; gap: 6px; align-items: center; color: var(--ink2); }
+.sopt select { font: inherit; font-size: 13px; padding: 3px 6px; border-radius: 7px; border: 1px solid #8d9299; background: #fff; color: var(--ink); }
+.mchip { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--soft); color: var(--ink2); white-space: nowrap; }
 .sempty { margin: auto; color: var(--ink3); padding: 40px 20px; text-align: center; }
 
 /* 확인·입력 창 (confirm·prompt 대신) */

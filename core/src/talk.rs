@@ -73,13 +73,38 @@ pub fn relay(claude: &str, name: &str, kind: &str, text: &str) -> Result<(), Str
     Err(format!("보내지 못했어요: {}", cut(why.trim_start_matches("failed:").trim(), 300)))
 }
 
-/// 끝난 세션을 같은 번호로 뒤에서 다시 띄워 이어서 말한다. 뒤의 세션 짧은 번호를 돌려준다
-pub fn resume(claude: &str, sid: &str, folder: &str, text: &str) -> Result<String, String> {
+/// 고를 수 있는 effort (claude --effort)
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// 앱이 세션을 띄울 때 고른 모델·effort → claude 인자. 비운 것은 넘기지 않는다 (세션이 쓰던 것·Claude Code 기본 그대로).
+/// model: 별명(opus·sonnet·haiku·fable)이나 claude-opus-5-5 같은 전체 이름
+pub fn model_args(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let ok = m.len() <= 80
+            && m.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c));
+        if !ok {
+            return Err(format!("모델 이름을 읽지 못했어요: {}", cut(m, 80)));
+        }
+        out.extend(["--model".to_string(), m.to_string()]);
+    }
+    if let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+        if !EFFORTS.contains(&e) {
+            return Err(format!("effort 는 {} 중 하나예요", EFFORTS.join(", ")));
+        }
+        out.extend(["--effort".to_string(), e.to_string()]);
+    }
+    Ok(out)
+}
+
+/// 끝난 세션을 같은 번호로 뒤에서 다시 띄워 이어서 말한다. extra: model_args 로 만든 모델·effort. 뒤의 세션 짧은 번호를 돌려준다
+pub fn resume(claude: &str, sid: &str, folder: &str, text: &str, extra: &[String]) -> Result<String, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("그 세션의 폴더가 없어요: {folder}"));
     }
     let mut cmd = Command::new(claude);
-    cmd.args(["--bg", "--resume", sid, text]).current_dir(folder).stdin(Stdio::null());
+    cmd.args(["--bg", "--resume", sid]).args(extra).arg(text).current_dir(folder).stdin(Stdio::null());
     clean(&mut cmd);
     let out = cmd.output().map_err(|e| format!("claude 를 실행하지 못했어요: {e}"))?;
     let all = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -129,9 +154,24 @@ printf '{"type":"result","result":"%s"}\n' "$r"
         assert!(relay(&claude, "x", "background", "실패해 봐").unwrap_err().contains("같은 이름이 여럿"));
         assert!(relay(&claude, " ", "interactive", "x").is_err());
         let folder = dir.to_string_lossy().into_owned();
-        assert_eq!(resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "이어서 해 줘").unwrap(), "abc12345");
+        assert_eq!(resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "이어서 해 줘", &[]).unwrap(), "abc12345");
         assert!(std::fs::read_to_string(dir.join("bg.log")).unwrap().starts_with("--bg --resume 11111111-2222-3333-4444-555555555555 이어서 해 줘"));
-        assert!(resume(&claude, "x", "/no/such/folder", "x").is_err());
+        // 모델·effort 를 고르면 같이 넘긴다
+        let extra = model_args(Some("haiku"), Some("low")).unwrap();
+        resume(&claude, "11111111-2222-3333-4444-555555555555", &folder, "가볍게", &extra).unwrap();
+        assert!(std::fs::read_to_string(dir.join("bg.log")).unwrap().starts_with("--bg --resume 11111111-2222-3333-4444-555555555555 --model haiku --effort low 가볍게"));
+        assert!(resume(&claude, "x", "/no/such/folder", "x", &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_model_and_effort() {
+        assert!(model_args(None, None).unwrap().is_empty());
+        assert!(model_args(Some(" "), Some("")).unwrap().is_empty());
+        assert_eq!(model_args(Some("claude-opus-5-5[1m]"), None).unwrap(), ["--model", "claude-opus-5-5[1m]"]);
+        assert_eq!(model_args(None, Some("max")).unwrap(), ["--effort", "max"]);
+        assert!(model_args(Some("--dangerously-skip-permissions"), None).is_err());
+        assert!(model_args(Some("opus; rm"), None).is_err());
+        assert!(model_args(None, Some("ultra")).unwrap_err().contains("low, medium"));
     }
 }

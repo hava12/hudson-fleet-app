@@ -177,6 +177,10 @@ impl Live {
             }
             let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
             let model = rec["message"]["model"].as_str().unwrap_or("").to_string();
+            // 오류 안내 같은 것은 "<synthetic>" 으로 적힌다
+            if !model.starts_with("claude") {
+                continue;
+            }
             let u = &rec["message"]["usage"];
             let n = |k: &str| u[k].as_i64().unwrap_or(0);
             let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
@@ -303,7 +307,8 @@ impl Live {
         if let Some(t) = db.my_title(sid) {
             overview["title"] = json!(t);
         }
-        json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid), "activity": self.activity(sid, 30) })
+        let m = self.model_of(sid).unwrap_or_default();
+        json!({ "home": home(), "proc": proc_, "overview": overview, "tasks": db.shown_tasks(sid), "activity": self.activity(sid, 30), "model": m["model"], "effort": m["effort"] })
     }
 
     /// 대화 기록에 적힌 그 세션의 폴더 (`claude --resume` 은 이 폴더에서 해야 대화를 찾는다)

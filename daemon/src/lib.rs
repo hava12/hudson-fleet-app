@@ -699,6 +699,7 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
     Json(
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
+            let m = st.live.model_of(&q.sid).unwrap_or_default();
             let status = agent
                 .as_ref()
                 .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
@@ -716,6 +717,9 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 "cwd": agent.as_ref().and_then(|s| s["cwd"].as_str()),
                 "title": st.db.my_title(&q.sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&q.sid)),
                 "folder": st.live.cwd_of(&q.sid),
+                // 마지막 답의 모델·effort (claude-opus-5-5, xhigh 같은)
+                "model": m["model"],
+                "effort": m["effort"],
                 "events": st.live.activity(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
             })
         })
@@ -768,6 +772,11 @@ async fn sessions_list(State(st): S) -> Json<Value> {
 struct SayRequest {
     sid: String,
     text: String,
+    /// 끝난 세션을 다시 띄울 때 쓸 모델·effort (비우면 그대로)
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 /// Sessions 탭의 [보내기]: 열린 세션에는 세션 간 메시지로, 끝난 세션은 같은 번호로 뒤에서 이어서 → {via: message·resume, bg_id?}
@@ -779,7 +788,11 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         }
         let text = fleet_core::records::cut(text, 8000);
         let claude = st.runner.claude_bin().to_string();
+        let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
         if let Some(a) = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == b.sid.as_str()) {
+            if !extra.is_empty() {
+                return Err("열린 세션의 모델·effort 는 밖에서 바꿀 수 없어요. 그 세션 창에서 /model, /effort 로 바꿔요".into());
+            }
             if a["kind"] == "auto" {
                 return Err("이 세션은 다른 프로그램이 띄운 자동 호출이라 말을 걸 수 없어요".into());
             }
@@ -787,7 +800,7 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             return Ok(json!({ "via": "message" }));
         }
         let folder = st.live.cwd_of(&b.sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
-        let bg = fleet_core::talk::resume(&claude, &b.sid, &folder, &text)?;
+        let bg = fleet_core::talk::resume(&claude, &b.sid, &folder, &text, &extra)?;
         Ok(json!({ "via": "resume", "bg_id": bg }))
     })
     .await;
@@ -806,6 +819,11 @@ struct SessionRequest {
     sid: Option<String>,
     #[serde(default)]
     message: String,
+    /// 띄울 세션의 모델·effort (비우면 그대로)
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
 }
 
 /// 세션에 요청: `claude --bg --resume <sid> "요청"`
@@ -814,7 +832,8 @@ async fn request_session(State(st): S, Json(b): Json<SessionRequest>) -> Respons
         blocking(move || {
             let live: std::collections::HashSet<String> =
                 live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
-            st.assigner.request(b.task_id, b.sid.as_deref(), &b.message, &|sid| live.contains(sid))
+            let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+            st.assigner.request(b.task_id, b.sid.as_deref(), &b.message, &extra, &|sid| live.contains(sid))
         })
         .await,
     )
