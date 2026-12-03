@@ -575,6 +575,18 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .pbtns { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .pnote .btn { background: var(--side-ink); color: var(--ink); border-color: var(--side-ink); }
 .pnote .btn.ghost { background: none; color: var(--side-ink); border-color: #4a4d55; }
+/* 칸 위 띠의 [터미널|대화] */
+.pseg { flex: none; display: inline-flex; border: 1px solid #3a3d44; border-radius: 7px; overflow: hidden; }
+.pseg button { height: 24px; padding: 0 9px; border: 0; background: none; color: var(--side-ink2); font: inherit; font-size: 12.5px; cursor: pointer; }
+.pseg button + button { border-left: 1px solid #3a3d44; }
+.pseg button:hover, .pseg button:focus-visible { color: var(--side-ink); background: #26282d; outline: none; }
+.pseg button.on { background: #3a3d44; color: #fff; }
+/* 칸 안의 대화: 한 칸 보기와 같은 밝은 말풍선, 입력창은 조금 촘촘하게 */
+.pbody.pchat { background: var(--panel); }
+.pchat .smsgs { flex: 1; min-height: 0; padding: 12px 14px; }
+.pchat .scomp { padding: 8px 10px 10px; }
+.pchat .srow textarea { min-height: 40px; }
+.pchat .shint { font-size: 12px; line-height: 1.4; }
 .gsplit { position: absolute; z-index: 4; border-radius: 4px; touch-action: none; }
 .gsplit.v { cursor: col-resize; }
 .gsplit.h { cursor: row-resize; }
