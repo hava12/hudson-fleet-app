@@ -2702,8 +2702,8 @@ window.HFViews = (() => {
     box.replaceChildren(
       h('h2', { id: 'settings-dirs-title' }, '폴더'),
       h('dl', { class: 'meta' },
-        h('div', {}, h('dt', {}, 'Job·워크플로우 파일'), h('dd', { class: 'mono' }, tilde(dirs.jobs_dir, dirs.home))),
-        h('div', {}, h('dt', {}, '기록·결과물'), h('dd', { class: 'mono' }, tilde(dirs.data_dir, dirs.home))),
+        h('div', {}, h('dt', {}, 'Job·워크플로우 저장 위치'), h('dd', { class: 'mono' }, tilde(dirs.jobs_dir, dirs.home))),
+        h('div', {}, h('dt', {}, '기록·결과물·설정 저장 위치'), h('dd', { class: 'mono' }, tilde(dirs.data_dir, dirs.home))),
         h('div', {}, h('dt', {}, '버전'), h('dd', { class: 'mono' }, dirs.version))))
   }
 

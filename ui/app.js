@@ -365,7 +365,6 @@
       $('dot').classList.add('on')
       $('version').textContent = `v${st.version}`
       HF.home = st.home || HF.home
-      for (const el of document.querySelectorAll('.dir')) el.textContent = `${HF.tilde(st.jobs_dir)}/${el.dataset.sub}`
     } catch {
       $('state').textContent = '서버 꺼짐'
       $('dot').classList.remove('on')
@@ -408,18 +407,6 @@
 
   // ── 워크플로우 ──
 
-  const FLOW_EXAMPLE = [
-    'name = "README 요약하고 승인"',
-    '# schedule = "매일 09:00"     # 예약 (선택): 평일 09:00, 30분마다, cron "0 9 * * 1-5"',
-    '# after = "다른-워크플로우"    # 연계 (선택): 그 워크플로우가 성공하면 이어서 시작',
-    '',
-    '[[steps]]',
-    'job = "hello"            # jobs/hello.toml',
-    '',
-    '[[steps]]',
-    'approve = "요약이 괜찮나요?"',
-    'needs = ["hello"]',
-  ].join('\n')
 
   // ── 예약·연계 ──
   const WHEN = { success: '성공하면', failure: '실패하면', always: '끝나면' }
@@ -488,8 +475,7 @@
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, '[+ 새 워크플로우] 로 그래프에서 Job 을 이어 만들어요. ', h('code', {}, `${HF.tilde(data.jobs_dir)}/flows/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
-      h('pre', {}, FLOW_EXAMPLE))
+      h('p', {}, '아직 워크플로우가 없어요. [+ 새 워크플로우] 로 Job 을 그래프에서 이어 만들어요.'))
     fill($('flows'), chainView(data.flows), ...(rows.length ? rows : [empty]), ...problems)
   }
 
@@ -684,16 +670,6 @@
 
   // ── Job ──
 
-  const JOB_EXAMPLE = [
-    'name = "README 한 줄 요약"',
-    'folder = "~/dev/내-프로젝트"',
-    'prompt = "README.md 를 읽고 한 문장으로 요약해 줘. 파일은 고치지 마."',
-    'check = "test -f README.md"',
-    'tools = ["Read"]',
-    'model = "haiku"',
-    'timeout = "5m"',
-    '# schedule = "평일 09:00"     # 예약 (선택)',
-  ].join('\n')
 
   // Job 이 어떻게 시작하나: 부를 세션(있으면 그 대화를 복사해 이어 감), 없을 때 쓸 모델·effort
   function jobRunLine(job, ses) {
@@ -725,8 +701,7 @@
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, '[+ 새 Job] 으로 만들어요. ', h('code', {}, `${HF.tilde(data.jobs_dir)}/jobs/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
-      h('pre', {}, JOB_EXAMPLE))
+      h('p', {}, '아직 Job 이 없어요. [+ 새 Job] 으로 Claude 에게 맡길 일을 만들어요.'))
     $('jobs').replaceChildren(...(rows.length ? rows : [empty]), ...problems)
   }
 

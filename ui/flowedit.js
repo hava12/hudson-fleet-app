@@ -115,7 +115,7 @@ window.HFEdit = (() => {
 
   async function deleteJob(id, name) {
     const { api, ask, toast } = HF()
-    if (!(await ask({ title: 'Job 을 지울까요?', body: `"${name || id}" Job 파일(jobs/${id}.toml)을 지워요. 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
+    if (!(await ask({ title: 'Job 을 지울까요?', body: `"${name || id}" Job 을 지워요. 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
     try { await api('/api/job/delete', { id }); toast('Job 을 지웠어요'); return true } catch (e) { toast(e.message); return false }
   }
 
@@ -302,7 +302,7 @@ window.HFEdit = (() => {
     }
     el.whenSel.value = ed.after.when || 'success'
     el.whenSel.hidden = !ed.after.flow
-    el.state.textContent = ed.dirty ? '저장 안 함' : ed.id ? `저장됨 · flows/${ed.id}.toml` : '새 워크플로우'
+    el.state.textContent = ed.dirty ? '저장 안 함' : ed.id ? '저장됨' : '새 워크플로우'
     el.del.hidden = !ed.id
   }
 
@@ -606,7 +606,7 @@ window.HFEdit = (() => {
       ed.dirty = false
       await loadLists()
       render()
-      toast(wasNew ? `워크플로우를 만들었어요 (flows/${q.id}.toml)` : '저장했어요')
+      toast(wasNew ? '워크플로우를 만들었어요' : '저장했어요')
       if (wasNew) history.replaceState(null, '', `#flowedit-${encodeURIComponent(q.id)}`)
       return true
     } catch (e) { toast(`저장하지 못했어요: ${e.message}`); return false }
@@ -628,7 +628,7 @@ window.HFEdit = (() => {
       await ask({ title: '아직 지울 수 없어요', body: `"${next.map((d) => d.name).join('", "')}" 이(가) 이 워크플로우가 끝나면 이어서 시작해요. 그 워크플로우를 열어 [이어서 시작] 을 먼저 풀어 주세요.`, ok: '확인' })
       return false
     }
-    if (!(await ask({ title: '워크플로우를 지울까요?', body: `"${name || id}" 파일(flows/${id}.toml)을 지워요. 단계로 쓰던 Job 과 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
+    if (!(await ask({ title: '워크플로우를 지울까요?', body: `"${name || id}" 워크플로우를 지워요. 단계로 쓰던 Job 과 지난 실행 기록은 남아요.`, ok: '지우기', danger: true }))) return false
     try {
       await api('/api/flow/delete', { id })
       toast('워크플로우를 지웠어요')
