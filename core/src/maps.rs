@@ -59,6 +59,8 @@ const MAX_LINKS: usize = 40;
 const MAX_FILES: usize = 6;
 const MAX_TASKS: usize = 40;
 const MAX_STACK: usize = 10;
+const MAX_STEPS: usize = 8;
+const MAX_OUTPUTS: usize = 4;
 /// 지시문에 넣는 작업 수 (최근 것부터)
 const PROMPT_TASKS: usize = 400;
 
@@ -89,6 +91,30 @@ pub struct Feature {
     pub desc: String,
     pub tasks: Vec<i64>,
     pub files: Vec<String>,
+    /// 이 기능이 어떻게 도는지 (코드가 아직 없는 기능은 없음)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<Flow>,
+}
+
+/// 기능별 플로우차트: 시작 → 단계(갈림길) → 결과. 작업 흐름도와 같은 모양에 단계마다 맡은 구성요소를 더했다
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Flow {
+    pub trigger: String,
+    pub steps: Vec<Step>,
+    pub outputs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Step {
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    /// 조건에 따라 갈리면 "조건 → 처리"
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
+    /// 이 단계를 맡은 구성요소 id (계층 구조도)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comp: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -240,6 +266,31 @@ fn file_list(v: &Value, root: &Path) -> Vec<String> {
     out
 }
 
+/// 플로우차트: 단계가 둘 이상일 때만 (구성요소 id 는 계층 구조도를 읽은 뒤 거른다)
+fn flow_of(v: &Value) -> Option<Flow> {
+    let f = &v["flow"];
+    if !f.is_object() {
+        return None;
+    }
+    let steps: Vec<Step> = list(f, "steps")
+        .iter()
+        .filter_map(|s| {
+            let title = text(s, "title", 40);
+            (!title.is_empty()).then(|| Step { title, detail: text(s, "detail", 100), branch: text(s, "branch", 100), comp: text(s, "comp", 60) })
+        })
+        .take(MAX_STEPS)
+        .collect();
+    if steps.len() < 2 {
+        return None;
+    }
+    let outputs = match &f["outputs"] {
+        Value::String(x) => vec![cut(x.trim(), 80)],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).map(|x| cut(x.trim(), 80)).filter(|x| !x.is_empty()).take(MAX_OUTPUTS).collect(),
+        _ => Vec::new(),
+    };
+    Some(Flow { trigger: text(f, "trigger", 100), steps, outputs })
+}
+
 /// id: 영어 소문자·숫자·- 만 남긴다. 비었거나 이미 쓴 것이면 `<앞>-<번호>`
 fn unique_id(raw: &str, prefix: &str, used: &mut HashSet<String>) -> String {
     let mut id: String = raw
@@ -291,6 +342,7 @@ pub fn normalize(raw: &Value, valid_tasks: &HashSet<i64>, root: &Path) -> Result
                 desc: text(f, "desc", 120),
                 tasks: task_list(f, valid_tasks),
                 files: file_list(f, root),
+                flow: flow_of(f),
             });
         }
         plan.groups.push(Group { id, name, desc: text(g, "desc", 120), features });
@@ -335,11 +387,23 @@ pub fn normalize(raw: &Value, valid_tasks: &HashSet<i64>, root: &Path) -> Result
         }
         dev.layers.push(Layer { id, name, desc: text(l, "desc", 120), components });
     }
-    let comps: HashSet<&str> = dev.layers.iter().flat_map(|l| l.components.iter().map(|c| c.id.as_str())).collect();
+    let comps: HashSet<String> = dev.layers.iter().flat_map(|l| l.components.iter().map(|c| c.id.clone())).collect();
+    // 플로우차트 단계의 구성요소는 있는 것만
+    for g in &mut plan.groups {
+        for f in &mut g.features {
+            if let Some(fl) = &mut f.flow {
+                for st in &mut fl.steps {
+                    if !comps.contains(&st.comp) {
+                        st.comp.clear();
+                    }
+                }
+            }
+        }
+    }
     let mut seen = HashSet::new();
     for k in list(dev_raw, "links") {
         let (from, to) = (text(k, "from", 60), text(k, "to", 60));
-        if from == to || !comps.contains(from.as_str()) || !comps.contains(to.as_str()) || !seen.insert((from.clone(), to.clone())) {
+        if from == to || !comps.contains(&from) || !comps.contains(&to) || !seen.insert((from.clone(), to.clone())) {
             continue;
         }
         dev.links.push(Link { from, to, label: text(k, "label", 30) });
@@ -384,7 +448,11 @@ const SHAPE: &str = r#"{
     "groups": [
       { "id": "g-sessions", "name": "세션 보기", "desc": "묶음 설명 한 줄",
         "features": [
-          { "id": "f-overview", "name": "현황 카드", "desc": "열린 세션의 상태와 하는 일을 한눈에 보여 줌", "tasks": [12, 31], "files": ["ui/fleet.js"] }
+          { "id": "f-overview", "name": "현황 카드", "desc": "열린 세션의 상태와 하는 일을 한눈에 보여 줌", "tasks": [12, 31], "files": ["ui/fleet.js"],
+            "flow": { "trigger": "현황 화면을 열 때",
+                      "steps": [ { "title": "세션 목록 읽기", "detail": "열린 세션과 상태를 2초마다 묻는다", "comp": "c-api" },
+                                 { "title": "카드 그리기", "detail": "상태별 색과 지금 하는 일을 보여 준다", "branch": "답을 기다리는 세션 → 주황 테두리로 맨 앞", "comp": "c-web" } ],
+                      "outputs": ["세션마다 상태와 하는 일이 카드로 보임"] } }
         ] }
     ]
   },
@@ -419,7 +487,8 @@ pub fn prompt(history: &Value, prev: Option<&Map>) -> String {
          - features: 묶음마다 2~8개. name 은 14자 안팎 명사구, desc 는 무엇을 하는지 쉬운 말 한 줄 (60자 안팎)\n\
          - tasks: 그 기능을 만들거나 고친 작업 번호 (아래 작업 기록의 id 만). 남은 일·멈춘 일도 넣어요. 앱이 이 번호들의 지금 상태로 색을 칠해요\n\
          - 작업 기록에는 없지만 코드에 있는 기능도 넣고 (tasks 는 빈 배열), 아직 코드가 없고 남은 일로만 있는 기능도 넣어요\n\
-         - files: 그 기능의 핵심 파일 1~3개 (이 폴더 기준 상대 경로, 있는 파일만)\n\n\
+         - files: 그 기능의 핵심 파일 1~3개 (이 폴더 기준 상대 경로, 있는 파일만)\n\
+         - flow: 그 기능이 어떻게 도는지 플로우차트. trigger 는 무엇이 시작하나(사용자 동작·요청·일정), steps 는 실제로 도는 순서 2~7개(title 14자 안팎, detail 40자 안팎, 화면 → 서버 → 저장처럼), 조건에 따라 갈리면 그 단계의 branch 에 \"조건 → 처리\", comp 는 그 단계를 맡은 계층 구조도 구성요소 id, outputs 는 사용자가 보게 되는 결과 1~3개. 작업 기록의 흐름도가 있으면 모아 기능 하나의 흐름으로 정리하고 코드로 맞는지 확인해요. 쉬운 말로 쓰고 코드 이름은 꼭 필요할 때만 괄호로. 코드가 아직 없는 기능(남은 일뿐)은 flow 를 빼요\n\n\
          ## 계층 구조도 (dev)\n\
          - layers: 위에서 아래로 3~5층. 사용자 쪽(화면)에서 시작해 저장소·바깥 서비스로 끝나요. 층 이름은 이 프로젝트에 맞게 (예: 화면 / 서버 / 핵심 로직 / 저장소·바깥)\n\
          - components: 층마다 1~6개. name 은 쉬운 이름, tech 는 기술 (예: \"Rust · axum\"), desc 는 맡은 일 한 줄, files 는 핵심 파일·폴더 1~3개, features 는 이 구성요소가 맡은 기능 id, tasks 는 이 구성요소를 만들거나 고친 작업 번호\n\
@@ -443,8 +512,12 @@ pub fn prompt(history: &Value, prev: Option<&Map>) -> String {
         s.push('\n');
     }
     if let Some(m) = prev {
-        s.push_str("\n## 지난 그림 (같은 것은 이 id 를 그대로)\n");
-        s.push_str(&serde_json::to_string(m).unwrap_or_default());
+        s.push_str("\n## 지난 그림의 id (같은 것은 이 id 를 그대로)\n");
+        let slim = json!({
+            "groups": m.plan.groups.iter().map(|g| json!({ "id": g.id, "name": g.name, "features": g.features.iter().map(|f| json!({ "id": f.id, "name": f.name })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+            "layers": m.dev.layers.iter().map(|l| json!({ "id": l.id, "name": l.name, "components": l.components.iter().map(|c| json!({ "id": c.id, "name": c.name })).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+        });
+        s.push_str(&serde_json::to_string(&slim).unwrap_or_default());
         s.push('\n');
     }
     s
@@ -718,8 +791,12 @@ mod tests {
         json!({
             "plan": { "summary": "  할 일   앱 ", "groups": [
                 { "id": "G Sessions!", "name": "세션", "features": [
-                    { "id": "f-a", "name": "목록", "desc": "보기", "tasks": f_tasks, "files": ["src/a.rs:12", "./src/a.rs", "../x", "/etc/passwd", "nope.rs"] },
-                    { "id": "f-a", "name": "겹친 id", "tasks": [] },
+                    { "id": "f-a", "name": "목록", "desc": "보기", "tasks": f_tasks, "files": ["src/a.rs:12", "./src/a.rs", "../x", "/etc/passwd", "nope.rs"],
+                      "flow": { "trigger": "목록을 열 때", "outputs": "목록이 보임", "steps": [
+                          { "title": "읽기", "detail": "DB 에서", "comp": "c-core" },
+                          { "title": "", "detail": "제목 없는 단계는 뺀다" },
+                          { "title": "그리기", "branch": "비었음 → 안내 글", "comp": "c-없음" } ] } },
+                    { "id": "f-a", "name": "겹친 id", "tasks": [], "flow": { "steps": [ { "title": "하나뿐" } ] } },
                     { "name": "" }
                 ] },
                 { "name": "", "features": [] }
@@ -750,6 +827,12 @@ mod tests {
         assert_eq!(g.features[0].tasks, vec![1, 2], "없는 작업·겹친 번호는 뺀다");
         assert_eq!(g.features[0].files, vec!["src/a.rs".to_string()], "줄 번호를 떼고 폴더 밖·없는 파일은 뺀다");
         assert_ne!(g.features[1].id, "f-a", "겹친 id 는 새로");
+        let fl = g.features[0].flow.as_ref().expect("플로우차트");
+        assert_eq!((fl.trigger.as_str(), fl.outputs.clone()), ("목록을 열 때", vec!["목록이 보임".to_string()]));
+        assert_eq!(fl.steps.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), vec!["읽기", "그리기"], "제목 없는 단계는 뺀다");
+        assert_eq!((fl.steps[0].comp.as_str(), fl.steps[1].comp.as_str()), ("c-core", ""), "없는 구성요소는 지운다");
+        assert_eq!(fl.steps[1].branch, "비었음 → 안내 글");
+        assert!(g.features[1].flow.is_none(), "단계가 하나뿐이면 플로우차트 없음");
         assert_eq!(m.dev.stack, vec!["Rust".to_string()]);
         assert_eq!(m.dev.layers[0].components[0].features, vec!["f-a".to_string()], "없는 기능 id 는 뺀다");
         assert_eq!(m.dev.layers[0].components[0].files, vec!["src".to_string()]);
@@ -768,7 +851,7 @@ mod tests {
         });
         let prev = Map { plan: Plan { summary: String::new(), groups: vec![Group { id: "g-old".into(), name: "옛 묶음".into(), ..Default::default() }] }, ..Default::default() };
         let p = prompt(&history, Some(&prev));
-        for want in ["프로젝트 \"할 일 앱\"", "\"id\":7", "정렬: 마감일 순", "앱스토어에 낸다", "## 지난 그림", "\"g-old\"", "코드 울타리"] {
+        for want in ["프로젝트 \"할 일 앱\"", "\"id\":7", "정렬: 마감일 순", "앱스토어에 낸다", "## 지난 그림", "\"g-old\"", "코드 울타리", "- flow: 그 기능이 어떻게 도는지"] {
             assert!(p.contains(want), "{want} 없음");
         }
         assert!(!prompt(&history, None).contains("## 지난 그림"));

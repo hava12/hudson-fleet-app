@@ -589,12 +589,39 @@ window.HFViews = (() => {
       rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 계층 구조도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
       return h('div', { class: 'mapv' }, rows)
     }
-    const pick = (id, tab) => { ui.sel = ui.sel === id && !tab ? null : id; if (tab) { ui.tab = tab; store.set('maptab', tab) } again() }
+    const pick = (id, tab, opt) => {
+      if (opt && 'all' in opt) { ui.all = opt.all; again(); return }
+      ui.sel = ui.sel === id && !tab ? null : id
+      if (tab) { ui.tab = tab; store.set('maptab', tab) }
+      again()
+    }
     rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick))
     const detail = mapDetail(mm, ui, pick)
     if (detail) rows.push(detail)
     if (mm.gone?.length) rows.push(h('p', { class: 'sub' }, `지난 그림에서 빠진 것: ${mm.gone.join(', ')}`))
     return h('div', { class: 'mapv' }, rows)
+  }
+
+  // 기능별 플로우차트 (세로): 시작 → 단계 → 결과. 갈림길은 단계 아래 마름모로 옆으로 빠지고, 단계 오른쪽에 그 일을 맡은 구성요소 (누르면 계층 구조도에서 고름)
+  function flowChart(fl, mm, pick) {
+    const { h } = HF
+    const comp = (id) => mm.dev.layers.flatMap((l) => l.components).find((c) => c.id === id)
+    const arrow = () => h('div', { class: 'fc-arrow', 'aria-hidden': 'true' })
+    const parts = [h('div', { class: 'fc-term' }, h('b', {}, '시작'), fl.trigger || '—')]
+    fl.steps.forEach((st, i) => {
+      parts.push(arrow())
+      const c = comp(st.comp)
+      parts.push(h('div', { class: 'fc-row' },
+        h('div', { class: 'fc-step' }, h('span', { class: 'fc-no' }, i + 1), h('div', {}, h('b', {}, st.title), st.detail ? h('span', { class: 'sub' }, st.detail) : null)),
+        c ? h('button', { type: 'button', class: 'pill mjump fc-comp', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : h('span', { class: 'fc-comp' })))
+      if (st.branch) {
+        const [cond, then] = st.branch.split(/\s*(?:→|->)\s*/)
+        parts.push(h('div', { class: 'fc-branch' }, h('span', { class: 'fc-dia', 'aria-hidden': 'true' }), h('span', {}, cond), then ? [h('span', { class: 'fc-to', 'aria-hidden': 'true' }, '→'), h('span', { class: 'fc-alt' }, then)] : null))
+      }
+    })
+    parts.push(arrow())
+    parts.push(h('div', { class: 'fc-term end' }, h('b', {}, '결과'), (fl.outputs || []).join(' · ') || '—'))
+    return h('div', { class: 'fc', role: 'group', 'aria-label': '플로우차트' }, parts)
   }
 
   const mdot = (st) => HF.h('span', { class: `mdot s-${st || 'none'}`, title: MST[st] || '' })
@@ -603,8 +630,11 @@ window.HFViews = (() => {
   function planView(mm, ui, pick) {
     const { h } = HF
     const selComp = mm.dev.layers.flatMap((l) => l.components).find((c) => c.id === ui.sel)
+    const flows = mm.plan.groups.flatMap((g) => g.features.filter((f) => f.flow).map((f) => ({ ...f, group: g.name })))
     return h('div', { class: 'mplan' },
-      mm.plan.summary ? h('p', { class: 'msum' }, mm.plan.summary) : null,
+      h('div', { class: 'mrow' },
+        mm.plan.summary ? h('p', { class: 'msum grow' }, mm.plan.summary) : h('span', { class: 'grow' }),
+        flows.length ? h('button', { class: 'btn ghost sm', type: 'button', 'aria-pressed': ui.all ? 'true' : 'false', onclick: () => pick(null, null, { all: !ui.all }) }, ui.all ? '모아 보기 닫기' : `플로우차트 모아 보기 ${flows.length}`) : null),
       h('div', { class: 'mgroups' }, mm.plan.groups.map((g) => {
         const sts = g.features.map((f) => mm.status[f.id] || 'none')
         return h('section', { class: 'mgroup' },
@@ -616,7 +646,10 @@ window.HFViews = (() => {
             h('span', { class: 'mfname' }, f.name, mnew(mm, f.id)),
             f.tasks.length ? h('span', { class: 'mtasks' }, `#${f.tasks[0]}${f.tasks.length > 1 ? ` 외 ${f.tasks.length - 1}` : ''}`) : null))))
       })),
-      h('p', { class: 'sub mlegend' }, Object.entries(MST).map(([k, v]) => h('span', {}, mdot(k), v))))
+      h('p', { class: 'sub mlegend' }, Object.entries(MST).map(([k, v]) => h('span', {}, mdot(k), v))),
+      ui.all ? h('div', { class: 'mflows' }, flows.map((f) => h('section', { class: 'mflow' },
+        h('div', { class: 'mdhead' }, mdot(mm.status[f.id]), h('b', {}, f.name), h('span', { class: 'sub' }, f.group), f.desc ? h('span', { class: 'sub' }, `· ${f.desc}`) : null),
+        flowChart(f.flow, mm, pick)))) : null)
   }
 
   function devView(mm, ui, pick) {
@@ -734,6 +767,7 @@ window.HFViews = (() => {
       h('div', { class: 'mdhead' }, mdot(mm.status[it.id]), h('b', {}, it.name), h('span', { class: 'sub' }, f ? `기능 · ${f.group}` : `구성요소 · ${c.layer}${c.tech ? ` · ${c.tech}` : ''}`), h('span', { class: 'sub' }, MST[mm.status[it.id]] || ''),
         h('button', { class: 'btn quiet sm', type: 'button', style: 'margin-left:auto', onclick: () => pick(it.id) }, '닫기')),
       it.desc ? h('p', {}, it.desc) : null,
+      f ? [h('h4', {}, '흐름'), f.flow ? flowChart(f.flow, mm, pick) : h('p', { class: 'sub' }, '플로우차트가 없어요 (아직 코드가 없는 기능이거나, 플로우차트를 넣기 전에 그린 그림이에요. [다시 그리기]를 누르면 생겨요).')] : null,
       h('h4', {}, '작업'), taskRows,
       files ? [h('h4', {}, '파일'), files] : null,
       rel.length ? [h('h4', {}, f ? '맡은 구성요소' : '맡은 기능'), h('div', { class: 'chips' }, rel.map((x) => h('button', { type: 'button', class: 'pill mjump', onclick: () => pick(x.id, f ? 'dev' : 'plan') }, x.name)))] : null,

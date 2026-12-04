@@ -1171,3 +1171,22 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .mfile { padding: 2px 6px; border-radius: 6px; background: var(--soft); font-size: 12.5px; }
 .mjump { border: 0; font: inherit; font-size: 13px; cursor: pointer; }
 .mjump:hover { background: #e4e6e9; }
+/* 기능별 플로우차트 (세로) */
+.fc { display: flex; flex-direction: column; align-items: flex-start; max-width: 760px; }
+.fc-term { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-left: 0; padding: 7px 16px; border: 1.5px solid var(--ink); border-radius: 999px; background: #fff; font-size: 14px; }
+.fc-term b { font-size: 12.5px; }
+.fc-term.end { background: var(--soft); }
+.fc-arrow { position: relative; width: 2px; height: 22px; margin-left: 28px; background: #a3a8af; }
+.fc-arrow::after { content: ""; position: absolute; left: -4px; bottom: -1px; border: 5px solid transparent; border-top: 6px solid #a3a8af; border-bottom: 0; }
+.fc-row { display: flex; align-items: center; gap: 10px; width: 100%; }
+.fc-step { flex: 0 1 460px; display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; border: 1px solid #c4c8ce; border-radius: 8px; background: #fff; font-size: 14px; }
+.fc-step > div { display: flex; flex-direction: column; gap: 1px; }
+.fc-step .sub { font-size: 13px; }
+.fc-no { flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--soft); color: var(--ink2); font-size: 12px; font-weight: 600; }
+.fc-comp { flex: none; }
+.fc-branch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0 20px; font-size: 13.5px; color: var(--ink2); }
+.fc-dia { flex: none; width: 14px; height: 14px; border: 1.5px solid var(--ink2); background: #fff; transform: rotate(45deg); }
+.fc-to { color: #8d9299; }
+.fc-alt { padding: 2px 10px; border: 1px dashed #a3a8af; border-radius: 6px; background: #fff; }
+.mflows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 560px), 1fr)); gap: 12px; }
+.mflow { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; }
