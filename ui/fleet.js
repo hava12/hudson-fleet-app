@@ -1695,8 +1695,9 @@ window.HFViews = (() => {
       const chip = (l) => h('span', { class: `shchip ag-${l.agent || 'codex'}` },
         h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
         l.alive
-          ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || 'Codex', 30)}`)
+          ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
           : h('span', {}, `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
+        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, '✎'),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
@@ -1734,8 +1735,9 @@ window.HFViews = (() => {
     box.replaceChildren(...rows)
   }
 
-  // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께
-  async function linkHelper(owner, ownerAgent) {
+  // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께.
+  // 연결(l)을 주면 그 설정을 고친다 (✎)
+  async function linkHelper(owner, ownerAgent, l = null) {
     const AG = { claude: 'Claude Code', codex: 'Codex' }
     const me = AG[ownerAgent] || 'Claude Code'
     const presets = await loadPresets()
@@ -1744,19 +1746,26 @@ window.HFViews = (() => {
     const other = (x) => ((x.agent || 'claude') === (ownerAgent || 'claude') ? 1 : 0)
     open.sort((a, b) => other(a) - other(b))
     presets.sort((a, b) => other(a) - other(b))
+    // 고칠 때: 지금 도우미 세션이 꺼져 있어도 고르기에 남겨 둔다 (그대로 두면 다음 부탁 때 프리셋으로 다시 띄움)
+    const gone = l?.sid && !open.some((x) => x.sid === l.sid) ? [{ value: l.sid, label: `${short(l.title || l.sid.slice(0, 8), 40)} · 지금 꺼져 있음` }] : []
     const r = await HF.ask({
-      title: '도우미 연결', wide: true, ok: '연결',
-      body: `이 세션(${me})이 일을 맡길 다른 세션을 연결해요. ${me} 는 역할에 맞는 일(예: 그림, 코드 리뷰)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답(Codex 가 그림을 만들면 그 파일 경로도)을 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.`,
+      title: l ? `"${l.role}" 도우미 설정 고치기` : '도우미 연결', wide: true, ok: l ? '저장' : '연결',
+      body: l ? `역할 이름, 도우미 세션, 꺼져 있을 때 띄울 프리셋을 바꿔요. 지금 도는 부탁은 그대로 이어지고, 바꾼 설정은 다음 부탁부터 써요.` : `이 세션(${me})이 일을 맡길 다른 세션을 연결해요. ${me} 는 역할에 맞는 일(예: 그림, 코드 리뷰)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답(Codex 가 그림을 만들면 그 파일 경로도)을 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.`,
       fields: [
-        { label: `역할 이름 (${me} 에게 보여요)`, value: '', placeholder: ownerAgent === 'codex' ? '예: 코드 리뷰' : '예: 그림 그리기' },
-        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: open[0]?.sid || '' },
-        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: `${p.name} · ${AG[p.agent] || p.agent}` }))], value: presets[0]?.id || '',
+        { label: `역할 이름 (${me} 에게 보여요)`, value: l?.role || '', placeholder: ownerAgent === 'codex' ? '예: 코드 리뷰' : '예: 그림 그리기' },
+        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...gone, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: l ? l.sid || '' : open[0]?.sid || '' },
+        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: `${p.name} · ${AG[p.agent] || p.agent}` }))], value: l ? l.preset || '' : presets[0]?.id || '',
           note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 프리셋으로 이 세션의 폴더에 띄워요.' },
       ],
     })
-    if (!r) return
+    if (!r) return false
     const [role, sid, preset] = r
-    try { await HF.api('/api/helper/link', { owner, role, sid: sid || null, preset: preset || null }); HF.toast('도우미를 연결했어요'); sst.refresh() } catch (e) { HF.toast(e.message) }
+    try {
+      await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset: preset || null })
+      HF.toast(l ? '도우미 설정을 고쳤어요' : '도우미를 연결했어요')
+      sst.refresh()
+      return true
+    } catch (e) { HF.toast(e.message); return false }
   }
 
 

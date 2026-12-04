@@ -1277,6 +1277,9 @@ async fn helpers_view(State(st): S, axum::extract::Query(q): axum::extract::Quer
 
 #[derive(Deserialize)]
 struct HelperLinkBody {
+    /// 있으면 그 연결을 고친다
+    #[serde(default)]
+    id: Option<String>,
     owner: String,
     role: String,
     #[serde(default)]
@@ -1286,7 +1289,16 @@ struct HelperLinkBody {
 }
 
 async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
-    reply(blocking(move || st.helpers.link(&b.owner, &b.role, b.sid, b.preset).map(|id| json!({ "id": id }))).await)
+    reply(
+        blocking(move || {
+            match b.id.as_deref().filter(|i| !i.is_empty()) {
+                Some(id) => st.helpers.edit(id, &b.owner, &b.role, b.sid, b.preset),
+                None => st.helpers.link(&b.owner, &b.role, b.sid, b.preset),
+            }
+            .map(|id| json!({ "id": id }))
+        })
+        .await,
+    )
 }
 
 async fn helper_unlink(State(st): S, Json(b): Json<FileId>) -> Response {

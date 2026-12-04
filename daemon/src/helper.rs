@@ -84,6 +84,26 @@ fn now() -> i64 {
     fleet_core::now()
 }
 
+/// 연결 값 확인 → (다듬은 역할 이름, 도우미 세션, 프리셋)
+fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<(String, Option<String>, Option<String>), String> {
+    let role = role.trim();
+    if !fleet_core::records::valid_sid(owner) {
+        return Err("부탁할 세션 id 가 올바르지 않아요".into());
+    }
+    if role.is_empty() || role.chars().count() > 40 {
+        return Err("역할 이름을 40자 안으로 적어 주세요 (예: 그림 그리기)".into());
+    }
+    let sid = sid.filter(|s| !s.trim().is_empty());
+    let preset = preset.filter(|s| !s.trim().is_empty());
+    if sid.is_none() && preset.is_none() {
+        return Err("도우미 세션이나 꺼져 있을 때 띄울 프리셋 중 하나는 골라 주세요".into());
+    }
+    if sid.as_deref() == Some(owner) {
+        return Err("자기 자신을 도우미로 연결할 수는 없어요".into());
+    }
+    Ok((role.to_string(), sid, preset))
+}
+
 impl Helpers {
     pub fn new(data_dir: &std::path::Path) -> Self {
         Self { file: data_dir.join("helpers.json"), asks: Mutex::default(), seq: AtomicU64::new(1) }
@@ -101,21 +121,8 @@ impl Helpers {
 
     /// 연결 (같은 세션에 같은 역할 이름이 있으면 고친다) → id
     pub fn link(&self, owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<String, String> {
-        let role = role.trim();
-        if !fleet_core::records::valid_sid(owner) {
-            return Err("부탁할 세션 id 가 올바르지 않아요".into());
-        }
-        if role.is_empty() || role.chars().count() > 40 {
-            return Err("역할 이름을 40자 안으로 적어 주세요 (예: 그림 그리기)".into());
-        }
-        let sid = sid.filter(|s| !s.trim().is_empty());
-        let preset = preset.filter(|s| !s.trim().is_empty());
-        if sid.is_none() && preset.is_none() {
-            return Err("도우미 세션이나 꺼져 있을 때 띄울 프리셋 중 하나는 골라 주세요".into());
-        }
-        if sid.as_deref() == Some(owner) {
-            return Err("자기 자신을 도우미로 연결할 수는 없어요".into());
-        }
+        let (role, sid, preset) = check_link(owner, role, sid, preset)?;
+        let role = role.as_str();
         let mut all = self.links();
         let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role) {
             Some(l) => {
@@ -131,6 +138,21 @@ impl Helpers {
         };
         self.write(&all)?;
         Ok(id)
+    }
+
+    /// 만든 연결을 고친다: 역할 이름·도우미 세션·꺼져 있을 때 띄울 프리셋 (도는 부탁은 연결 id 로 이어져 그대로 간다)
+    pub fn edit(&self, id: &str, owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<String, String> {
+        let (role, sid, preset) = check_link(owner, role, sid, preset)?;
+        let mut all = self.links();
+        if all.iter().any(|l| l.owner == owner && l.role == role && l.id != id) {
+            return Err(format!("이 세션에 \"{role}\" 역할의 도우미가 이미 있어요. 다른 이름을 적어 주세요"));
+        }
+        let l = all.iter_mut().find(|l| l.id == id && l.owner == owner).ok_or("그런 도우미 연결이 없어요")?;
+        l.role = role;
+        l.sid = sid;
+        l.preset = preset;
+        self.write(&all)?;
+        Ok(id.to_string())
     }
 
     pub fn unlink(&self, id: &str) -> Result<(), String> {
@@ -562,6 +584,13 @@ mod tests {
         assert!(h.ask(me, "나", Some("그림"), "  ").is_err());
         let (mine, got) = h.asks_of(me);
         assert_eq!((mine.len(), got.len()), (1, 0));
+        // 고치기: 역할 이름·세션·프리셋을 바꾸고, 같은 세션의 다른 연결과 이름이 겹치면 안 된다
+        assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into())).unwrap_err().contains("이미"));
+        assert!(h.edit(&id, me, "그림", None, None).is_err());
+        assert!(h.edit("h99", me, "그림", None, Some("p1".into())).is_err());
+        assert_eq!(h.edit(&id, me, " 그림·로고 ", None, Some("p9".into())).unwrap(), id);
+        let l = h.links().into_iter().find(|l| l.id == id).unwrap();
+        assert_eq!((l.role.as_str(), l.sid.as_deref(), l.preset.as_deref()), ("그림·로고", None, Some("p9")));
         h.unlink(&id).unwrap();
         assert!(h.unlink(&id).is_err());
     }
