@@ -454,6 +454,8 @@ async fn status(State(st): S) -> Json<Value> {
         "uptime_secs": s.uptime_secs,
         "jobs_dir": st.jobs_dir,
         "data_dir": st.data_dir,
+        // 이 Mac 사용자의 홈 폴더 (화면에서 경로를 ~ 로 줄여 보이려고)
+        "home": job::home(),
     }))
 }
 

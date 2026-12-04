@@ -364,7 +364,8 @@
       $('state').textContent = '이 Mac 서버 켜짐'
       $('dot').classList.add('on')
       $('version').textContent = `v${st.version}`
-      for (const el of document.querySelectorAll('.dir')) el.textContent = `${st.jobs_dir}/${el.dataset.sub}`
+      HF.home = st.home || HF.home
+      for (const el of document.querySelectorAll('.dir')) el.textContent = `${HF.tilde(st.jobs_dir)}/${el.dataset.sub}`
     } catch {
       $('state').textContent = '서버 꺼짐'
       $('dot').classList.remove('on')
@@ -487,7 +488,7 @@
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, '[+ 새 워크플로우] 로 그래프에서 Job 을 이어 만들어요. ', h('code', {}, `${data.jobs_dir}/flows/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
+      h('p', {}, '[+ 새 워크플로우] 로 그래프에서 Job 을 이어 만들어요. ', h('code', {}, `${HF.tilde(data.jobs_dir)}/flows/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
       h('pre', {}, FLOW_EXAMPLE))
     fill($('flows'), chainView(data.flows), ...(rows.length ? rows : [empty]), ...problems)
   }
@@ -724,7 +725,7 @@
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
-      h('p', {}, '[+ 새 Job] 으로 만들어요. ', h('code', {}, `${data.jobs_dir}/jobs/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
+      h('p', {}, '[+ 새 Job] 으로 만들어요. ', h('code', {}, `${HF.tilde(data.jobs_dir)}/jobs/이름.toml`), ' 파일을 직접 만들어도 여기에 나타나요.'),
       h('pre', {}, JOB_EXAMPLE))
     $('jobs').replaceChildren(...(rows.length ? rows : [empty]), ...problems)
   }
@@ -838,7 +839,9 @@
   }
 
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask }
+  // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
+  const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, tilde: tildeHome, home: null }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()
