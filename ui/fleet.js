@@ -1749,11 +1749,15 @@ window.HFViews = (() => {
       try { const r = await HF.api(`/api/session/files?sid=${encodeURIComponent(sid)}`); fileCounts[sid] = { total: r.total, unseen: r.unseen } } catch { /* 다음에 */ }
     }))
   }
+  // [파일] 버튼: 확인하지 않은 파일 수만, 있으면 빨간 점과 숫자 (없으면 "파일" 만 조용히. 눌러서 전체를 볼 수 있다)
   function filesBtn(sid, cls) {
     const c = fileCounts[sid]
     if (!c?.total) return null
-    return HF.h('button', { class: `${cls}${c.unseen ? ' has-unseen' : ''}`, type: 'button', title: '이 세션이 만들거나 고친 파일', onclick: () => openFiles(sid) },
-      `파일 ${c.total}`, c.unseen ? HF.h('span', { class: 'fbadge' }, `미확인 ${c.unseen}`) : null)
+    const label = c.unseen ? `확인하지 않은 파일 ${c.unseen}개 (전체 ${c.total}개) — 눌러서 보기` : `이 세션이 만들거나 고친 파일 ${c.total}개 (모두 확인함)`
+    return HF.h('button', { class: `${cls}${c.unseen ? ' has-unseen' : ''}`, type: 'button', title: label, 'aria-label': label, onclick: () => openFiles(sid) },
+      c.unseen ? HF.h('span', { class: 'fdot-red', 'aria-hidden': 'true' }) : null,
+      '파일',
+      c.unseen ? HF.h('span', { class: 'fbadge' }, String(c.unseen)) : null)
   }
   // justSeen: 이 창에서 방금 확인한 파일 (미확인 칸에서 보자마자 사라지지 않게, 칸을 바꾸거나 창을 다시 열 때까지 둔다)
   const fst = { sid: null, files: [], tab: 'unseen', kind: 'all', pick: null, dlg: null, justSeen: new Set(), q: '' }
