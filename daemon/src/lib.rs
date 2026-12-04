@@ -356,6 +356,8 @@ impl Server {
             .route("/api/artifacts/{id}/open", post(artifact_open))
             .route("/api/flows", get(flows))
             .route("/api/job", get(job_read))
+            .route("/api/job/info", get(job_info))
+            .route("/api/flow/info", get(flow_info))
             .route("/api/job/save", post(job_save))
             .route("/api/job/delete", post(job_delete))
             .route("/api/flow", get(flow_read))
@@ -518,6 +520,97 @@ async fn jobs(State(st): S) -> Json<Value> {
         })
         .collect();
     Json(json!({ "jobs": list, "problems": problems, "jobs_dir": st.jobs_dir }))
+}
+
+// ── Job·워크플로우 상세 보기 ──
+
+/// 실행들의 요약: 횟수·성공·실패·평균 걸린 시간·비용 합 (끝난 것만)
+fn run_stats<'a>(runs: impl Iterator<Item = (&'a str, i64, Option<i64>, Option<f64>)>) -> Value {
+    let (mut n, mut ok, mut bad, mut secs, mut timed, mut cost) = (0, 0, 0, 0i64, 0i64, 0f64);
+    for (status, start, end, c) in runs {
+        n += 1;
+        match status {
+            "success" => ok += 1,
+            "failed" | "stopped" => bad += 1,
+            _ => {}
+        }
+        if let Some(e) = end {
+            secs += (e - start).max(0);
+            timed += 1;
+        }
+        cost += c.unwrap_or(0.0);
+    }
+    json!({ "runs": n, "success": ok, "failed": bad, "avg_secs": if timed > 0 { secs / timed } else { 0 }, "cost": cost })
+}
+
+/// Job 하나의 상세: 설정, 부를 세션, 예약, 이 Job 을 쓰는 워크플로우(단계), 최근 실행 30개와 요약, 마지막 성공의 결과물
+async fn job_info(State(st): S, axum::extract::Query(q): axum::extract::Query<FileId>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let (jobs, _) = job::load_all(&st.jobs_dir);
+            let j = jobs.iter().find(|j| j.id == q.id).ok_or("그런 Job 이 없어요 (지웠거나 파일에 문제가 있어요)")?;
+            let session = j.session.as_deref().map(|sid| {
+                let title = st.db.my_title(sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(sid));
+                json!({ "sid": sid, "title": title, "exists": st.live.transcript(sid).is_some() })
+            });
+            let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
+            let used: Vec<Value> = flows
+                .iter()
+                .filter_map(|f| {
+                    let steps: Vec<&str> = f.steps.iter().filter(|s| s.job.as_deref() == Some(j.id.as_str())).map(|s| s.id.as_str()).collect();
+                    (!steps.is_empty()).then(|| json!({ "id": f.id, "name": f.name, "steps": steps }))
+                })
+                .collect();
+            let runs = st.db.runs_for_job(&j.id, 30);
+            let stats = run_stats(runs.iter().filter(|r| r.status != "running").map(|r| (r.status.as_str(), r.started_at, r.ended_at, r.cost_usd)));
+            let artifacts = runs.iter().find(|r| r.status == "success").map(|r| json!({ "run": r.id, "list": st.db.artifacts_for_run(r.id) }));
+            Ok(json!({
+                "job": j, "session": session, "used_in": used, "runs": runs, "stats": stats, "artifacts": artifacts,
+                "schedule": schedule_info(&st, &format!("job:{}", j.id), j.schedule.as_deref()),
+            }))
+        })
+        .await,
+    )
+}
+
+/// 워크플로우 하나의 상세: 단계(쓰는 Job 의 이름·폴더·모델 포함), 예약, 앞·뒤로 이어지는 것, 최근 실행 30개와 요약
+async fn flow_info(State(st): S, axum::extract::Query(q): axum::extract::Query<FileId>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let (jobs, _) = job::load_all(&st.jobs_dir);
+            let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
+            let f = flows.iter().find(|f| f.id == q.id).ok_or("그런 워크플로우가 없어요 (지웠거나 파일에 문제가 있어요)")?;
+            let job_of: serde_json::Map<String, Value> = f
+                .steps
+                .iter()
+                .filter_map(|s| s.job.as_deref())
+                .filter_map(|id| jobs.iter().find(|j| j.id == id))
+                .map(|j| (j.id.clone(), json!({ "name": j.name, "folder": j.folder, "model": j.model, "effort": j.effort, "session": j.session, "prompt": fleet_core::records::cut(&j.prompt, 400) })))
+                .collect();
+            let downstream: Vec<Value> = flows
+                .iter()
+                .filter_map(|g| g.after.as_ref().filter(|a| a.flow == f.id).map(|a| json!({ "id": g.id, "name": g.name, "when": a.when })))
+                .collect();
+            let upstream = f.after.as_ref().map(|a| json!({ "id": a.flow, "name": flows.iter().find(|g| g.id == a.flow).map(|g| g.name.clone()).unwrap_or_else(|| a.flow.clone()), "when": a.when }));
+            let runs = st.db.flow_runs_for(&f.id, 30);
+            let costs: Vec<Option<f64>> = runs.iter().map(|r| st.db.flow_run_cost(r.id)).collect();
+            let stats = run_stats(runs.iter().zip(&costs).filter(|(r, _)| r.status != "running").map(|(r, c)| (r.status.as_str(), r.started_at, r.ended_at, *c)));
+            let runs: Vec<Value> = runs
+                .into_iter()
+                .zip(costs)
+                .map(|(r, c)| {
+                    let mut v = with_trigger(&st, r);
+                    v["cost_usd"] = json!(c);
+                    v
+                })
+                .collect();
+            Ok(json!({
+                "flow": f, "jobs": job_of, "upstream": upstream, "downstream": downstream, "runs": runs, "stats": stats,
+                "schedule": schedule_info(&st, &format!("flow:{}", f.id), f.schedule.as_deref()),
+            }))
+        })
+        .await,
+    )
 }
 
 // ── Job·워크플로우 만들기·고치기 (화면의 편집 칸, 그래프) ──

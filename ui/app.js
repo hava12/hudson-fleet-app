@@ -352,7 +352,7 @@
 
   // ── 보는 곳 ──
 
-  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null, task: null, session: null, edit: null }
+  const sel = { view: 'live', flowRun: null, step: null, run: null, paraProject: null, assign: null, task: null, session: null, edit: null, flowInfo: null, jobInfo: null, infoStep: null }
   let shownFlow = null // 지금 보이는 워크플로우 실행 (도는 중이면 계속 새로 읽는다)
   let shownStep = null // 지금 보이는 단계의 Job 실행
   let shownRun = null // Job 화면에서 보이는 실행
@@ -361,7 +361,12 @@
     const hash = location.hash
     let m
     sel.edit = null
-    if ((m = hash.match(/^#flowedit(?:-(.+))?$/))) Object.assign(sel, { view: 'flows', flowRun: null, edit: m[1] ? decodeURIComponent(m[1]) : '' })
+    const was = [sel.flowInfo, sel.jobInfo]
+    sel.flowInfo = null
+    sel.jobInfo = null
+    if ((m = hash.match(/^#wf-(.+)$/))) Object.assign(sel, { view: 'flows', flowRun: null, flowInfo: decodeURIComponent(m[1]) })
+    else if ((m = hash.match(/^#job-(.+)$/))) Object.assign(sel, { view: 'jobs', run: null, jobInfo: decodeURIComponent(m[1]) })
+    else if ((m = hash.match(/^#flowedit(?:-(.+))?$/))) Object.assign(sel, { view: 'flows', flowRun: null, edit: m[1] ? decodeURIComponent(m[1]) : '' })
     else if ((m = hash.match(/^#flow-(\d+)$/))) Object.assign(sel, { view: 'flows', flowRun: Number(m[1]) })
     else if ((m = hash.match(/^#run-(\d+)$/))) Object.assign(sel, { view: 'jobs', run: Number(m[1]) })
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
@@ -384,7 +389,13 @@
     for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
     // 워크플로우 그래프 편집기: 열려 있으면 목록·실행 칸을 숨긴다
     const editing = sel.view === 'flows' && sel.edit !== null
-    $('flow-lists').hidden = editing
+    // 상세 보기: 열려 있으면 목록을 숨기고, 다른 것을 열면 지난 것을 바로 감춘다
+    if (was[0] !== sel.flowInfo) { sel.infoStep = null; changed('flowinfo', null); $('flow-info').hidden = true }
+    if (was[1] !== sel.jobInfo) { changed('jobinfo', null); $('job-info').hidden = true }
+    if (!sel.flowInfo) $('flow-info').hidden = true
+    if (!sel.jobInfo) $('job-info').hidden = true
+    $('job-lists').hidden = !!sel.jobInfo
+    $('flow-lists').hidden = editing || !!sel.flowInfo
     if (editing) { $('flow-detail').hidden = true; $('step-detail').hidden = true; window.HFEdit?.openFlow(sel.edit || null) } else window.HFEdit?.close()
     // 지금 화면 (세션 화면의 크게 보기처럼 화면마다 틀을 바꾸는 스타일이 쓴다)
     document.body.dataset.view = sel.view
@@ -525,7 +536,7 @@
     const rows = data.flows.map(({ flow, last_run: last, schedule: sc, downstream = [] }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
-          h('div', { class: 'title' }, flow.name),
+          h('a', { class: 'title tlink', href: `#wf-${encodeURIComponent(flow.id)}` }, flow.name),
           h('div', { class: 'sub' }, h('code', {}, flow.id), `  단계 ${flow.steps.length}개`),
           flow.after ? h('div', { class: 'sub flink' }, `← "${nameOf(flow.after.flow)}" 이(가) ${WHEN[flow.after.when] || '끝나면'} 이어서 시작`) : null,
           downstream.length ? h('div', { class: 'sub flink' }, `끝나면 → ${downstream.map((d) => `${d.name}${d.when !== 'success' ? ` (${WHEN[d.when]})` : ''}`).join(', ')}`) : null,
@@ -535,6 +546,7 @@
               pill(last.waiting ? 'waiting' : last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
+          h('a', { class: 'btn quiet linkbtn', href: `#wf-${encodeURIComponent(flow.id)}` }, '자세히'),
           h('a', { class: 'btn quiet linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
           h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${flow.name} 지우기`, onclick: async () => { if (await window.HFEdit.removeFlow(flow.id, flow.name, downstream)) { changed('flows', null); refreshFlows() } } }, '지우기'),
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
@@ -589,7 +601,9 @@
   }
 
   // DAG 그리기: 앞 단계가 없는 단계를 왼쪽에, needs 를 따라 오른쪽으로. 같은 줄의 단계는 동시에 돈다.
-  function graph(steps) {
+  function graph(steps, opts = {}) {
+    const picked = opts.sel !== undefined ? opts.sel : sel.step
+    const subOf = opts.sub || nodeSub
     const byId = new Map(steps.map((st) => [st.step_id, st]))
     const level = new Map()
     const lv = (id, depth = 0) => {
@@ -627,11 +641,11 @@
       const p = pos.get(st.step_id)
       return h('button', {
         type: 'button',
-        class: `node ${st.status}${sel.step === st.step_id ? ' sel' : ''}`,
+        class: `node ${st.status}${picked === st.step_id ? ' sel' : ''}${opts.def ? ' def' : ''}`,
         style: `left:${p.x}px;top:${p.y}px;width:${W}px;height:${H}px`,
-        'aria-label': `${st.title}, ${nodeSub(st)}`,
-        onclick: () => pickStep(st.step_id),
-      }, icon(st.status), h('span', { class: 'ntext' }, h('b', {}, st.title), h('span', {}, nodeSub(st))))
+        'aria-label': `${st.title}, ${subOf(st)}`,
+        onclick: () => (opts.pick || pickStep)(st.step_id),
+      }, opts.def ? h('span', { class: `dicon k-${st.kind}`, 'aria-hidden': 'true' }, st.kind === 'approve' ? '✋' : '▶') : icon(st.status), h('span', { class: 'ntext' }, h('b', {}, st.title), h('span', {}, subOf(st))))
     })
     return h('div', { class: 'graph-wrap' }, h('div', { class: 'graph', style: `width:${width}px;height:${height}px` }, edges, ...nodes))
   }
@@ -703,6 +717,7 @@
       h('div', { class: 'dhead' },
         h('h2', {}, fr.flow_name),
         pill(waiting.length ? 'waiting' : fr.status),
+        h('a', { class: 'more', href: `#wf-${encodeURIComponent(fr.flow_id)}` }, '워크플로우 자세히'),
         fr.status === 'running' ? h('button', { class: 'btn ghost', type: 'button', onclick: () => stopFlow(fr.id) }, '멈추기') : null),
       h('dl', { class: 'meta' }, item('실행', `#${fr.id}`), item('누가', fr.trigger_label || '사람'), item('시작', when(fr.started_at)), item('걸린 시간', took(fr.started_at, fr.ended_at))),
       data.upstream ? h('details', { class: 'tmore' }, h('summary', {}, '앞 워크플로우에서 넘어온 것 (첫 단계 지시문 앞에 붙음)'), h('pre', { class: 'upstream' }, data.upstream)) : null,
@@ -739,6 +754,142 @@
     paintRun(box, 'step', [data, arts], () => runView(data, { title: `${st.title} 단계`, jobLink: true, artifacts: arts.artifacts }), data.run)
   }
 
+  // ── Job·워크플로우 상세 보기 ──
+
+  const secs = (n) => (n >= 3600 ? `${Math.floor(n / 3600)}시간 ${Math.round((n % 3600) / 60)}분` : n >= 60 ? `${Math.floor(n / 60)}분 ${n % 60}초` : `${n}초`)
+  const usd = (c) => (c != null ? `$${c.toFixed(c >= 1 ? 2 : 4)}` : '-')
+  // 최근 실행 요약 칸
+  function statTiles(stt, label) {
+    if (!stt?.runs) return h('p', { class: 'sub' }, '아직 끝난 실행이 없어요.')
+    const rate = Math.round((stt.success / stt.runs) * 100)
+    const tile = (k, v, cls) => h('div', { class: `dtile${cls ? ` ${cls}` : ''}` }, h('span', { class: 'dk' }, k), h('b', {}, v))
+    return h('div', { class: 'dtiles', 'aria-label': label },
+      tile('실행', `${stt.runs}번`), tile('성공', `${stt.success}번 (${rate}%)`, rate < 80 ? 'warn' : 'ok'), tile('실패·멈춤', `${stt.failed}번`, stt.failed ? 'warn' : ''),
+      tile('평균 걸린 시간', secs(stt.avg_secs)), tile('비용 합', usd(stt.cost)))
+  }
+  const sect = (title, ...kids) => h('section', { class: 'dsec' }, h('h3', {}, title), ...kids)
+  const chips = (list, cls = '') => (list?.length ? h('div', { class: 'dchips' }, list.map((t) => h('code', { class: `dchip ${cls}` }, t))) : h('span', { class: 'sub' }, '없음'))
+  function runRows(runs, href, title) {
+    if (!runs.length) return h('p', { class: 'sub' }, '아직 실행한 적이 없어요.')
+    return h('div', { class: 'list' }, runs.map((r) =>
+      h('a', { class: 'row run', href: href(r) },
+        pill(r.waiting ? 'waiting' : r.status),
+        h('span', { class: 'grow title' }, title(r)),
+        r.trigger_label || r.trigger === 'schedule' ? h('span', { class: 'tlabel' }, r.trigger_label || '예약') : null,
+        r.cost_usd != null ? h('span', { class: 'sub nowrap' }, usd(r.cost_usd)) : null,
+        h('span', { class: 'sub nowrap' }, `${when(r.started_at)}, ${took(r.started_at, r.ended_at)}`))))
+  }
+
+  async function refreshJobInfo() {
+    const want = sel.jobInfo
+    let d
+    try { d = await api(`/api/job/info?id=${encodeURIComponent(want)}`) } catch (e) {
+      if (sel.jobInfo !== want) return
+      $('job-info').hidden = false
+      fill($('job-info'), h('div', { class: 'dhead' }, h('a', { class: 'more', href: '#jobs' }, '← Job 목록'), h('h2', {}, want)), h('p', { class: 'error' }, e.message))
+      return
+    }
+    if (sel.jobInfo !== want || handsOn($('job-info')) || !changed('jobinfo', d)) return
+    const j = d.job
+    const box = $('job-info')
+    box.hidden = false
+    const running = d.runs[0]?.status === 'running'
+    const how = [j.model, j.effort].filter(Boolean).join(' · ') || '기본 모델'
+    fill(box,
+      h('a', { class: 'more dback', href: '#jobs' }, '← Job 목록'),
+      h('div', { class: 'dhead' },
+        h('h2', {}, j.name), h('code', { class: 'sub' }, j.id),
+        d.runs[0] ? h('a', { class: 'last', href: `#run-${d.runs[0].id}` }, pill(d.runs[0].status), h('span', { class: 'sub' }, `마지막 ${when(d.runs[0].started_at)}`)) : h('span', { class: 'sub' }, '아직 안 돌림'),
+        h('span', { class: 'dacts' },
+          h('button', { class: 'btn quiet', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(j.id)) { changed('jobinfo', null); refreshJobInfo() } } }, '고치기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', onclick: async () => { if (await window.HFEdit.deleteJob(j.id, j.name)) go('#jobs') } }, '지우기'),
+          h('button', { class: 'btn', type: 'button', disabled: running, onclick: () => runJob(j.id) }, running ? '도는 중' : '실행'))),
+      schedLine(d.schedule, () => runJob(j.id)),
+      sect('최근 30번', statTiles(d.stats, '최근 실행 요약')),
+      sect('어떻게 도나',
+        h('dl', { class: 'meta dmeta' },
+          item('일할 폴더', j.folder ? h('code', {}, HF.tilde(j.folder)) : '부를 세션의 폴더'),
+          item('부를 세션', d.session
+            ? h('span', {}, h('a', { href: `#session-${d.session.sid}` }, d.session.title || d.session.sid.slice(0, 8)), d.session.exists ? ' (그 대화를 복사해 이어 가요)' : h('span', { class: 'warn-text' }, ' (대화 기록이 없어 새로 시작해요)'))
+            : '없음 (새 대화로 시작)'),
+          item(d.session ? '세션이 없을 때 모델' : '모델', how),
+          item('시간 제한', `${Math.round(j.timeout_secs / 60)}분`),
+          item('실패하면', j.retry ? `${j.retry}번 다시 해 봄` : '다시 하지 않음'),
+          item('확인 명령', j.check ? h('code', {}, j.check) : '없음'),
+          item('결과물', j.artifacts.length ? chips(j.artifacts) : '모으지 않음'),
+          item('묻지 않고 쓸 도구', chips(j.tools)),
+          item('막는 도구', chips(j.deny, 'deny')))),
+      sect('지시문', h('pre', { class: 'dprompt' }, j.prompt)),
+      sect('쓰이는 워크플로우', d.used_in.length
+        ? h('ul', { class: 'dused' }, d.used_in.map((f) => h('li', {}, h('a', { href: `#wf-${encodeURIComponent(f.id)}` }, f.name), h('span', { class: 'sub' }, `  단계 ${f.steps.join(', ')}`))))
+        : h('p', { class: 'sub' }, '워크플로우에서 쓰지 않아요. 혼자 돌리거나 예약으로 돌아요.')),
+      d.artifacts?.list?.length ? sect(`마지막 성공의 결과물 (실행 #${d.artifacts.run})`, artifactsBlock(`jobinfo-${j.id}`, d.artifacts.list)) : null,
+      sect('최근 실행', runRows(d.runs, (r) => `#run-${r.id}`, (r) => `#${r.id}${r.error ? ` · ${r.error}` : ''}`)))
+  }
+
+  async function refreshFlowInfo() {
+    const want = sel.flowInfo
+    let d
+    try { d = await api(`/api/flow/info?id=${encodeURIComponent(want)}`) } catch (e) {
+      if (sel.flowInfo !== want) return
+      $('flow-info').hidden = false
+      fill($('flow-info'), h('div', { class: 'dhead' }, h('a', { class: 'more', href: '#flows' }, '← 워크플로우 목록'), h('h2', {}, want)), h('p', { class: 'error' }, e.message))
+      return
+    }
+    if (sel.flowInfo !== want || handsOn($('flow-info')) || !changed('flowinfo', [d, sel.infoStep])) return
+    const f = d.flow
+    const box = $('flow-info')
+    box.hidden = false
+    const running = d.runs[0]?.status === 'running'
+    const jobName = (s) => (s.kind === 'approve' ? '승인' : d.jobs[s.job]?.name || s.job)
+    const OVR = { session: '부를 세션', folder: '폴더', model: '모델', effort: 'effort' }
+    const overrides = (s) => Object.keys(OVR).filter((k) => s[k])
+    // 그래프용 단계 (정의라 상태 없음)
+    const gsteps = f.steps.map((s) => ({ step_id: s.id, needs: s.needs, status: 'pending', kind: s.kind, title: jobName(s), s }))
+    const subOf = (g) => {
+      const s = g.s
+      if (s.kind === 'approve') { const m = s.message || '다음으로 넘어갈까요?'; return m.length > 40 ? `${m.slice(0, 40)}…` : m }
+      const o = overrides(s)
+      return [s.id, o.length ? `이 단계만: ${o.map((k) => OVR[k]).join('·')}` : null, s.context === 'fresh' ? '새 대화' : null].filter(Boolean).join(' · ')
+    }
+    const pickInfo = (id) => { sel.infoStep = sel.infoStep === id ? null : id; changed('flowinfo', null); refreshFlowInfo() }
+    const st = f.steps.find((s) => s.id === sel.infoStep)
+    const stepCard = (s) => {
+      if (s.kind === 'approve') {
+        return h('div', { class: 'dstep' }, h('h4', {}, `✋ 승인 칸 · ${s.id}`), h('p', {}, s.message || '다음으로 넘어갈까요?'),
+          h('p', { class: 'sub' }, `앞 단계: ${s.needs.join(', ') || '없음'}. 사람이 승인하면 다음 단계로, 거절하면 워크플로우가 멈춰요. 승인할 때 남긴 메모는 다음 단계에 전해져요.`))
+      }
+      const j = d.jobs[s.job] || {}
+      const val = (k, base) => (s[k] ? h('span', {}, h('b', {}, k === 'session' && s[k] === 'none' ? '부르지 않음' : k === 'folder' ? HF.tilde(s[k]) : s[k]), h('span', { class: 'sub' }, ' (이 단계만)')) : base)
+      return h('div', { class: 'dstep' },
+        h('h4', {}, `▶ ${jobName(s)} · ${s.id}`, h('a', { class: 'more', href: `#job-${encodeURIComponent(s.job)}` }, 'Job 자세히')),
+        h('dl', { class: 'meta dmeta' },
+          item('앞 단계', s.needs.join(', ') || '없음 (처음에 시작)'),
+          item('대화', s.context === 'fresh' ? '새 대화로 시작' : s.needs.length ? '앞 단계 대화를 이어 감' : '새 대화로 시작'),
+          item('부를 세션', val('session', j.session ? j.session.slice(0, 8) : '없음')),
+          item('폴더', val('folder', j.folder ? HF.tilde(j.folder) : '부를 세션의 폴더')),
+          item('모델·effort', s.model || s.effort ? h('span', {}, h('b', {}, [s.model || j.model, s.effort || j.effort].filter(Boolean).join(' · ')), h('span', { class: 'sub' }, ' (이 단계만)')) : [j.model, j.effort].filter(Boolean).join(' · ') || '기본 모델')),
+        j.prompt ? h('pre', { class: 'dprompt short' }, j.prompt) : null)
+    }
+    fill(box,
+      h('a', { class: 'more dback', href: '#flows' }, '← 워크플로우 목록'),
+      h('div', { class: 'dhead' },
+        h('h2', {}, f.name), h('code', { class: 'sub' }, f.id),
+        d.runs[0] ? h('a', { class: 'last', href: `#flow-${d.runs[0].id}` }, pill(d.runs[0].waiting ? 'waiting' : d.runs[0].status), h('span', { class: 'sub' }, `마지막 ${when(d.runs[0].started_at)}`)) : h('span', { class: 'sub' }, '아직 안 돌림'),
+        h('span', { class: 'dacts' },
+          h('a', { class: 'btn quiet linkbtn', href: `#flowedit-${encodeURIComponent(f.id)}` }, '고치기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', onclick: async () => { if (await window.HFEdit.removeFlow(f.id, f.name, d.downstream)) go('#flows') } }, '지우기'),
+          h('button', { class: 'btn', type: 'button', disabled: running, onclick: () => runFlow(f.id) }, running ? '도는 중' : '실행'))),
+      schedLine(d.schedule, () => runFlow(f.id)),
+      d.upstream ? h('p', { class: 'sub flink' }, '← ', h('a', { href: `#wf-${encodeURIComponent(d.upstream.id)}` }, d.upstream.name), ` 이(가) ${WHEN[d.upstream.when] || '끝나면'} 이어서 시작`) : null,
+      d.downstream.length ? h('p', { class: 'sub flink' }, '끝나면 → ', ...d.downstream.flatMap((x, i) => [i ? ', ' : '', h('a', { href: `#wf-${encodeURIComponent(x.id)}` }, x.name), x.when !== 'success' ? ` (${WHEN[x.when]})` : ''])) : null,
+      sect('최근 30번', statTiles(d.stats, '최근 실행 요약')),
+      sect(`단계 ${f.steps.length}개`,
+        graph(gsteps, { def: true, sel: sel.infoStep, sub: subOf, pick: pickInfo }),
+        st ? stepCard(st) : h('p', { class: 'sub' }, '단계를 누르면 그 단계가 어떻게 도는지(쓰는 Job, 이 단계만 바꾼 설정, 지시문)가 여기에 보여요. 같은 줄의 단계는 동시에 돌아요.')),
+      sect('최근 실행', runRows(d.runs, (r) => `#flow-${r.id}`, (r) => `#${r.id}${r.error ? ` · ${r.error}` : ''}`)))
+  }
+
   // ── Job ──
 
 
@@ -759,7 +910,7 @@
     const rows = data.jobs.map(({ job, last_run: last, schedule: sc, session: ses }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
-          h('div', { class: 'title' }, job.name),
+          h('a', { class: 'title tlink', href: `#job-${encodeURIComponent(job.id)}` }, job.name),
           h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder || '부를 세션의 폴더에서 일해요'}`),
           jobRunLine(job, ses),
           job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null,
@@ -768,6 +919,7 @@
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
+          h('a', { class: 'btn quiet linkbtn', href: `#job-${encodeURIComponent(job.id)}` }, '자세히'),
           h('button', { class: 'btn quiet', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) { changed('jobs', null); refreshJobs() } } }, '고치기'),
           h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) { changed('jobs', null); refreshJobs() } } }, '지우기'),
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행'))))
@@ -817,7 +969,8 @@
         h('h2', {}, title || r.job_name),
         pill(r.status),
         r.status === 'running' ? h('button', { class: 'btn ghost', type: 'button', onclick: () => stopRun(r.id) }, '멈추기') : null,
-        jobLink ? h('a', { class: 'more', href: `#run-${r.id}` }, 'Job 화면에서 보기') : null),
+        jobLink ? h('a', { class: 'more', href: `#run-${r.id}` }, 'Job 화면에서 보기') : null,
+        h('a', { class: 'more', href: `#job-${encodeURIComponent(r.job_id)}` }, 'Job 자세히')),
       h('dl', { class: 'meta' },
         item('실행', `#${r.id}`),
         item('시작', when(r.started_at)),
@@ -876,7 +1029,11 @@
     busy = true
     try {
       const jobs = [refreshStatus(), refreshWaiting()]
-      if (sel.view === 'flows') {
+      if (sel.view === 'flows' && sel.flowInfo) {
+        jobs.push(refreshFlowInfo())
+      } else if (sel.view === 'jobs' && sel.jobInfo) {
+        jobs.push(refreshJobInfo())
+      } else if (sel.view === 'flows') {
         jobs.push(refreshFlows(), refreshFlowRuns())
         if (sel.flowRun && (!shownFlow || shownFlow.status === 'running')) jobs.push(refreshFlowDetail())
       } else if (sel.view === 'jobs') {

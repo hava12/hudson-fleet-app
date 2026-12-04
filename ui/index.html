@@ -80,6 +80,8 @@
       </header>
       <!-- 그래프 편집기 (#flowedit-<id>, 새 것은 #flowedit). 열려 있으면 아래 목록은 숨긴다 -->
       <section id="flow-editor" class="card fedcard" hidden></section>
+      <!-- 워크플로우 상세 보기 (#wf-<id>). 열려 있으면 아래 목록은 숨긴다 -->
+      <section id="flow-info" class="card dinfo" aria-live="polite" hidden></section>
       <div class="cols" id="flow-lists">
         <section class="card" aria-labelledby="flows-title">
           <div class="chead2"><h2 id="flows-title">저장한 워크플로우</h2><a class="btn sm linkbtn" href="#flowedit">+ 새 워크플로우</a></div>
@@ -100,7 +102,9 @@
         <nav class="vtabs" aria-label="Workflows 보기"><a href="#flows">워크플로우</a><a href="#jobs" class="on" aria-current="page">Job</a></nav>
         <p class="lead">Job 은 Claude 에게 맡길 일 하나씩이에요. 바로 돌리거나, 예약하거나, 워크플로우의 단계로 써요.</p>
       </header>
-      <div class="cols">
+      <!-- Job 상세 보기 (#job-<id>). 열려 있으면 아래 목록은 숨긴다 -->
+      <section id="job-info" class="card dinfo" aria-live="polite" hidden></section>
+      <div class="cols" id="job-lists">
         <section class="card" aria-labelledby="jobs-title">
           <div class="chead2"><h2 id="jobs-title">저장한 Job</h2><button id="job-new" class="btn sm" type="button">+ 새 Job</button></div>
           <div id="jobs" class="list"></div>

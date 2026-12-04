@@ -638,6 +638,28 @@ impl Db {
         self.query(&format!("SELECT {FLOW_COLS} FROM flow_runs WHERE id = ?1"), params![id], flow_row).pop()
     }
 
+    /// 한 Job 의 실행들, 새것부터
+    pub fn runs_for_job(&self, job_id: &str, limit: i64) -> Vec<Run> {
+        self.query(&format!("SELECT {COLS} FROM runs WHERE job_id = ?1 ORDER BY id DESC LIMIT ?2"), params![job_id, limit], row)
+    }
+
+    /// 워크플로우 실행 하나에 든 비용: 그 단계들의 Job 실행 비용 합 (아무것도 모르면 None)
+    pub fn flow_run_cost(&self, id: i64) -> Option<f64> {
+        self.conn()
+            .query_row(
+                "SELECT sum(r.cost_usd) FROM flow_steps s JOIN runs r ON r.id = s.run_id WHERE s.flow_run_id = ?1",
+                params![id],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// 한 워크플로우의 실행들, 새것부터
+    pub fn flow_runs_for(&self, flow_id: &str, limit: i64) -> Vec<FlowRun> {
+        self.query(&format!("SELECT {FLOW_COLS} FROM flow_runs WHERE flow_id = ?1 ORDER BY id DESC LIMIT ?2"), params![flow_id, limit], flow_row)
+    }
+
     pub fn recent_flow_runs(&self, limit: i64) -> Vec<FlowRun> {
         self.query(&format!("SELECT {FLOW_COLS} FROM flow_runs ORDER BY id DESC LIMIT ?1"), params![limit], flow_row)
     }
