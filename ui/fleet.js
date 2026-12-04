@@ -1532,7 +1532,7 @@ window.HFViews = (() => {
     }
     if (tools) out.push(toolBox(tools))
     for (const p of pending) {
-      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : p.via === 'term' ? (p.started ? '앱 터미널로 이어 열고 보냈어요' : '터미널에 쳐 넣었어요') : '전달했어요. 답을 기다려요'
+      const state = p.state === 'sending' ? (app ? '보내는 중…' : '보내는 중… (몇 초 걸려요)') : p.state === 'failed' ? p.error : p.via === 'app' ? (p.started ? '앱 세션으로 이어서 열고 보냈어요' : '보냈어요') : p.via === 'term' ? (p.started ? '앱 터미널로 이어 열고 보냈어요' : '터미널에 입력했어요') : '전달했어요. 답을 기다려요'
       out.push(h('div', { class: `msg me pend${p.state === 'failed' ? ' fail' : ''}` }, h('span', { class: 'who' }, app ? '나' : '나 (앱에서)'), h('div', { class: 'bub' }, p.text), h('span', { class: 'who' }, state)))
     }
     return out
@@ -1595,7 +1595,7 @@ window.HFViews = (() => {
   }
 
   // ── 도우미: 이 세션(Claude)이 일을 맡길 다른 에이전트 세션(Codex)을 연결하고, 부탁을 카드로 보인다 ──
-  // Claude 는 작업 기록 도구의 helper_ask 로 부탁하고, 앱이 도우미 터미널에 쳐 넣은 뒤 답과 만든 그림 경로를 돌려준다
+  // Claude 는 작업 기록 도구의 helper_ask 로 부탁하고, 앱이 도우미 터미널에 입력한 뒤 답과 만든 그림 경로를 돌려준다
   const ASK_LABEL = { queued: '차례를 기다리는 중', starting: '도우미를 띄우는 중', sent: '보냄', working: '일하는 중', waiting: '도우미가 허락을 기다려요', done: '끝남', failed: '실패', cancelled: '취소됨' }
   const askActive = (a) => !['done', 'failed', 'cancelled'].includes(a.status)
   const dismissed = new Set()
@@ -1662,7 +1662,7 @@ window.HFViews = (() => {
     const open = sst.list.filter((x) => x.live && x.term && x.agent === 'codex' && x.sid !== owner)
     const r = await HF.ask({
       title: '도우미 연결', wide: true, ok: '연결',
-      body: '이 세션(Claude)이 일을 맡길 Codex 세션을 연결해요. Claude 는 역할에 맞는 일(예: 그림)을 그 세션에 부탁하고, 앱이 그 터미널에 쳐 넣은 뒤 답과 만든 그림 파일 경로를 Claude 에게 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.',
+      body: '이 세션(Claude)이 일을 맡길 Codex 세션을 연결해요. Claude 는 역할에 맞는 일(예: 그림)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답과 만든 그림 파일 경로를 Claude 에게 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.',
       fields: [
         { label: '역할 이름 (Claude 에게 보여요)', value: '', placeholder: '예: 그림 그리기' },
         { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '열린 Codex 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${lastDir(x.cwd)}` }))], value: open[0]?.sid || '' },
@@ -1711,7 +1711,7 @@ window.HFViews = (() => {
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
     const err = d.host?.error || d.host_error
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
-      : termId ? '앱 터미널에서 도는 세션이에요. 여기 적은 말은 그 터미널에 직접 쳐 넣어요 (/ 명령도 돼요). 터미널에 허락·보기 고르기가 뜨면 위에 카드로 보여요.'
+      : termId ? '앱 터미널에서 도는 세션이에요. 여기 적은 말은 그 터미널에 그대로 입력해요 (/ 명령도 돼요). 터미널에 허락·보기 고르기가 뜨면 위에 카드로 보여요.'
       : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. 허락이 필요한 일은 이 위에 카드로 물어요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
         : `끝난 세션이에요. 보내면 같은 번호를 앱 터미널로 이어 열고 그 말을 보내요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`

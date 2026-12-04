@@ -5,7 +5,7 @@
 //! - 기존과 달리 앱 서버를 거치지 않고 같은 DB 에 바로 적는다. 앱이 꺼져 있어도 기록된다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
-//! - 도우미 도구(helper_*)는 앱이 도우미 터미널에 쳐 넣어야 해서 앱 서버(127.0.0.1:포트)에 묻는다. 앱이 꺼져 있으면 쓸 수 없다.
+//! - 도우미 도구(helper_*)는 앱이 도우미 터미널에 입력해야 해서 앱 서버(127.0.0.1:포트)에 묻는다. 앱이 꺼져 있으면 쓸 수 없다.
 
 use crate::Config;
 use fleet_core::{db::Db, job::expand, records::py_json};
