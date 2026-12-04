@@ -18,7 +18,7 @@ use crate::{
     job::{Job, home},
     now,
     records::{cut, rows_json},
-    runner::{Launch, Runner, SESSION_VARS},
+    runner::{Launch, Runner},
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use std::{
     collections::HashSet,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -271,7 +271,7 @@ impl Assigner {
         if power != "edit" {
             p.push_str("- 파일을 바꾸지 말고 조사·정리만 하세요.\n");
         }
-        p.push_str("- 사람이 정해야 할 것이 있으면 추측해서 진행하지 말고, 무엇을 정해야 하는지 적고 멈추세요.\n");
+        p.push_str("- 사람이 정하거나 답해야 할 것이 있으면 추측해서 진행하지 말고, 마지막 답의 '정할 것:' 아래에 한 줄씩 묻고 멈추세요. 사람이 답하면 같은 대화로 이어서 합니다.\n");
         p.push_str(FORMAT);
         p
     }
@@ -359,10 +359,9 @@ impl Assigner {
         }))
     }
 
-    /// 고른 세션(sid, 없으면 새 세션)에 작업 하나를 요청한다. `claude --bg [--resume <sid>] "요청"` 을 그 세션의 폴더에서 돌린다.
-    /// extra: 고른 모델·effort (talk::model_args)
-    pub fn request(&self, task_id: i64, sid: Option<&str>, message: &str, extra: &[String], is_live: &dyn Fn(&str) -> bool) -> Result<Value, String> {
-        let _g = self.lock();
+    /// 세션에 요청할 준비: 요청할 수 있는 일인지 보고 (그 세션의 폴더, 보낼 요청 글). sid 가 없으면 새 세션을 열 폴더.
+    /// 실제로 보내는 것(앱 터미널에 입력하거나 이어 열기)은 앱 서버가 하고, 보낸 뒤 record_request 로 적는다
+    pub fn request_plan(&self, task_id: i64, sid: Option<&str>, message: &str) -> Result<(String, String), String> {
         let t = self.task(task_id)?;
         if !["todo", "stopped"].contains(&t.status.as_str()) {
             return Err("남은 일(할 일·중단)만 요청할 수 있어요".into());
@@ -370,40 +369,25 @@ impl Assigner {
         if self.active_for(task_id).is_some() {
             return Err("맡겨서 도는 중이에요. 맡긴 일을 그만둔 뒤 요청하세요".into());
         }
-        let (folder, resume, mut kind) = match sid.filter(|s| !s.is_empty()) {
+        let folder = match sid.filter(|s| !s.is_empty()) {
             Some(sid) => {
                 let tr = self.transcript(sid).ok_or("그 세션의 대화 기록을 찾지 못했어요")?;
-                let folder = Self::cwd_of(&tr).filter(|p| Path::new(p).is_dir()).ok_or("그 세션의 폴더를 찾지 못했어요")?;
-                (folder, Some(sid.to_string()), if is_live(sid) { "copy" } else { "continue" })
+                Self::cwd_of(&tr).filter(|p| Path::new(p).is_dir()).ok_or("그 세션의 폴더를 찾지 못했어요")?
             }
-            None => (self.plan(&t, "fresh")?.folder, None, "new"),
+            None => self.plan(&t, "fresh")?.folder,
         };
-        let mut cmd = Command::new(self.runner.claude_bin());
-        cmd.arg("--bg");
-        if let Some(r) = &resume {
-            cmd.args(["--resume", r]);
-        }
-        cmd.args(extra).arg(Self::request_prompt(&t, message)).current_dir(&folder).stdin(Stdio::null());
-        // 이 앱이 Claude Code 세션 안에서 떴어도 바깥 세션으로 띄운다
-        for v in SESSION_VARS {
-            cmd.env_remove(v);
-        }
-        let out = cmd.output().map_err(|e| format!("claude 를 실행하지 못했어요: {e}"))?;
-        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        if text.contains("not trusted") {
-            return Err(format!(
-                "이 폴더는 아직 Claude Code 가 신뢰하지 않아요: {folder}\n터미널에서 그 폴더로 가 claude 를 한 번 열고 신뢰를 허락한 뒤 다시 요청하세요"
-            ));
-        }
-        let bg = parse_bg_id(&text).ok_or_else(|| format!("세션을 띄우지 못했어요: {}", cut(text.trim(), 300)))?;
-        if kind == "continue" && text.to_lowercase().contains("copy") {
-            kind = "copy";
-        }
-        let target = if kind == "continue" { resume.clone() } else { self.find_session(&bg) };
+        Ok((folder, Self::request_prompt(&t, message)))
+    }
+
+    /// 보낸 요청을 적는다 → 요청 번호. kind: term(앱 터미널의 그 세션에 입력) · continue(끝난 세션을 앱 터미널로 이어 엶) ·
+    /// move(앱 밖의 세션을 앱 터미널로 옮겨 엶) · new(새 세션). 멈춤이던 일은 할 일로 되돌린다
+    pub fn record_request(&self, task_id: i64, sid: Option<&str>, folder: &str, kind: &str, message: &str) -> Result<i64, String> {
+        let _g = self.lock();
+        let t = self.task(task_id)?;
         let c = self.db.conn();
         c.execute(
-            "INSERT INTO requests (task_id, sid, bg_id, folder, kind, message, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![task_id, target, bg, folder, kind, (!message.trim().is_empty()).then(|| cut(message.trim(), 2000)), now()],
+            "INSERT INTO requests (task_id, sid, bg_id, folder, kind, message, created_at) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6)",
+            params![task_id, sid, folder, kind, (!message.trim().is_empty()).then(|| cut(message.trim(), 2000)), now()],
         )
         .map_err(|e| e.to_string())?;
         let id = c.last_insert_rowid();
@@ -411,26 +395,7 @@ impl Assigner {
         if t.status == "stopped" {
             self.db.set_task(task_id, "human", Some("todo"), None, None, None, None, None, None, None, false);
         }
-        Ok(json!({ "id": id, "bg_id": bg, "sid": target, "kind": kind, "folder": folder, "attach": format!("claude attach {bg}") }))
-    }
-
-    /// 방금 띄운 뒤의 세션(짧은 번호)의 세션 id. claude agents 목록에 나타날 때까지 잠깐 기다린다
-    fn find_session(&self, bg: &str) -> Option<String> {
-        for _ in 0..8 {
-            let mut cmd = Command::new(self.runner.claude_bin());
-            cmd.args(["agents", "--json", "--all"]).current_dir(home()).stdin(Stdio::null());
-            for v in SESSION_VARS {
-                cmd.env_remove(v);
-            }
-            if let Ok(o) = cmd.output()
-                && let Ok(Value::Array(a)) = serde_json::from_slice::<Value>(&o.stdout)
-                && let Some(s) = a.iter().find(|s| s["id"] == bg).and_then(|s| s["sessionId"].as_str())
-            {
-                return Some(s.to_string());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(400));
-        }
-        None
+        Ok(id)
     }
 
     /// 작업 하나를 맡긴다. mode: continue(그 일을 남긴 세션 이어서) · fresh, power: edit(고치기) · read(조사만)
@@ -473,6 +438,7 @@ impl Assigner {
             return;
         }
         let (summary, details) = parse_result(run.result.as_deref().unwrap_or(""));
+        let questions = parse_questions(run.result.as_deref().unwrap_or(""));
         let summary = summary.or_else(|| match run.status.as_str() {
             "stopped" => Some("멈춤".to_string()),
             "failed" => Some(format!("실패: {}", run.error.clone().unwrap_or_default())),
@@ -482,9 +448,9 @@ impl Assigner {
             .db
             .conn()
             .execute(
-                "UPDATE assignments SET state = 'review', result = ?1, details = ?2, updated_at = ?3
+                "UPDATE assignments SET state = 'review', result = ?1, details = ?2, questions = ?5, updated_at = ?3
                  WHERE run_id = ?4 AND state = 'running'",
-                params![summary, serde_json::to_string(&details).ok(), now(), run_id],
+                params![summary, serde_json::to_string(&details).ok(), now(), run_id, (!questions.is_empty()).then(|| serde_json::to_string(&questions).unwrap_or_default())],
             )
             .unwrap_or(0);
         if changed == 0 {
@@ -568,24 +534,27 @@ impl Assigner {
                 }
                 self.set_state(id, "done", t0)?;
             }
-            "return" => {
+            "return" | "answer" => {
+                let answer = action == "answer";
                 if state != "review" {
-                    return Err("확인 대기인 맡긴 일만 돌려보낼 수 있어요".into());
+                    return Err(if answer { "확인 대기인 맡긴 일에만 답할 수 있어요" } else { "확인 대기인 맡긴 일만 돌려보낼 수 있어요" }.into());
                 }
-                let feedback = feedback.map(str::trim).filter(|f| !f.is_empty()).ok_or("돌려보낼 때는 의견을 적어 주세요")?;
+                let feedback = feedback.map(str::trim).filter(|f| !f.is_empty()).ok_or(if answer { "답을 적어 주세요" } else { "돌려보낼 때는 의견을 적어 주세요" })?;
                 let t = self.task(task_id)?;
                 let power = a["power"].as_str().unwrap_or("edit").to_string();
                 let folder = a["folder"].as_str().unwrap_or("").to_string();
                 let last = run_id.and_then(|r| self.db.get(r));
                 let resume = last.as_ref().and_then(|r| r.session_id.clone());
-                let prompt = match &resume {
-                    // 앞 실행의 대화를 이어서: 의견만 준다
-                    Some(_) => format!(
+                let prompt = match (&resume, answer) {
+                    // 앞 실행의 대화를 이어서: 의견(답)만 준다
+                    (Some(_), false) => format!(
                         "[돌려보냄] 작업 #{} 의 결과를 사람이 확인하고 돌려보냈습니다.\n사람의 의견: {feedback}\n\n의견대로 고치세요. 지킬 것은 앞과 같습니다.\n{FORMAT}",
                         t.id
                     ),
-                    // 대화를 이을 수 없으면 처음 지시에 의견을 붙인다
-                    None => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power)),
+                    (Some(_), true) => format!("[답] 작업 #{} 에서 물은 것에 사람이 답했습니다.\n사람의 답: {feedback}\n\n이 답대로 이어서 하세요. 지킬 것은 앞과 같습니다.\n{FORMAT}", t.id),
+                    // 대화를 이을 수 없으면 처음 지시에 붙인다
+                    (None, false) => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power)),
+                    (None, true) => format!("{}\n[답] 앞서 물은 것에 대한 사람의 답: {feedback}\n", Self::prompt(&t, &power)),
                 };
                 let job = Self::job(&t, &folder, &power, prompt);
                 let new_run = self.runner.start_with(job, Launch { resume, ..Launch::default() })?;
@@ -597,7 +566,7 @@ impl Assigner {
                     .conn()
                     .execute(
                         "UPDATE assignments SET state = 'running', run_id = ?1, feedback = ?2, rounds = rounds + 1,
-                           result = NULL, details = NULL, updated_at = ?3 WHERE id = ?4",
+                           result = NULL, details = NULL, questions = NULL, updated_at = ?3 WHERE id = ?4",
                         params![new_run, all, t0, id],
                     )
                     .map_err(|e| e.to_string())?;
@@ -612,7 +581,7 @@ impl Assigner {
                 }
                 self.set_state(id, "cancelled", t0)?;
             }
-            _ => return Err("approve·return·cancel 만 됩니다".into()),
+            _ => return Err("approve·return·answer·cancel 만 됩니다".into()),
         }
         self.count_changed();
         self.row(id)
@@ -626,7 +595,7 @@ impl Assigner {
             .map_err(|e| e.to_string())
     }
 
-    const LIST: &'static str = "SELECT a.id, a.task_id, a.run_id, a.mode, a.power, a.folder, a.state, a.result, a.details, a.feedback,
+    const LIST: &'static str = "SELECT a.id, a.task_id, a.run_id, a.mode, a.power, a.folder, a.state, a.result, a.details, a.questions, a.feedback,
               a.rounds, a.created_at, a.updated_at, coalesce(t.text, '(지운 작업)') AS text, t.project_id, p.name AS project,
               r.status AS run_status, r.started_at AS run_started, r.ended_at AS run_ended
          FROM assignments a
@@ -670,16 +639,8 @@ impl Assigner {
 }
 
 /// 맡긴 claude 의 마지막 답 형식
-const FORMAT: &str = "\n마지막 답은 이렇게 끝내세요:\n결과: (한 줄. 무엇을 했는지, 못 했으면 왜인지)\n한 일:\n- (한 일 1~3줄)\n";
+const FORMAT: &str = "\n마지막 답은 이렇게 끝내세요:\n결과: (한 줄. 무엇을 했는지, 못 했으면 왜인지)\n한 일:\n- (한 일 1~3줄)\n정할 것:\n- (사람이 정하거나 답해야 할 것을 한 줄에 하나씩. 없으면 '정할 것:' 줄도 빼세요)\n";
 
-/// `claude --bg` 출력에서 뒤의 세션 짧은 번호 ("backgrounded · a3ecd4b0", 없으면 "claude attach a3ecd4b0")
-pub(crate) fn parse_bg_id(text: &str) -> Option<String> {
-    let token = |rest: &str| rest.split_whitespace().next().map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-').to_string());
-    text.lines()
-        .find_map(|l| l.split_once("backgrounded · ").and_then(|(_, r)| token(r)))
-        .or_else(|| text.lines().find_map(|l| l.split_once("claude attach ").and_then(|(_, r)| token(r))))
-        .filter(|t| !t.is_empty())
-}
 
 fn decode_details(r: &mut Value) {
     let d = r["details"].as_str().and_then(|d| serde_json::from_str::<Value>(d).ok()).unwrap_or(json!([]));
@@ -712,6 +673,37 @@ pub fn parse_result(text: &str) -> (Option<String>, Vec<String>) {
         }
     }
     (summary, details)
+}
+
+/// 마지막 답의 "정할 것:" 아래 질문들 (사람이 답해야 이어 갈 수 있는 것). 자리 표시 글은 뺀다
+pub fn parse_questions(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut on = false;
+    for line in text.lines() {
+        let l = line.trim().trim_matches('*').trim();
+        if l.starts_with("정할 것") {
+            on = true;
+            let rest = l.trim_start_matches("정할 것").trim_start_matches([' ', ':']).trim();
+            if !rest.is_empty() && !rest.starts_with('(') && rest != "없음" {
+                out.push(cut(rest, 300));
+            }
+            continue;
+        }
+        if !on {
+            continue;
+        }
+        match l.strip_prefix("- ").or_else(|| l.strip_prefix("• ")).or_else(|| l.strip_prefix("* ")).or_else(|| l.split_once(". ").filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit())).map(|(_, r)| r)) {
+            Some(q) => {
+                let q = q.trim();
+                if !q.is_empty() && !(q.starts_with('(') && q.ends_with(')')) && q != "없음" && out.len() < 10 {
+                    out.push(cut(q, 300));
+                }
+            }
+            None if l.is_empty() => {}
+            None => on = false,
+        }
+    }
+    out
 }
 
 fn git(folder: &str, args: &[&str]) -> Option<String> {
@@ -862,41 +854,28 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         .unwrap();
         let work = b.dir.join("work").to_string_lossy().into_owned();
         let pv = b.asg.request_preview(task, &[]).unwrap();
-        assert_eq!((pv["sessions"][0]["sid"].as_str(), pv["sessions"][0]["how"].as_str()), (Some(SID), Some("continue")));
+        assert_eq!(pv["sessions"][0]["sid"].as_str(), Some(SID));
         assert_eq!(pv["sessions"][0]["folder"], work);
         assert_eq!(pv["fresh"]["ok"], true);
-        // 끝난 세션: 같은 세션 번호로 이어서
-        let r = b.asg.request(task, Some(SID), "표 2 도 봐 줘", &[], &|_| false).unwrap();
-        assert_eq!((r["kind"].as_str(), r["bg_id"].as_str(), r["sid"].as_str()), (Some("continue"), Some("fakebg01"), Some(SID)));
-        assert_eq!(r["attach"], "claude attach fakebg01");
-        let log = std::fs::read_to_string(b.dir.join("bg.log")).unwrap();
-        assert!(log.starts_with(&format!("ARGS --bg --resume {SID} [hudson-fleet 요청] 작업 기록에 남은 일 #{task} ")), "{log}");
+        // 그 세션의 폴더와 보낼 요청 글
+        let (folder, prompt) = b.asg.request_plan(task, Some(SID), "표 2 도 봐 줘").unwrap();
+        assert_eq!(folder, work);
+        assert!(prompt.starts_with(&format!("[hudson-fleet 요청] 작업 기록에 남은 일 #{task} ")), "{prompt}");
         for want in ["# 보고서를 고친다", "## 완료 조건\n- [ ] 숫자가 맞다", "지난번에 멈춘 이유: 결정 필요", "표 2 도 봐 줘", "task_start 로 새로 만들지 마세요"] {
-            assert!(log.contains(want), "{want} 없음: {log}");
+            assert!(prompt.contains(want), "{want} 없음: {prompt}");
         }
-        assert!(log.contains(&format!("task_update(id={task}, status=\"done\")")));
-        assert!(log.contains(&format!("CWD {work}")) || log.contains(&format!("CWD /private{work}")), "{log}");
-        // 멈춘 일은 요청하면 남은 일로 돌아온다
+        assert!(prompt.contains(&format!("task_update(id={task}, status=\"done\")")));
+        // 새 세션은 일의 폴더
+        assert!(b.asg.request_plan(task, None, "").is_ok());
+        // 보낸 뒤 적기: 멈춘 일은 남은 일로 돌아온다
+        b.asg.record_request(task, Some(SID), &folder, "continue", "표 2 도 봐 줘").unwrap();
         assert_eq!(b.db.saved_tasks(SID)[0]["status"], "todo");
-        // 열려 있는 세션: 복사본, 세션 id 는 claude agents 목록에서 찾는다
-        let r = b.asg.request(task, Some(SID), "", &[], &|_| true).unwrap();
-        assert_eq!((r["kind"].as_str(), r["sid"].as_str()), (Some("copy"), Some("99999999-2222-3333-4444-555555555555")));
-        // 새 세션, 모델·effort 를 골라서
-        let extra = crate::talk::model_args(Some("sonnet"), Some("high")).unwrap();
-        let r = b.asg.request(task, None, "", &extra, &|_| false).unwrap();
-        assert_eq!(r["kind"], "new");
-        assert!(std::fs::read_to_string(b.dir.join("bg.log")).unwrap().starts_with("ARGS --bg --model sonnet --effort high [hudson-fleet 요청]"));
-        assert_eq!(rows_json(&b.db.conn(), "SELECT kind FROM requests ORDER BY id", []).len(), 3);
-        // 신뢰하지 않은 폴더
-        std::fs::write(b.dir.join("untrusted"), "").unwrap();
-        assert!(b.asg.request(task, Some(SID), "", &[], &|_| false).unwrap_err().contains("신뢰하지 않아요"));
+        let rows = rows_json(&b.db.conn(), "SELECT sid, kind, message, bg_id FROM requests ORDER BY id", []);
+        assert_eq!((rows[0]["sid"].as_str(), rows[0]["kind"].as_str(), rows[0]["message"].as_str(), rows[0]["bg_id"].is_null()), (Some(SID), Some("continue"), Some("표 2 도 봐 줘"), true));
         // 대화 기록이 없는 세션, 끝난 일
-        assert!(b.asg.request(task, Some("99999999-2222-3333-4444-000000000000"), "", &[], &|_| false).is_err());
+        assert!(b.asg.request_plan(task, Some("99999999-2222-3333-4444-000000000000"), "").is_err());
         b.db.web_task(&json!({ "id": task, "status": "done" }), &|_| false).unwrap();
-        assert!(b.asg.request(task, None, "", &[], &|_| false).unwrap_err().contains("남은 일"));
-        assert_eq!(parse_bg_id("x\nbackgrounded · a3ecd4b0\n"), Some("a3ecd4b0".into()));
-        assert_eq!(parse_bg_id("  claude attach 1f2e3d4c    open"), Some("1f2e3d4c".into()));
-        assert_eq!(parse_bg_id("nothing"), None);
+        assert!(b.asg.request_plan(task, None, "").unwrap_err().contains("남은 일"));
     }
 
     async fn until(what: &str, mut f: impl FnMut() -> bool) {
@@ -931,6 +910,12 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert_eq!(s.as_deref(), Some("로그인 버튼을 고쳤어요"));
         assert_eq!(d, vec!["버튼 색을 바꿨다", "시험을 더했다", "셋째"]);
         assert_eq!(parse_result("형식 없는 답"), (None, vec![]));
+        // 정할 것: 질문 한 줄에 하나, 자리 표시 글·없음은 뺀다
+        let q = parse_questions("결과: 두 안을 만들었어요\n한 일:\n- 안 A·B\n**정할 것:**\n- 색은 A 와 B 중 어느 쪽?\n- (없으면 빼세요)\n2. 배포는 오늘 할까요?\n\n끝");
+        assert_eq!(q, ["색은 A 와 B 중 어느 쪽?", "배포는 오늘 할까요?"]);
+        assert!(parse_questions("결과: 다 했어요\n정할 것:\n- 없음\n").is_empty());
+        assert!(parse_questions("결과: 다 했어요\n한 일:\n- 고침\n").is_empty());
+        assert_eq!(parse_questions("정할 것: 이름을 바꿀까요?"), ["이름을 바꿀까요?"]);
     }
 
     #[tokio::test]

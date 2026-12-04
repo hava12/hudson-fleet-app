@@ -1083,7 +1083,7 @@ impl Db {
                     coalesce(s.my_title, s.title) AS title, s.name, t.created_at, t.updated_at,
                     t.id = (SELECT max(x.id) FROM session_tasks x WHERE x.sid = t.sid
                               AND (x.project_id IS NULL OR x.project_id NOT IN (SELECT id FROM projects WHERE hidden_at IS NOT NULL))) AS last,
-                    a.id AS asg_id, a.state AS asg_state, a.result AS asg_result, a.run_id AS asg_run,
+                    a.id AS asg_id, a.state AS asg_state, a.result AS asg_result, a.questions AS asg_questions, a.run_id AS asg_run,
                     q.id AS req_id, q.sid AS req_sid, q.bg_id AS req_bg, q.kind AS req_kind, q.created_at AS req_at,
                     coalesce(qs.my_title, qs.title, qs.name) AS req_title
              FROM session_tasks t

@@ -78,12 +78,15 @@ window.HFViews = (() => {
   // 남은 일(할 일·중단)을 Claude 에게 넘겨 뒤에서 돌리고, 끝나면 확인 대기로 받아 승인·돌려보내기·그만두기.
 
   const ASTATE = { running: '도는 중', review: '확인 대기', done: '승인함', cancelled: '그만둠' }
-  const apill = (state) => HF.h('span', { class: `pill asg-${state}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), ASTATE[state] || state)
+  // 맡긴 일이 마지막 답의 "정할 것:" 에 남긴 질문들 (있으면 확인 대기가 "답이 필요해요")
+  const asgQs = (a) => { const q = a?.questions; if (Array.isArray(q)) return q; try { return q ? JSON.parse(q) : [] } catch { return [] } }
+  const asgText = (a) => (a.state === 'review' ? (asgQs(a).length ? '답이 필요해요' : '확인 대기') : '맡김: 도는 중')
+  const apill = (state, ask) => HF.h('span', { class: `pill asg-${state}${ask ? ' asg-ask' : ''}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), ask && state === 'review' ? '답이 필요해요' : ASTATE[state] || state)
 
   function assignCtl(t, edit) {
     const { h } = HF
     const a = st.asg[t.id]
-    if (a) return h('a', { class: `pill asg-${a.state}`, href: `#assign-${a.id}`, title: '맡긴 일 보기' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), a.state === 'review' ? '확인 대기' : '맡김: 도는 중')
+    if (a) return h('a', { class: `pill asg-${a.state}${asgQs(a).length ? ' asg-ask' : ''}`, href: `#assign-${a.id}`, title: '맡긴 일 보기' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), asgText(a))
     if (edit !== false && (t.status === 'todo' || t.status === 'stopped')) return h('button', { class: 'btn ghost sm', type: 'button', onclick: () => assignTask(t) }, '맡기기')
     return null
   }
@@ -183,11 +186,20 @@ window.HFViews = (() => {
     const row = (k, v) => h('div', {}, h('dt', {}, k), h('dd', {}, v))
     const RUN = { running: '도는 중', success: '끝남', failed: '실패', stopped: '멈춤' }
     const btn = (action, label, cls) => h('button', { class: cls, type: 'button', onclick: () => decideAssign(d, action) }, label)
+    const qs = asgQs(d)
+    const take = ['running', 'review'].includes(d.state) ? h('button', { class: 'btn ghost', type: 'button', title: '이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요', onclick: () => takeoverAssign(d) }, '앱 터미널에서 이어 하기') : null
     const acts = d.state === 'review'
-      ? [btn('approve', '승인', 'btn'), btn('return', '돌려보내기', 'btn ghost'), btn('cancel', '그만두기', 'btn ghost')]
-      : d.state === 'running' ? [btn('cancel', '멈추고 그만두기', 'btn ghost')] : []
+      ? [btn('approve', '승인', 'btn'), btn('return', '돌려보내기', 'btn ghost'), btn('cancel', '그만두기', 'btn ghost'), take]
+      : d.state === 'running' ? [btn('cancel', '멈추고 그만두기', 'btn ghost'), take] : []
+    const ans = h('textarea', { id: `asg-answer-${d.id}`, rows: 3, placeholder: '답을 적어요. 같은 대화로 이어서 해요' })
+    const ask = d.state === 'review' && qs.length ? h('div', { class: 'aask' },
+      h('h4', {}, '답이 필요해요'),
+      h('ol', {}, qs.map((q) => h('li', {}, q))),
+      ans,
+      h('div', { class: 'acts' }, h('button', { class: 'btn', type: 'button', onclick: () => decideAssign(d, 'answer', ans.value) }, '답하고 이어서'))) : null
     return h('div', { class: 'adetail' },
-      h('div', { class: 'dhead' }, h('h3', {}, d.text), apill(d.state), d.run_id ? h('a', { class: 'more', href: `#run-${d.run_id}` }, '진행 기록 보기') : null),
+      h('div', { class: 'dhead' }, h('h3', {}, d.text), apill(d.state, qs.length), d.run_id ? h('a', { class: 'more', href: `#run-${d.run_id}` }, '진행 기록 보기') : null),
+      ask,
       h('dl', { class: 'meta' },
         row('작업', `#${d.task_id}${d.project ? `, ${d.project}` : ''}`),
         row('방식', d.mode === 'continue' ? '그 일을 남긴 세션 이어서' : '새로 시작'),
@@ -204,10 +216,27 @@ window.HFViews = (() => {
       acts.length ? h('div', { class: 'acts' }, acts) : null)
   }
 
-  // 맡긴 일 승인·돌려보내기·그만두기. 했으면 true
-  async function decideAssign(d, action) {
+  // 맡긴 일을 앱 터미널에서 이어 하기: 그 대화를 앱 터미널로 열고 맡긴 일은 그만둔다 (그 세션이 작업 기록을 닫음)
+  async function takeoverAssign(d) {
+    if (!(await HF.ask({ title: '앱 터미널에서 이어 할까요?', body: `이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요. ${d.state === 'running' ? '도는 실행은 멈추고, ' : ''}맡긴 일은 그만두고 그 세션이 이어서 해요. 끝나면 그 세션이 작업 #${d.task_id} 을 완료로 기록해요.`, ok: '앱 터미널에서 열기' }))) return false
+    try {
+      const q = await HF.api(`/api/assignments/${d.id}/takeover`, {})
+      HF.toast('앱 터미널에서 이어서 열었어요')
+      ast.detail = null
+      HF.changed('assign', null)
+      await loadAssignments()
+      HF.go(`#session-${q.sid}`)
+      return true
+    } catch (e) { HF.toast(e.message); return false }
+  }
+
+  // 맡긴 일 승인·돌려보내기·답하기·그만두기. 했으면 true
+  async function decideAssign(d, action, text) {
     let feedback = null
-    if (action === 'approve') {
+    if (action === 'answer') {
+      feedback = String(text || '').trim()
+      if (!feedback) { HF.toast('답을 적어 주세요'); return false }
+    } else if (action === 'approve') {
       if (!(await HF.ask({ title: '승인할까요?', body: `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`, ok: '승인' }))) return false
     } else if (action === 'return') {
       const r = await HF.ask({ title: '돌려보낼까요?', body: '의견을 붙여 같은 대화를 이어 다시 맡겨요.', ok: '돌려보내기', fields: [{ label: '의견', value: '', multiline: true, placeholder: '예: 버튼 색은 그대로 두고 글자만 바꿔 줘' }] })
@@ -216,7 +245,7 @@ window.HFViews = (() => {
     } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않아요.`, ok: '그만두기', danger: true }))) return false
     try {
       await HF.api(`/api/assignments/${d.id}/decide`, { action, feedback })
-      HF.toast({ approve: '승인했어요. 작업을 완료로 닫았어요', return: '돌려보냈어요. 다시 돌아요', cancel: '그만뒀어요' }[action])
+      HF.toast({ approve: '승인했어요. 작업을 완료로 닫았어요', return: '돌려보냈어요. 다시 돌아요', answer: '답을 보냈어요. 같은 대화로 이어서 돌아요', cancel: '그만뒀어요' }[action])
       ast.detail = null
       HF.changed('assign', null)
       await loadAssignments()
@@ -318,7 +347,7 @@ window.HFViews = (() => {
       return h('a', { class: 'trow2', href: `#task-${r.id}`, title: 'Tasks 에서 열기' },
         h('span', { class: 'ttext2' }, r.text),
         h('span', { class: 'tmeta2' }, [`#${r.id}`, r.tag, `세션 ${sess}`].filter(Boolean).join(' · ')),
-        a ? h('span', { class: `pill asg-${a.state}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), a.state === 'review' ? '확인 대기' : '맡김: 도는 중') : h('span', { class: 'topen', 'aria-hidden': 'true' }, '열기 ›'))
+        a ? h('span', { class: `pill asg-${a.state}${asgQs(a).length ? ' asg-ask' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), asgText(a)) : h('span', { class: 'topen', 'aria-hidden': 'true' }, '열기 ›'))
     }
     $('todo-head').replaceChildren(h('div', {}, h('h2', {}, `남은 작업 ${shown.length}`), h('p', { class: 'sub' }, '누르면 Tasks 에서 자세히 보고 세션에 요청하거나 맡길 수 있어요.')), pick)
     HF.fill($('todo-list'), shown.length
@@ -587,7 +616,7 @@ window.HFViews = (() => {
     return h('ol', { class: 'events act' }, events.map((e) => h('li', { class: `ev ${e.kind}${e.ok === false ? ' bad' : ''}` },
       h('span', { class: 'kind' }, EVK[e.kind] || e.kind, e.at ? h('small', {}, hm(e.at)) : null), h('span', { class: 'etext' }, e.text))))
   }
-  const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id } : null)
+  const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id, questions: t.asg_questions } : null)
 
   // ── 남은 일 형식: 제목 2 다섯 개 아래에 적는 마크다운 ──
   const BRIEF_TEMPLATE = '## 왜\n\n\n## 할 일\n1. \n\n## 완료 조건\n- [ ] \n\n## 지금 상태\n시작 안 함\n\n## 참고\n'
@@ -671,12 +700,13 @@ window.HFViews = (() => {
     try { pv = await HF.api(`/api/request/preview?task_id=${t.id}`) } catch (e) { HF.toast(e.message); return false }
     if (pv.active) { HF.toast('맡겨서 도는 중이에요. 맡긴 일을 그만둔 뒤 요청하세요'); return false }
     const WHY = { left: '이 일을 남긴 세션', project: '같은 프로젝트', live: '같은 폴더에서 열려 있음' }
-    const opts = pv.sessions.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 26)} (${WHY[x.why] || x.why}, ${x.live ? '열려 있어 복사본으로' : '이어서'})` }))
-    if (pv.fresh.ok) opts.push({ value: '', label: `새 세션: ${tilde(pv.fresh.folder, st.graph?.home)}` })
+    const HOW = { term: '앱 터미널에 입력', outside: '앱 밖에서 열림, 옮겨서', closed: '앱 터미널로 이어 열기' }
+    const opts = pv.sessions.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 26)} (${WHY[x.why] || x.why}, ${HOW[x.place] || (x.live ? '열려 있음' : '이어서')})` }))
+    if (pv.fresh.ok) opts.push({ value: '', label: `새 세션: ${tilde(pv.fresh.folder, st.graph?.home)} (앱 터미널에 새로)` })
     if (!opts.length) { HF.toast(pv.fresh.error || '요청할 세션이 없어요'); return false }
     const r = await HF.ask({
       title: '이 일을 세션에 요청할까요?',
-      body: `#${t.id} ${t.text}\n고른 세션이 뒤에서 이 일을 이어서 하고, 끝나면 스스로 작업을 완료로 기록해요. 자세한 내용(남은 일 형식)도 함께 보내요.\n모델·effort 를 그대로 두면 그 세션이 쓰던 것(새 세션은 기본값)으로 해요. 권한은 Claude Code 설정 그대로예요.`,
+      body: `#${t.id} ${t.text}\n고른 세션이 앱 터미널에서 이 일을 이어서 하고, 끝나면 스스로 작업을 완료로 기록해요. 자세한 내용(남은 일 형식)도 함께 보내요. 일하는 모습을 그 세션에서 보며 묻고 답할 수 있어요.\n모델·effort 는 새로 여는 세션에만 써요 (비우면 그 세션이 쓰던 것, 새 세션은 기본값).`,
       ok: '요청하기',
       fields: [
         { label: '어느 세션에', options: opts, value: opts[0].value },
@@ -687,9 +717,16 @@ window.HFViews = (() => {
     })
     if (!r) return false
     try {
-      const q = await HF.api('/api/request', { task_id: t.id, sid: r[0] || null, message: r[1], model: r[2] || undefined, effort: r[3] || undefined })
-      const where = q.kind === 'copy' ? '열려 있는 세션이라 복사본에' : q.kind === 'new' ? '새 세션에' : '그 세션에'
-      HF.toast(`${where} 보냈어요. 오른쪽 패널의 [대화로 이동]으로 볼 수 있어요`)
+      const body = { task_id: t.id, sid: r[0] || null, message: r[1], model: r[2] || undefined, effort: r[3] || undefined }
+      let q = await HF.api('/api/request', body)
+      // 앱 밖(Ghostty 등)에서 열린 세션: 그 창에는 입력할 수 없어 앱 터미널로 옮긴 뒤 요청할지 묻는다
+      if (q.need === 'outside') {
+        if (!q.movable) { HF.toast(`${q.app || '다른 앱'}에서 열린 세션이라 옮길 수 없어요. 그 앱에서 닫은 뒤 다시 요청하세요`); return false }
+        if (!(await HF.ask({ title: '앱 터미널로 옮겨서 요청할까요?', body: `이 세션은 ${q.app || '앱 밖'}에서 열려 있어 그 창에는 입력할 수 없어요. 그 세션을 끝내고 같은 대화를 앱 터미널에서 이어 연 뒤 요청해요 (대화는 그대로예요).`, ok: '옮기고 요청' }))) return false
+        q = await HF.api('/api/request', { ...body, outside: 'move' })
+      }
+      const where = { term: '앱 터미널의 그 세션에 입력했어요', move: '앱 터미널로 옮겨 이어 열고 요청했어요', continue: '앱 터미널로 이어 열고 요청했어요', new: '앱 터미널에 새 세션을 열고 요청했어요' }[q.kind] || '요청했어요'
+      HF.toast(`${where}. 오른쪽 패널의 [대화로 이동]으로 볼 수 있어요`)
       HF.changed('board', null)
       HF.go(`#task-${t.id}`)
       return true
@@ -813,7 +850,7 @@ window.HFViews = (() => {
     const a = asgOf(t)
     let state = null
     if (a?.state === 'running') state = h('span', { class: 'pill asg-running' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '맡김: 도는 중')
-    else if (a?.state === 'review') state = h('span', { class: 'pill asg-review' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '확인 대기')
+    else if (a?.state === 'review') state = h('span', { class: `pill asg-review${asgQs(a).length ? ' asg-ask' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), asgText(a))
     else if (t.col === 'doing' && t.req_live) state = h('span', { class: 'pill g-work' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '세션에 요청함')
     else if (t.col === 'doing') state = h('span', { class: 'pill g-work' }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), '세션에서 하는 중')
     const pr = briefProgress(t.brief)
@@ -991,8 +1028,10 @@ window.HFViews = (() => {
     const a = asgOf(t)
     const mv = (to, label, cls = 'btn ghost') => h('button', { class: cls, type: 'button', onclick: () => moveTask(t, to) }, label)
     let acts
-    if (a?.state === 'review') acts = [mv('done', '승인', 'btn'), mv('doing', '돌려보내기'), mv('todo', '그만두기'), h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '바뀐 내용 보기')]
-    else if (a?.state === 'running') acts = [h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '맡긴 일 보기'), mv('todo', '멈추고 그만두기')]
+    const takeBtn = a ? h('button', { class: 'btn ghost', type: 'button', title: '이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요', onclick: () => takeoverAssign({ id: a.id, task_id: t.id, state: a.state }) }, '앱 터미널에서 이어 하기') : null
+    if (a?.state === 'review' && asgQs(a).length) acts = [h('a', { class: 'btn linkbtn', href: `#assign-${a.id}` }, '답하기'), mv('done', '승인'), mv('todo', '그만두기'), takeBtn]
+    else if (a?.state === 'review') acts = [mv('done', '승인', 'btn'), mv('doing', '돌려보내기'), mv('todo', '그만두기'), h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '바뀐 내용 보기'), takeBtn]
+    else if (a?.state === 'running') acts = [h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '맡긴 일 보기'), mv('todo', '멈추고 그만두기'), takeBtn]
     else if (t.col === 'done') acts = [mv('todo', '남은 일로 되돌리기')]
     else {
       acts = [
@@ -1033,6 +1072,7 @@ window.HFViews = (() => {
         row('바뀐 때', day(t.updated_at)),
         row('기록한 쪽', t.source === 'human' ? '사람' : '에이전트')),
       a?.state === 'review' ? h('p', { class: 'aresult' }, h('b', {}, '맡긴 일 결과 '), t.asg_result || '결과 한 줄을 받지 못했어요. [바뀐 내용 보기]에서 확인하세요.') : null,
+      a?.state === 'review' && asgQs(a).length ? h('div', { class: 'aask' }, h('h4', {}, '답이 필요해요'), h('ol', {}, asgQs(a).map((q) => h('li', {}, q))), h('p', { class: 'sub' }, '[답하기] 에서 답하면 같은 대화로 이어서 해요.')) : null,
       t.note && t.status !== 'todo' ? h('p', { class: 'aresult' }, h('b', {}, `${NOTE[t.status] || '비고'} `), t.note) : null,
       details.length && (!t.brief || t.status === 'done') ? HF.block(t.status === 'done' ? '한 일' : '할 일', h('ul', { class: 'adone' }, details.map((x) => h('li', {}, x)))) : null,
       flow ? HF.block('흐름도', flowView(flow)) : null,

@@ -886,3 +886,10 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .sitem.shelper { margin-left: 18px; position: relative; }
 .sitem.shelper::before { content: '└'; position: absolute; left: -14px; top: 10px; color: var(--ink3); font-size: 12px; }
 
+/* 맡긴 일: 답이 필요해요 */
+.pill.asg-ask { background: #fff1e6; color: #b45309; border-color: #f5c08a; }
+.aask { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 12px; background: #fff7ef; border: 1px solid #f5c08a; }
+.aask h4 { margin: 0; font-size: 14px; color: #b45309; }
+.aask ol { margin: 0; padding-left: 20px; font-size: 14.5px; }
+.aask textarea { min-height: 72px; border-radius: 8px; border: 1px solid #8d9299; padding: 8px 10px; font: inherit; font-size: 14.5px; resize: vertical; background: #fff; }
+

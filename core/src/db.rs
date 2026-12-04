@@ -336,6 +336,7 @@ impl Db {
             "ALTER TABLE runs ADD COLUMN resumed_from TEXT",
             "ALTER TABLE flow_steps ADD COLUMN context TEXT",
             "ALTER TABLE flow_steps ADD COLUMN opts TEXT",
+            "ALTER TABLE assignments ADD COLUMN questions TEXT",
             "ALTER TABLE session_tasks ADD COLUMN brief TEXT",
             "ALTER TABLE runs ADD COLUMN trigger TEXT",
             "ALTER TABLE flow_runs ADD COLUMN trigger TEXT",

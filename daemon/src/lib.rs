@@ -399,6 +399,7 @@ impl Server {
             .route("/api/assignments", get(assignments))
             .route("/api/assignments/{id}", get(assignment_detail))
             .route("/api/assignments/{id}/decide", post(assignment_decide))
+            .route("/api/assignments/{id}/takeover", post(assignment_takeover))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
@@ -1835,50 +1836,49 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
 async fn session_move(State(st): S, Json(b): Json<SidQuery>) -> Response {
-    reply(
-        blocking(move || -> Result<Value, String> {
-            let sid = b.sid.as_str();
-            if st.host.is_hosted(sid) {
-                return Err("이 앱이 띄운 앱 세션이에요".into());
-            }
-            st.live.refresh();
-            let a = live_agents(&st.live)
-                .into_iter()
-                .find(|s| s["sessionId"] == sid)
-                .ok_or("열린 세션이 아니에요. 끝난 세션은 [터미널로 이어 열기]로 열어요")?;
-            if term_for(&st.terms, sid, Some(&a)).is_some() {
-                return Err("이미 앱 터미널에서 도는 세션이에요".into());
-            }
-            if !movable(&st.live, &a) {
-                return Err("터미널에서 연 세션과 뒤에서 도는 세션만 옮길 수 있어요 (Claude 앱·VS Code 세션은 그 앱에서 닫은 뒤 이어 열어요)".into());
-            }
-            let from = a["pid"].as_i64().and_then(|p| st.live.host_app(p)).unwrap_or_else(|| "뒤".into());
-            if a["kind"] == "background" {
-                let id = a["id"].as_str().unwrap_or("").to_string();
-                let out = std::process::Command::new(st.runner.claude_bin()).args(["stop", &id]).output().map_err(|e| format!("세션을 멈추지 못했어요: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!("세션을 멈추지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
-                }
-            } else {
-                let pid = a["pid"].as_i64().ok_or("그 세션의 프로세스를 찾지 못했어요")? as i32;
-                if !fleet_core::term::end_process(pid, std::time::Duration::from_secs(15)) {
-                    return Err("그 세션이 끝나지 않았어요. 그 창에서 직접 닫은 뒤 [터미널로 이어 열기]를 눌러요".into());
-                }
-            }
-            // 세션 목록에서 빠질 때까지 (길어야 10초) 기다린 뒤 같은 번호로 연다
-            for _ in 0..20 {
-                st.live.refresh();
-                if !live_agents(&st.live).iter().any(|s| s["sessionId"] == sid) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            let r = open_term(&st, &TermStartBody { folder: None, resume: Some(sid.to_string()), model: None, effort: None, cols: None, rows: None, text: None, ..Default::default() })?;
-            st.live.refresh();
-            Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
-        })
-        .await,
-    )
+    reply(blocking(move || move_to_term(&st, &b.sid, None)).await)
+}
+
+/// 앱 밖(Ghostty 등의 터미널·뒤)에서 열린 세션을 끝내고 같은 세션을 앱 터미널에서 이어 연다. text 를 주면 첫 마디로 보낸다
+fn move_to_term(st: &AppState, sid: &str, text: Option<String>) -> Result<Value, String> {
+    if st.host.is_hosted(sid) {
+        return Err("이 앱이 띄운 앱 세션이에요".into());
+    }
+    st.live.refresh();
+    let a = live_agents(&st.live)
+        .into_iter()
+        .find(|s| s["sessionId"] == sid)
+        .ok_or("열린 세션이 아니에요. 끝난 세션은 [터미널로 이어 열기]로 열어요")?;
+    if term_for(&st.terms, sid, Some(&a)).is_some() {
+        return Err("이미 앱 터미널에서 도는 세션이에요".into());
+    }
+    if !movable(&st.live, &a) {
+        return Err("터미널에서 연 세션과 뒤에서 도는 세션만 옮길 수 있어요 (Claude 앱·VS Code 세션은 그 앱에서 닫은 뒤 이어 열어요)".into());
+    }
+    let from = a["pid"].as_i64().and_then(|p| st.live.host_app(p)).unwrap_or_else(|| "뒤".into());
+    if a["kind"] == "background" {
+        let id = a["id"].as_str().unwrap_or("").to_string();
+        let out = std::process::Command::new(st.runner.claude_bin()).args(["stop", &id]).output().map_err(|e| format!("세션을 멈추지 못했어요: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("세션을 멈추지 못했어요: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+    } else {
+        let pid = a["pid"].as_i64().ok_or("그 세션의 프로세스를 찾지 못했어요")? as i32;
+        if !fleet_core::term::end_process(pid, std::time::Duration::from_secs(15)) {
+            return Err("그 세션이 끝나지 않았어요. 그 창에서 직접 닫은 뒤 [터미널로 이어 열기]를 눌러요".into());
+        }
+    }
+    // 세션 목록에서 빠질 때까지 (길어야 10초) 기다린 뒤 같은 번호로 연다
+    for _ in 0..20 {
+        st.live.refresh();
+        if !live_agents(&st.live).iter().any(|s| s["sessionId"] == sid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let r = open_term(st, &TermStartBody { resume: Some(sid.to_string()), text, ..Default::default() })?;
+    st.live.refresh();
+    Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
 }
 
 #[derive(Deserialize)]
@@ -2085,7 +2085,28 @@ async fn folders(State(st): S) -> Json<Value> {
 
 /// 세션에 요청 창: 고를 수 있는 세션들과 새 세션
 async fn request_preview(State(st): S, axum::extract::Query(q): axum::extract::Query<TaskQuery>) -> Response {
-    reply(blocking(move || st.assigner.request_preview(q.task_id, &live_agents(&st.live))).await)
+    reply(
+        blocking(move || {
+            let agents = live_agents(&st.live);
+            let mut v = st.assigner.request_preview(q.task_id, &agents)?;
+            // 세션마다 어디에 있나: term(앱 터미널, 그 터미널에 입력) · outside(앱 밖, 옮긴 뒤 입력) · closed(앱 터미널로 이어 엶)
+            if let Some(list) = v["sessions"].as_array_mut() {
+                for x in list.iter_mut() {
+                    let sid = x["sid"].as_str().unwrap_or("").to_string();
+                    let a = agents.iter().find(|a| a["sessionId"] == sid.as_str());
+                    let (place, app) = match (term_for(&st.terms, &sid, a), a) {
+                        (Some(_), _) => ("term", None),
+                        (None, Some(a)) => ("outside", a["pid"].as_i64().and_then(|p| st.live.host_app(p)).or_else(|| (a["kind"] == "background").then(|| "뒤".to_string()))),
+                        (None, None) => ("closed", None),
+                    };
+                    x["place"] = json!(place);
+                    x["app"] = json!(app);
+                }
+            }
+            Ok(v)
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -2100,16 +2121,74 @@ struct SessionRequest {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    /// 앱 밖에서 열린 세션이면: "move" 를 주면 앱 터미널로 옮긴 뒤 요청한다 (안 주면 물어보라고 need: outside 로 답함)
+    #[serde(default)]
+    outside: Option<String>,
 }
 
-/// 세션에 요청: `claude --bg --resume <sid> "요청"`
+/// 세션에 요청 — 늘 앱 터미널에서: 앱 터미널에 열린 세션은 그 터미널에 입력, 끝난 세션은 앱 터미널로 이어 열고 첫 마디로,
+/// 앱 밖에서 열린 세션은 (사람이 고르면) 앱 터미널로 옮긴 뒤, 새 세션은 그 일의 폴더에 앱 터미널을 새로 띄워서
 async fn request_session(State(st): S, Json(b): Json<SessionRequest>) -> Response {
     reply(
         blocking(move || {
-            let live: std::collections::HashSet<String> =
-                live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
-            let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
-            st.assigner.request(b.task_id, b.sid.as_deref(), &b.message, &extra, &|sid| live.contains(sid))
+            let sid = b.sid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (folder, prompt) = st.assigner.request_plan(b.task_id, sid, &b.message)?;
+            let agents = live_agents(&st.live);
+            let (kind, target, term) = match sid {
+                Some(sid) => {
+                    let a = agents.iter().find(|a| a["sessionId"] == sid);
+                    match (term_for(&st.terms, sid, a), a) {
+                        (Some(t), _) => {
+                            st.terms.type_text(&t.id, &prompt)?;
+                            ("term", sid.to_string(), t.id)
+                        }
+                        (None, Some(a)) => {
+                            if b.outside.as_deref() != Some("move") {
+                                let app = a["pid"].as_i64().and_then(|p| st.live.host_app(p)).or_else(|| (a["kind"] == "background").then(|| "뒤".to_string()));
+                                return Ok(json!({ "need": "outside", "app": app, "movable": movable(&st.live, a) }));
+                            }
+                            let r = move_to_term(&st, sid, Some(prompt))?;
+                            ("move", sid.to_string(), r["id"].as_str().unwrap_or("").to_string())
+                        }
+                        (None, None) => {
+                            let r = open_term(&st, &TermStartBody { resume: Some(sid.to_string()), text: Some(prompt), model: b.model.clone(), effort: b.effort.clone(), ..Default::default() })?;
+                            ("continue", sid.to_string(), r["id"].as_str().unwrap_or("").to_string())
+                        }
+                    }
+                }
+                None => {
+                    let r = open_term(&st, &TermStartBody { folder: Some(folder.clone()), text: Some(prompt), model: b.model.clone(), effort: b.effort.clone(), ..Default::default() })?;
+                    ("new", r["sid"].as_str().unwrap_or("").to_string(), r["id"].as_str().unwrap_or("").to_string())
+                }
+            };
+            let id = st.assigner.record_request(b.task_id, Some(&target), &folder, kind, &b.message)?;
+            Ok(json!({ "id": id, "sid": target, "kind": kind, "folder": folder, "term": term }))
+        })
+        .await,
+    )
+}
+
+/// 맡긴 일을 앱 터미널에서 이어 하기: 그 실행의 대화를 앱 터미널로 열고(claude --resume), 맡긴 일은 그만둔다.
+/// 그때부터는 세션에 요청한 것처럼 그 세션이 작업 기록을 닫는다
+async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
+    reply(
+        blocking(move || {
+            let a = st.assigner.detail(id)?;
+            let a = if a["assignment"].is_object() { a["assignment"].clone() } else { a };
+            let task_id = a["task_id"].as_i64().ok_or("맡긴 일의 작업을 찾지 못했어요")?;
+            let run = a["run_id"].as_i64().and_then(|r| st.db.get(r)).ok_or("맡긴 일의 실행을 찾지 못했어요")?;
+            let sid = run.session_id.clone().ok_or("그 실행의 대화가 아직 없어요 (막 시작했으면 잠시 뒤에 다시)")?;
+            // 열 수 있는지 먼저 본다: 못 열면 맡긴 일은 그대로 둔다
+            if st.live.cwd_of(&sid).is_none() {
+                return Err("그 실행의 대화 기록을 찾지 못했어요. 진행 기록에서 확인해 주세요".into());
+            }
+            st.assigner.decide(id, "cancel", None)?;
+            let text = format!(
+                "[hudson-fleet] 사람이 이 일(작업 #{task_id})을 앱 터미널에서 이어서 해요. 앞에서 하던 대로 이어 가되, 사람이 묻거나 답하면 따라 주세요.\n                 이제는 작업 기록 도구(mcp__hudson-fleet__*)를 써도 돼요: 끝나면 task_update(id={task_id}, status=\"done\") 로 닫고, 끝내지 못하면 stopped 로 이유를 적어 주세요."
+            );
+            let r = open_term(&st, &TermStartBody { resume: Some(sid.clone()), text: Some(text), ..Default::default() })?;
+            st.assigner.record_request(task_id, Some(&sid), &run.folder, "takeover", "")?;
+            Ok(json!({ "sid": sid, "term": r["id"] }))
         })
         .await,
     )

@@ -394,7 +394,7 @@
             h('span', {}, h('b', {}, x.group === 'wait' ? '세션이 답을 기다려요' : '세션이 일을 마쳤어요'), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40))))),
           ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
-            h('span', {}, h('b', {}, '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),
+            h('span', {}, h('b', {}, (() => { try { return JSON.parse(a.questions || '[]').length } catch { return 0 } })() ? '맡긴 일이 답을 기다려요' : '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),
           ...failures.map((f) => h('a', { class: 'wait', href: `#flow-${f.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
             h('span', {}, h('b', {}, `${f.trigger_label === '예약' ? '예약' : '연계'} 실행 ${f.status === 'stopped' ? '멈춤' : '실패'}`), h('span', { class: 'wsub' }, cut(f.flow_name, 40))))),
