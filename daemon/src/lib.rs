@@ -34,6 +34,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod helper;
 pub mod mcp;
 pub mod mcp_link;
 
@@ -103,6 +104,8 @@ struct AppState {
     codex: fleet_core::codex::Codex,
     /// 세션 프리셋 (에이전트·모델·effort·권한, presets.json)
     presets: fleet_core::preset::Presets,
+    /// 도우미: 세션에 연결한 다른 에이전트 세션과 그 부탁 (helpers.json + 메모리)
+    helpers: helper::Helpers,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -208,6 +211,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     // 앱 터미널: 다시 켤 때 이어 열 세션을 기록 폴더의 terms.json 에 적어 둔다
     let terms = Arc::new(Terms::with_keep_file(cfg.data_dir.join("terms.json")));
     let presets = fleet_core::preset::Presets::new(&cfg.data_dir);
+    let helpers = helper::Helpers::new(&cfg.data_dir);
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -222,6 +226,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         terms,
         codex: Default::default(),
         presets,
+        helpers,
         watcher,
         on_session,
         mcp_link,
@@ -300,6 +305,15 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });
+        // 1초마다 도우미 부탁을 한 걸음씩 (도우미 터미널에 보내고, 답을 모은다)
+        let help_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let st = help_state.clone();
+                let _ = tokio::task::spawn_blocking(move || helper::tick(&st)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
         let app = Router::new()
             .route("/", get(|| async { Html(INDEX) }))
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -343,6 +357,13 @@ impl Server {
             .route("/api/terms", get(terms_list))
             .route("/api/agents", get(agents_list))
             .route("/api/presets", get(presets_list))
+            .route("/api/helpers", get(helpers_view))
+            .route("/api/helper/link", post(helper_link))
+            .route("/api/helper/unlink", post(helper_unlink))
+            .route("/api/helper/ask", post(helper_ask))
+            .route("/api/helper/request", get(helper_request))
+            .route("/api/helper/cancel", post(helper_cancel))
+            .route("/api/helper/image", get(helper_image))
             .route("/api/preset/save", post(preset_save))
             .route("/api/preset/delete", post(preset_delete))
             .route("/api/term/start", post(term_start))
@@ -955,11 +976,13 @@ fn refresh_codex(st: &AppState) {
     }
 }
 
-/// Codex 터미널의 제목: 사람이 붙인 이름 → Codex 가 붙인 대화 이름 → "Codex · 폴더"
+/// Codex 터미널의 제목: 사람이 붙인 이름 → 도우미면 "<역할> 도우미" → Codex 가 붙인 대화 이름 → "Codex · 폴더"
+/// (도우미는 첫 부탁 글로 대화 이름이 붙어 "[… 세션의 부탁] …" 처럼 보이므로 역할 이름으로)
 fn codex_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
     st.db
         .my_title(sid)
         .filter(|x| !x.is_empty())
+        .or_else(|| st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)).map(|l| format!("{} 도우미", l.role)))
         .or_else(|| t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["name"].as_str().or(i["preview"].as_str()).map(|n| fleet_core::records::cut(n, 80))))
         .filter(|x| !x.trim().is_empty())
         .unwrap_or_else(|| format!("Codex · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or("")))
@@ -1108,6 +1131,107 @@ fn codex_models() -> Vec<Value> {
         .clone()
 }
 
+// ── 도우미: 세션에 연결한 다른 에이전트 세션에 부탁하기 (helper.rs) ──
+
+/// 이 세션의 도우미 연결·한 부탁·받은 부탁
+async fn helpers_view(State(st): S, axum::extract::Query(q): axum::extract::Query<SidQuery>) -> Json<Value> {
+    Json(blocking(move || helper::view(&st, &q.sid)).await)
+}
+
+#[derive(Deserialize)]
+struct HelperLinkBody {
+    owner: String,
+    role: String,
+    #[serde(default)]
+    sid: Option<String>,
+    #[serde(default)]
+    preset: Option<String>,
+}
+
+async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
+    reply(blocking(move || st.helpers.link(&b.owner, &b.role, b.sid, b.preset).map(|id| json!({ "id": id }))).await)
+}
+
+async fn helper_unlink(State(st): S, Json(b): Json<FileId>) -> Response {
+    reply(blocking(move || st.helpers.unlink(&b.id).map(|_| json!({ "ok": true }))).await)
+}
+
+#[derive(Deserialize)]
+struct HelperAskBody {
+    /// 부탁하는 세션
+    owner: String,
+    #[serde(default)]
+    role: Option<String>,
+    message: String,
+}
+
+/// 부탁 받기 → {id}. 도우미에게 보내고 답을 모으는 일은 1초마다 도는 helper::tick 이 한다
+async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
+    reply(
+        blocking(move || {
+            let title = st.db.my_title(&b.owner).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&b.owner));
+            let title = if title.is_empty() { b.owner.chars().take(8).collect() } else { fleet_core::records::cut(&title, 40) };
+            st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message).map(|id| json!({ "id": id }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct HelperReqQuery {
+    id: u64,
+    /// 끝날 때까지 길어야 이만큼 기다렸다가 답한다 (초, 많아야 600)
+    #[serde(default)]
+    wait: Option<u64>,
+}
+
+/// 부탁 하나의 상태. wait 를 주면 끝나거나 그 시간이 될 때까지 기다렸다가 답한다
+async fn helper_request(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperReqQuery>) -> Response {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(q.wait.unwrap_or(0).min(600));
+    loop {
+        match st.helpers.get(q.id) {
+            None => return err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (앱을 다시 켜면 부탁은 사라져요)"),
+            Some(a) if !a.active() || std::time::Instant::now() >= end => return Json(json!(a)).into_response(),
+            _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct HelperAskId {
+    id: u64,
+}
+
+async fn helper_cancel(State(st): S, Json(b): Json<HelperAskId>) -> Response {
+    reply(blocking(move || st.helpers.cancel(&st, b.id).map(|_| json!({ "ok": true }))).await)
+}
+
+#[derive(Deserialize)]
+struct HelperImgQuery {
+    id: u64,
+    i: usize,
+}
+
+/// 도우미가 만든 그림 (그 부탁에 적힌 파일만)
+async fn helper_image(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperImgQuery>) -> Response {
+    let Some(path) = st.helpers.get(q.id).and_then(|a| a.images.get(q.i).cloned()) else {
+        return err(StatusCode::NOT_FOUND, "그림이 없어요");
+    };
+    let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ct = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "그림 파일이 아니에요"),
+    };
+    match blocking(move || std::fs::read(&path)).await {
+        Ok(b) if b.len() <= 30 * 1024 * 1024 => ([(header::CONTENT_TYPE, ct)], b).into_response(),
+        Ok(_) => err(StatusCode::PAYLOAD_TOO_LARGE, "그림이 너무 커요"),
+        Err(_) => err(StatusCode::NOT_FOUND, "그림 파일을 읽지 못했어요"),
+    }
+}
+
 /// 세션 프리셋 목록
 async fn presets_list(State(st): S) -> Json<Value> {
     Json(json!(st.presets.list()))
@@ -1218,7 +1342,16 @@ struct ActivityQuery {
 
 /// 세션 하나의 최근 활동과 지금 상태 {sid, title, live, status, group, app, bg_id, kind, cwd, events}
 async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::Query<ActivityQuery>) -> Json<Value> {
-    Json(
+    // 도우미: 이 세션의 연결·한 부탁·받은 부탁
+    let (hst, hsid) = (st.clone(), q.sid.clone());
+    let helpers = blocking(move || helper::view(&hst, &hsid)).await;
+    let mut v = session_activity_inner(st, q).await;
+    v["helpers"] = helpers;
+    Json(v)
+}
+
+async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
+    {
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
             let m = st.live.model_of(&q.sid).unwrap_or_default();
@@ -1276,8 +1409,8 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
                 "events": st.live.activity(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
             })
         })
-        .await,
-    )
+        .await
+    }
 }
 
 /// Sessions 탭의 세션 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 [{sid, title, name, cwd, live, group, kind, app, last}]
@@ -1354,6 +1487,18 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 }));
                 if out.len() >= 80 {
                     break;
+                }
+            }
+            // 도우미: 도우미 세션에는 부탁하는 세션과 역할, 부탁하는 세션에는 도우미 수 (목록에서 묶어 보인다)
+            let links = st.helpers.links();
+            for x in out.iter_mut() {
+                let sid = x["sid"].as_str().unwrap_or("").to_string();
+                if let Some(l) = links.iter().find(|l| l.sid.as_deref() == Some(sid.as_str())) {
+                    x["helper_of"] = json!({ "sid": l.owner, "role": l.role });
+                }
+                let n = links.iter().filter(|l| l.owner == sid).count();
+                if n > 0 {
+                    x["helpers"] = json!(n);
                 }
             }
             json!(out)

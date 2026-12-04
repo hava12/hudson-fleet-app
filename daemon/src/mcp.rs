@@ -5,6 +5,7 @@
 //! - 기존과 달리 앱 서버를 거치지 않고 같은 DB 에 바로 적는다. 앱이 꺼져 있어도 기록된다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
+//! - 도우미 도구(helper_*)는 앱이 도우미 터미널에 쳐 넣어야 해서 앱 서버(127.0.0.1:포트)에 묻는다. 앱이 꺼져 있으면 쓸 수 없다.
 
 use crate::Config;
 use fleet_core::{db::Db, job::expand, records::py_json};
@@ -48,7 +49,7 @@ pub fn run(cfg: &Config) -> ExitCode {
             })),
             "tools/list" => ok(&id, json!({ "tools": spec["tools"] })),
             "tools/call" => {
-                let (text, is_error) = call(db.as_ref(), &params);
+                let (text, is_error) = call(db.as_ref(), cfg.port, &params);
                 ok(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
             }
             "ping" => ok(&id, json!({})),
@@ -66,16 +67,19 @@ fn ok(id: &Value, result: Value) -> Value {
 }
 
 /// 도구 하나를 부른다: (돌려줄 글, 오류인지)
-fn call(db: Result<&Db, &String>, p: &Value) -> (String, bool) {
+fn call(db: Result<&Db, &String>, port: u16, p: &Value) -> (String, bool) {
     let Some(sid) = my_session() else {
         return ("Claude Code 세션을 찾지 못했습니다".into(), true);
     };
+    let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
+    if name.starts_with("helper_") {
+        return helper_call(port, &sid, name, &args);
+    }
     let db = match db {
         Ok(db) => db,
         Err(e) => return (e.clone(), true),
     };
-    let name = p.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
     let (op, keys): (&str, &[&str]) = match name {
         "task_start" => ("start", &["text", "tag", "details", "project", "brief"]),
         "task_update" => ("update", &["id", "status", "note", "details", "project", "flow", "brief"]),
@@ -126,6 +130,123 @@ fn call(db: Result<&Db, &String>, p: &Value) -> (String, bool) {
     }
 }
 
+// ── 도우미 도구: 앱 서버에 묻는다 ──
+
+const STATUS: [(&str, &str); 6] = [
+    ("queued", "차례를 기다리는 중"),
+    ("starting", "도우미를 띄우는 중"),
+    ("sent", "도우미에게 보냄"),
+    ("working", "도우미가 일하는 중"),
+    ("waiting", "도우미가 사람의 답(허락·폴더 믿기)을 기다리는 중"),
+    ("done", "끝남"),
+];
+
+fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
+    let wait = a["wait_seconds"].as_u64().unwrap_or(300).clamp(5, 600);
+    let r = match name {
+        "helper_list" => app_http(port, "GET", &format!("/api/helpers?sid={sid}"), None, 30).map(|v| (helper_list_text(&v), false)),
+        "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"] })), 30)
+            .and_then(|v| v["id"].as_u64().ok_or_else(|| "부탁 번호를 받지 못했어요".to_string()))
+            .and_then(|id| helper_wait(port, id, wait)),
+        "helper_wait" => match a["id"].as_u64() {
+            Some(id) => helper_wait(port, id, wait),
+            None => Err("id (부탁 번호) 가 없어요".into()),
+        },
+        _ => Err(format!("없는 도구: {name}")),
+    };
+    r.unwrap_or_else(|e| (e, true))
+}
+
+fn helper_list_text(v: &Value) -> String {
+    let links = v["links"].as_array().cloned().unwrap_or_default();
+    if links.is_empty() {
+        return "이 세션에 연결된 도우미가 없어요. 사용자가 hudson-fleet 앱의 세션 위쪽 [+ 도우미 연결] 로 연결할 수 있어요.".into();
+    }
+    let lines: Vec<String> = links
+        .iter()
+        .map(|l| {
+            let who = l["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("도우미 세션");
+            let state = if l["alive"].as_bool() == Some(true) {
+                match l["group"].as_str() {
+                    Some("work") => "일하는 중",
+                    Some("wait") => "사람의 답을 기다리는 중",
+                    _ => "쉬는 중",
+                }
+            } else if l["preset"].is_string() {
+                "꺼져 있음 (부탁하면 프리셋으로 띄움)"
+            } else {
+                "꺼져 있음"
+            };
+            format!("- role \"{}\": {} ({}, {})", l["role"].as_str().unwrap_or(""), who, l["agent"].as_str().unwrap_or("codex"), state)
+        })
+        .collect();
+    format!("연결된 도우미:\n{}", lines.join("\n"))
+}
+
+/// 부탁이 끝날 때까지 (길어야 wait 초) 기다렸다가 답을 글로 → (글, 오류인지)
+fn helper_wait(port: u16, id: u64, wait: u64) -> Result<(String, bool), String> {
+    let a = app_http(port, "GET", &format!("/api/helper/request?id={id}&wait={wait}"), None, wait + 30)?;
+    let role = a["role"].as_str().unwrap_or("");
+    Ok(match a["status"].as_str().unwrap_or("") {
+        "done" => {
+            let mut text = format!("도우미 \"{role}\" 의 답 (부탁 #{id}):\n{}", a["answer"].as_str().unwrap_or(""));
+            let images: Vec<&str> = a["images"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !images.is_empty() {
+                text.push_str(&format!("\n\n도우미가 만든 그림 파일:\n{}", images.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")));
+            }
+            (text, false)
+        }
+        "failed" => (format!("도우미 \"{role}\" 에게 맡긴 부탁 #{id} 가 실패했어요: {}", a["error"].as_str().unwrap_or("")), true),
+        "cancelled" => (format!("사용자가 도우미 \"{role}\" 에게 맡긴 부탁 #{id} 를 취소했어요"), true),
+        s => {
+            let label = STATUS.iter().find(|(k, _)| *k == s).map(|(_, l)| *l).unwrap_or(s);
+            (format!("부탁 #{id} 는 아직 {label} (도우미 \"{role}\"). helper_wait 에 id {id} 를 주어 이어서 기다려요."), false)
+        }
+    })
+}
+
+/// 앱 서버에 JSON 으로 묻는다 (127.0.0.1 만, 본문은 JSON)
+fn app_http(port: u16, method: &str, path: &str, body: Option<&Value>, timeout: u64) -> Result<Value, String> {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|_| "hudson-fleet 앱이 켜져 있지 않아 도우미에게 맡길 수 없어요".to_string())?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(timeout)));
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).map_err(|e| format!("앱에 묻지 못했어요: {e}"))?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).map_err(|e| format!("앱의 답을 받지 못했어요: {e}"))?;
+    let at = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or("앱의 답을 읽지 못했어요")?;
+    let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+    let rest = &buf[at + 4..];
+    let code: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let raw = if head.contains("transfer-encoding: chunked") { dechunk(rest) } else { rest.to_vec() };
+    let body = String::from_utf8_lossy(&raw);
+    let v: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({ "error": body.trim() }));
+    if !(200..300).contains(&code) {
+        return Err(v["error"].as_str().map(String::from).unwrap_or_else(|| format!("앱이 {code} 로 답했어요")));
+    }
+    Ok(v)
+}
+
+/// HTTP 조각 전송(chunked) 풀기 (바이트로: 조각 경계가 한글 글자 가운데일 수 있다)
+fn dechunk(mut s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = s.windows(2).position(|w| w == b"\r\n") {
+        let n = usize::from_str_radix(String::from_utf8_lossy(&s[..i]).trim(), 16).unwrap_or(0);
+        let rest = &s[i + 2..];
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.extend_from_slice(&rest[..n]);
+        s = rest[n..].strip_prefix(b"\r\n").unwrap_or(&rest[n..]);
+    }
+    out
+}
+
 /// 이 기록 도구를 띄운 Claude Code 세션의 id.
 fn my_session() -> Option<String> {
     // 시험에서만 쓰는 값: 정해 둔 세션 id
@@ -161,4 +282,28 @@ fn parent_of(pid: i64) -> i64 {
         .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dechunks_bytes_even_inside_a_korean_letter() {
+        let word = "그림".as_bytes(); // 6 바이트: 조각을 글자 가운데서 자른다
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("{:x}\r\n", 4).as_bytes());
+        body.extend_from_slice(&word[..4]);
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(format!("{:x}\r\n", 2).as_bytes());
+        body.extend_from_slice(&word[4..]);
+        body.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(String::from_utf8(super::dechunk(&body)).unwrap(), "그림");
+    }
+
+    #[test]
+    fn lists_helpers_as_text() {
+        let v = serde_json::json!({ "links": [{ "role": "그림 그리기", "title": "이미지", "agent": "codex", "alive": false, "preset": "p1" }] });
+        let t = super::helper_list_text(&v);
+        assert!(t.contains("role \"그림 그리기\"") && t.contains("프리셋으로 띄움"));
+        assert!(super::helper_list_text(&serde_json::json!({ "links": [] })).contains("연결된 도우미가 없어요"));
+    }
 }

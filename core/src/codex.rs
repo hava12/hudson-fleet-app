@@ -202,11 +202,17 @@ impl Codex {
     }
 
     /// 대화 보기에 그릴 줄 (마지막 max 줄)과 지금 답하는 중인지
-    pub fn events(&self, program: &str, thread: &str, max: usize) -> Result<(Vec<Event>, bool), String> {
+    /// 최근 차례들 (오래된 것부터, 항목까지 다)
+    pub fn turns(&self, program: &str, thread: &str, limit: u32) -> Result<Vec<Value>, String> {
         // 기본은 최근 차례부터 온다
-        let r = self.call(program, "thread/turns/list", json!({ "threadId": thread, "itemsView": "full", "limit": 40 }))?;
+        let r = self.call(program, "thread/turns/list", json!({ "threadId": thread, "itemsView": "full", "limit": limit }))?;
         let mut turns = r["data"].as_array().cloned().unwrap_or_default();
         turns.reverse();
+        Ok(turns)
+    }
+
+    pub fn events(&self, program: &str, thread: &str, max: usize) -> Result<(Vec<Event>, bool), String> {
+        let turns = self.turns(program, thread, 40)?;
         let busy = turns.last().is_some_and(|t| t["status"] == "inProgress");
         let mut out = Vec::new();
         for t in &turns {

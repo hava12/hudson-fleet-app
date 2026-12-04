@@ -1094,15 +1094,21 @@ window.HFViews = (() => {
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
-    const item = (x) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
+    const item = (x) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}${x.helper_of && x.live ? ' shelper' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
       // 여러 칸 보기에서 칸에 끌어다 놓기
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live
-        ? [GL[x.group]?.[1], x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
+        ? [GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
-    const live = list.filter((x) => x.live)
+    // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
+    const live0 = list.filter((x) => x.live)
+    const kids = {}
+    for (const x of live0) if (x.helper_of && live0.some((o) => o.sid === x.helper_of.sid)) (kids[x.helper_of.sid] ||= []).push(x)
+    const nested = new Set(Object.values(kids).flat().map((x) => x.sid))
+    const live = []
+    for (const x of live0) { if (nested.has(x.sid)) continue; live.push(x); live.push(...(kids[x.sid] || [])) }
     const closed = list.filter((x) => !x.live)
     // 최근 끝난 세션은 처음에 접어 둔다 (펼친 것은 기억). 찾는 중이면 펼쳐 보이고, 접혀 있어도 지금 고른 세션은 보인다
     const open = sst.closedOpen || words.length > 0
@@ -1490,7 +1496,9 @@ window.HFViews = (() => {
     const asks = h('div', { class: 'sasks', role: 'region', 'aria-label': '세션이 묻는 것', hidden: true })
     // 앱 터미널 세션: 터미널 화면에서 읽은 지금 상태 (작업 중, 고르기 메뉴)
     const live = h('div', { class: 'slive', role: 'region', 'aria-label': '터미널 지금 상태', 'aria-live': 'polite', hidden: true })
-    c.el = { head, msgs, live, asks, form, ta, btn, hint, opts, model, effort, ac }
+    // 도우미: 연결한 도우미 세션과 부탁 카드 (터미널 보기·대화 보기 모두 위쪽에)
+    const help = h('div', { class: 'shelp', role: 'region', 'aria-label': '도우미', hidden: true })
+    c.el = { head, msgs, live, asks, form, ta, btn, hint, opts, model, effort, ac, help }
     return c.el
   }
 
@@ -1576,12 +1584,95 @@ window.HFViews = (() => {
     if (view === 'term') {
       dropMirror(sst)
       const tb = termView(termId)
-      if (!box.contains(tb) || box.contains(el.msgs)) box.replaceChildren(el.head, tb)
+      if (!box.contains(tb) || box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, tb)
+      renderHelpers(el.help, d)
       return
     }
     termDetach()
-    if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.live, el.asks, el.form)
+    if (!box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, el.msgs, el.live, el.asks, el.form)
+    renderHelpers(el.help, d)
     renderChatBody(sst, d, termId)
+  }
+
+  // ── 도우미: 이 세션(Claude)이 일을 맡길 다른 에이전트 세션(Codex)을 연결하고, 부탁을 카드로 보인다 ──
+  // Claude 는 작업 기록 도구의 helper_ask 로 부탁하고, 앱이 도우미 터미널에 쳐 넣은 뒤 답과 만든 그림 경로를 돌려준다
+  const ASK_LABEL = { queued: '차례를 기다리는 중', starting: '도우미를 띄우는 중', sent: '보냄', working: '일하는 중', waiting: '도우미가 허락을 기다려요', done: '끝남', failed: '실패', cancelled: '취소됨' }
+  const askActive = (a) => !['done', 'failed', 'cancelled'].includes(a.status)
+  const dismissed = new Set()
+  const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.max(0, Math.floor(sec % 60))).padStart(2, '0')}`
+
+  function renderHelpers(box, d) {
+    const { h } = HF
+    const hp = d.helpers || {}
+    const links = hp.links || []
+    const nowS = Date.now() / 1000
+    const asks = (hp.asks || []).filter((a) => askActive(a) || (!dismissed.has(a.id) && nowS - (a.done || a.created) < 900)).slice(0, 4)
+    const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
+    // Claude 세션만 도우미를 둔다 (Codex 세션은 도우미가 되는 쪽)
+    const canOwn = d.agent !== 'codex' && d.kind !== 'auto' && (d.live || links.length)
+    const sig = JSON.stringify([d.sid, canOwn, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed], Math.floor(nowS / 5)])
+    if (box.dataset.sig === sig) return
+    box.dataset.sig = sig
+    const rows = []
+    if (canOwn) {
+      const chip = (l) => h('span', { class: `shchip ag-${l.agent || 'codex'}` },
+        h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
+        l.alive
+          ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || 'Codex', 30)}`)
+          : h('span', {}, `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
+        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
+          if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
+          try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
+        } }, '×'))
+      rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...links.map(chip),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => linkHelper(d.sid) }, '+ 도우미 연결')))
+    }
+    for (const a of asks) {
+      const act = askActive(a)
+      const took = mmss((a.done || nowS) - a.created)
+      const imgs = (a.images || []).map((path, i) => h('figure', { class: 'shimg' },
+        h('img', { src: `/api/helper/image?id=${a.id}&i=${i}`, alt: path.split('/').pop(), loading: 'lazy', onclick: (e) => e.currentTarget.classList.toggle('big') }),
+        h('figcaption', { title: path }, path.split('/').pop())))
+      rows.push(h('div', { class: `shask s-${a.status}` },
+        h('div', { class: 'shhead' }, h('b', {}, `${a.role} 에 부탁`), h('span', { class: `shstate s-${a.status}` }, `${ASK_LABEL[a.status] || a.status} ${took}`)),
+        h('p', { class: 'shmsg' }, short(a.message, 220)),
+        a.status === 'done' ? h('div', { class: 'shans' }, h('div', { class: 'md' }, HF.md(short(a.answer || '', 1200))), imgs.length ? h('div', { class: 'shimgs' }, imgs) : null) : null,
+        a.error ? h('p', { class: 'sherr' }, a.error) : null,
+        h('div', { class: 'shacts' },
+          a.helper ? h('a', { class: 'btn quiet sm', href: `#session-${a.helper}` }, '도우미 보기') : null,
+          a.helper && !SOLO ? h('button', { class: 'btn quiet sm', type: 'button', title: '도우미 세션을 새 창으로 띄워 나란히 봐요', onclick: () => openWindow(a.helper) }, '같이 보기') : null,
+          act ? h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: async () => { try { await HF.api('/api/helper/cancel', { id: a.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) } } }, '부탁 취소')
+            : h('button', { class: 'btn quiet sm', type: 'button', onclick: () => { dismissed.add(a.id); box.dataset.sig = ''; renderHelpers(box, d) } }, '닫기'))))
+    }
+    for (const a of incoming) {
+      rows.push(h('div', { class: 'shin' },
+        h('span', {}, h('b', {}, a.owner_title), ` 세션의 부탁을 처리 중 · ${ASK_LABEL[a.status] || a.status} ${mmss(nowS - a.created)}`),
+        h('span', { class: 'shmsg' }, short(a.message, 120)),
+        h('span', { class: 'shacts' },
+          h('a', { class: 'btn quiet sm', href: `#session-${a.owner}` }, '부탁한 세션 보기'),
+          h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: async () => { try { await HF.api('/api/helper/cancel', { id: a.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) } } }, '부탁 취소'))))
+    }
+    box.hidden = !rows.length
+    box.replaceChildren(...rows)
+  }
+
+  // [+ 도우미 연결]: 열린 Codex 세션이나 꺼져 있을 때 띄울 Codex 프리셋을 역할 이름과 함께
+  async function linkHelper(owner) {
+    const presets = (await loadPresets()).filter((p) => p.agent === 'codex')
+    const open = sst.list.filter((x) => x.live && x.term && x.agent === 'codex' && x.sid !== owner)
+    const r = await HF.ask({
+      title: '도우미 연결', wide: true, ok: '연결',
+      body: '이 세션(Claude)이 일을 맡길 Codex 세션을 연결해요. Claude 는 역할에 맞는 일(예: 그림)을 그 세션에 부탁하고, 앱이 그 터미널에 쳐 넣은 뒤 답과 만든 그림 파일 경로를 Claude 에게 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.',
+      fields: [
+        { label: '역할 이름 (Claude 에게 보여요)', value: '', placeholder: '예: 그림 그리기' },
+        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '열린 Codex 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${lastDir(x.cwd)}` }))], value: open[0]?.sid || '' },
+        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (Codex 프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: p.name }))], value: presets[0]?.id || '',
+          note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 프리셋으로 이 세션의 폴더에 Codex 를 띄워요.' },
+      ],
+    })
+    if (!r) return
+    const [role, sid, preset] = r
+    try { await HF.api('/api/helper/link', { owner, role, sid: sid || null, preset: preset || null }); HF.toast('도우미를 연결했어요'); sst.refresh() } catch (e) { HF.toast(e.message) }
   }
 
   // 대화 칸의 말 목록·묻는 것·입력창 (한 칸 보기와 여러 칸의 대화 모드가 같이 쓴다)

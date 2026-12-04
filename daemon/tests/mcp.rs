@@ -57,7 +57,10 @@ fn speaks_mcp_and_records_tasks() {
     let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["task_start", "task_update", "task_list", "project_list", "project_archive", "resource_save", "resource_search", "project_history", "project_save", "project_folder"]
+        [
+            "task_start", "task_update", "task_list", "project_list", "project_archive", "resource_save", "resource_search", "project_history", "project_save", "project_folder",
+            "helper_list", "helper_ask", "helper_wait",
+        ]
     );
     let text = |i: usize| replies[i]["result"]["content"][0]["text"].as_str().unwrap().to_string();
     let err = |i: usize| replies[i]["result"]["isError"].as_bool().unwrap();
