@@ -18,7 +18,7 @@ and chain agent jobs into workflows with approval steps.</p>
 
 ## What it does
 
-- **Overview.** Every open Claude Code session in one place: who is working, who is waiting for your answer, and what each one is doing now. Anything that needs you (a permission prompt, an approval, a finished task to review) shows up in the sidebar.
+- **Overview.** Every open Claude Code session in one place: who is working, who is waiting for your answer, and what each one is doing now. Anything that needs you (a permission prompt, an approval, a finished task to review) shows up in the sidebar. The top of the page also shows how much of your **Claude Code and Codex usage limits** is left (5-hour and weekly windows, with reset times).
 - **Tasks board.** Sessions record their own tasks through a small MCP server (`task_start` / `task_update`). Tasks land in columns (todo, in progress, review, stopped, done). Finished code tasks carry a short flow diagram, so you can see what changed without reading the code.
 - **Hand off a task.** Pick a leftover task and let an agent do it. When it is allowed to edit, it works in a separate **git worktree copy** of the project, so your folder and other sessions are untouched. You review the diff, then **approve** to bring the changes back, **send it back** with a comment, or **keep it as a branch**.
 - **Workflows.** Save `claude -p` jobs (prompt, folder, model, allowed tools) and chain them into a DAG: parallel steps, an approval gate, success/failure branches, schedules such as "weekdays 09:00", and workflows that start after another one.
@@ -70,7 +70,7 @@ See the [full guide](docs/GUIDE.md) (Korean) for job and workflow file formats, 
 
 **여러 Claude Code 세션을 한 화면에서 보고 돌리는 Mac 앱이에요.**
 
-- **현황:** 열린 세션이 지금 일하는 중인지, 내 답을 기다리는지, 무엇을 하는지 한눈에 봐요. 허락·승인·확인처럼 나를 기다리는 일은 왼쪽에 모여요.
+- **현황:** 열린 세션이 지금 일하는 중인지, 내 답을 기다리는지, 무엇을 하는지 한눈에 봐요. 허락·승인·확인처럼 나를 기다리는 일은 왼쪽에 모여요. 맨 위에는 **Claude Code·Codex 의 남은 사용량**(5시간·주간 한도와 초기화 시각)이 보여요.
 - **Tasks:** 세션이 작업 기록 도구(MCP)로 남긴 일을 칸반으로 봐요. 코드를 바꾼 일에는 무엇이 어떻게 바뀌었는지 흐름도가 붙어요.
 - **남은 일 맡기기:** 남은 일을 에이전트에게 맡겨요. 고치기 권한이면 프로젝트 **복사본(git worktree)** 에서 일해서 원래 폴더와 다른 세션의 작업이 섞이지 않아요. 바뀐 내용을 보고 **승인(원래 폴더에 넣기)**, **돌려보내기**, **브랜치로 남기기** 중에 골라요.
 - **Workflows:** `claude -p` 로 도는 Job 을 저장하고 DAG 로 이어요. 동시에 돌리기, 내 승인 칸, 성공·실패 갈래, "평일 09:00" 같은 예약, 다른 워크플로우가 끝나면 이어서 시작하기가 돼요.
