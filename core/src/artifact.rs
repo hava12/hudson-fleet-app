@@ -33,6 +33,8 @@ pub fn kind_of(path: &str) -> &'static str {
         "html" | "htm" => "html",
         "md" | "markdown" => "markdown",
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "image",
+        "mp4" | "m4v" | "mov" | "webm" => "video",
+        "mp3" | "wav" | "m4a" | "aac" | "ogg" | "flac" => "audio",
         "csv" => "csv",
         "txt" | "json" | "log" | "toml" | "yaml" | "yml" | "xml" | "diff" | "patch" => "text",
         // 코드·설정 파일도 글자로 보여 준다 (세션이 고친 파일 보기)
@@ -52,7 +54,15 @@ pub fn content_type(path: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
-        _ if kind_of(path) != "file" => "text/plain; charset=utf-8",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        _ if !matches!(kind_of(path), "file" | "video" | "audio") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

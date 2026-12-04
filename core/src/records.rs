@@ -59,6 +59,33 @@ pub fn iso_utc(secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00", r / 3600, r % 3600 / 60, r % 60)
 }
 
+/// ISO 시각(2026-12-04T05:12:34.123Z · +00:00 · +09:00) → 유닉스 초
+pub fn parse_iso(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    // 날짜 → 유닉스 날 수 (civil 의 거꾸로)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    // 시간대: 끝의 +hh:mm / -hh:mm (Z 나 없으면 UTC)
+    let rest = &s[19..];
+    let off = rest.rfind(['+', '-']).and_then(|i| {
+        let t = &rest[i + 1..];
+        let h: i64 = t.get(0..2)?.parse().ok()?;
+        let mi: i64 = t.get(3..5).and_then(|x| x.parse().ok()).unwrap_or(0);
+        Some(if rest.as_bytes()[i] == b'-' { -(h * 3600 + mi * 60) } else { h * 3600 + mi * 60 })
+    });
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - off.unwrap_or(0))
+}
+
 /// 유닉스 날 수 → (년, 월, 일)
 fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -1198,6 +1225,17 @@ fn close_todos(c: &Connection, project: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_iso_times() {
+        assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso("2026-12-04T05:12:34.123Z"), parse_iso("2026-12-04T05:12:34+00:00"));
+        assert_eq!(parse_iso("2026-12-04T14:12:34+09:00"), parse_iso("2026-12-04T05:12:34Z"));
+        let t = crate::now();
+        assert_eq!(parse_iso(&iso_utc(t)), Some(t));
+        assert_eq!(parse_iso("2024-02-29T12:00:00Z").map(|x| iso_utc(x)), Some("2024-02-29T12:00:00+00:00".to_string()));
+        assert_eq!(parse_iso("nope"), None);
+    }
 
     const SID: &str = "11111111-2222-3333-4444-555555555555";
 

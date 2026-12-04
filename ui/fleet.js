@@ -1756,13 +1756,14 @@ window.HFViews = (() => {
       `파일 ${c.total}`, c.unseen ? HF.h('span', { class: 'fbadge' }, `미확인 ${c.unseen}`) : null)
   }
   // justSeen: 이 창에서 방금 확인한 파일 (미확인 칸에서 보자마자 사라지지 않게, 칸을 바꾸거나 창을 다시 열 때까지 둔다)
-  const fst = { sid: null, files: [], tab: 'unseen', kind: 'all', pick: null, dlg: null, justSeen: new Set() }
+  const fst = { sid: null, files: [], tab: 'unseen', kind: 'all', pick: null, dlg: null, justSeen: new Set(), q: '' }
   async function openFiles(sid) {
     const { h } = HF
     if (!fst.dlg) {
       fst.dlg = h('dialog', { class: 'ask fdlg', 'aria-labelledby': 'fdlg-title', onclose: () => { fst.sid = null } })
       document.body.append(fst.dlg)
     }
+    if (fst.sid !== sid) fst.q = ''
     fst.sid = sid
     fst.pick = null
     fst.justSeen = new Set()
@@ -1798,7 +1799,9 @@ window.HFViews = (() => {
     const { h } = HF
     const all = fst.files
     const unseen = all.filter((f) => f.exists && !f.seen)
-    const base = fst.tab === 'unseen' ? all.filter((f) => f.exists && (!f.seen || fst.justSeen.has(f.path))) : all
+    const words = fst.q.toLowerCase().split(/\s+/).filter(Boolean)
+    const base = (fst.tab === 'unseen' ? all.filter((f) => f.exists && (!f.seen || fst.justSeen.has(f.path))) : all)
+      .filter((f) => words.every((w) => f.path.toLowerCase().includes(w)))
     const list = fst.kind === 'all' ? base : base.filter((f) => f.kind === fst.kind)
     const nNew = base.filter((f) => f.kind === 'new').length
     const tab = (k, label) => h('button', { type: 'button', role: 'tab', class: `art-tab${fst.tab === k ? ' on' : ''}`, 'aria-selected': String(fst.tab === k), onclick: () => { fst.tab = k; fst.justSeen = new Set(); renderFiles() } }, label)
@@ -1813,11 +1816,13 @@ window.HFViews = (() => {
       } },
         h('span', { class: 'fline' },
           f.exists && !f.seen ? h('span', { class: 'fdot', title: '미확인' }) : null,
-          h('b', { class: 'fname' }, f.name || f.path),
-          h('span', { class: `fkind k-${f.kind}` }, f.kind === 'new' ? '만듦' : '고침'),
-          f.exists ? null : h('span', { class: 'fkind k-gone' }, '지금 없음')),
+          h('b', { class: 'fname' }, f.name || f.path)),
         h('span', { class: 'fdir', title: f.dir }, shortDir(f.dir)),
-        h('span', { class: 'fmeta' }, [when(f), f.size != null ? HF.bytes(f.size) : ''].filter(Boolean).join(' · '))),
+        h('span', { class: 'fmeta' },
+          h('span', { class: `fkind k-${f.kind}` }, f.kind === 'new' ? '만듦' : '고침'),
+          f.src === 'folder' ? h('span', { class: 'fkind k-folder', title: '파일 도구가 아니라 명령 등으로 바뀐 파일: 이 세션이 일하는 동안 그 폴더에서 바뀐 것이라 같은 폴더의 다른 작업이 섞일 수 있어요' }, '폴더에서 찾음') : null,
+          f.exists ? null : h('span', { class: 'fkind k-gone' }, '지금 없음'),
+          [when(f), f.size != null ? HF.bytes(f.size) : ''].filter(Boolean).join(' · '))),
       h('span', { class: 'facts' },
         h('button', { class: 'btn ghost sm', type: 'button', title: '그 파일이 있는 폴더를 Finder 에서 열고 파일을 골라 둬요', onclick: () => openFile(f, 'finder') }, 'Finder'),
         f.exists ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openFile(f, 'app') }, '열기') : null))
@@ -1841,11 +1846,17 @@ window.HFViews = (() => {
       h('div', { class: 'fbar' },
         h('div', { class: 'art-tabs', role: 'tablist' }, tab('unseen', `미확인 ${unseen.length}`), tab('all', `전체 ${all.length}`)),
         h('div', { class: 'fseg', role: 'group', 'aria-label': '종류' }, seg('all', `모두 ${base.length}`), seg('new', `만듦 ${nNew}`), seg('edit', `고침 ${base.length - nNew}`)),
+        h('input', { class: 'fsearch', type: 'search', placeholder: '이름·경로로 찾기', 'aria-label': '파일 찾기', value: fst.q, oninput: (e) => {
+          fst.q = e.target.value
+          renderFiles()
+          const el = fst.dlg.querySelector('.fsearch')
+          if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) }
+        } }),
         fst.tab === 'unseen' && unseen.length ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { fst.justSeen = new Set(); markFiles(unseen.map((f) => f.path), false).then(renderFiles) } }, '모두 확인함') : null),
       h('div', { class: 'fbody' },
         list.length
           ? h('ul', { class: 'flist' }, list.map(row))
-          : h('p', { class: 'sub fnone' }, fst.tab === 'unseen' ? '확인하지 않은 파일이 없어요.' : '이 세션이 만들거나 고친 파일이 없어요.'),
+          : h('p', { class: 'sub fnone' }, words.length ? '찾는 파일이 없어요.' : fst.tab === 'unseen' ? '확인하지 않은 파일이 없어요.' : '이 세션이 만들거나 고친 파일이 없어요.'),
         side))
   }
   function copyText(text, btn) {

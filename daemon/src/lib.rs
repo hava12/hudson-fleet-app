@@ -2547,12 +2547,37 @@ struct SidQuery {
 
 // ── 세션이 만들거나 고친 파일 ──
 
-/// 세션이 만들거나 고친 파일, 최근 것부터. Claude Code 는 대화 기록의 파일 도구(Write·Edit…), Codex 는 대화의 파일 바꾸기·그림
+/// 세션이 만들거나 고친 파일, 최근 것부터. Claude Code 는 대화 기록의 파일 도구(Write·Edit…), Codex 는 대화의 파일 바꾸기·그림.
+/// 그리고 명령으로 만든 파일(영상 등)을 위해, 세션이 일한 동안 그 세션 폴더에서 바뀐 파일을 더한다 (src "folder", 20초 동안 기억)
 fn session_touches(st: &AppState, sid: &str) -> Vec<fleet_core::live::Touch> {
-    match st.terms.by_sid(sid).filter(|t| t.agent == "codex") {
-        Some(t) => codex_touches(st, &t),
+    use fleet_core::live::Touch;
+    static FOLDER: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<Touch>)>>> = std::sync::OnceLock::new();
+    let codex = st.terms.by_sid(sid).filter(|t| t.agent == "codex");
+    let mut list = match &codex {
+        Some(t) => codex_touches(st, t),
         None => st.live.files_of(sid),
+    };
+    let now = fleet_core::now();
+    let cache = FOLDER.get_or_init(Default::default);
+    let cached = cache.lock().unwrap_or_else(|e| e.into_inner()).get(sid).filter(|(at, _)| at.elapsed().as_secs() < 20).map(|(_, v)| v.clone());
+    let found = cached.unwrap_or_else(|| {
+        // 세션이 일한 때: Codex 는 터미널을 띄운 때부터 지금까지, Claude Code 는 대화 기록의 첫~마지막 시각(끝나고 2분까지)
+        let span = match &codex {
+            Some(t) => Some((t.folder.clone(), t.started_at, now)),
+            None => st.live.cwd_of(sid).zip(st.live.window_of(sid)).map(|(f, (a, b))| (f, a, (b + 120).min(now))),
+        };
+        let v = span.map(|(f, a, b)| fleet_core::live::folder_changes(std::path::Path::new(&f), a, b, 200)).unwrap_or_default();
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), (std::time::Instant::now(), v.clone()));
+        v
+    });
+    for t in found {
+        if !list.iter().any(|x| x.path == t.path) {
+            list.push(t);
+        }
     }
+    let key = |t: &Touch| t.at.get(..19).unwrap_or(&t.at).to_string();
+    list.sort_by_key(|t| std::cmp::Reverse(key(t)));
+    list
 }
 
 fn codex_touches(st: &AppState, t: &TermInfo) -> Vec<fleet_core::live::Touch> {
@@ -2591,7 +2616,7 @@ fn codex_touches(st: &AppState, t: &TermInfo) -> Vec<fleet_core::live::Touch> {
                             o.kind = kind;
                         }
                     }
-                    None => out.push(Touch { path: p, kind, at: at.clone() }),
+                    None => out.push(Touch { path: p, kind, at: at.clone(), src: "tool" }),
                 }
             }
         }
@@ -2613,7 +2638,7 @@ async fn session_files(State(st): S, axum::extract::Query(q): axum::extract::Que
                 let p = std::path::Path::new(&t.path);
                 let meta = std::fs::metadata(p).ok().filter(|m| m.is_file());
                 json!({
-                    "path": t.path, "kind": t.kind, "at": t.at,
+                    "path": t.path, "kind": t.kind, "at": t.at, "src": t.src,
                     "name": p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
                     "dir": p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
                     "exists": meta.is_some(), "size": meta.map(|m| m.len()),
@@ -2643,29 +2668,63 @@ struct SessFileQuery {
     path: String,
 }
 
-/// 파일 그대로 (그 세션이 만들거나 고친 파일만, 30MB 까지, HTML 은 떼어 띄우는 머리글)
-async fn session_file_raw(State(st): S, axum::extract::Query(q): axum::extract::Query<SessFileQuery>) -> Response {
-    let r = blocking(move || -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+/// 파일 그대로 (그 세션이 만들거나 고친 파일만, HTML 은 떼어 띄우는 머리글).
+/// 통째로는 30MB 까지, 일부분(Range: 영상·소리를 앞뒤로 옮길 때 브라우저가 보냄)은 크기와 관계없이 한 번에 8MB 까지
+async fn session_file_raw(State(st): S, headers: axum::http::HeaderMap, axum::extract::Query(q): axum::extract::Query<SessFileQuery>) -> Response {
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(String::from);
+    let r = blocking(move || -> Result<(Vec<u8>, &'static str, Option<(u64, u64, u64)>), (StatusCode, String)> {
+        use std::io::{Read, Seek, SeekFrom};
         touched(&st, &q.sid, &q.path).ok_or((StatusCode::NOT_FOUND, "이 세션이 만들거나 고친 파일이 아니에요".into()))?;
         let meta = std::fs::metadata(&q.path).ok().filter(|m| m.is_file()).ok_or((StatusCode::NOT_FOUND, "파일이 없어요 (지워졌거나 옮겨졌어요)".into()))?;
-        if meta.len() > 30 * 1024 * 1024 {
+        let len = meta.len();
+        let ct = fleet_core::artifact::content_type(&q.path);
+        // bytes=start-end · bytes=start- · bytes=-n (끝에서 n)
+        if let Some(spec) = range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split(',').next()) {
+            let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
+            let (start, end) = match (a.trim().parse::<u64>().ok(), b.trim().parse::<u64>().ok()) {
+                (Some(s), Some(e)) => (s, e.min(len.saturating_sub(1))),
+                (Some(s), None) => (s, len.saturating_sub(1)),
+                (None, Some(n)) => (len.saturating_sub(n), len.saturating_sub(1)),
+                _ => (0, len.saturating_sub(1)),
+            };
+            if len == 0 || start > end || start >= len {
+                return Err((StatusCode::RANGE_NOT_SATISFIABLE, "범위가 파일 밖이에요".into()));
+            }
+            let end = end.min(start + 8 * 1024 * 1024 - 1);
+            let mut f = std::fs::File::open(&q.path).map_err(|e| (StatusCode::NOT_FOUND, format!("읽지 못했어요: {e}")))?;
+            f.seek(SeekFrom::Start(start)).map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+            let mut buf = vec![0u8; (end - start + 1) as usize];
+            f.read_exact(&mut buf).map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+            return Ok((buf, ct, Some((start, end, len))));
+        }
+        if len > 30 * 1024 * 1024 {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "30MB 넘는 파일은 기본 앱으로 열어 주세요".into()));
         }
         let bytes = std::fs::read(&q.path).map_err(|e| (StatusCode::NOT_FOUND, format!("읽지 못했어요: {e}")))?;
-        Ok((bytes, fleet_core::artifact::content_type(&q.path)))
+        Ok((bytes, ct, None))
     })
     .await;
     match r {
-        Ok((bytes, ct)) => (
-            [
-                (header::CONTENT_TYPE, ct),
-                (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok((bytes, ct, part)) => {
+            let mut res = (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::ACCEPT_RANGES, "bytes"),
+                ],
+                bytes,
+            )
+                .into_response();
+            if let Some((s, e, len)) = part {
+                *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+                if let Ok(v) = header::HeaderValue::from_str(&format!("bytes {s}-{e}/{len}")) {
+                    res.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+            }
+            res
+        }
         Err((code, msg)) => err(code, &msg),
     }
 }

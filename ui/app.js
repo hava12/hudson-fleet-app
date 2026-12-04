@@ -297,6 +297,8 @@
     const body = h('div', { class: 'art-body' })
     if (kind === 'html') body.append(h('iframe', { src: raw, sandbox: 'allow-scripts', title }))
     else if (kind === 'image') body.append(h('img', { src: raw, alt: title }))
+    else if (kind === 'video') body.append(h('video', { src: raw, controls: true, preload: 'metadata', title }))
+    else if (kind === 'audio') body.append(h('audio', { src: raw, controls: true, preload: 'metadata', title }))
     else if (kind === 'file') body.append(h('p', { class: 'sub art-none' }, '여기서 미리 볼 수 없는 파일이에요. 기본 앱으로 열어 보세요.'))
     else {
       body.append(h('p', { class: 'sub art-none' }, '불러오는 중…'))

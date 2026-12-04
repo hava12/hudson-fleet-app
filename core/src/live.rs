@@ -59,6 +59,56 @@ pub struct Touch {
     pub kind: &'static str,
     /// 마지막으로 만들거나 고친 때 (대화 기록에 적힌 시각 그대로)
     pub at: String,
+    /// tool 파일 도구로 만들거나 고침 · folder 세션이 도는 동안 그 폴더에서 바뀐 파일 (명령으로 만든 영상 등)
+    pub src: &'static str,
+}
+
+/// 폴더에서 `from`~`to` (유닉스 초) 사이에 바뀐 파일, 최근 것부터 `limit` 개.
+/// 명령(ffmpeg 등)으로 만든 파일은 파일 도구 기록에 없어서 이것으로 찾는다. 숨은 폴더·node_modules·target 같은 것은 보지 않고,
+/// 길어야 3만 개 항목까지만 훑는다. 홈 폴더나 / 는 너무 넓어 훑지 않는다
+pub fn folder_changes(dir: &Path, from: i64, to: i64, limit: usize) -> Vec<Touch> {
+    const SKIP: &[&str] = &["node_modules", "target", "__pycache__", "venv", "Pods", "DerivedData", "coverage", "bower_components"];
+    if dir == home() || dir == Path::new("/") || !dir.is_dir() {
+        return Vec::new();
+    }
+    let secs = |t: std::io::Result<std::time::SystemTime>| t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+    let mut out: Vec<(i64, Touch)> = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 30_000 {
+                break;
+            }
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 8 && !SKIP.contains(&name.as_ref()) {
+                    stack.push((e.path(), depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            let Some(mt) = secs(m.modified()) else { continue };
+            if mt < from || mt > to {
+                continue;
+            }
+            // 이 세션이 도는 동안 생긴 파일이면 만듦, 그 전부터 있던 파일이면 고침
+            let kind = if secs(m.created()).is_some_and(|c| c >= from) { "new" } else { "edit" };
+            out.push((mt, Touch { path: e.path().to_string_lossy().into_owned(), kind, at: crate::records::iso_utc(mt), src: "folder" }));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().take(limit).map(|(_, t)| t).collect()
 }
 
 /// 대화 기록 하나를 어디까지 읽었고 무엇을 찾았나
@@ -68,6 +118,9 @@ pub struct FileScan {
     touches: Vec<Touch>,
     /// 결과를 아직 못 본 파일 도구 부르기: 도구 id → (경로, Write 인지, 시각)
     pending: HashMap<String, (String, bool, String)>,
+    /// 대화 기록에 적힌 첫·마지막 시각 (세션이 언제부터 언제까지 일했나)
+    first: Option<String>,
+    last: Option<String>,
 }
 
 impl FileScan {
@@ -87,6 +140,17 @@ impl FileScan {
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
         self.offset += end as u64 + 1;
         for line in String::from_utf8_lossy(&buf[..end]).lines() {
+            // 시각만 빠르게 (모든 줄을 풀지 않는다)
+            if let Some(i) = line.find("\"timestamp\":\"") {
+                let t = &line[i + 13..];
+                if let Some(j) = t.find('"') {
+                    let t = t[..j].to_string();
+                    if self.first.is_none() {
+                        self.first = Some(t.clone());
+                    }
+                    self.last = Some(t);
+                }
+            }
             if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
                 continue;
             }
@@ -124,7 +188,7 @@ impl FileScan {
                                     t.kind = kind;
                                 }
                             }
-                            None => self.touches.push(Touch { path: p, kind, at }),
+                            None => self.touches.push(Touch { path: p, kind, at, src: "tool" }),
                         }
                     }
                     _ => {}
@@ -364,6 +428,17 @@ impl Live {
         }
         out.sort_by(|a, b| b.at.cmp(&a.at));
         out
+    }
+
+    /// 세션이 일한 때: 대화 기록의 첫 시각 ~ 마지막 시각 (유닉스 초). files_of 를 부른 뒤에 정확하다
+    pub fn window_of(&self, sid: &str) -> Option<(i64, i64)> {
+        let path = self.transcript(sid)?;
+        let mut g = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = g.entry(path.clone()).or_default();
+        scan.read(&path);
+        let a = crate::records::parse_iso(scan.first.as_deref()?)?;
+        let b = crate::records::parse_iso(scan.last.as_deref()?)?;
+        Some((a, b.max(a)))
     }
 
     /// 서브에이전트: (id, 설명, 끝났는지)
