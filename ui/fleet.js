@@ -131,7 +131,7 @@ window.HFViews = (() => {
       HF.toast(a.note || '맡겼어요. 끝나면 알려 드려요')
       await loadAssignments()
       if (!stay) location.hash = `#assign-${a.id}`
-      else { bst.focus = t.id; HF.changed('board', null); HF.go(`#task-${t.id}`) }
+      else { HF.changed('board', null); HF.go(`#task-${t.id}`) }
       return true
     } catch (e) { HF.toast(e.message); return false }
   }
@@ -568,7 +568,7 @@ window.HFViews = (() => {
   ]
   const COLNAME = Object.fromEntries(COLS.map((c) => [c.k, c.name]))
   const DONE_MAX = 60
-  const bst = { data: null, sel: null, q: store.get('boardq', ''), project: store.get('boardproj', ''), days: Number(store.get('boarddays', '7')) || 7, drag: null, qInput: null }
+  const bst = { data: null, sel: null, q: store.get('boardq', ''), project: store.get('boardproj', ''), days: Number(store.get('boarddays', '7')) || 7, drag: null, qInput: null, open: {} }
 
   const pad2 = (n) => String(n).padStart(2, '0')
   function day(iso) {
@@ -586,59 +586,6 @@ window.HFViews = (() => {
     if (!events?.length) return h('p', { class: 'sub' }, '아직 활동이 없어요.')
     return h('ol', { class: 'events act' }, events.map((e) => h('li', { class: `ev ${e.kind}${e.ok === false ? ' bad' : ''}` },
       h('span', { class: 'kind' }, EVK[e.kind] || e.kind, e.at ? h('small', {}, hm(e.at)) : null), h('span', { class: 'etext' }, e.text))))
-  }
-  const act = { key: null, el: null, sig: '' }
-  // 진행을 어디서 읽나: 맡긴 일은 Job 실행 기록, 세션에 요청한 일은 그 세션, 열린 세션이 하는 일은 그 세션의 대화 기록
-  function actSource(t) {
-    if (!t) return null
-    if (t.asg_run && (t.asg_state === 'running' || t.asg_state === 'review')) return { kind: 'run', id: t.asg_run, key: `run-${t.asg_run}` }
-    if (t.req_sid) return { kind: 'session', sid: t.req_sid, key: `s-${t.req_sid}`, requested: true }
-    if (t.col === 'doing' && t.live) return { kind: 'session', sid: t.sid, key: `s-${t.sid}` }
-    return null
-  }
-  async function refreshActivity() {
-    const t = bst.sel && bst.data ? bst.data.tasks.find((x) => x.id === bst.sel) : null
-    const src = actSource(t)
-    if (!src) { act.key = null; return }
-    if (!act.el) act.el = HF.h('div', { class: 'bact' })
-    if (act.key !== src.key) { act.key = src.key; act.sig = ''; act.el.replaceChildren(HF.h('p', { class: 'sub' }, '진행을 불러오는 중…')) }
-    let d
-    try {
-      if (src.kind === 'run') { const r = await HF.api(`/api/runs/${src.id}`); d = { run: r.run, events: r.events.slice(-40) } }
-      else d = await HF.api(`/api/session/activity?sid=${encodeURIComponent(src.sid)}`)
-    } catch { return }
-    if (act.key !== src.key) return
-    const sig = JSON.stringify(d)
-    if (sig !== act.sig) { act.sig = sig; renderActivity(t, src, d) }
-    if (bst.focus === t.id && act.el.isConnected) {
-      bst.focus = null
-      act.el.scrollIntoView({ block: 'start', behavior: 'smooth' })
-      act.el.classList.add('flash')
-      setTimeout(() => act.el.classList.remove('flash'), 1600)
-    }
-  }
-  function renderActivity(t, src, d) {
-    const { h } = HF
-    const old = act.el.querySelector('ol.events')
-    const atBottom = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 40
-    const GP = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
-    let head, note = null
-    if (src.kind === 'run') {
-      const RUN = { running: '도는 중', success: '끝남', failed: '실패', stopped: '멈춤' }
-      head = [h('span', { class: `pill ${d.run?.status === 'running' ? 'running' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), RUN[d.run?.status] || d.run?.status || ''),
-        h('span', { class: 'sub' }, `맡긴 일, Job 실행 #${src.id}`),
-        h('a', { class: 'btn ghost sm linkbtn', href: `#run-${src.id}` }, '진행 기록 전체')]
-    } else {
-      const [cls, label] = GP[d.group] || GP.closed
-      const where = d.kind === 'app' ? '앱 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? '터미널에 열린 세션' : '끝난 세션'
-      head = [h('span', { class: `pill ${cls}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label),
-        h('span', { class: 'sub' }, `${where}${d.cwd ? `, ${tilde(d.cwd, st.graph?.home)}` : ''}${d.model ? `, ${modelLine(d)}` : ''}`),
-        h('a', { class: 'btn ghost sm linkbtn', href: `#session-${src.sid}` }, '대화 열기')]
-      if (d.group === 'wait') note = h('p', { class: 'actnote' }, d.kind === 'app' ? '이 앱 세션이 허락이나 답을 기다려요. [대화 열기]를 눌러 답해 주세요.' : `이 세션이 입력(권한 허락이나 답)을 기다려요. ${d.app ? `${d.app} 창` : '그 세션이 열린 창'}에서 답해 주세요.`)
-    }
-    HF.fill(act.el, h('div', { class: 'bbhead' }, h('h3', {}, '진행'), head), note, eventList(d.events))
-    const list = act.el.querySelector('ol.events')
-    if (list && atBottom) list.scrollTop = list.scrollHeight
   }
   const asgOf = (t) => (t.asg_id ? { id: t.asg_id, state: t.asg_state, task_id: t.id } : null)
 
@@ -742,9 +689,7 @@ window.HFViews = (() => {
     try {
       const q = await HF.api('/api/request', { task_id: t.id, sid: r[0] || null, message: r[1], model: r[2] || undefined, effort: r[3] || undefined })
       const where = q.kind === 'copy' ? '열려 있는 세션이라 복사본에' : q.kind === 'new' ? '새 세션에' : '그 세션에'
-      HF.toast(`${where} 보냈어요. 오른쪽 패널의 진행에서 볼 수 있어요`)
-      // 시작한 일로 바로 옮겨 진행 칸을 보여 준다
-      bst.focus = t.id
+      HF.toast(`${where} 보냈어요. 오른쪽 패널의 [대화로 이동]으로 볼 수 있어요`)
       HF.changed('board', null)
       HF.go(`#task-${t.id}`)
       return true
@@ -933,17 +878,55 @@ window.HFViews = (() => {
     $('board').replaceChildren(...COLS.map((c) => {
       const list = by[c.k]
       const cut2 = c.k === 'done' ? list.slice(0, DONE_MAX) : list
-      return h('section', { class: `bcol c-${c.k}`, 'data-col': c.k, 'aria-label': `${c.name} ${list.length}건` },
+      const open = !!bst.open[c.k]
+      return h('section', { class: `bcol c-${c.k}${open ? ' open' : ''}`, 'data-col': c.k, 'aria-label': `${c.name} ${list.length}건` },
         h('header', { class: 'bhead' },
           h('h2', {}, c.name),
           h('span', { class: `bcount${c.k === 'review' && list.length ? ' hot' : ''}` }, String(list.length))),
         h('p', { class: 'bhint' }, c.k === 'done' ? `${daysText} 완료·반려` : c.hint),
-        h('div', { class: 'bcards' },
+        h('div', { class: `bcards${open ? ' scroll' : ''}` },
           cut2.length ? cut2.map(bcard) : h('p', { class: 'bempty' }, c.k === 'done' ? `${daysText} 끝낸 일이 없어요.` : c.empty),
-          list.length > cut2.length ? h('p', { class: 'bempty' }, `최근 ${DONE_MAX}개만 보여요.`) : null))
+          list.length > cut2.length && open ? h('p', { class: 'bempty' }, `최근 ${DONE_MAX}개만 보여요.`) : null),
+        h('div', { class: 'bmorebar', hidden: true },
+          h('button', { class: 'btn quiet sm bmore', type: 'button', 'aria-expanded': String(open), onclick: () => { bst.open[c.k] = !open; renderBoard() } })))
     }))
     renderTaskDetail(all)
+    requestAnimationFrame(fitBoard)
   }
+
+  // 보드를 창 높이에 맞춘다: 칸에 다 들어가지 않는 카드는 숨기고 [더보기 N], 누르면 그 칸만 (스크롤 막대 없이) 스크롤
+  function fitBoard() {
+    const board = $('board')
+    if (!board || !board.offsetParent) return
+    let hgt = Math.max(360, Math.floor(window.innerHeight - board.getBoundingClientRect().top - 18))
+    board.style.height = `${hgt}px`
+    // 보드 아래의 여백·안쪽 띄움까지 넣어 Tasks 화면이 창을 넘지 않게: 넘친 만큼 줄인다 (왼쪽 메뉴가 긴 것은 셈하지 않는다)
+    const view = $('view-tasks')
+    const pad = view?.parentElement ? parseFloat(getComputedStyle(view.parentElement).paddingBottom) || 0 : 0
+    const over = view ? Math.ceil(view.getBoundingClientRect().bottom + pad - window.innerHeight) : 0
+    if (over > 0) { hgt = Math.max(360, hgt - over); board.style.height = `${hgt}px` }
+    for (const col of board.querySelectorAll('.bcol')) {
+      const box = col.querySelector('.bcards')
+      const bar = col.querySelector('.bmorebar')
+      const btn = bar?.querySelector('button')
+      if (!box || !bar || !btn) continue
+      const cards = [...box.querySelectorAll('.bcard')]
+      for (const c of cards) c.hidden = false
+      if (bst.open[col.dataset.col]) { bar.hidden = false; btn.textContent = '접기'; continue }
+      // 막대 없이 다 들어가는지 보고, 넘치면 막대를 놓고 그만큼 다시 잰다
+      const over = () => cards.findIndex((c) => c.offsetTop + c.offsetHeight > box.clientHeight)
+      bar.hidden = true
+      let at = over()
+      if (at < 0) continue
+      bar.hidden = false
+      at = over()
+      if (at < 0) at = cards.length
+      for (const c of cards.slice(at)) c.hidden = true
+      btn.textContent = `더보기 ${cards.length - at}`
+      if (at >= cards.length) bar.hidden = true
+    }
+  }
+  window.addEventListener('resize', () => requestAnimationFrame(fitBoard))
 
   // ── 사이드 패널 폭: 왼쪽 가장자리를 끌어 바꾼다 (두 번 누르면 처음 폭, 화살표 키로도) ──
   const PANEL_W = 440
@@ -1022,6 +1005,9 @@ window.HFViews = (() => {
     }
     const row = (k, v) => (v ? h('div', {}, h('dt', {}, k), h('dd', {}, v)) : null)
     const NOTE = { done: '결과', stopped: '멈춘 이유', rejected: '반려 이유' }
+    // 대화로 이동: 요청한 세션 → 이 일을 남긴 세션 (대화 내용은 세션 화면에서 본다)
+    const conv = t.req_sid || t.sid
+    const goConv = conv ? h('a', { class: 'btn ghost linkbtn', href: `#session-${conv}` }, '대화로 이동') : null
     const proj = st.projects.length
       ? h('select', { 'aria-label': '프로젝트', onchange: async (e) => { try { await HF.api('/api/task', { id: t.id, project: Number(e.target.value) }); HF.changed('board', null); tasks.tick(bst.sel) } catch (err) { HF.toast(err.message) } } },
           h('option', { value: 0 }, '프로젝트 없음'),
@@ -1035,12 +1021,10 @@ window.HFViews = (() => {
         h('span', { class: `pill bc-${t.col}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), COLNAME[t.col]),
         t.tag ? h('span', { class: 'pill' }, t.tag) : null,
         t.status !== 'todo' ? h('span', { class: 'pill' }, TASK[t.status] || t.status) : null),
-      h('div', { class: 'acts' }, acts),
+      h('div', { class: 'acts' }, acts, goConv),
       t.req_id && (t.status === 'todo' || t.status === 'stopped') ? h('p', { class: 'reqinfo' },
         h('b', {}, t.req_live ? '요청한 세션 ' : '요청했던 세션 '),
-        `${t.req_title || (t.req_sid ? t.req_sid.slice(0, 8) : '새 세션')}${t.req_live ? ' (도는 중)' : ' (끝남)'}. 열어 보려면 터미널에서 `,
-        h('code', {}, `claude attach ${t.req_bg}`)) : null,
-      actSource(t) ? (act.el || (act.el = h('div', { class: 'bact' }))) : null,
+        `${t.req_title || (t.req_sid ? t.req_sid.slice(0, 8) : '새 세션')}${t.req_live ? ' (도는 중)' : ' (끝남)'}`) : null,
       briefBox(t),
       h('dl', { class: 'bmetas' },
         h('div', {}, h('dt', {}, '프로젝트'), h('dd', {}, proj || t.project || '없음')),
@@ -1052,7 +1036,6 @@ window.HFViews = (() => {
       t.note && t.status !== 'todo' ? h('p', { class: 'aresult' }, h('b', {}, `${NOTE[t.status] || '비고'} `), t.note) : null,
       details.length && (!t.brief || t.status === 'done') ? HF.block(t.status === 'done' ? '한 일' : '할 일', h('ul', { class: 'adone' }, details.map((x) => h('li', {}, x)))) : null,
       flow ? HF.block('흐름도', flowView(flow)) : null,
-      t.live ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { st.panel = t.sid; HF.changed('panel', null); HF.go('#live') } }, '이 세션 보기') : null,
     ].filter(Boolean))
   }
 
@@ -1063,8 +1046,7 @@ window.HFViews = (() => {
       try { d = await HF.api(`/api/board?days=${bst.days}`) } catch { return }
       bst.data = d
       if (bst.drag || pressing()) return
-      if (HF.changed('board', [d, st.projects, selId])) { bst.sel = selId || null; renderBoard() }
-      await refreshActivity()
+      if (HF.changed('board', [d, st.projects, selId])) { bst.sel = selId || null; renderBoard() } else requestAnimationFrame(fitBoard)
     },
   }
 
