@@ -8,8 +8,9 @@
 #   scripts/install-mac-app.sh --no-build  이미 빌드한 것을 설치
 #   scripts/install-mac-app.sh --after 8   8초 기다렸다가 설치 (앱 터미널 안의 세션이 스스로 설치할 때, 말을 마칠 시간)
 #   scripts/install-mac-app.sh --wait-idle 60
-#                                          앱 터미널 세션이 모두 쉬는 중(일하는 중·답 기다림이 아님)이 될 때까지 길어야 60분 기다렸다가 설치.
-#                                          그 안에 쉬지 않으면 설치하지 않고 끝낸다 (하던 일이 끊기지 않게)
+#                                          앱 터미널·앱 세션이 모두 쉬는 중(일하는 중·답 기다림이 아님)이고 도는 Job 실행(워크플로우 단계·맡긴 일 포함)이
+#                                          없을 때까지 길어야 60분 기다렸다가 설치. 그 안에 쉬지 않으면 설치하지 않고 끝낸다 (하던 일이 끊기지 않게).
+#                                          승인을 기다리는 워크플로우는 앱이 다시 켜지면 그대로 이어서 기다리므로 막지 않는다
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,19 +51,35 @@ echo $$ > "$LOCK"
 trap '[ "$(cat "$LOCK" 2>/dev/null)" = "$$" ] && rm -f "$LOCK"' EXIT
 sleep "$after"
 
-# 앱 터미널 세션이 모두 쉬는 중일 때만 (10초 동안 이어서 쉬면) 설치한다
+# 앱 터미널·앱 세션이 모두 쉬고 도는 Job 실행이 없을 때만 (10초 동안 이어서 그러면) 설치한다.
+# 앱 상태를 읽지 못하면(느림·오류) 바쁜 것으로 친다. 앱이 꺼져 있으면(연결 거절) 끊길 일이 없으니 쉬는 것으로
 if [ "$idle" != 0 ]; then
   deadline=$(( $(date +%s) + idle * 60 ))
   calm=0
   while :; do
-    busy=$(curl -s -m 5 "http://127.0.0.1:$PORT/api/sessions" | python3 -c 'import json,sys
-try: l = json.load(sys.stdin)
-except Exception: l = []
-print(" ".join((x.get("title") or x["sid"][:8]) for x in l if x.get("term") and x.get("group") in ("work", "wait")))' || true)
+    busy=$(python3 - "$PORT" <<'PY' || echo "앱 상태를 읽지 못함"
+import json, sys, urllib.request, urllib.error
+port = sys.argv[1]
+def get(path):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+        return json.load(r)
+try:
+    sessions, runs = get("/api/sessions"), get("/api/runs")
+except urllib.error.URLError as e:
+    print("" if isinstance(e.reason, ConnectionRefusedError) else "앱 상태를 읽지 못함")
+    sys.exit()
+except Exception:
+    print("앱 상태를 읽지 못함")
+    sys.exit()
+busy = [(x.get("title") or x["sid"][:8]) for x in sessions if (x.get("term") or x.get("kind") == "app") and x.get("group") in ("work", "wait")]
+busy += [f"Job 실행 #{r.get('id')} {r.get('job_name') or r.get('job_id') or ''}".strip() for r in runs.get("runs", []) if r.get("status") == "running"]
+print(" ".join(busy))
+PY
+)
     if [ -z "$busy" ]; then calm=$((calm + 1)); else calm=0; fi
     [ "$calm" -ge 2 ] && break
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "앱 터미널 세션이 아직 일하는 중이라 설치하지 않았어요: $busy" >&2
+      echo "아직 일하는 중이라 설치하지 않았어요: $busy" >&2
       exit 3
     fi
     sleep 5
@@ -130,12 +147,23 @@ PY
 fi
 
 # 앱을 끄고 (앱 터미널 안의 Claude Code 는 대화를 저장하고 끝나고, SIGHUP 을 무시하는 Codex 는 앱이 끝까지 끈다) 바꿔 끼운 뒤 다시 켠다
+# 새 앱을 먼저 옆에 복사해 둔다: 복사가 실패해도(디스크 가득 등) 지금 앱은 그대로
+STAGE="/Applications/.hudson-fleet.app.new"
+rm -rf "$STAGE"
+cp -R "$NEW" "$STAGE"
 osascript -e 'quit app "hudson-fleet"' >/dev/null 2>&1 || true
+still=1
 for _ in $(seq 1 20); do
   # -a: 앱 터미널 안에서 돌린 경우 앱이 이 스크립트의 조상이라 -a 없이는 보이지 않는다 (macOS pgrep)
-  pgrep -a -f "$APP/Contents/MacOS/hudson-fleet-app\$" >/dev/null || break
+  pgrep -a -f "$APP/Contents/MacOS/hudson-fleet-app\$" >/dev/null || { still=0; break; }
   sleep 1
 done
+if [ "$still" = 1 ]; then
+  # 꺼지지 않은 앱의 파일을 지우면 예전 앱이 계속 돌면서 "설치했어요" 라고만 나온다: 바꾸지 않고 끝낸다
+  rm -rf "$STAGE"
+  echo "앱이 꺼지지 않아 설치하지 않았어요. 앱을 직접 끈 뒤 다시 실행해 주세요 (자동 제어 권한이 없으면 이렇게 될 수 있어요)" >&2
+  exit 4
+fi
 # 예전 앱은 꺼질 때 Codex 를 끄지 않는다 (Codex 는 SIGHUP 을 무시해 터미널 없이 남는다): 앱 터미널에 있던 Codex 를 끝낸다.
 # 새 앱이 같은 대화로 이어 열 때 둘이 한 대화를 잡지 않게
 codex_pids=$(printf '%s' "${terms:-[]}" | python3 -c 'import json,sys
@@ -143,6 +171,10 @@ try: l = json.load(sys.stdin)
 except Exception: l = []
 print(" ".join(str(t["pid"]) for t in l if t.get("alive") and t.get("agent") == "codex" and t.get("pid")))' || true)
 if [ -n "$codex_pids" ]; then
+  # 그 사이 번호가 다른 프로그램에 다시 쓰였을 수 있어 아직 codex 인 것만
+  alive=""
+  for pid in $codex_pids; do ps -p "$pid" -o comm= 2>/dev/null | grep -q codex && alive="$alive $pid"; done
+  codex_pids=$alive
   for pid in $codex_pids; do kill -TERM "$pid" 2>/dev/null || true; done
   for _ in 1 2 3 4 5 6; do
     left=""
@@ -153,6 +185,6 @@ if [ -n "$codex_pids" ]; then
   for pid in $left; do kill -KILL "$pid" 2>/dev/null || true; done
 fi
 rm -rf "$APP"
-cp -R "$NEW" /Applications/
+mv "$STAGE" "$APP"
 open "$APP"
 echo "설치했어요: $APP"

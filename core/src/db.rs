@@ -349,6 +349,7 @@ impl Db {
     }
 
     /// 앱 서버가 켜질 때만 부른다: 서버가 꺼질 때 claude 도 같이 꺼지므로, 도는 중으로 남은 실행은 멈춤으로 정리한다.
+    /// 워크플로우는 여기서 끝내지 않는다: 엔진이 이어서 몰며(`Engine::resume`) 꺼진 Job 단계는 멈춤으로, 승인 대기는 그대로 둔다.
     pub fn recover(&self) -> rusqlite::Result<()> {
         let c = self.conn();
         let t = now();
@@ -357,15 +358,11 @@ impl Db {
              WHERE status = 'running'",
             params![t],
         )?;
+        // Job 이 아직 시작되지 않은 채(run 없이) 도는 중으로 남은 단계는 멈춤으로 (엔진이 이어 받으면 워크플로우를 끝낸다)
         c.execute(
-            "UPDATE flow_steps SET status = CASE WHEN status = 'pending' THEN 'skipped' ELSE 'stopped' END, ended_at = ?1
-             WHERE status IN ('pending', 'running', 'waiting')
+            "UPDATE flow_steps SET status = 'stopped', ended_at = ?1, note = coalesce(note, '서버가 꺼져서 멈춤')
+             WHERE status = 'running' AND run_id IS NULL
                AND flow_run_id IN (SELECT id FROM flow_runs WHERE status = 'running')",
-            params![t],
-        )?;
-        c.execute(
-            "UPDATE flow_runs SET status = 'stopped', ended_at = ?1, error = coalesce(error, '서버가 꺼져서 멈춤')
-             WHERE status = 'running'",
             params![t],
         )?;
         // 맡긴 일의 실행이 서버와 함께 꺼졌으면 사람이 보고 정하게 확인 대기로 둔다
@@ -379,6 +376,13 @@ impl Db {
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 이 Job 이 지금 도는 중인가
+    pub fn job_busy(&self, job_id: &str) -> bool {
+        self.conn()
+            .query_row("SELECT count(*) FROM runs WHERE job_id = ?1 AND status = 'running'", params![job_id], |r| r.get::<_, i64>(0))
+            .is_ok_and(|n| n > 0)
     }
 
     /// 새 실행을 연다. 같은 Job 이 이미 도는 중이면 열지 않는다.
@@ -550,6 +554,13 @@ impl Db {
             "UPDATE flow_runs SET status = ?1, ended_at = ?2, error = ?3 WHERE id = ?4",
             params![status, now(), error, id],
         );
+    }
+
+    /// 도는 중인 워크플로우 실행 번호들 (앱을 다시 켰을 때 이어서 몰 것)
+    pub fn running_flow_ids(&self) -> Vec<i64> {
+        let c = self.conn();
+        let Ok(mut q) = c.prepare("SELECT id FROM flow_runs WHERE status = 'running' ORDER BY id") else { return Vec::new() };
+        q.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     pub fn flow_run(&self, id: i64) -> Option<FlowRun> {

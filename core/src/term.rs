@@ -46,6 +46,8 @@ pub struct TermInfo {
     pub alive: bool,
     pub code: Option<i32>,
     pub started_at: i64,
+    /// 끝난 때 (살아 있으면 없음)
+    pub ended_at: Option<i64>,
     /// 띄울 때 정한 Claude Code 세션 id (새 세션 --session-id, 이어 열기 --resume). /clear 뒤에는 바뀔 수 있어 pid 로도 찾는다
     pub sid: Option<String>,
     pub cols: u16,
@@ -106,7 +108,11 @@ pub struct Terms {
     keep_file: Option<PathBuf>,
     /// 앱이 꺼지는 중: 이때 끝난 프로그램은 끝난 코드와 관계없이 다시 켤 때 이어 연다
     ending: Arc<std::sync::atomic::AtomicBool>,
+    /// 아직 다시 열지 않은(또는 열지 못한) 지난번 기록: 파일을 새로 쓸 때도 함께 적어 잃지 않는다
+    pending: Pending,
 }
+
+type Pending = Arc<Mutex<Vec<Keep>>>;
 
 /// 터미널 띄우기
 pub struct TermStart<'a> {
@@ -125,11 +131,17 @@ pub struct TermStart<'a> {
 }
 
 /// 살아 있는 터미널의 이어 열 세션들을 파일에 적는다 (임시 파일에 쓰고 바꿔 끼워 반쯤 쓴 파일이 남지 않게)
-fn save_keeps(map: &Map, file: &Option<PathBuf>) {
+fn save_keeps(map: &Map, pending: &Pending, file: &Option<PathBuf>) {
     let Some(file) = file else { return };
     let mut list: Vec<(u64, Keep)> = lock(map).values().filter_map(|t| Some((t.seq, lock(&t.keep).clone()?))).collect();
     list.sort_by_key(|(at, _)| *at);
-    let list: Vec<Keep> = list.into_iter().map(|(_, k)| k).collect();
+    let mut list: Vec<Keep> = list.into_iter().map(|(_, k)| k).collect();
+    // 아직 다시 열지 않은 지난번 기록도 (다시 여는 도중에 앱이 꺼지거나, 폴더가 아직 안 보여 건너뛴 것)
+    for k in lock(pending).iter() {
+        if !list.iter().any(|x| x.sid == k.sid) {
+            list.push(k.clone());
+        }
+    }
     let tmp = file.with_extension("json.tmp");
     if let Ok(text) = serde_json::to_string_pretty(&list)
         && std::fs::write(&tmp, text).is_ok()
@@ -170,8 +182,18 @@ impl Terms {
         std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
-    fn save(&self) {
-        save_keeps(&self.map, &self.keep_file);
+    pub fn save(&self) {
+        save_keeps(&self.map, &self.pending, &self.keep_file);
+    }
+
+    /// 다시 열기 시작: 지난번 기록을 붙들어 두어, 다시 여는 동안 파일을 새로 써도 아직 열지 않은 것이 지워지지 않게 한다
+    pub fn hold(&self, keeps: Vec<Keep>) {
+        *lock(&self.pending) = keeps;
+    }
+
+    /// 이 기록은 다 다뤘다 (다시 열었거나, 일부러 열지 않기로 함). 다음에 파일을 쓸 때부터 붙들어 둔 데서 빠진다
+    pub fn release(&self, sid: &str) {
+        lock(&self.pending).retain(|k| k.sid != sid);
     }
 
     /// 터미널 안의 세션 id 가 바뀌었다 (/clear 등): 다시 켤 때도 바뀐 세션을 연다
@@ -272,6 +294,7 @@ impl Terms {
                 alive: true,
                 code: None,
                 started_at: now(),
+                ended_at: None,
                 sid: o.sid.map(String::from),
                 cols: ws.ws_col,
                 rows: ws.ws_row,
@@ -287,8 +310,8 @@ impl Terms {
         });
         lock(&self.map).insert(id.clone(), t.clone());
         self.save();
-        let (map, file, ending) = (self.map.clone(), self.keep_file.clone(), self.ending.clone());
-        std::thread::spawn(move || read_loop(t, reader, map, file, ending));
+        let (map, pending, file, ending) = (self.map.clone(), self.pending.clone(), self.keep_file.clone(), self.ending.clone());
+        std::thread::spawn(move || read_loop(t, reader, map, pending, file, ending));
         Ok(id)
     }
 
@@ -371,9 +394,16 @@ impl Terms {
         // SAFETY: 이 터미널의 프로세스 묶음에 SIGHUP (터미널 창을 닫을 때와 같다)
         unsafe { libc::kill(-pid, libc::SIGHUP) };
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(5));
-            if lock(&t.info).alive {
-                let _ = lock(&t.child).kill();
+            for (wait, sig) in [(3000, libc::SIGTERM), (2000, libc::SIGKILL)] {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < Duration::from_millis(wait) && lock(&t.info).alive {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if !lock(&t.info).alive {
+                    return;
+                }
+                // SAFETY: 이 터미널의 프로세스 묶음에 신호
+                unsafe { libc::kill(-pid, sig) };
             }
         });
         Ok(())
@@ -414,7 +444,7 @@ impl Terms {
         let mut g = lock(&self.map);
         g.retain(|_, t| {
             let i = lock(&t.info);
-            i.alive || now() - i.started_at < 1800
+            i.alive || now() - i.ended_at.unwrap_or(i.started_at) < 1800
         });
         let mut v: Vec<TermInfo> = g.values().map(|t| lock(&t.info).clone()).collect();
         v.sort_by_key(|i| (!i.alive, -i.started_at));
@@ -455,7 +485,7 @@ pub fn end_process(pid: i32, wait: Duration) -> bool {
 }
 
 /// 출력을 읽어 지난 출력에 더하고 붙은 화면들에 보낸다. 끝나면 끝난 코드를 알린다
-fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>, ending: Arc<std::sync::atomic::AtomicBool>) {
+fn read_loop(t: Arc<Term>, mut r: File, map: Map, pending: Pending, file: Option<PathBuf>, ending: Arc<std::sync::atomic::AtomicBool>) {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match r.read(&mut chunk) {
@@ -485,8 +515,9 @@ fn read_loop(t: Arc<Term>, mut r: File, map: Map, file: Option<PathBuf>, ending:
         let mut i = lock(&t.info);
         i.alive = false;
         i.code = code;
+        i.ended_at = Some(now());
     }
-    save_keeps(&map, &file);
+    save_keeps(&map, &pending, &file);
     let _ = t.tx.send(Out::Exit(code));
 }
 

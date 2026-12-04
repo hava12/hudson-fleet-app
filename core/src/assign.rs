@@ -46,7 +46,8 @@ const READ_TOOLS: &[&str] = &[
 ];
 /// 고치기: 파일 수정과 명령 실행까지
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"];
-/// 늘 막는 것: 커밋·push·되돌리기(사람이 확인한 뒤 커밋한다), 작업 기록 도구(앱이 기록한다)
+/// 늘 막는 것: 커밋·push·되돌리기(사람이 확인한 뒤 커밋한다), 작업 기록 도구(앱이 기록한다).
+/// 앞머리로 막는 것이라 돌려 쓰는 길(git -C … commit, /usr/bin/git, sh -c '…')도 흔한 것은 막는다. 완전한 벽은 아니다
 const DENY: &[&str] = &[
     "Bash(git commit:*)",
     "Bash(git push:*)",
@@ -57,6 +58,17 @@ const DENY: &[&str] = &[
     "Bash(git clean:*)",
     "Bash(git stash:*)",
     "Bash(git rebase:*)",
+    "Bash(git -C:*)",
+    "Bash(git -c:*)",
+    "Bash(git --git-dir:*)",
+    "Bash(git --work-tree:*)",
+    "Bash(/usr/bin/git:*)",
+    "Bash(/opt/homebrew/bin/git:*)",
+    "Bash(sh -c:*)",
+    "Bash(bash -c:*)",
+    "Bash(zsh -c:*)",
+    "Bash(eval:*)",
+    "Bash(git diff --output:*)",
     "mcp__hudson-fleet",
 ];
 /// 바뀐 내용(diff)을 이만큼만 보여 준다
@@ -846,7 +858,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
     #[tokio::test]
     async fn request_to_a_session() {
         let b = bench("request");
-        let task = b.db.add_task(SID, "보고서를 고친다", "agent", None, None, None);
+        let task = b.db.add_task(SID, "보고서를 고친다", "agent", None, None, None).unwrap();
         b.db.web_task(
             &json!({ "id": task, "status": "stopped", "note": "결정 필요", "brief": "## 왜\n틀린 숫자\n## 할 일\n1. 고친다\n## 완료 조건\n- [ ] 숫자가 맞다" }),
             &|_| false,
@@ -922,7 +934,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
     async fn assign_review_return_and_approve() {
         let b = bench("cycle");
         let pid = b.db.agent_project(&json!({ "name": "시험", "done_when": "끝" })).unwrap();
-        let task = b.db.add_task(SID, "notes 파일 만들기", "agent", None, Some(&json!(["메모를 남긴다"])), Some(pid));
+        let task = b.db.add_task(SID, "notes 파일 만들기", "agent", None, Some(&json!(["메모를 남긴다"])), Some(pid)).unwrap();
 
         // 미리 보기: 그 세션의 폴더에서 이어서
         let pv = b.asg.preview(task).unwrap();
@@ -979,7 +991,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         let work = b.dir.join("work");
         let pid = b.db.agent_project(&json!({ "name": "조사", "done_when": "끝", "folder": work.to_string_lossy() })).unwrap();
         // 대화 기록이 없는 세션이 남긴 일: 이어서를 골라도 새로 시작하고 프로젝트 폴더에서 돈다
-        let task = b.db.add_task("99999999-2222-3333-4444-555555555555", "구조 조사하기", "agent", None, None, Some(pid));
+        let task = b.db.add_task("99999999-2222-3333-4444-555555555555", "구조 조사하기", "agent", None, None, Some(pid)).unwrap();
         let r = b.asg.assign(task, "continue", "read").unwrap();
         assert_eq!(r["mode"], "fresh");
         assert!(r["note"].as_str().unwrap().contains("찾지 못해"));

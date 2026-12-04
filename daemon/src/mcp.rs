@@ -56,17 +56,42 @@ pub fn run(cfg: &Config) -> ExitCode {
     let _ = std::fs::create_dir_all(&cfg.data_dir);
     let db = Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("기록 DB 를 열지 못했습니다: {e}"));
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
+    // 답은 여러 스레드가 쓴다 (도우미를 기다리는 동안에도 다른 도구 부르기가 막히지 않게)
+    let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
+    let cancelled: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> = Default::default();
+    let send = |out: &std::sync::Mutex<std::io::Stdout>, reply: &Value| -> bool {
+        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+        writeln!(o, "{reply}").and_then(|_| o.flush()).is_ok()
+    };
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(m) = msg.as_object() else { continue }; // 묶음 요청은 받지 않는다
         let id = m.get("id").cloned().unwrap_or(Value::Null);
-        if id.is_null() {
-            continue; // 알림(notifications/initialized 등)에는 답하지 않는다
-        }
         let method = m.get("method").and_then(Value::as_str).unwrap_or("");
         let params = m.get("params").cloned().unwrap_or_else(|| json!({}));
+        if id.is_null() {
+            // 알림에는 답하지 않는다. 사람이 Esc 로 멈춘 도구 부르기는 끝나도 답을 보내지 않는다 (도우미는 하던 일을 이어 하고, helper_wait 로 다시 받을 수 있다)
+            if method == "notifications/cancelled" {
+                if let Some(r) = params.get("requestId") {
+                    cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(r.to_string());
+                }
+            }
+            continue;
+        }
+        // 도우미 부탁·기다리기는 몇 분 걸린다: 따로 돌려 그동안 task_start 같은 다른 부르기가 바로 답하게
+        let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if method == "tools/call" && matches!(tool, "helper_ask" | "helper_wait") {
+            let (out, cancelled, port) = (out.clone(), cancelled.clone(), cfg.port);
+            std::thread::spawn(move || {
+                let (text, is_error) = call(Err(&String::new()), port, &params);
+                if cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&id.to_string()) {
+                    return;
+                }
+                send(&out, &ok(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })));
+            });
+            continue;
+        }
         let reply = match method {
             "initialize" => ok(&id, json!({
                 "protocolVersion": params.get("protocolVersion").cloned().unwrap_or_else(|| json!("2025-06-18")),
@@ -82,7 +107,7 @@ pub fn run(cfg: &Config) -> ExitCode {
             "ping" => ok(&id, json!({})),
             _ => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not found: {method}") } }),
         };
-        if writeln!(out, "{reply}").and_then(|_| out.flush()).is_err() {
+        if !send(&out, &reply) {
             break;
         }
     }
@@ -177,9 +202,9 @@ fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
         "helper_list" => app_http(port, "GET", &format!("/api/helpers?sid={sid}"), None, 30).map(|v| (helper_list_text(&v), false)),
         "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"] })), 30)
             .and_then(|v| v["id"].as_u64().ok_or_else(|| "부탁 번호를 받지 못했어요".to_string()))
-            .and_then(|id| helper_wait(port, id, wait)),
+            .and_then(|id| helper_wait(port, sid, id, wait)),
         "helper_wait" => match a["id"].as_u64() {
-            Some(id) => helper_wait(port, id, wait),
+            Some(id) => helper_wait(port, sid, id, wait),
             None => Err("id (부탁 번호) 가 없어요".into()),
         },
         _ => Err(format!("없는 도구: {name}")),
@@ -248,8 +273,8 @@ fn helper_list_text(v: &Value) -> String {
 }
 
 /// 부탁이 끝날 때까지 (길어야 wait 초) 기다렸다가 답을 글로 → (글, 오류인지)
-fn helper_wait(port: u16, id: u64, wait: u64) -> Result<(String, bool), String> {
-    let a = app_http(port, "GET", &format!("/api/helper/request?id={id}&wait={wait}"), None, wait + 30)?;
+fn helper_wait(port: u16, sid: &str, id: u64, wait: u64) -> Result<(String, bool), String> {
+    let a = app_http(port, "GET", &format!("/api/helper/request?id={id}&wait={wait}&sid={sid}"), None, wait + 30)?;
     let role = a["role"].as_str().unwrap_or("");
     Ok(match a["status"].as_str().unwrap_or("") {
         "done" => {

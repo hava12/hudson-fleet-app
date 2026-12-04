@@ -335,7 +335,7 @@ impl Db {
         match op {
             "start" => {
                 let text = b.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).ok_or(BAD_OP)?;
-                let tid = self.add_task(sid, &cut(text, 160), "agent", b.get("tag"), b.get("details"), pj);
+                let tid = self.add_task(sid, &cut(text, 160), "agent", b.get("tag"), b.get("details"), pj)?;
                 if let Some(brief) = norm_brief(b.get("brief")) {
                     self.set_task(tid, "agent", None, None, None, None, None, None, None, Some(&brief), false);
                 }
@@ -428,19 +428,21 @@ impl Db {
 
     /// 작업 한 줄을 만든다 (분류는 남은 일).
     #[allow(clippy::too_many_arguments)]
-    pub fn add_task(&self, sid: &str, text: &str, source: &str, tag: Option<&Value>, details: Option<&Value>, project: Option<i64>) -> i64 {
+    pub fn add_task(&self, sid: &str, text: &str, source: &str, tag: Option<&Value>, details: Option<&Value>, project: Option<i64>) -> Result<i64, String> {
         let c = self.conn();
         let _ = c.execute("INSERT INTO sessions (sid) VALUES (?1) ON CONFLICT(sid) DO NOTHING", params![sid]);
         let sort: f64 = c
             .query_row("SELECT coalesce(max(sort), 0) + 1 FROM session_tasks WHERE sid = ?1", params![sid], |r| r.get(0))
             .unwrap_or(1.0);
         let t = now_iso();
-        let _ = c.execute(
+        // 넣지 못했으면(기록 DB 가 바쁨·디스크 가득) 오류로: last_insert_rowid 는 예전에 넣은 다른 줄의 id 라 엉뚱한 작업을 고치게 된다
+        c.execute(
             "INSERT INTO session_tasks (sid, sort, status, text, source, created_at, updated_at, tag, details, project_id)
              VALUES (?1, ?2, 'todo', ?3, ?4, ?5, ?5, ?6, ?7, ?8)",
             params![sid, sort, text, source, t, norm_tag(tag), norm_details(details), project],
-        );
-        c.last_insert_rowid()
+        )
+        .map_err(|e| format!("작업을 기록하지 못했습니다: {e}"))?;
+        Ok(c.last_insert_rowid())
     }
 
     /// 작업을 고친다. 적지 않은 칸(None)은 그대로 둔다. project: Some(0) 이면 프로젝트를 뺀다.
@@ -1290,7 +1292,7 @@ mod tests {
         assert_eq!(para["projects"][0]["status"], "pending");
         assert_eq!(para["projects"][0]["area_id"], 1);
         // 남은 일을 두고 끝남으로 바꾸면 반려로 정리
-        let tid = db.add_task(SID, "남은 일", "agent", None, None, Some(1));
+        let tid = db.add_task(SID, "남은 일", "agent", None, None, Some(1)).unwrap();
         db.save_project(&json!({ "id": 1, "name": "페이퍼 좀비 런", "done_when": "출시", "status": "done", "area_id": 1 })).unwrap();
         let t = &db.saved_tasks(SID)[0];
         assert_eq!((t["id"].as_i64().unwrap(), t["status"].as_str().unwrap(), t["note"].as_str().unwrap()), (tid, "rejected", "프로젝트 끝남"));
@@ -1355,7 +1357,7 @@ mod tests {
         assert_eq!(db.agent_view()["projects"][0]["id"], 7);
         assert_eq!(db.open_tasks(7, 0)[0]["id"], 41);
         // 다음 번호는 가져온 번호 뒤부터
-        assert_eq!(db.add_task(SID, "새 일", "agent", None, None, None), 42);
+        assert_eq!(db.add_task(SID, "새 일", "agent", None, None, None).unwrap(), 42);
         // 다시 돌려도 같다
         let again = db.import_old(&old).unwrap();
         assert_eq!(again["projects"], json!({ "imported": 0, "skipped": 1 }));
@@ -1371,10 +1373,10 @@ mod tests {
         let c = "cccccccc-2222-3333-4444-555555555555";
         let d = "dddddddd-2222-3333-4444-555555555555";
         let p = db.agent_project(&json!({ "name": "옥상고", "done_when": "배포" })).unwrap();
-        let t1 = db.add_task(a, "기획", "agent", None, None, Some(p));
-        db.add_task(b, "구현", "agent", None, None, Some(p));
-        db.add_task(c, "검토", "agent", None, None, Some(p));
-        db.add_task(d, "배포", "agent", None, None, Some(p));
+        let t1 = db.add_task(a, "기획", "agent", None, None, Some(p)).unwrap();
+        db.add_task(b, "구현", "agent", None, None, Some(p)).unwrap();
+        db.add_task(c, "검토", "agent", None, None, Some(p)).unwrap();
+        db.add_task(d, "배포", "agent", None, None, Some(p)).unwrap();
         // b 가 a 의 남은 일을 닫는다 → a → b (넘겨받음)
         db.agent_task(&json!({ "op": "update", "sid": b, "id": t1, "status": "done", "note": "b 에서 끝냄" })).unwrap();
         // c 는 b 에서 /clear 로 바뀐 세션 → b → c
@@ -1399,7 +1401,7 @@ mod tests {
     #[test]
     fn web_task_edit_and_move() {
         let (db, path) = db("web");
-        let id = db.add_task(SID, "일", "haiku", None, None, None);
+        let id = db.add_task(SID, "일", "haiku", None, None, None).unwrap();
         db.web_task(&json!({ "id": id, "tag": "문서" }), &|_| false).unwrap();
         assert_eq!(db.saved_tasks(SID)[0]["source"], "human");
         assert_eq!(db.web_task(&json!({ "id": id, "tag": "없는태그" }), &|_| false).unwrap_err(), "작업 또는 분류 확인");
@@ -1410,7 +1412,7 @@ mod tests {
         // 남은 작업: 옮긴 todo 가 보이고, 숨긴 프로젝트의 todo 는 빠진다
         assert_eq!(db.todo().as_array().unwrap().len(), 1);
         let p = db.agent_project(&json!({ "name": "숨길 것", "done_when": "x" })).unwrap();
-        db.add_task(to, "숨긴 일", "agent", None, None, Some(p));
+        db.add_task(to, "숨긴 일", "agent", None, None, Some(p)).unwrap();
         assert_eq!(db.todo().as_array().unwrap().len(), 2);
         db.save_project(&json!({ "id": p, "hidden": true })).unwrap();
         assert_eq!(db.todo().as_array().unwrap().len(), 1);
@@ -1423,13 +1425,13 @@ mod tests {
     fn board_puts_tasks_in_columns() {
         let (db, path) = db("board");
         let other = "bbbbbbbb-2222-3333-4444-555555555555";
-        let old = db.add_task(SID, "예전 남은 일", "agent", None, None, None);
-        let now = db.add_task(SID, "지금 하는 일", "agent", None, None, None);
-        let left = db.add_task(other, "끝난 세션의 남은 일", "agent", None, None, None);
-        let stop = db.add_task(other, "멈춘 일", "agent", None, None, None);
-        let fin = db.add_task(other, "끝낸 일", "agent", None, None, None);
-        let gone = db.add_task(other, "오래전에 끝낸 일", "agent", None, None, None);
-        let asg = db.add_task(other, "맡긴 일", "agent", None, None, None);
+        let old = db.add_task(SID, "예전 남은 일", "agent", None, None, None).unwrap();
+        let now = db.add_task(SID, "지금 하는 일", "agent", None, None, None).unwrap();
+        let left = db.add_task(other, "끝난 세션의 남은 일", "agent", None, None, None).unwrap();
+        let stop = db.add_task(other, "멈춘 일", "agent", None, None, None).unwrap();
+        let fin = db.add_task(other, "끝낸 일", "agent", None, None, None).unwrap();
+        let gone = db.add_task(other, "오래전에 끝낸 일", "agent", None, None, None).unwrap();
+        let asg = db.add_task(other, "맡긴 일", "agent", None, None, None).unwrap();
         db.web_task(&json!({ "id": stop, "status": "stopped", "note": " 결정 필요 " }), &|_| false).unwrap();
         db.web_task(&json!({ "id": fin, "status": "done", "note": "됐음" }), &|_| false).unwrap();
         db.web_task(&json!({ "id": gone, "status": "done" }), &|_| false).unwrap();
@@ -1483,7 +1485,7 @@ mod tests {
         op(&db, json!({ "op": "update", "id": id, "status": "todo", "brief": "## 왜\n다시" })).unwrap();
         assert_eq!(db.saved_tasks(SID)[0]["brief"], "## 왜\n다시");
         // 다른 세션에 요청한 일: 그 세션이 살아 있는 동안 하는 중
-        db.add_task(SID, "나중 일", "agent", None, None, None);
+        db.add_task(SID, "나중 일", "agent", None, None, None).unwrap();
         let other = "bbbbbbbb-2222-3333-4444-555555555555";
         db.conn()
             .execute("INSERT INTO requests (task_id, sid, bg_id, folder, kind, created_at) VALUES (?1, ?2, 'bg1', '/tmp', 'copy', 0)", params![id, other])

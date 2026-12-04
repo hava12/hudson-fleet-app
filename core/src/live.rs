@@ -111,7 +111,7 @@ impl Live {
         home().join(".claude/projects")
     }
 
-    /// `claude agents --json --all` 날것 (5초 캐시). 읽지 못하면 지난 목록.
+    /// `claude agents --json --all` 날것 (5초 캐시). 읽지 못하거나 8초 안에 답하지 않으면 지난 목록.
     pub fn agent_list(&self) -> Vec<Value> {
         let mut g = self.list.lock().unwrap_or_else(|e| e.into_inner());
         if g.0.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
@@ -123,7 +123,7 @@ impl Live {
         for k in crate::runner::SESSION_VARS {
             cmd.env_remove(k);
         }
-        if let Ok(out) = cmd.output() {
+        if let Ok(Some(out)) = crate::output_within(&mut cmd, Duration::from_secs(8)) {
             if let Ok(Value::Array(a)) = serde_json::from_slice::<Value>(&out.stdout) {
                 g.1 = a;
             }

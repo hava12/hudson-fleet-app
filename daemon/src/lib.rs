@@ -207,6 +207,8 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     }
     let assigner = Arc::new(Assigner::new(db.clone(), runner.clone(), hooks.clone()));
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
+    // 꺼지기 전에 돌던 워크플로우를 이어서 몬다: 승인을 기다리던 것은 그대로 기다리고, 서버와 함께 꺼진 Job 단계가 있던 것은 그 이유로 끝난다
+    engine.resume();
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
     let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
@@ -402,7 +404,20 @@ impl Server {
             .route("/api/assignments/{id}/takeover", post(assignment_takeover))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
-        let result = axum::serve(self.listener, app).with_graceful_shutdown(shutdown).await;
+        // 끄라는 신호가 오면 하던 요청을 길어야 5초 기다린다 (도우미 답을 기다리는 긴 요청 때문에 몇 분씩 꺼지지 않는 일이 없게)
+        let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
+        let signal = async move {
+            shutdown.await;
+            let _ = quit_tx.send(true);
+        };
+        let serve = std::future::IntoFuture::into_future(axum::serve(self.listener, app).with_graceful_shutdown(signal));
+        let result = tokio::select! {
+            r = serve => r,
+            _ = async move {
+                let _ = quit_rx.wait_for(|q| *q).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            } => Ok(()),
+        };
         // 앱 터미널 안의 프로그램도 끝낸다 (Codex 처럼 SIGHUP 을 무시해 뒤에 남는 것까지). 다시 켤 때 이어 연다
         let _ = tokio::task::spawn_blocking(move || terms.end_all()).await;
         runner.kill_all();
@@ -583,8 +598,29 @@ async fn run_detail(State(st): S, Path(id): Path<i64>) -> Response {
     let Some(run) = st.db.get(id) else {
         return err(StatusCode::NOT_FOUND, "그런 실행이 없습니다");
     };
-    let log = std::fs::read_to_string(st.runner.log_path(id)).unwrap_or_default();
+    // 2초마다 불리고 기록은 몇 MB 가 될 수 있다: 끝의 2MB 만, 서버 일꾼을 막지 않게 따로 읽는다
+    let path = st.runner.log_path(id);
+    let log = blocking(move || tail_file(&path, 2_000_000)).await;
     Json(json!({ "run": run, "events": events::from_log(&log, 400) })).into_response()
+}
+
+/// 파일 끝 `max` 바이트를 글로 (잘린 첫 줄은 뺀다)
+fn tail_file(path: &std::path::Path, max: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(max);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if from > 0 {
+        text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default()
+    } else {
+        text
+    }
 }
 
 async fn stop(State(st): S, Path(id): Path<i64>) -> Response {
@@ -929,6 +965,15 @@ fn menu_on_screen(screen: &str) -> bool {
     })
 }
 
+/// 앱 터미널에 사람이 친 것처럼 글을 넣는다. 고르기 메뉴(허락·보기 질문)가 떠 있으면 넣지 않는다:
+/// 끝의 Enter 나 글 속 숫자·y 가 사람이 보지 못한 보기를 골라 버리므로
+fn type_into(st: &AppState, t: &TermInfo, text: &str) -> Result<(), String> {
+    if menu_on_screen(&st.terms.screen_text(&t.id)) {
+        return Err("그 세션이 지금 터미널에서 묻고 있어요 (허락·보기 고르기). 터미널에서 먼저 답한 뒤 다시 보내 주세요".into());
+    }
+    st.terms.type_text(&t.id, text)
+}
+
 /// 터미널 화면 아래쪽에 "esc to interrupt"(일하는 중 줄)가 있는지. Codex 는 Claude Code 처럼 상태를 알려 주지 않아 화면으로 본다
 fn busy_on_screen(screen: &str) -> bool {
     screen.lines().filter(|l| !l.trim().is_empty()).rev().take(10).any(|l| l.to_lowercase().contains("esc to interrupt"))
@@ -1092,12 +1137,19 @@ fn restore_terms(st: &AppState) {
     if kept.is_empty() {
         return;
     }
+    // 다 다룰 때까지 붙들어 둔다: 첫 터미널을 열며 파일을 새로 써도 나머지가 지워지지 않게.
+    // 폴더가 아직 안 보이거나(외장·iCloud 가 늦게 붙음) codex 를 못 찾은 기록은 다음에 다시 열도록 남긴다
+    st.terms.hold(kept.clone());
     let agents = live_agents(&st.live);
     for k in kept {
+        if !std::path::Path::new(&k.folder).is_dir() {
+            continue;
+        }
         if k.agent == "codex" {
             // Codex: 적어 둔 Codex 대화로 (Codex 대화 기록은 Codex 가 들고 있다)
             let Some(codex) = which("codex") else { continue };
-            if !std::path::Path::new(&k.folder).is_dir() || st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
+            if st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
+                st.terms.release(&k.sid);
                 continue;
             }
             // 앱이 갑자기 꺼져 터미널 없이 남은 Codex 가 그 대화를 잡고 있으면 먼저 끝낸다 (둘이 한 대화에 쓰지 않게)
@@ -1106,13 +1158,20 @@ fn restore_terms(st: &AppState) {
                     eprintln!("터미널 없이 남은 Codex 를 끝냄: pid {pid}");
                 }
             }
-            // 적어 둔 대화가 있으면 그 대화로, 없으면 (예전 기록) 그 폴더의 마지막 대화로
-            let mut args = vec!["resume".to_string(), k.thread.clone().unwrap_or_else(|| "--last".to_string())];
+            // 적어 둔 대화가 있으면 그 대화로. 없으면 (아직 한 마디도 안 한 터미널) 새 대화로:
+            // 그 폴더의 마지막 대화(--last)는 같은 폴더의 다른 Codex 터미널 것일 수 있어 둘이 한 대화를 잡게 된다
+            let mut args = match &k.thread {
+                Some(th) => vec!["resume".to_string(), th.clone()],
+                None => Vec::new(),
+            };
             args.extend(k.extra.iter().cloned());
             args.extend(codex_mcp_args(st, &k.sid));
             let r = st.terms.start(TermStart { folder: &k.folder, program: &codex, args: &args, title: "Codex", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "codex" });
             match r {
-                Ok(id) => eprintln!("앱 터미널 다시 엶 (Codex): {} → {id}", k.folder),
+                Ok(id) => {
+                    st.terms.release(&k.sid);
+                    eprintln!("앱 터미널 다시 엶 (Codex): {} → {id}", k.folder)
+                }
                 Err(e) => eprintln!("Codex 를 다시 열지 못함 {}: {e}", k.folder),
             }
             continue;
@@ -1122,6 +1181,8 @@ fn restore_terms(st: &AppState) {
             || agents.iter().any(|a| a["sessionId"] == k.sid.as_str())
             || st.terms.by_sid(&k.sid).is_some_and(|t| t.alive)
         {
+            // 대화 기록이 없거나 이미 다른 곳에서 열린 세션: 다시 열지 않고 기록에서도 뺀다
+            st.terms.release(&k.sid);
             continue;
         }
         let mut args = vec!["--resume".to_string(), k.sid.clone()];
@@ -1138,10 +1199,15 @@ fn restore_terms(st: &AppState) {
             agent: "claude",
         });
         match r {
-            Ok(id) => eprintln!("앱 터미널 다시 엶: {} → {id}", k.sid),
+            Ok(id) => {
+                st.terms.release(&k.sid);
+                eprintln!("앱 터미널 다시 엶: {} → {id}", k.sid)
+            }
             Err(e) => eprintln!("앱 터미널을 다시 열지 못함 {}: {e}", k.sid),
         }
     }
+    // 일부러 뺀 것을 지우고, 남긴 것(다음에 다시 열 것)을 적는다
+    st.terms.save();
 }
 
 /// 앱 터미널로 옮길 수 있는 세션인지: 터미널에서 연 것(entrypoint cli)과 뒤에서 도는 것. Claude 앱·VS Code 세션은 그 앱이 붙잡고 있어 뺀다
@@ -1234,6 +1300,9 @@ async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
 #[derive(Deserialize)]
 struct HelperReqQuery {
     id: u64,
+    /// 부탁한 세션 (주면 그 세션의 부탁만 돌려준다)
+    #[serde(default)]
+    sid: Option<String>,
     /// 끝날 때까지 길어야 이만큼 기다렸다가 답한다 (초, 많아야 600)
     #[serde(default)]
     wait: Option<u64>,
@@ -1243,7 +1312,7 @@ struct HelperReqQuery {
 async fn helper_request(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperReqQuery>) -> Response {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(q.wait.unwrap_or(0).min(600));
     loop {
-        match st.helpers.get(q.id) {
+        match st.helpers.get(q.id).filter(|a| q.sid.as_deref().is_none_or(|s| s.is_empty() || a.owner == s)) {
             None => return err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (앱을 다시 켜면 부탁은 사라져요)"),
             Some(a) if !a.active() || std::time::Instant::now() >= end => return Json(json!(a)).into_response(),
             _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
@@ -1596,7 +1665,7 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
             if !extra.is_empty() {
                 return Err("터미널 세션은 /model, /effort 로 바꿔요".into());
             }
-            st.terms.type_text(&t.id, &text)?;
+            type_into(&st, &t, &text)?;
             return Ok(json!({ "via": "term" }));
         }
         if let Some(a) = agent {
@@ -2139,7 +2208,7 @@ async fn request_session(State(st): S, Json(b): Json<SessionRequest>) -> Respons
                     let a = agents.iter().find(|a| a["sessionId"] == sid);
                     match (term_for(&st.terms, sid, a), a) {
                         (Some(t), _) => {
-                            st.terms.type_text(&t.id, &prompt)?;
+                            type_into(&st, &t, &prompt)?;
                             ("term", sid.to_string(), t.id)
                         }
                         (None, Some(a)) => {
@@ -2183,6 +2252,15 @@ async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
                 return Err("그 실행의 대화 기록을 찾지 못했어요. 진행 기록에서 확인해 주세요".into());
             }
             st.assigner.decide(id, "cancel", None)?;
+            // 실행(claude -p)이 끝나고 열린 세션 목록에서 빠질 때까지 기다린다: 아직 보이면 "이미 열린 세션" 으로 못 연다
+            for _ in 0..24 {
+                st.live.refresh();
+                let ended = st.db.get(run.id).is_none_or(|r| r.status != "running");
+                if ended && !live_agents(&st.live).iter().any(|s| s["sessionId"] == sid.as_str()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
             let text = format!(
                 "[hudson-fleet] 사람이 이 일(작업 #{task_id})을 앱 터미널에서 이어서 해요. 앞에서 하던 대로 이어 가되, 사람이 묻거나 답하면 따라 주세요.\n                 이제는 작업 기록 도구(mcp__hudson-fleet__*)를 써도 돼요: 끝나면 task_update(id={task_id}, status=\"done\") 로 닫고, 끝내지 못하면 stopped 로 이유를 적어 주세요."
             );
@@ -2241,7 +2319,8 @@ async fn artifact_raw(State(st): S, Path(id): Path<i64>) -> Response {
     let Some(a) = st.db.artifact(id) else {
         return err(StatusCode::NOT_FOUND, "그런 결과물이 없습니다");
     };
-    match std::fs::read(st.runner.artifact_file(&a)) {
+    let file = st.runner.artifact_file(&a);
+    match blocking(move || std::fs::read(file)).await {
         Ok(bytes) => (
             [
                 (header::CONTENT_TYPE, fleet_core::artifact::content_type(&a.path)),
@@ -2377,7 +2456,7 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
             if title.is_empty() {
                 return Err("새 이름을 적어 주세요".into());
             }
-            st.terms.type_text(&t.id, &format!("/rename {title}"))?;
+            type_into(&st, &t, &format!("/rename {title}"))?;
             return Ok(json!({ "title": title, "via": "term" }));
         }
         if agent.is_some() {

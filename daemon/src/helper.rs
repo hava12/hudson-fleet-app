@@ -314,7 +314,15 @@ fn helper_ready(st: &AppState, t: &TermInfo, screen: &str) -> bool {
     if t.agent == "codex" {
         return ready(screen);
     }
-    term_group(st, t) == "idle" && !busy_on_screen(screen) && !menu_on_screen(screen) && screen.lines().any(|l| l.trim_start().starts_with('❯'))
+    term_group(st, t) == "idle" && !busy_on_screen(screen) && !menu_on_screen(screen) && claude_input_empty(screen)
+}
+
+/// Claude Code 의 입력창이 비어 있는가: 맨 아래 ❯ 줄에 글이 없거나, 빈 입력창일 때만 보이는 "? for shortcuts" 안내가 보이면.
+/// 사람이 쓰다 만 글이 있으면 부탁을 그 뒤에 붙여 함께 보내 버리므로 기다린다
+fn claude_input_empty(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(prompt) = lines.iter().rev().take(8).find(|l| l.trim_start().starts_with('❯')) else { return false };
+    prompt.trim_start().trim_start_matches('❯').trim().is_empty() || lines.iter().rev().take(4).any(|l| l.contains("for shortcuts"))
 }
 
 /// 도우미가 일하는 중인가 (Codex 는 화면의 일하는 중 줄, Claude Code 는 그 줄이나 Claude Code 가 알려 준 상태)
@@ -409,7 +417,7 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     if now() - sent < 4 || a.calm < 3 {
         return a;
     }
-    let found = if t.agent == "codex" { collect(st, &t, sent) } else { collect_claude(st, &t, &a.owner_title) };
+    let found = if t.agent == "codex" { collect(st, &t, sent) } else { collect_claude(st, &t, &a.owner_title, sent) };
     match found {
         Some((answer, images)) => {
             a.answer = Some(answer);
@@ -424,11 +432,14 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
 }
 
 /// Claude Code 도우미: 대화 기록에서 마지막 "[<부탁한 세션> 세션의 부탁] …" 글 뒤의 Claude 답 → (답, 그림 없음). 아직 없으면 None
-fn collect_claude(st: &AppState, t: &TermInfo, owner_title: &str) -> Option<(String, Vec<String>)> {
+fn collect_claude(st: &AppState, t: &TermInfo, owner_title: &str, sent: i64) -> Option<(String, Vec<String>)> {
     let sid = t.sid.as_deref()?;
     let events = st.live.activity(sid, 300);
     let prefix = format!("[{owner_title} 세션의 부탁]");
-    let at = events.iter().rposition(|e| e.kind == "user" && e.text.trim_start().starts_with(&prefix))?;
+    // 보낸 뒤에 적힌 그 부탁 줄만 (예전 부탁의 답을 이번 답으로 가져오지 않게). 시각은 UTC 라 초까지 글자로 견준다
+    let since = fleet_core::records::iso_utc(sent - 2);
+    let after = |e: &fleet_core::events::Event| e.at.as_deref().is_none_or(|at| at.get(..19).unwrap_or(at) >= &since[..19]);
+    let at = events.iter().rposition(|e| e.kind == "user" && e.text.contains(&prefix) && after(e))?;
     let texts: Vec<&str> = events[at + 1..].iter().filter(|e| e.kind == "text" || e.kind == "result").map(|e| e.text.trim()).filter(|t| !t.is_empty()).collect();
     if texts.is_empty() {
         return None;

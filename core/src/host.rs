@@ -33,6 +33,8 @@ pub struct HostState {
     /// 마지막 오류 (결과 오류, 끝날 때의 오류 출력)
     pub error: Option<String>,
     pub started_at: i64,
+    /// 끝난 때 (살아 있으면 없음)
+    pub ended_at: Option<i64>,
     /// 보낸 말의 수
     pub sent: u32,
     /// 처음 보낸 말 (Claude Code 가 제목을 붙이기 전까지 제목 대신 쓴다)
@@ -308,7 +310,7 @@ impl Host {
         let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, h| {
             let st = h.st.lock().unwrap_or_else(|e| e.into_inner());
-            st.alive || now() - st.started_at < 600
+            st.alive || now() - st.ended_at.unwrap_or(st.started_at) < 600
         });
         g.values().map(|h| h.st.lock().unwrap_or_else(|e| e.into_inner()).clone()).filter(|s| s.alive).collect()
     }
@@ -405,6 +407,7 @@ fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, la
     let tail = h.stderr.lock().unwrap_or_else(|e| e.into_inner()).join("\n");
     let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
     st.alive = false;
+    st.ended_at = Some(now());
     st.busy = false;
     st.asks.clear();
     live.set_asking(&st.sid, false);

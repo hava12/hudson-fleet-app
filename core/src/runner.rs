@@ -297,6 +297,9 @@ impl Runner {
     async fn attempts(&self, id: i64, job: &Job, launch: &Launch, log: &Log, stop: &Notify) -> Finish {
         let tries = job.retry + 1;
         let mut last = Finish::failed("시작하지 못함");
+        // 앞 시도들에 든 비용: 다시 시도하면 시도마다 든 비용을 더해 적는다
+        let mut spent: Option<f64> = None;
+        let with_spent = |f: Finish, spent: Option<f64>| Finish { cost_usd: sum_cost(spent, f.cost_usd), ..f };
         for n in 1..=tries {
             self.db.set_attempt(id, n);
             note(log, format!("시도 {n}/{tries}: {} 에서 claude -p 시작", job.folder));
@@ -306,27 +309,29 @@ impl Runner {
             if let Some(preface) = &launch.preface {
                 note(log, format!("지시문 앞에 붙인 글:\n{}", preface.trim_end()));
             }
-            last = match self.claude(id, job, launch, log, stop).await {
-                Outcome::Stopped => return Finish::stopped(),
+            let this = match self.claude(id, job, launch, log, stop).await {
+                Outcome::Stopped => return with_spent(Finish::stopped(), spent),
                 Outcome::Timeout => Finish::failed(format!("시간 제한 {}분을 넘김", job.timeout_secs / 60)),
                 Outcome::Exited(e) => Finish::failed(e),
                 Outcome::Done { result, is_error: true, cost } => {
                     Finish { result, cost_usd: cost, ..Finish::failed("에이전트가 오류로 끝남") }
                 }
                 Outcome::Done { result, is_error: false, cost } => {
-                    let Some(check) = &job.check else { return Finish::success(result, cost) };
+                    let Some(check) = &job.check else { return with_spent(Finish::success(result, cost), spent) };
                     note(log, format!("확인 명령: {check}"));
                     let Some((ok, output)) = run_check(check, &job.folder, stop).await else {
-                        return Finish::stopped();
+                        return with_spent(Finish { cost_usd: cost, ..Finish::stopped() }, spent);
                     };
                     note(log, if ok { "확인 명령 통과" } else { "확인 명령 실패" });
                     let checked = Finish { check_ok: Some(ok), check_output: Some(output), ..Finish::success(result, cost) };
                     if ok {
-                        return checked;
+                        return with_spent(checked, spent);
                     }
                     Finish { status: "failed", error: Some("확인 명령이 실패함".into()), ..checked }
                 }
             };
+            spent = sum_cost(spent, this.cost_usd);
+            last = Finish { cost_usd: spent, ..this };
             if n < tries {
                 note(log, format!("실패해서 다시 시도: {}", last.error.as_deref().unwrap_or("")));
             }
@@ -472,23 +477,76 @@ impl Runner {
 }
 
 /// 확인 명령을 Job 폴더에서 돌린다. (통과 여부, 출력 끝부분). 사람이 멈추면 None.
+/// 자기 프로세스 그룹으로 띄워, 시간을 넘기거나 멈추거나 끝났을 때 그것이 띄운 것(npm → jest 등)까지 끈다.
+/// 결과는 sh 가 끝나는 때로 정한다 (뒤에 띄운 서버가 출력 통로를 쥐고 있어도 기다리지 않게)
 async fn run_check(check: &str, folder: &str, stop: &Notify) -> Option<(bool, String)> {
+    use tokio::io::AsyncReadExt;
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(check).current_dir(folder).stdin(Stdio::null()).kill_on_drop(true);
+    cmd.arg("-c").arg(check).current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for k in SESSION_VARS {
         cmd.env_remove(k);
     }
-    tokio::select! {
-        r = tokio::time::timeout(CHECK_TIMEOUT, cmd.output()) => Some(match r {
-            Ok(Ok(o)) => {
-                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                text.push_str(&String::from_utf8_lossy(&o.stderr));
-                (o.status.success(), tail(&text, 4000))
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some((false, format!("실행하지 못함: {e}"))),
+    };
+    let pid = child.id();
+    let buf: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let mut readers = Vec::new();
+    let pipes: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] =
+        [child.stdout.take().map(|o| Box::new(o) as _), child.stderr.take().map(|e| Box::new(e) as _)];
+    for mut pipe in pipes.into_iter().flatten() {
+        let buf = buf.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                b.extend_from_slice(&chunk[..n]);
+                if b.len() > 1 << 20 {
+                    let cut = b.len() - (1 << 19);
+                    b.drain(..cut);
+                }
             }
-            Ok(Err(e)) => (false, format!("실행하지 못함: {e}")),
-            Err(_) => (false, "확인 명령이 10분을 넘김".into()),
-        }),
-        _ = stop.notified() => None,
+        }));
+    }
+    let status = tokio::select! {
+        r = tokio::time::timeout(CHECK_TIMEOUT, child.wait()) => match r {
+            Ok(Ok(s)) => Ok(s.success()),
+            Ok(Err(e)) => Err(format!("확인 명령을 기다리지 못함: {e}")),
+            Err(_) => {
+                terminate(&mut child).await;
+                Err("확인 명령이 10분을 넘김".to_string())
+            }
+        },
+        _ = stop.notified() => {
+            terminate(&mut child).await;
+            return None;
+        }
+    };
+    // 끝난 뒤 그룹에 남은 것(뒤에 띄운 서버 등)도 끈다
+    if let Some(pid) = pid {
+        signal_group(pid, libc::SIGTERM);
+    }
+    for r in readers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), r).await;
+    }
+    let text = String::from_utf8_lossy(&buf.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+    Some(match status {
+        Ok(ok) => (ok, tail(&text, 4000)),
+        Err(e) => (false, if text.trim().is_empty() { e } else { format!("{e}\n{}", tail(&text, 3800)) }),
+    })
+}
+
+/// 두 비용을 더한다 (둘 다 모르면 모름)
+fn sum_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (None, None) => None,
+        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
     }
 }
 

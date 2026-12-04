@@ -83,6 +83,17 @@ impl Engine {
         Ok(id)
     }
 
+    /// 앱을 다시 켰을 때: 도는 중으로 남은 워크플로우를 이어서 몬다. 서버와 함께 꺼진 Job 단계는 멈춤으로 끝나
+    /// 그 워크플로우는 끝나고(알림·연계가 돈다), 승인을 기다리던 워크플로우는 그대로 기다린다
+    pub fn resume(self: &Arc<Self>) {
+        for id in self.db.running_flow_ids() {
+            let wake = Arc::new(Notify::new());
+            lock(&self.wakes).insert(id, wake.clone());
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.drive(id, wake).await });
+        }
+    }
+
     /// 승인 칸에 결정을 적고 그 워크플로우를 깨운다.
     pub fn decide(&self, id: i64, step: &str, ok: bool, note: Option<String>) -> Result<(), String> {
         self.db.decide(id, step, ok, note.as_deref())?;
@@ -240,6 +251,7 @@ impl Engine {
         }
 
         // 3. 앞 단계가 모두 성공한 단계를 시작한다
+        let mut blocked = false;
         let done: HashSet<&str> = steps.iter().filter(|s| s.status == "success").map(|s| s.step_id.as_str()).collect();
         let ready: Vec<&FlowStep> = steps
             .iter()
@@ -248,7 +260,14 @@ impl Engine {
         if !ready.is_empty() {
             let jobs = job::load_all(&self.jobs_dir).0; // 실행할 때마다 파일을 새로 읽는다
             let upstream = self.db.flow_upstream(id);
+            let mut progressed = false;
             for s in ready {
+                // 같은 Job 이 이미 도는 중(같은 워크플로우의 다른 단계·사람이 돌린 것): 실패시키지 않고 그것이 끝나면 시작한다
+                if s.kind != "approve" && s.job_id.as_deref().is_some_and(|j| self.db.job_busy(j)) {
+                    blocked = true;
+                    continue;
+                }
+                progressed = true;
                 if s.kind == "approve" {
                     self.db.set_step(id, &s.step_id, "waiting", None, None);
                     if let Some(hook) = &self.hooks.on_approval {
@@ -268,12 +287,17 @@ impl Engine {
                     Err(e) => self.db.set_step(id, &s.step_id, "failed", None, Some(&e)),
                 }
             }
-            return Advance::Again;
+            if progressed {
+                return Advance::Again;
+            }
         }
 
         // 4. 다 끝났는지 본다
         if steps.iter().all(|s| s.status == "success") {
             return Advance::Done("success", None);
+        }
+        if blocked {
+            return Advance::Wait; // 같은 Job 이 끝나면 (끝남 알림에) 다시 본다
         }
         if running == 0 && !steps.iter().any(|s| s.status == "waiting") {
             return Advance::Done("failed", Some("더 진행할 단계가 없음".into()));

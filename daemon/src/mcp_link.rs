@@ -54,8 +54,9 @@ impl McpLink {
         for v in SESSION_VARS {
             c.env_remove(v);
         }
-        match c.output() {
-            Ok(o) => {
+        match fleet_core::output_within(&mut c, std::time::Duration::from_secs(20)) {
+            Ok(None) => Err("claude 가 20초 안에 답하지 않았어요. 잠시 뒤에 다시 눌러 주세요".into()),
+            Ok(Some(o)) => {
                 let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
                 Ok((o.status.success(), text.trim().to_string()))
             }
