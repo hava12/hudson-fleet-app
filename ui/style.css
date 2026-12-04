@@ -1090,3 +1090,84 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .fednode { cursor: move; }
 
 .fedcanvas { min-width: 100%; min-height: 100%; }
+
+/* ── 프로젝트 구조도 (기능 지도·계층 구조도). 상태 색: 끝남 먹색 ● · 하는 중 파랑 ● · 남은 일 회색 ○ · 멈춤 회색 ● · 기록 없음 점선 ◌ ── */
+.pmap, .mapv { display: flex; flex-direction: column; gap: 10px; }
+.mrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.mrow code { font-size: 13px; background: var(--soft); padding: 2px 7px; border-radius: 6px; }
+.mrow .grow { flex: 1 1 auto; }
+.vtabs button { border: 0; background: none; padding: 5px 14px; border-radius: 7px; font: inherit; font-size: 14px; font-weight: 600; color: var(--ink2); cursor: pointer; }
+.vtabs button:hover { color: var(--ink); }
+.vtabs button.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .12); }
+.merr { color: var(--fail); font-size: 14px; }
+.mempty { max-width: 680px; }
+.msum { font-size: 15px; color: var(--ink2); }
+.mdot { flex: none; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #a9aeb5; }
+.mdot.s-done { background: var(--ink); }
+.mdot.s-doing { background: var(--blue); }
+.mdot.s-todo { background: transparent; box-shadow: inset 0 0 0 1.5px #8d9299; }
+.mdot.s-stopped { background: #8d9299; }
+.mdot.s-none { background: transparent; border: 1.5px dashed #a3a8af; }
+.mnew { margin-left: 6px; padding: 0 6px; border-radius: 999px; background: #e8eefe; color: var(--blue); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.mlegend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; }
+.mlegend span { display: inline-flex; align-items: center; gap: 6px; }
+/* 기능 지도 */
+.mgroups { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.mgroup { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; }
+.mghead { display: flex; align-items: baseline; gap: 8px; }
+.mghead b { font-size: 15.5px; }
+.mghead .sub { margin-left: auto; font-size: 13px; white-space: nowrap; }
+.mbar { display: flex; gap: 3px; }
+.mbar span { flex: 1 1 0; height: 5px; border-radius: 3px; background: #d5d8dc; }
+.mbar .s-done { background: var(--ink); }
+.mbar .s-doing { background: var(--blue); }
+.mbar .s-stopped { background: #8d9299; }
+.mbar .s-none { background: repeating-linear-gradient(90deg, #b8bcc2 0 4px, transparent 4px 7px); }
+.mfeats { display: flex; flex-direction: column; gap: 1px; }
+.mfeat { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 8px; background: none; font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.mfeat:hover { background: var(--c-hover); }
+.mfeat.sel { background: #e8eefe; box-shadow: inset 0 0 0 1px var(--blue); }
+.mfname { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mtasks { color: var(--ink3); font-size: 12.5px; white-space: nowrap; }
+/* 계층 구조도: 층마다 띠, 상자 사이 선은 뒤의 SVG 에 그린다 */
+.mdev { position: relative; padding: 14px; border-radius: 12px; background: var(--soft); overflow-x: auto; }
+.mlinks { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; pointer-events: none; }
+.mlayers { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 52px; }
+/* 층 이름은 왼쪽 칸에 (층 사이 빈칸은 선과 이름표 자리) */
+.mlayer { display: grid; grid-template-columns: 120px minmax(0, 1fr); align-items: center; gap: 14px; }
+.mlname { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.mlname b { color: var(--ink2); font-size: 13.5px; }
+@media (max-width: 760px) { .mlayer { grid-template-columns: minmax(0, 1fr); gap: 6px; } }
+/* 한 층은 한 줄 (줄이 바뀌면 선이 다른 상자 뒤로 지나가 읽기 어렵다). 넘치면 그림 전체가 옆으로 밀린다 */
+.mcomps { display: flex; gap: 12px; }
+.mcomp { position: relative; z-index: 1; flex: 1 1 0; min-width: 140px; max-width: 260px; display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: 1px solid #d5d8dc; border-radius: 10px; background: #fff; font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; box-shadow: 0 1px 2px rgba(17, 18, 20, .06); }
+.mcomp:hover { border-color: #a3a8af; }
+.mcomp.sel { border-color: var(--blue); box-shadow: var(--ring); }
+.mcomp.rel, .mfeat.rel { box-shadow: inset 0 0 0 1.5px var(--blue); }
+.mcname { display: flex; align-items: center; gap: 7px; }
+.mcname b { font-size: 14.5px; }
+.mtech { color: var(--ink3); font-family: var(--mono); font-size: 12px; }
+.mcomp .sub { display: -webkit-box; overflow: hidden; font-size: 12.5px; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.ml { fill: none; stroke: #a3a8af; stroke-width: 1.5; opacity: .75; }
+.ml.on { stroke: var(--blue); stroke-width: 2.2; opacity: 1; }
+.ml.dim { opacity: .3; }
+.mah { fill: #a3a8af; }
+.mah.on { fill: var(--blue); }
+.mlab rect { fill: #fff; stroke: var(--line); }
+.mlab text { fill: var(--ink2); font-size: 12px; }
+.mlab.on rect { stroke: var(--blue); }
+.mlab.on text { fill: var(--blue); font-weight: 600; }
+/* 고른 상자의 자세한 내용 */
+.mdetail { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; }
+.mdhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.mdhead b { font-size: 16px; }
+.mdetail h4 { margin: 4px 0 0; color: var(--ink3); font-size: 13px; font-weight: 600; }
+.mtlist { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: 14px; }
+.mtlist li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mtlist .pill { min-height: 20px; padding: 0 8px; font-size: 12px; }
+.pill.t-doing { color: var(--blue); }
+.pill.t-review { background: var(--orange); font-weight: 600; }
+.pill.t-stopped, .pill.t-rejected { color: var(--ink3); }
+.mfile { padding: 2px 6px; border-radius: 6px; background: var(--soft); font-size: 12.5px; }
+.mjump { border: 0; font: inherit; font-size: 13px; cursor: pointer; }
+.mjump:hover { background: #e4e6e9; }

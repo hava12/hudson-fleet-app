@@ -335,6 +335,19 @@ job = "summarize"
 - **이름 바꾸기:** 이름은 Claude Code 의 세션 이름 하나를 앱·터미널 제목·`/resume` 목록이 같이 씁니다. 앱 터미널 세션은 `/rename` 을 대신 칩니다. 끝난 세션은 대화 위쪽이나 현황 옆 칸의 [이름 바꾸기]로 바꿉니다 (대화 기록에 `/rename` 과 같은 줄을 덧붙임, 다음에 열면 그 이름). 열린 세션은 밖에서 바꿀 수 없어 그 창에서 `/rename 새 이름` 을 치면 앱에도 바로 바뀝니다.
 - Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
 
+## Projects (구조도)
+
+프로젝트를 펼치면 맨 위에 **구조도** 가 있습니다. 작업 기록과 코드로 그린 그림 두 장입니다.
+
+- **코드 폴더:** 구조도를 그릴 때 Claude 가 읽는 폴더입니다. [정하기]·[바꾸기]로 Mac 의 폴더 고르기 창에서 고릅니다 (고르기 창을 못 띄우면 경로를 적는 칸). 정하지 않았으면 그 프로젝트로 작업을 가장 많이 기록한 세션의 폴더를 씁니다.
+- **[구조도 그리기]·[다시 그리기]:** 코드 폴더에서 읽기 전용 `claude -p` 를 돌립니다 (Job id `map-<프로젝트 번호>`, Sonnet 이 처음 값이고 Opus 를 고를 수 있음, effort medium, 20분 제한). 파일 고치기·커밋·작업 기록 도구는 막습니다. 지시문에는 정해 둔 틀, 그 프로젝트의 작업 기록(최근 400개, 흐름도는 단계 제목·설명만), 지난 그림을 넣고 같은 것은 지난 그림의 id 를 그대로 쓰게 합니다. 그리는 동안은 [진행 기록 보기]로 Job 화면의 진행을 봅니다. 저절로 다시 그리지 않고, 그린 뒤로 바뀐 작업 수를 보여 줍니다.
+- **기능 지도 (기획):** 사용자가 보는 기능 묶음(3~8개) → 기능(묶음마다 2~8개). 기능마다 설명, 연결된 작업 번호, 핵심 파일.
+- **계층 구조도 (개발):** 위에서 아래로 층(3~5개, 화면 → 서버 → 핵심 로직 → 저장소·바깥 등 프로젝트에 맞게), 층마다 구성요소(기술·설명·파일·맡은 기능·작업), 구성요소 사이 연결(부르는 쪽 → 불리는 쪽, 어떻게 잇는지). 선의 이름은 연결이 8개 이하면 늘, 많으면 상자를 눌렀을 때 그 상자의 것만 보입니다.
+- **상태 색:** 저장하지 않고 볼 때마다 연결된 작업의 지금 Tasks 칸으로 정합니다 (다시 그리지 않아도 작업이 끝나면 바뀜). 하는 중·확인 대기가 하나라도 있으면 하는 중(파랑), 아니면 멈춤 → 남은 일 → 끝남(먹색) 순, 연결된 작업이 없으면 기록 없음(점선).
+- **상자를 누르면:** 아래에 설명, 작업(지금 칸과 #번호, 누르면 Tasks 로), 파일, 기능이면 맡은 구성요소·구성요소면 맡은 기능(누르면 다른 그림으로 가서 고름), 연결. 기능을 고른 채 계층 구조도로 가면 그 기능을 맡은 상자에, 구성요소를 고른 채 기능 지도로 가면 그 상자가 맡은 기능에 파란 테가 보입니다.
+- **다시 그리면:** 지난 그림과 id 를 견줘 새로 생긴 상자에 "새로", 빠진 것은 그림 아래에 이름으로 보입니다.
+- **검사:** Claude 의 마지막 답에서 JSON 을 꺼내(코드 울타리는 벗김) 고칩니다. 이름 없는 상자·이 프로젝트에 없는 작업 번호·코드 폴더 밖이거나 없는 파일(`:줄` 은 뗌)·없는 상자를 잇는 연결·겹친 연결은 빼고, id 는 영어 소문자·숫자·- 로 겹치지 않게 바꿉니다. 그릴 것이 하나도 없거나 JSON 을 못 읽으면 실패로 남기고 이유를 보여 줍니다. 기록은 DB 의 `project_maps` 표에 그림마다 한 줄입니다.
+
 ## API
 
 모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
@@ -366,6 +379,9 @@ job = "summarize"
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
+| `GET /api/project-map?id=` | 프로젝트 구조도 `{project: {folder, effective}, map: {plan, dev, status, tasks, new, gone, since, model, created_at, run_id} \| null, running, failed, models}` (status: 상자 id → done·doing·todo·stopped·none) |
+| `POST /api/project-map` `{id, model?}` | 구조도 그리기 시작 → `{id, run_id}` (model: sonnet·opus). 코드 폴더가 없거나 그리는 중이면 422 |
+| `POST /api/project` `{id, folder}` | 프로젝트 코드 폴더 바꾸기 (절대 경로, 비우면 지움) |
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |
 | `POST /api/session/say` `{sid, text, model?, effort?}` | 세션에 말하기: 앱 세션은 사람의 말로(`via: app`), 앱 터미널 세션은 그 터미널에 입력함(`via: term`), 다른 열린 세션은 세션 간 메시지(`via: message`), 끝난 세션은 같은 번호를 앱 터미널로 열고 첫 마디로 보냄(`via: term, started: true, term`). model·effort 는 끝난 세션을 열 때만 |
 | `POST /api/host/start` `{folder, model?, effort?, text?}` | 새 앱 세션 → `{sid}` |

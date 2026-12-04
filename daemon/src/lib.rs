@@ -18,6 +18,7 @@ use axum::{
 use fleet_core::{
     Clock,
     assign::Assigner,
+    maps::Maps,
     db::{Db, FlowRun, Run},
     engine::Engine,
     events, flow,
@@ -97,6 +98,8 @@ struct AppState {
     engine: Arc<Engine>,
     /// 남은 일 맡기기
     assigner: Arc<Assigner>,
+    /// 프로젝트 구조도 (기능 지도·계층 구조도)
+    maps: Arc<Maps>,
     /// 현황: 살아 있는 Claude Code 세션
     live: Arc<Live>,
     /// 앱 세션: 이 앱이 띄워 붙잡고 있는 Claude Code
@@ -211,6 +214,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         h(db.waiting_count());
     }
     let assigner = Arc::new(Assigner::new(db.clone(), runner.clone(), hooks.clone()));
+    let maps = Arc::new(Maps::new(db.clone(), runner.clone()));
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     // 꺼지기 전에 돌던 워크플로우를 이어서 몬다: 승인을 기다리던 것은 그대로 기다리고, 서버와 함께 꺼진 Job 단계가 있던 것은 그 이유로 끝난다
     engine.resume();
@@ -233,6 +237,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         runner,
         engine,
         assigner,
+        maps,
         live,
         host,
         terms,
@@ -295,6 +300,8 @@ impl Server {
         let terms = state.terms.clone();
         // 맡긴 일의 실행이 끝나면 확인 대기로 옮긴다
         tokio::spawn(state.assigner.clone().listen());
+        // 구조도 실행이 끝나면 답을 읽어 그림으로 남긴다
+        tokio::spawn(state.maps.clone().listen());
         // 20초마다 예약 확인: 예약 시각이 지난 Job·워크플로우를 돌린다
         let sched_state = state.clone();
         tokio::spawn(async move {
@@ -438,6 +445,7 @@ impl Server {
             .route("/api/resource", post(delete_resource))
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
+            .route("/api/project-map", get(project_map).post(project_map_draw))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/hook", get(hook_status).post(hook_change))
             .route("/api/assign", post(assign))
@@ -3216,4 +3224,37 @@ struct IdQuery {
 /// 프로젝트 흐름: 이 프로젝트 일을 한 세션들과 그 사이의 이어짐
 async fn project_flow(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
     Json(st.db.project_flow(q.id))
+}
+
+/// 프로젝트 구조도: 마지막 그림과 상자마다 지금 상태 (작업의 Tasks 칸으로)
+async fn project_map(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Response {
+    blocking(move || {
+        let live: std::collections::HashSet<String> =
+            live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
+        let board = st.db.board(365, &|sid| live.contains(sid));
+        let cols: std::collections::HashMap<i64, String> = board["tasks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| Some((t["id"].as_i64()?, t["col"].as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        match st.maps.view(q.id, &cols) {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct MapDraw {
+    id: i64,
+    model: Option<String>,
+}
+
+/// 구조도 그리기 시작 → {id, run_id}
+async fn project_map_draw(State(st): S, Json(b): Json<MapDraw>) -> Response {
+    blocking(move || match st.maps.draw(b.id, b.model.as_deref()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
+    })
+    .await
 }

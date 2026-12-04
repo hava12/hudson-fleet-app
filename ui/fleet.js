@@ -520,6 +520,226 @@ window.HFViews = (() => {
   // 만들기 칸들: 만들고 나면 비운다 (다시 그릴 때 HF.keep 이 쓰던 글을 되살리므로 id 로 찾아 비운다)
   const clearIds = (...ids) => { for (const id of ids) { const el = document.getElementById(id); if (el) el.value = '' } }
 
+  // ── 프로젝트 구조도: 기능 지도(기획)·계층 구조도(개발) ──
+  // 서버(/api/project-map)가 마지막 그림과 상자마다 지금 상태(연결된 작업의 Tasks 칸)를 준다. 그리는 동안은 3초마다 다시 읽는다.
+  const MST = { done: '끝남', doing: '하는 중', todo: '남은 일', stopped: '멈춤', none: '기록 없음' }
+  const TCOL = { todo: '남은 일', doing: '하는 중', review: '확인 대기', stopped: '멈춤', done: '끝남', rejected: '반려' }
+  pst.maps = {}
+  pst.mapUi = {}
+  pst.mapHost = {}
+  const mapUi = (pid) => (pst.mapUi[pid] = pst.mapUi[pid] || { tab: store.get('maptab', 'plan') === 'dev' ? 'dev' : 'plan', sel: null, model: 'sonnet' })
+
+  function mapBox(pid) {
+    const host = HF.h('div', { class: 'pmap' }, pst.maps[pid] ? mapView(pid, pst.maps[pid]) : HF.h('p', { class: 'sub' }, '불러오는 중…'))
+    pst.mapHost[pid] = host
+    loadMap(pid, host)
+    return host
+  }
+
+  async function loadMap(pid, host = pst.mapHost[pid]) {
+    if (!host) return
+    let m
+    try { m = await HF.api(`/api/project-map?id=${pid}`) } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)); return }
+    pst.maps[pid] = m
+    host.replaceChildren(mapView(pid, m))
+    if (m.running) setTimeout(() => { if (host.isConnected) loadMap(pid, host) }, 3000)
+  }
+
+  async function pickRoot(pid, start) {
+    let path = null
+    try { path = (await HF.api('/api/pick-folder', { start: start || undefined }))?.path } catch {
+      const r = await HF.ask({ title: '코드 폴더', body: '이 프로젝트의 코드가 있는 폴더 (절대 경로, 예: ~/dev/이름)', ok: '저장', fields: [{ label: '코드 폴더', value: start || '' }] })
+      path = r?.[0]
+    }
+    if (!path) return
+    if (await post('/api/project', { id: pid, folder: path })) { HF.toast('코드 폴더를 바꿨어요'); loadMap(pid) }
+  }
+
+  async function drawMap(pid) {
+    try { await HF.api('/api/project-map', { id: pid, model: mapUi(pid).model }) } catch (e) { HF.toast(e.message); return }
+    loadMap(pid)
+  }
+
+  function mapView(pid, m) {
+    const { h } = HF
+    const ui = mapUi(pid)
+    if (!ui.modelSet && m.map?.model) { ui.model = m.map.model; ui.modelSet = true }
+    const again = () => { const host = pst.mapHost[pid]; if (host) host.replaceChildren(mapView(pid, pst.maps[pid])) }
+    const folder = m.project.folder
+    const eff = m.project.effective
+    const mm = m.map
+    const when = (s) => { const d = new Date(s * 1000); return `${day(d.toISOString())}${d.toDateString() === new Date().toDateString() ? '' : ` ${pad2(d.getHours())}:${pad2(d.getMinutes())}`}` }
+    const rows = [
+      h('div', { class: 'mrow' },
+        h('span', { class: 'sub' }, '코드 폴더'),
+        folder || eff ? h('code', {}, HF.tilde(folder || eff)) : h('span', {}, '정하지 않음'),
+        !folder && eff ? h('span', { class: 'sub' }, '(작업한 세션의 폴더를 쓰는 중)') : null,
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => pickRoot(pid, folder || eff) }, folder ? '바꾸기' : '정하기')),
+      h('div', { class: 'mrow' },
+        h('nav', { class: 'vtabs', role: 'tablist', 'aria-label': '구조도' }, [['plan', '기능 지도'], ['dev', '계층 구조도']].map(([k, v]) =>
+          h('button', { type: 'button', role: 'tab', class: ui.tab === k ? 'on' : '', 'aria-selected': ui.tab === k ? 'true' : 'false', onclick: () => { ui.tab = k; store.set('maptab', k); again() } }, v))),
+        h('span', { class: 'sub grow' }, m.running ? ['그리는 중… ', h('a', { href: `#run-${m.running.run_id}` }, '진행 기록 보기')]
+          : mm ? `${when(mm.created_at)}에 그림 · ${mm.model === 'opus' ? 'Opus' : 'Sonnet'}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요'),
+        h('select', { 'aria-label': '그릴 모델', disabled: !!m.running, onchange: (e) => { ui.model = e.target.value; ui.modelSet = true } },
+          (m.models || ['sonnet']).map((x) => h('option', { value: x, selected: ui.model === x }, x === 'opus' ? 'Opus (꼼꼼, 비쌈)' : 'Sonnet'))),
+        h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')),
+      m.failed ? h('p', { class: 'merr' }, `지난번 그리기가 실패했어요: ${m.failed.error || ''} `, m.failed.run_id ? h('a', { href: `#run-${m.failed.run_id}` }, '진행 기록') : null) : null,
+    ]
+    if (!mm) {
+      rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 계층 구조도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
+      return h('div', { class: 'mapv' }, rows)
+    }
+    const pick = (id, tab) => { ui.sel = ui.sel === id && !tab ? null : id; if (tab) { ui.tab = tab; store.set('maptab', tab) } again() }
+    rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick))
+    const detail = mapDetail(mm, ui, pick)
+    if (detail) rows.push(detail)
+    if (mm.gone?.length) rows.push(h('p', { class: 'sub' }, `지난 그림에서 빠진 것: ${mm.gone.join(', ')}`))
+    return h('div', { class: 'mapv' }, rows)
+  }
+
+  const mdot = (st) => HF.h('span', { class: `mdot s-${st || 'none'}`, title: MST[st] || '' })
+  const mnew = (mm, id) => ((mm.new || []).includes(id) ? HF.h('span', { class: 'mnew' }, '새로') : null)
+
+  function planView(mm, ui, pick) {
+    const { h } = HF
+    const selComp = mm.dev.layers.flatMap((l) => l.components).find((c) => c.id === ui.sel)
+    return h('div', { class: 'mplan' },
+      mm.plan.summary ? h('p', { class: 'msum' }, mm.plan.summary) : null,
+      h('div', { class: 'mgroups' }, mm.plan.groups.map((g) => {
+        const sts = g.features.map((f) => mm.status[f.id] || 'none')
+        return h('section', { class: 'mgroup' },
+          h('div', { class: 'mghead' }, h('b', {}, g.name), mnew(mm, g.id), h('span', { class: 'sub' }, `끝남 ${sts.filter((s) => s === 'done').length}/${g.features.length}`)),
+          h('div', { class: 'mbar', 'aria-hidden': 'true' }, sts.map((s) => h('span', { class: `s-${s}` }))),
+          g.desc ? h('p', { class: 'sub' }, g.desc) : null,
+          h('div', { class: 'mfeats' }, g.features.map((f) => h('button', { type: 'button', class: `mfeat${ui.sel === f.id ? ' sel' : ''}${selComp?.features.includes(f.id) ? ' rel' : ''}`, onclick: () => pick(f.id) },
+            mdot(mm.status[f.id]),
+            h('span', { class: 'mfname' }, f.name, mnew(mm, f.id)),
+            f.tasks.length ? h('span', { class: 'mtasks' }, `#${f.tasks[0]}${f.tasks.length > 1 ? ` 외 ${f.tasks.length - 1}` : ''}`) : null))))
+      })),
+      h('p', { class: 'sub mlegend' }, Object.entries(MST).map(([k, v]) => h('span', {}, mdot(k), v))))
+  }
+
+  function devView(mm, ui, pick) {
+    const { h } = HF
+    const compIds = new Set(mm.dev.layers.flatMap((l) => l.components.map((c) => c.id)))
+    const selComp = compIds.has(ui.sel) ? ui.sel : null
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    svg.setAttribute('class', 'mlinks')
+    svg.setAttribute('aria-hidden', 'true')
+    const layers = h('div', { class: 'mlayers' }, mm.dev.layers.map((l) => h('section', { class: 'mlayer' },
+      h('div', { class: 'mlname' }, h('b', {}, l.name), mnew(mm, l.id), l.desc ? h('span', { class: 'sub' }, l.desc) : null),
+      h('div', { class: 'mcomps' }, l.components.map((c) => h('button', { type: 'button', class: `mcomp s-${mm.status[c.id] || 'none'}${ui.sel === c.id ? ' sel' : ''}${c.features.includes(ui.sel) ? ' rel' : ''}`, 'data-id': c.id, onclick: () => pick(c.id) },
+        h('span', { class: 'mcname' }, mdot(mm.status[c.id]), h('b', {}, c.name), mnew(mm, c.id)),
+        c.tech ? h('span', { class: 'mtech' }, c.tech) : null,
+        c.desc ? h('span', { class: 'sub', title: c.desc }, c.desc) : null))))))
+    const wrap = h('div', { class: 'mdev' }, svg, layers)
+    const draw = () => drawLinks(wrap, svg, mm.dev.links, selComp)
+    requestAnimationFrame(draw)
+    if (window.ResizeObserver) new ResizeObserver(() => draw()).observe(wrap)
+    return h('div', { class: 'mdevbox' },
+      mm.dev.summary ? h('p', { class: 'msum' }, mm.dev.summary) : null,
+      mm.dev.stack?.length ? h('div', { class: 'chips' }, mm.dev.stack.map((s) => h('span', { class: 'pill' }, s))) : null,
+      wrap,
+      mm.dev.links.length > 8 && !selComp ? h('p', { class: 'sub' }, '상자를 누르면 그 상자의 연결 이름이 보여요.') : null)
+  }
+
+  // 연결선: 아래층으로 가면 위 상자의 아래 가운데 → 아래 상자의 위 가운데, 같은 층이면 옆으로. 고른 상자의 선만 진하게·이름 표시
+  function drawLinks(wrap, svg, links, sel) {
+    if (!wrap.isConnected) return
+    const base = wrap.getBoundingClientRect()
+    const ox = wrap.scrollLeft - base.left
+    const oy = wrap.scrollTop - base.top
+    svg.setAttribute('width', wrap.scrollWidth)
+    svg.setAttribute('height', wrap.scrollHeight)
+    const NS = 'http://www.w3.org/2000/svg'
+    const el = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e }
+    svg.replaceChildren()
+    const defs = el('defs', {})
+    for (const [id, cls] of [['ma', 'mah'], ['mao', 'mah on']]) {
+      const mk = el('marker', { id, viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse' })
+      mk.appendChild(el('path', { d: 'M0 0L10 5L0 10z', class: cls }))
+      defs.appendChild(mk)
+    }
+    svg.appendChild(defs)
+    const box = (id) => { const n = wrap.querySelector(`[data-id="${CSS.escape(id)}"]`); if (!n) return null; const r = n.getBoundingClientRect(); return { l: r.left + ox, r: r.right + ox, t: r.top + oy, b: r.bottom + oy, cx: (r.left + r.right) / 2 + ox, cy: (r.top + r.bottom) / 2 + oy } }
+    const showAll = !sel && links.length <= 8
+    const labels = []
+    for (const k of links) {
+      const a = box(k.from)
+      const b = box(k.to)
+      if (!a || !b) continue
+      let d
+      let mx
+      let my
+      if (b.t >= a.b - 2 || a.t >= b.b - 2) {
+        const down = b.t >= a.b - 2
+        const [sx, sy, ex, ey] = down ? [a.cx, a.b, b.cx, b.t] : [a.cx, a.t, b.cx, b.b]
+        const k2 = (ey - sy) / 2
+        d = `M${sx} ${sy} C${sx} ${sy + k2} ${ex} ${ey - k2} ${ex} ${ey}`
+        mx = (sx + ex) / 2
+        my = (sy + ey) / 2
+      } else {
+        // 같은 층: 두 상자의 아래 가운데를 층 사이 빈칸으로 휘어 잇는다 (상자 사이 좁은 틈에 이름이 끼지 않게)
+        const y = Math.max(a.b, b.b)
+        d = `M${a.cx} ${a.b} C${a.cx} ${y + 30} ${b.cx} ${y + 30} ${b.cx} ${b.b}`
+        mx = (a.cx + b.cx) / 2
+        my = y + 18
+      }
+      const on = sel && (k.from === sel || k.to === sel)
+      svg.appendChild(el('path', { d, class: `ml${on ? ' on' : sel ? ' dim' : ''}`, 'marker-end': `url(#${on ? 'mao' : 'ma'})` }))
+      if (k.label && (on || showAll)) labels.push([mx, my, k.label, on])
+    }
+    // 상자 자리도 피할 곳으로 (이름표가 상자 테두리에 걸리지 않게)
+    const placed = [...wrap.querySelectorAll('.mcomp')].map((n) => { const r = n.getBoundingClientRect(); return { x: r.left + ox, y: r.top + oy, width: r.width, height: r.height } })
+    for (const [x, y0, t, on] of labels) {
+      const g = el('g', { class: `mlab${on ? ' on' : ''}` })
+      const tx = el('text', { x, y: y0 + 4, 'text-anchor': 'middle' })
+      tx.textContent = t
+      g.appendChild(tx)
+      svg.appendChild(g)
+      let bb = tx.getBBox()
+      // 앞서 놓은 이름표와 겹치면 위·아래로 번갈아 옮겨 본다
+      const hit = (r) => placed.some((q) => r.x < q.x + q.width + 6 && q.x < r.x + r.width + 6 && r.y < q.y + q.height + 4 && q.y < r.y + r.height + 4)
+      const step = bb.height + 6
+      const xstep = Math.max(bb.width, 70) + 24
+      const spots = [[0, 0], [0, -1], [0, 1], [1, 0], [-1, 0], [1, -1], [-1, -1], [1, 1], [-1, 1]]
+      const put = ([kx, ky]) => { tx.setAttribute('x', x + kx * xstep); tx.setAttribute('y', y0 + 4 + ky * step) }
+      put(spots.find((sp) => { put(sp); return !hit(tx.getBBox()) }) || [0, 0])
+      bb = tx.getBBox()
+      placed.push(bb)
+      g.insertBefore(el('rect', { x: bb.x - 5, y: bb.y - 2, width: bb.width + 10, height: bb.height + 4, rx: 5 }), tx)
+    }
+  }
+
+  function mapDetail(mm, ui, pick) {
+    const { h } = HF
+    if (!ui.sel) return null
+    const feats = mm.plan.groups.flatMap((g) => g.features.map((f) => ({ ...f, group: g.name })))
+    const comps = mm.dev.layers.flatMap((l) => l.components.map((c) => ({ ...c, layer: l.name })))
+    const f = feats.find((x) => x.id === ui.sel)
+    const c = comps.find((x) => x.id === ui.sel)
+    const it = f || c
+    if (!it) return null
+    const name = (id) => feats.find((x) => x.id === id)?.name || comps.find((x) => x.id === id)?.name || id
+    const taskRows = it.tasks.length ? h('ul', { class: 'mtlist' }, it.tasks.map((t) => {
+      const info = mm.tasks[t] || {}
+      return h('li', {}, h('span', { class: `pill t-${info.col || 'done'}` }, TCOL[info.col] || '—'), h('a', { href: `#tasks-${t}` }, `#${t}`), ` ${info.text || ''}`)
+    })) : h('p', { class: 'sub' }, '연결된 작업이 없어요 (코드에만 있거나 기록 전에 만든 것).')
+    const files = it.files.length ? h('div', { class: 'chips' }, it.files.map((p) => h('code', { class: 'mfile' }, p))) : null
+    const rel = f
+      ? comps.filter((x) => x.features.includes(f.id))
+      : c.features.map((id) => feats.find((x) => x.id === id)).filter(Boolean)
+    const links = c ? mm.dev.links.filter((k) => k.from === c.id || k.to === c.id) : []
+    return h('div', { class: 'mdetail' },
+      h('div', { class: 'mdhead' }, mdot(mm.status[it.id]), h('b', {}, it.name), h('span', { class: 'sub' }, f ? `기능 · ${f.group}` : `구성요소 · ${c.layer}${c.tech ? ` · ${c.tech}` : ''}`), h('span', { class: 'sub' }, MST[mm.status[it.id]] || ''),
+        h('button', { class: 'btn quiet sm', type: 'button', style: 'margin-left:auto', onclick: () => pick(it.id) }, '닫기')),
+      it.desc ? h('p', {}, it.desc) : null,
+      h('h4', {}, '작업'), taskRows,
+      files ? [h('h4', {}, '파일'), files] : null,
+      rel.length ? [h('h4', {}, f ? '맡은 구성요소' : '맡은 기능'), h('div', { class: 'chips' }, rel.map((x) => h('button', { type: 'button', class: 'pill mjump', onclick: () => pick(x.id, f ? 'dev' : 'plan') }, x.name)))] : null,
+      links.length ? [h('h4', {}, '연결'), h('ul', { class: 'mtlist' }, links.map((k) => h('li', {}, k.from === c.id ? `→ ${name(k.to)}` : `← ${name(k.from)}`, k.label ? h('span', { class: 'sub' }, ` ${k.label}`) : null)))] : null)
+  }
+
   function projectRow(p, areas) {
     const { h } = HF
     const tasks = p.tasks || []
@@ -550,6 +770,8 @@ window.HFViews = (() => {
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${p.name}" 을 지울까요?`, body: '작업과 남긴 정리는 프로젝트 없음으로 남습니다.', ok: '지우기', danger: true })) post('/api/project', { id: p.id, delete: true }) } }, '지우기'))),
       h('p', { class: 'pdone' }, h('span', { class: 'sub' }, '완료 조건 '), p.done_when),
       open ? h('div', { class: 'pbody' },
+        h('h3', {}, '구조도'),
+        mapBox(p.id),
         h('h3', {}, '프로젝트 흐름'),
         (() => { const host = h('div', {}, pst.flows?.[p.id] ? flowGraph(p.id, pst.flows[p.id]) : h('p', { class: 'sub' }, '불러오는 중…')); projectFlow(p.id, host); return host })(),
         h('h3', {}, `작업 ${tasks.length}개`),
