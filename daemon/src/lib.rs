@@ -100,6 +100,9 @@ struct AppState {
     assigner: Arc<Assigner>,
     /// 프로젝트 구조도 (기능 지도·계층 구조도)
     maps: Arc<Maps>,
+    /// 남은 사용량 (Claude Code·Codex): 마지막으로 읽은 때와 값. 읽는 동안은 refresh 를 잡는다
+    usage: std::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    usage_refresh: std::sync::Mutex<()>,
     /// 현황: 살아 있는 Claude Code 세션
     live: Arc<Live>,
     /// 앱 세션: 이 앱이 띄워 붙잡고 있는 Claude Code
@@ -238,6 +241,8 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         engine,
         assigner,
         maps,
+        usage: std::sync::Mutex::new(None),
+        usage_refresh: std::sync::Mutex::new(()),
         live,
         host,
         terms,
@@ -446,6 +451,7 @@ impl Server {
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
             .route("/api/project-map", get(project_map).post(project_map_draw))
+            .route("/api/usage", get(usage))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/hook", get(hook_status).post(hook_change))
             .route("/api/assign", post(assign))
@@ -3224,6 +3230,44 @@ struct IdQuery {
 /// 프로젝트 흐름: 이 프로젝트 일을 한 세션들과 그 사이의 이어짐
 async fn project_flow(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
     Json(st.db.project_flow(q.id))
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    fresh: Option<u8>,
+}
+
+/// 남은 사용량: Claude Code(`/usage`, 모델을 부르지 않음)와 Codex(app-server). 3분 동안 기억하고, fresh=1 이면 다시 읽는다
+async fn usage(State(st): S, axum::extract::Query(q): axum::extract::Query<UsageQuery>) -> Json<Value> {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(180);
+    blocking(move || {
+        let cached = |fresh: bool| -> Option<Value> {
+            let g = st.usage.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().filter(|(t, _)| !fresh && t.elapsed() < KEEP).map(|(_, v)| v.clone())
+        };
+        if let Some(v) = cached(q.fresh == Some(1)) {
+            return Json(v);
+        }
+        // 한 번에 하나만 읽는다 (기다린 쪽은 방금 읽은 값을 받는다)
+        let _g = st.usage_refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = st.usage.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(5)).map(|(_, v)| v.clone()) {
+            return Json(v);
+        }
+        let bin = st.runner.claude_bin().to_string();
+        let claude = std::thread::spawn(move || fleet_core::usage::claude(&bin, &fleet_core::job::home()));
+        let codex = match which("codex") {
+            Some(p) => match st.codex.call(&p, "account/rateLimits/read", json!({})) {
+                Ok(r) => fleet_core::usage::codex_from(&r),
+                Err(e) => json!({ "ok": false, "note": fleet_core::records::cut(&format!("Codex 사용량을 읽지 못했어요: {e}"), 160) }),
+            },
+            None => Value::Null,
+        };
+        let claude = claude.join().unwrap_or_else(|_| json!({ "ok": false, "note": "Claude Code 사용량을 읽지 못했어요" }));
+        let v = json!({ "claude": claude, "codex": codex, "at": fleet_core::now() });
+        *st.usage.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v.clone()));
+        Json(v)
+    })
+    .await
 }
 
 /// 프로젝트 구조도: 마지막 그림과 상자마다 지금 상태 (작업의 Tasks 칸으로)

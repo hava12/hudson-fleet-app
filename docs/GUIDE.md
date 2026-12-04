@@ -335,6 +335,14 @@ job = "summarize"
 - **이름 바꾸기:** 이름은 Claude Code 의 세션 이름 하나를 앱·터미널 제목·`/resume` 목록이 같이 씁니다. 앱 터미널 세션은 `/rename` 을 대신 칩니다. 끝난 세션은 대화 위쪽이나 현황 옆 칸의 [이름 바꾸기]로 바꿉니다 (대화 기록에 `/rename` 과 같은 줄을 덧붙임, 다음에 열면 그 이름). 열린 세션은 밖에서 바꿀 수 없어 그 창에서 `/rename 새 이름` 을 치면 앱에도 바로 바뀝니다.
 - Tasks 의 진행 칸과 현황의 세션 옆 칸에 **[대화 열기]** 가 있습니다. 주소는 `#sessions`, `#session-<세션 id>` 입니다.
 
+## 현황: 남은 사용량
+
+현황 맨 위의 세션 수 아래에 Claude Code 와 Codex 의 사용 한도가 얼마나 남았는지 보입니다 (한도마다 막대, 남은 %, 초기화 시각. 90% 이상 쓰면 빨강).
+
+- **Claude Code:** `claude -p --no-session-persistence --strict-mcp-config "/usage"` 의 글을 읽습니다. Claude Code 가 바로 답하는 명령이라 모델을 부르지 않고(비용 0) 대화 기록도 남기지 않습니다. 5시간(세션)·이번 주·모델별 주간 한도가 있는 만큼 보입니다. 구독이 아니라 API 키로 쓰면 한도가 없어 그 안내 첫 줄이 보입니다.
+- **Codex:** 공식 통로(`codex app-server`)의 `account/rateLimits/read`. 요금제에 있는 창(5시간·주간 등)만 보입니다. Codex 가 없으면 줄이 없습니다.
+- 서버가 3분 동안 기억합니다 (화면은 1분마다 묻고, [새로 읽기]는 바로 다시 읽음).
+
 ## Projects (구조도)
 
 프로젝트를 펼치면 맨 위에 **구조도** 가 있습니다. 작업 기록과 코드로 그린 그림 두 장입니다.
@@ -380,6 +388,7 @@ job = "summarize"
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
+| `GET /api/usage?fresh=` | 남은 사용량 `{claude: {ok, plan, limits: [{label, used, resets}], note?}, codex: {ok, plan, limits: [{label, used, resets_at}]} \| null, at}` (3분 기억, fresh=1 이면 다시 읽음) |
 | `GET /api/project-map?id=` | 프로젝트 구조도 `{project: {folder, effective}, map: {plan, dev, status, tasks, new, gone, since, model, created_at, run_id} \| null, running, failed, models}` (status: 상자 id → done·doing·todo·stopped·none) |
 | `POST /api/project-map` `{id, model?}` | 구조도 그리기 시작 → `{id, run_id}` (model: sonnet·opus). 코드 폴더가 없거나 그리는 중이면 422 |
 | `POST /api/project` `{id, folder}` | 프로젝트 코드 폴더 바꾸기 (절대 경로, 비우면 지움) |

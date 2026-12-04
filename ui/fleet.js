@@ -435,8 +435,50 @@ window.HFViews = (() => {
         eventList(d.activity)) : null))
   }
 
+  // ── 남은 사용량 (Claude Code·Codex): 서버가 3분 동안 기억하므로 1분마다 물어도 실제로 묻는 것은 3분에 한 번 ──
+  const ust = { at: 0, data: null, busy: false }
+  async function refreshUsage(force = false) {
+    if (ust.busy || (!force && Date.now() - ust.at < 60000)) return
+    ust.busy = true
+    try { ust.data = await HF.api(`/api/usage${force ? '?fresh=1' : ''}`, undefined, { timeout: 40000 }); ust.at = Date.now() } catch { /* 지난 것 그대로 */ } finally { ust.busy = false }
+    renderUsage()
+  }
+  function renderUsage() {
+    const { h } = HF
+    const box = $('live-usage')
+    const d = ust.data
+    if (!box) return
+    if (!d) { box.replaceChildren(h('span', { class: 'sub' }, '사용량을 읽는 중…')); return }
+    const when = (l) => {
+      if (l.resets) return l.resets
+      if (!l.resets_at) return ''
+      const t = new Date(l.resets_at * 1000)
+      const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`
+      return t.toDateString() === new Date().toDateString() ? `오늘 ${hm}` : `${t.getMonth() + 1}/${t.getDate()} ${hm}`
+    }
+    const row = (name, u, plan) => {
+      if (!u) return null
+      const head = h('span', { class: 'uname' }, h('b', {}, name), plan ? h('span', { class: 'sub' }, plan) : null)
+      if (!u.ok) return h('div', { class: 'urow' }, head, h('span', { class: 'sub' }, u.note || '사용량을 읽지 못했어요'))
+      return h('div', { class: 'urow' }, head, h('div', { class: 'ulims' }, u.limits.map((l) => {
+        const left = 100 - l.used
+        return h('span', { class: `ulim${l.used >= 90 ? ' hot' : ''}`, title: `${l.label}: ${l.used}% 씀${when(l) ? `, ${when(l)} 에 초기화` : ''}` },
+          h('span', { class: 'ulabel' }, l.label),
+          h('span', { class: 'ubar', 'aria-hidden': 'true' }, h('span', { style: `width:${l.used}%` })),
+          h('b', {}, `${left}% 남음`),
+          when(l) ? h('span', { class: 'sub' }, `${when(l)} 초기화`) : null)
+      })))
+    }
+    const planName = (p) => (p === '구독' || !p ? p : String(p).replace(/^./, (c) => c.toUpperCase()))
+    box.replaceChildren(
+      row('Claude Code', d.claude, planName(d.claude?.plan)),
+      row('Codex', d.codex, planName(d.codex?.plan)),
+      h('button', { class: 'btn quiet sm ure', type: 'button', title: '지금 다시 읽기', disabled: ust.busy, onclick: () => refreshUsage(true) }, ust.busy ? '읽는 중…' : '새로 읽기'))
+  }
+
   const live = {
     async tick(assignId) {
+      refreshUsage()
       await Promise.all([loadProjects(), loadAssignments()])
       let g
       try { g = await HF.api('/api/live') } catch { return }

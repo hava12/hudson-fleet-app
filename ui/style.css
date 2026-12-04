@@ -1190,3 +1190,17 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .fc-alt { padding: 2px 10px; border: 1px dashed #a3a8af; border-radius: 6px; background: #fff; }
 .mflows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 560px), 1fr)); gap: 12px; }
 .mflow { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; }
+/* 남은 사용량 (현황 위쪽) */
+.usage { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 10px 96px 10px 14px; border: 1px solid var(--line2); border-radius: 12px; background: #fff; }
+/* 이름은 왼쪽 칸, 한도들만 줄을 바꿔 오른쪽 칸 안에서 늘어선다 */
+.urow { display: grid; grid-template-columns: 150px minmax(0, 1fr); align-items: start; gap: 4px 12px; font-size: 13.5px; }
+.ulims { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; }
+.uname { display: inline-flex; align-items: baseline; gap: 6px; }
+@media (max-width: 640px) { .urow { grid-template-columns: minmax(0, 1fr); } .usage { padding-right: 14px; } .ure { position: static !important; align-self: flex-end; } }
+.ulim { display: inline-flex; align-items: center; gap: 7px; }
+.ulabel { color: var(--ink2); }
+.ubar { position: relative; display: inline-block; width: 72px; height: 6px; overflow: hidden; border-radius: 3px; background: #e2e4e7; }
+.ubar span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--ink); }
+.ulim.hot .ubar span { background: var(--fail); }
+.ulim.hot b { color: var(--fail); }
+.ure { position: absolute; top: 6px; right: 8px; }

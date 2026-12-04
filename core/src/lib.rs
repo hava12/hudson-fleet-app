@@ -31,6 +31,7 @@ pub mod runner;
 pub mod schedule;
 pub mod talk;
 pub mod term;
+pub mod usage;
 
 use serde::Serialize;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
