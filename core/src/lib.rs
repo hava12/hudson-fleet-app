@@ -23,6 +23,7 @@ pub mod job;
 pub mod live;
 pub mod preset;
 pub mod records;
+pub mod retention;
 pub mod runner;
 pub mod schedule;
 pub mod talk;

@@ -288,6 +288,21 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
             }
         });
+        // 한 시간마다 기록 보관 정리: 설정에서 정한 기간이 지난 실행의 진행 기록·결과물 사본을 지운다 (꺼져 있으면 아무것도 안 함)
+        let keep_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                let st = keep_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Some(p) = fleet_core::retention::run(&st.db, &st.runner, &st.data_dir, fleet_core::now()) {
+                        eprintln!("기록 보관: 실행 {}개의 기록 {}바이트를 지움", p.runs, p.bytes);
+                    }
+                })
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            }
+        });
         // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
         let watch_state = state.clone();
         // 지난번 앱 터미널에서 돌던 세션을 같은 세션으로 다시 연다 (설치·재시작 뒤에도 이어지게)
@@ -398,6 +413,8 @@ impl Server {
             .route("/api/assign/preview", get(assign_preview))
             .route("/api/request", post(request_session))
             .route("/api/request/preview", get(request_preview))
+            .route("/api/settings", get(settings_get).post(settings_set))
+            .route("/api/retention/preview", get(retention_preview))
             .route("/api/assignments", get(assignments))
             .route("/api/assignments/{id}", get(assignment_detail))
             .route("/api/assignments/{id}/decide", post(assignment_decide))
@@ -2270,6 +2287,59 @@ async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
         })
         .await,
     )
+}
+
+/// 앱 설정: 기록 보관 기간, 지금 쌓인 양, 마지막 정리
+async fn settings_get(State(st): S) -> Json<Value> {
+    Json(blocking(move || settings_json(&st)).await)
+}
+
+fn settings_json(st: &AppState) -> Value {
+    let s = fleet_core::retention::load(&st.data_dir);
+    json!({
+        "retention_days": s.retention_days,
+        "choices": fleet_core::retention::CHOICES,
+        "usage_bytes": fleet_core::retention::usage(&st.data_dir),
+        "last": s.last,
+    })
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    retention_days: u32,
+}
+
+/// 기록 보관 기간을 바꾸고 바로 한 번 정리한다
+async fn settings_set(State(st): S, Json(b): Json<SettingsBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            if !fleet_core::retention::CHOICES.contains(&b.retention_days) {
+                return Err("고를 수 있는 기간이 아니에요".into());
+            }
+            let mut s = fleet_core::retention::load(&st.data_dir);
+            s.retention_days = b.retention_days;
+            fleet_core::retention::save(&st.data_dir, &s)?;
+            let pruned = fleet_core::retention::run(&st.db, &st.runner, &st.data_dir, fleet_core::now());
+            let mut out = settings_json(&st);
+            out["pruned"] = json!(pruned);
+            Ok(out)
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    days: u32,
+}
+
+/// 이 기간으로 바꾸면 지금 지워질 것 (실행 수, 양). 지우지는 않는다
+async fn retention_preview(State(st): S, axum::extract::Query(q): axum::extract::Query<PreviewQuery>) -> Json<Value> {
+    Json(blocking(move || {
+        let p = fleet_core::retention::plan(&st.db, &st.runner, q.days, fleet_core::now());
+        json!({ "runs": p.runs.len(), "bytes": p.bytes })
+    })
+    .await)
 }
 
 async fn assignments(State(st): S) -> Json<Value> {

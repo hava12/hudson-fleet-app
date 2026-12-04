@@ -35,6 +35,8 @@ pub struct Run {
     pub resumed_from: Option<String>,
     /// 누가 시작했나: 없으면 사람(또는 워크플로우 단계), "schedule" 예약
     pub trigger: Option<String>,
+    /// 보관 기간이 지나 진행 기록·결과물 사본을 지운 때 (retention.rs). 실행 줄은 남는다
+    pub pruned_at: Option<i64>,
 }
 
 /// 실행을 끝낼 때 남길 것.
@@ -166,7 +168,7 @@ fn e2s(e: rusqlite::Error) -> String {
 }
 
 const COLS: &str = "id, job_id, job_name, status, attempt, started_at, ended_at, session_id, folder, \
-                    result, check_ok, check_output, error, cost_usd, resumed_from, trigger";
+                    result, check_ok, check_output, error, cost_usd, resumed_from, trigger, pruned_at";
 
 const FLOW_COLS: &str = "id, flow_id, flow_name, status, started_at, ended_at, error, \
      (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting'), trigger";
@@ -224,6 +226,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         cost_usd: r.get(13)?,
         resumed_from: r.get(14)?,
         trigger: r.get(15)?,
+        pruned_at: r.get(16)?,
     })
 }
 
@@ -342,6 +345,7 @@ impl Db {
             "ALTER TABLE flow_runs ADD COLUMN trigger TEXT",
             "ALTER TABLE flow_runs ADD COLUMN upstream TEXT",
             "ALTER TABLE flow_runs ADD COLUMN ack INTEGER",
+            "ALTER TABLE runs ADD COLUMN pruned_at INTEGER",
         ] {
             let _ = c.execute(sql, []);
         }
@@ -467,6 +471,48 @@ impl Db {
         )
         .map_err(e2s)?;
         Ok(c.last_insert_rowid())
+    }
+
+    /// 보관 기간이 지나 기록을 지울 실행들: `before` 전에 끝났고 아직 지우지 않은 것.
+    /// 끝나지 않은 일에 걸린 실행(승인을 기다리는 워크플로우, 확인을 기다리는 맡긴 일)은 뺀다
+    pub fn prunable_runs(&self, before: i64) -> Vec<i64> {
+        self.query(
+            "SELECT id FROM runs
+             WHERE status != 'running' AND pruned_at IS NULL AND coalesce(ended_at, started_at) < ?1
+               AND id NOT IN (SELECT run_id FROM assignments WHERE run_id IS NOT NULL AND state IN ('running', 'review'))
+               AND id NOT IN (SELECT s.run_id FROM flow_steps s JOIN flow_runs f ON f.id = s.flow_run_id
+                              WHERE f.status = 'running' AND s.run_id IS NOT NULL)
+             ORDER BY id",
+            params![before],
+            |r| r.get(0),
+        )
+    }
+
+    /// 여러 실행의 결과물
+    pub fn artifacts_for_runs(&self, ids: &[i64]) -> Vec<Artifact> {
+        ids.chunks(500)
+            .flat_map(|ch| {
+                let list = ch.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                self.query(&format!("SELECT {ART_COLS} FROM artifacts WHERE run_id IN ({list})"), [], art_row)
+            })
+            .collect()
+    }
+
+    /// 기록을 지운 실행: 지운 때를 적고 결과물 줄을 뺀다 (한 번에)
+    pub fn mark_pruned(&self, ids: &[i64], at: i64) {
+        let mut c = self.conn();
+        let Ok(tx) = c.transaction() else { return };
+        for ch in ids.chunks(500) {
+            let list = ch.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+            let _ = tx.execute(&format!("UPDATE runs SET pruned_at = ?1 WHERE id IN ({list})"), params![at]);
+            let _ = tx.execute(&format!("DELETE FROM artifacts WHERE run_id IN ({list})"), []);
+        }
+        let _ = tx.commit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_run(&self, id: i64, at: i64) {
+        let _ = self.conn().execute("UPDATE runs SET started_at = ?1, ended_at = CASE WHEN ended_at IS NULL THEN NULL ELSE ?1 END WHERE id = ?2", params![at, id]);
     }
 
     /// 실행 하나가 남긴 결과물, 경로 이름순.

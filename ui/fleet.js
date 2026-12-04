@@ -2893,11 +2893,63 @@ window.HFViews = (() => {
           h('li', {}, '끄기: 이 앱의 한 줄만 빼요. 바꾸기 전 설정은 앱 기록 폴더의 claude-settings.before-hook.json 에 남아요.'))))
   }
 
+  // 기록 보관: Job·워크플로우 실행의 진행 기록과 결과물 사본을 얼마나 둘지 (처음에는 지우지 않음)
+  let keepSet = null
+  let keepBusy = false
+  const KEEP_LABEL = { 0: '지우지 않음 (모두 보관)', 7: '7일', 30: '30일', 90: '90일', 180: '180일', 365: '1년' }
+  async function loadKeep() { try { keepSet = await HF.api('/api/settings') } catch { /* 그대로 */ } }
+  async function changeKeep(days, sel) {
+    const back = () => { sel.value = String(keepSet.retention_days) }
+    if (days === keepSet.retention_days) return
+    if (days > 0) {
+      let pv
+      try { pv = await HF.api(`/api/retention/preview?days=${days}`) } catch (e) { HF.toast(e.message); back(); return }
+      if (pv.runs > 0) {
+        const yes = await HF.ask({
+          title: `${KEEP_LABEL[days]}보다 오래된 기록을 지울까요?`,
+          body: `지금 기준으로 실행 ${pv.runs}개의 진행 기록과 결과물 사본(${HF.bytes(pv.bytes)})이 바로 지워져요. 되돌릴 수 없어요.\n실행 목록의 줄(언제·결과 한 줄·비용)은 남고, 그 뒤로는 한 시간마다 정리해요.`,
+          ok: '바꾸고 지우기',
+          danger: true,
+        })
+        if (!yes) { back(); return }
+      }
+    }
+    keepBusy = true
+    renderKeep()
+    try {
+      keepSet = await HF.api('/api/settings', { retention_days: days })
+      const p = keepSet.pruned
+      HF.toast(p ? `실행 ${p.runs}개의 기록(${HF.bytes(p.bytes)})을 지웠어요` : days ? `기록을 ${KEEP_LABEL[days]} 보관하게 바꿨어요` : '기록을 지우지 않게 바꿨어요')
+    } catch (e) { HF.toast(e.message); await loadKeep() }
+    keepBusy = false
+    renderKeep()
+  }
+  function renderKeep() {
+    const { h } = HF
+    const box = document.getElementById('settings-keep')
+    if (!box) return
+    if (!keepSet) { box.replaceChildren(h('h2', { id: 'settings-keep-title' }, '기록 보관'), h('p', { class: 'sub' }, '확인 중…')); return }
+    if (!HF.changed('settings-keep', JSON.stringify([keepSet, keepBusy]))) return
+    const sel = h('select', { id: 'keep-days', 'aria-label': '보관 기간', disabled: keepBusy, onchange: (e) => changeKeep(Number(e.target.value), e.target) },
+      keepSet.choices.map((d) => h('option', { value: String(d), selected: d === keepSet.retention_days }, KEEP_LABEL[d] || `${d}일`)))
+    const last = keepSet.last
+    HF.fill(box,
+      h('h2', { id: 'settings-keep-title' }, '기록 보관'),
+      h('p', { class: 'sub' }, 'Job·워크플로우 실행의 진행 기록과 결과물 사본을 얼마나 둘지 정해요. 기간이 지나면 지우고, 실행 목록의 줄(언제·결과 한 줄·비용)은 남아요. 작업 기록(Tasks)과 Claude Code·Codex 의 대화 기록은 지우지 않아요.'),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, h('label', { for: 'keep-days' }, '보관 기간')), h('dd', {}, sel)),
+        h('div', {}, h('dt', {}, '지금 쌓인 양'), h('dd', {}, HF.bytes(keepSet.usage_bytes))),
+        last ? h('div', {}, h('dt', {}, '마지막 정리'), h('dd', {}, `${HF.when(last.at)} · 실행 ${last.runs}개 · ${HF.bytes(last.bytes)}`)) : null),
+      keepSet.retention_days ? null : h('p', { class: 'sub' }, '지금은 지우지 않아요. 예약을 자주 돌리면 기록이 계속 쌓이니 기간을 정해 두는 게 좋아요.'))
+  }
+
   const settings = {
     async tick() {
       renderSettings()
       if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
       renderDirs()
+      if (!keepBusy) await loadKeep()
+      renderKeep()
       // MCP 확인은 느릴 수 있어 기다리지 않고, 답이 오면 그린다
       loadMcp(false).then(renderSettings)
       await loadHook()

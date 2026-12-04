@@ -111,6 +111,8 @@ retry = 0                           # 실패하면 다시 해 볼 횟수
 - HTML 은 앱과 다른 출처로 떼어 띄웁니다(`Content-Security-Policy: sandbox allow-scripts`, iframe `sandbox`). 일꾼이 만든 페이지가 이 서버의 API 를 부르거나 앱 화면을 건드리지 못합니다.
 - [기본 앱으로 열기] · [Finder 에서 보기] 는 모아 둔 복사본을 엽니다.
 
+**기록 보관** (설정 → 기록 보관, `core/src/retention.rs`): 처음에는 지우지 않습니다. 7일·30일·90일·180일·1년 중 고르면 그 기간이 지난 실행의 진행 기록(`logs/<번호>.jsonl`)과 결과물 사본(`artifacts/<번호>/`)을 지웁니다. 고르는 순간 지금 지워질 실행 수와 양을 보여 주고 확인을 받은 뒤 바로 한 번 지우고, 그 뒤로는 한 시간마다 정리합니다. 실행 목록의 줄(언제·결과 한 줄·비용)은 남고, 그 실행을 열면 "보관 기간이 지나 지웠어요" 가 보입니다. 도는 실행, 승인을 기다리는 워크플로우의 실행, 확인을 기다리는 맡긴 일의 실행, 작업 기록(Tasks), Claude Code·Codex 의 대화 기록은 지우지 않습니다. 설정은 기록 폴더의 `settings.json` 에 둡니다.
+
 ## 워크플로우(Flow) 파일
 
 **앱에서 그래프로 만들기·고치기:** 왼쪽 메뉴 **Workflows** 의 **[워크플로우]** 칸(주소 `#flows`)에서 **[+ 새 워크플로우]**, 줄마다 **[고치기]·[지우기]** (주소 `#flowedit-<id>`, 새 것은 `#flowedit`, `ui/flowedit.js`).
@@ -341,6 +343,8 @@ job = "summarize"
 | `GET /api/waiting` | 나를 기다리는 일: 승인을 기다리는 워크플로우 단계(`waiting`), 확인을 기다리는 맡긴 일(`reviews`), 예약·연계로 시작해 실패한 워크플로우(`failures`) |
 | `POST /api/schedule` `{key: "flow:<id>" \| "job:<id>", paused?, clear_missed?}` | 예약 켜기·끄기, 놓친 예약 표시 지우기 |
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
+| `GET /api/settings` · `POST /api/settings` `{retention_days}` | 기록 보관 기간(0·7·30·90·180·365, 0 은 지우지 않음)·쌓인 양·마지막 정리. 바꾸면 바로 한 번 정리하고 `pruned` 로 알림 |
+| `GET /api/retention/preview?days=30` | 이 기간이면 지금 지워질 실행 수·양 (지우지 않음) |
 | `GET /api/artifacts/{id}/raw` | 결과물 파일 그대로 (sandbox 머리글) |
 | `POST /api/artifacts/{id}/open` `{how: "app" \| "finder"}` | 기본 앱으로 열기 · Finder 에서 보기 (macOS) |
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |

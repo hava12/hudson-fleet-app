@@ -820,7 +820,9 @@
       artifacts?.length ? block(`결과물 ${artifacts.length}개`, artifactsBlock(`run-${r.id}`, artifacts)) : null,
       r.check_ok != null ? block(r.check_ok ? '확인 명령 통과' : '확인 명령 실패', r.check_output ? h('pre', {}, r.check_output) : null) : null,
       resume ? block('이어서 대화하기', h('div', { class: 'copy' }, h('code', {}, resume), h('button', { class: 'btn ghost', type: 'button', onclick: (ev) => copy(resume, ev.currentTarget) }, '복사'))) : null,
-      block('진행 기록', events),
+      block('진행 기록', r.pruned_at && !data.events.length
+        ? h('p', { class: 'sub' }, `보관 기간이 지나 ${when(r.pruned_at)}에 진행 기록과 결과물 사본을 지웠어요 (설정 → 기록 보관)`)
+        : events),
     ]
   }
 
@@ -893,7 +895,7 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, tilde: tildeHome, home: null }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, tilde: tildeHome, home: null }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()
