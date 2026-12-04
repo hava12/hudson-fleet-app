@@ -659,7 +659,7 @@ fn model_in(path: &Path) -> Option<Value> {
 }
 
 /// 이 pid 의 프로세스가 살아 있나
-fn alive(pid: i64) -> bool {
+pub fn alive(pid: i64) -> bool {
     #[cfg(unix)]
     {
         unsafe { libc::kill(pid as i32, 0) == 0 }

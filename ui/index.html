@@ -4,6 +4,38 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>hudson-fleet</title>
+<script>
+  // 앱 비밀 값: Mac 앱이 첫 주소에 ?k= 로 붙여 연다. 서버가 쿠키로도 주지만, 쿠키가 안 남는 경우에도 되게
+  // 이 창에 기억해 두고(sessionStorage) 주소에서 빼며, 이 앱 서버로 가는 요청(fetch·웹소켓)에 붙인다
+  (() => {
+    let k = null
+    try {
+      const u = new URL(location.href)
+      k = u.searchParams.get('k')
+      if (k) { sessionStorage.setItem('hfk', k); u.searchParams.delete('k'); history.replaceState(null, '', u) }
+      else k = sessionStorage.getItem('hfk')
+    } catch { /* 기억 못 해도 쿠키로 된다 */ }
+    if (!k) return
+    const mine = (url) => { try { const u = new URL(url, location.href); return u.origin === location.origin && u.pathname.startsWith('/api/') } catch { return false } }
+    const f = window.fetch.bind(window)
+    window.fetch = (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (!mine(url)) return f(input, init)
+      const headers = new Headers(init.headers || (typeof input === 'string' ? undefined : input.headers))
+      headers.set('X-HF-Key', k)
+      return f(input, { ...init, headers })
+    }
+    const W = window.WebSocket
+    const S = function (url, protocols) {
+      const u = new URL(url, location.href)
+      if (u.host === location.host && u.pathname.startsWith('/api/')) u.searchParams.set('k', k)
+      return protocols === undefined ? new W(u.toString()) : new W(u.toString(), protocols)
+    }
+    S.prototype = W.prototype
+    Object.assign(S, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })
+    window.WebSocket = S
+  })()
+</script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">
 </head>

@@ -53,7 +53,8 @@ claude mcp add --scope user hudson-fleet -- /Applications/hudson-fleet.app/Conte
 
 - Claude Code 사용자 설정(`~/.claude.json`)의 MCP 목록에 한 줄이 생깁니다. 같은 이름이 있으면 먼저 지우고 다시 등록합니다.
 - 그 뒤 Claude Code 가 세션마다 이 실행 파일을 창 없이 `mcp` 로 띄우고(표준 입출력), 도구는 `mcp__hudson-fleet__task_start` 처럼 보입니다.
-  도구는 앱 서버를 거치지 않고 `~/.hudson-fleet-app/fleet.db` 에 바로 적으므로 앱이 꺼져 있어도 기록됩니다.
+  도구는 DB 를 직접 열지 않고 앱 서버(`POST /api/agent-task`)로 보내며, 기록 폴더의 `secret`(앱 비밀 값)을 `X-HF-Key` 머리글로 붙입니다.
+  앱이 꺼져 있으면 그 세션에서 처음 한 번 "사용자에게 앱을 켜 달라고 알려 달라" 는 글을 돌려주고(Claude 가 사람에게 말함), 쓰는 기록(작업 시작·고치기·프로젝트·정리)은 들고 있다가 앱이 켜지면 차례로 넣습니다. 작업 시작은 임시 번호(음수)를 주고 넣을 때 진짜 번호로 바꿔 둡니다. 들고 있는 것은 기록 폴더 `outbox/mcp-<pid>.jsonl` 에도 적어 두어, 세션이 먼저 끝나도 앱이 켜질 때(그 뒤 1분마다) 넣습니다. 읽는 도구(task_list 등)는 앱이 꺼져 있으면 쓸 수 없습니다.
 - 상태는 `claude mcp get hudson-fleet` 로 봅니다 (Claude Code 가 한 번 띄워 본 결과까지). [연결 끊기]는 `claude mcp remove --scope user hudson-fleet` 이고, 쌓인 기록은 지우지 않습니다.
 - 이미 열린 세션은 `/mcp` 에서 다시 연결하거나 새로 열어야 도구가 생깁니다.
 
@@ -329,6 +330,9 @@ job = "summarize"
 ## API
 
 모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
+
+**앱 비밀 값:** 앱 서버는 켤 때마다 비밀 값을 새로 만들어 기록 폴더의 `secret`(나만 읽기 0600)에 둡니다. `/api/` 아래(웹소켓 포함, `/api/status` 만 빼고)는 이 값이 있어야 받습니다: 앱 화면은 Mac 앱이 첫 주소에 `?k=<값>` 을 붙여 열면 서버가 쿠키(`hf_key`, HttpOnly·SameSite=Strict)로 바꿔 주고 주소에서 뺍니다. MCP·[도우미 알림] 훅·설치 스크립트는 그 파일을 읽어 `X-HF-Key` 머리글로 보냅니다. `hudson-fleet serve` 는 브라우저로 열 주소(`?k=` 포함)를 찍어 줍니다. 이 Mac 의 다른 사용자 계정, 웹 페이지, 그 파일을 못 읽는 프로그램은 앱 API 를 부르지 못합니다.
+**기록 폴더 권한:** 앱이 켜질 때 `~/.hudson-fleet-app` 을 700(나만 들어감), 바로 아래 파일을 600, 아래 폴더를 700 으로 맞춥니다 (작업 기록·지시문·대화가 다른 사용자 계정에 보이지 않게).
 
 | 주소 | 하는 일 |
 | --- | --- |

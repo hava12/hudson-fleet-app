@@ -70,6 +70,7 @@ async fn main() -> ExitCode {
     match hudson_fleet::bind(cfg, hudson_fleet::osascript_hooks()).await {
         Ok(Start::Ready(server)) => {
             println!("hudson-fleet {} → {url}", fleet_core::VERSION);
+            println!("브라우저로 열려면: {url}/?k={}", server.secret());
             println!("Job 폴더 {} · 기록 {}", server.jobs_dir().display(), server.data_dir().display());
             match server.run(hudson_fleet::shutdown_signal()).await {
                 Ok(()) => ExitCode::SUCCESS,

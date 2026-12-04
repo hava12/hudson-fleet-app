@@ -29,6 +29,8 @@ done
 
 PORT="${HUDSON_FLEET_APP_PORT:-8770}"
 DATA="${HUDSON_FLEET_APP_DATA:-$HOME/.hudson-fleet-app}"
+# 앱 비밀 값: 켜져 있는 앱의 API 는 이 값을 X-HF-Key 머리글로 보내야 받는다 (예전 앱은 없어도 됨)
+key() { cat "$DATA/secret" 2>/dev/null || true; }
 APP=/Applications/hudson-fleet.app
 NEW=target/release/bundle/macos/hudson-fleet.app
 
@@ -57,11 +59,12 @@ if [ "$idle" != 0 ]; then
   deadline=$(( $(date +%s) + idle * 60 ))
   calm=0
   while :; do
-    busy=$(python3 - "$PORT" <<'PY' || echo "앱 상태를 읽지 못함"
+    busy=$(python3 - "$PORT" "$(key)" <<'PY' || echo "앱 상태를 읽지 못함"
 import json, sys, urllib.request, urllib.error
-port = sys.argv[1]
+port, key = sys.argv[1], sys.argv[2]
 def get(path):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"X-HF-Key": key} if key else {})
+    with urllib.request.urlopen(req, timeout=5) as r:
         return json.load(r)
 try:
     sessions, runs = get("/api/sessions"), get("/api/runs")
@@ -95,7 +98,7 @@ done
 
 # 지금 앱 터미널에서 도는 세션을 terms.json 에 더한다 (이미 적힌 것은 그대로)
 mkdir -p "$DATA"
-if terms=$(curl -s -m 5 "http://127.0.0.1:$PORT/api/terms"); then
+if terms=$(curl -s -m 5 -H "X-HF-Key: $(key)" "http://127.0.0.1:$PORT/api/terms"); then
   python3 - "$DATA/terms.json" "$terms" <<'PY'
 import json, subprocess, sys
 path, raw = sys.argv[1], sys.argv[2]
@@ -106,6 +109,8 @@ except Exception:
 try:
     terms = json.loads(raw)
 except Exception:
+    terms = []
+if not isinstance(terms, list):  # 비밀 값이 맞지 않는 등으로 오류 답이 오면
     terms = []
 def codex_thread(pid):
     """앱 터미널의 Codex 가 쓰는 대화 id: 그 프로세스가 잡은 ~/.codex/thread-writer-locks/<id>.lock (예전 앱은 적어 두지 않았다)"""
@@ -169,6 +174,7 @@ fi
 codex_pids=$(printf '%s' "${terms:-[]}" | python3 -c 'import json,sys
 try: l = json.load(sys.stdin)
 except Exception: l = []
+if not isinstance(l, list): l = []
 print(" ".join(str(t["pid"]) for t in l if t.get("alive") and t.get("agent") == "codex" and t.get("pid")))' || true)
 if [ -n "$codex_pids" ]; then
   # 그 사이 번호가 다른 프로그램에 다시 쓰였을 수 있어 아직 codex 인 것만

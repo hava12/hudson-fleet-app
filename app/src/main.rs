@@ -43,6 +43,13 @@ fn open_from_page(app: &AppHandle, url: Url, base: &Url) -> NewWindowResponse<ta
         }
         return NewWindowResponse::Deny;
     }
+    // 새 창도 앱 비밀 값을 들고 연다 (첫 창의 쿠키를 같이 쓰지만, 혹시 못 쓰는 경우에도 열리게)
+    let mut url = url;
+    if let Some(k) = base.query_pairs().find(|(n, _)| n == "k").map(|(_, v)| v.into_owned())
+        && !url.query_pairs().any(|(n, _)| n == "k")
+    {
+        url.query_pairs_mut().append_pair("k", &k);
+    }
     // 세션 창은 세션마다 하나: 주소 끝 #session-<id> 로 창 이름을 정한다
     let label = url
         .fragment()
@@ -118,6 +125,11 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .setup(move |app| {
             let started = tauri::async_runtime::block_on(hudson_fleet::bind(cfg.clone(), hooks(app.handle())));
+            // 앱 비밀 값: 이 앱이 켠 서버면 그 값, 이미 켜져 있던 서버면 기록 폴더의 secret 파일
+            let secret = match &started {
+                Ok(Start::Ready(server)) => Some(server.secret()),
+                _ => hudson_fleet::read_secret(&cfg.data_dir),
+            };
             let runner = match started {
                 Ok(Start::Ready(server)) => {
                     let runner = (server.runner(), server.terms());
@@ -133,7 +145,11 @@ fn main() {
             };
             app.manage(Owned(runner));
 
-            let base: Url = url.parse()?;
+            // 첫 화면 주소에 ?k= 로 비밀 값을 붙인다: 서버가 쿠키로 바꿔 주고 주소에서 뺀다
+            let mut base: Url = url.parse()?;
+            if let Some(k) = &secret {
+                base.query_pairs_mut().append_pair("k", k);
+            }
             let handle = app.handle().clone();
             let page = base.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(base))

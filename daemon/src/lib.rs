@@ -88,6 +88,8 @@ impl Config {
 struct AppState {
     clock: Clock,
     port: u16,
+    /// 앱 비밀 값 (켤 때마다 새로, 기록 폴더의 secret 파일에도). /api 는 이 값이 있어야 받는다
+    secret: String,
     jobs_dir: PathBuf,
     data_dir: PathBuf,
     db: Arc<Db>,
@@ -197,6 +199,9 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && is_fleet(cfg.port).await => return Ok(Start::AlreadyRunning),
         Err(e) => return Err(format!("{addr} 를 열지 못했습니다 ({e}). 다른 프로그램이 쓰고 있으면 포트를 바꿔 주세요.")),
     };
+    // 기록 폴더는 나만 들어가게, 앱 비밀 값은 켤 때마다 새로
+    fleet_core::secret::lock_down(&cfg.data_dir);
+    let secret = fleet_core::secret::renew(&cfg.data_dir).map_err(|e| format!("앱 비밀 값을 만들지 못했습니다: {e}"))?;
     let db = Arc::new(Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("실행 기록 DB 를 열지 못했습니다: {e}"))?);
     db.recover().map_err(|e| format!("실행 기록 DB 를 정리하지 못했습니다: {e}"))?;
     let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.clone()));
@@ -221,6 +226,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
+        secret,
         jobs_dir: cfg.jobs_dir,
         data_dir: cfg.data_dir,
         db,
@@ -241,6 +247,11 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     Ok(Start::Ready(Server { listener, state }))
 }
 
+/// 이미 켜져 있는 앱 서버의 비밀 값 (기록 폴더의 secret 파일)
+pub fn read_secret(data_dir: &std::path::Path) -> Option<String> {
+    fleet_core::secret::read(data_dir)
+}
+
 /// 그 포트에서 도는 것이 hudson-fleet 인지 상태 주소를 물어 본다.
 async fn is_fleet(port: u16) -> bool {
     let probe = async {
@@ -255,6 +266,11 @@ async fn is_fleet(port: u16) -> bool {
 }
 
 impl Server {
+    /// 앱 비밀 값: 화면을 열 때 주소에 ?k= 로 붙인다
+    pub fn secret(&self) -> String {
+        self.state.secret.clone()
+    }
+
     pub fn runner(&self) -> Arc<Runner> {
         self.state.runner.clone()
     }
@@ -286,6 +302,15 @@ impl Server {
                 let st = sched_state.clone();
                 let _ = tokio::task::spawn_blocking(move || schedule_tick(&st)).await;
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            }
+        });
+        // 켤 때와 1분마다: 앱이 꺼져 있던 동안 MCP 가 들고 있던 작업 기록(끝난 세션의 보낼 함)을 넣는다
+        let box_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let st = box_state.clone();
+                let _ = tokio::task::spawn_blocking(move || import_outbox(&st)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
         // 한 시간마다 기록 보관 정리: 설정에서 정한 기간이 지난 실행의 진행 기록·결과물 사본을 지운다 (꺼져 있으면 아무것도 안 함)
@@ -419,6 +444,7 @@ impl Server {
             .route("/api/assign/preview", get(assign_preview))
             .route("/api/request", post(request_session))
             .route("/api/request/preview", get(request_preview))
+            .route("/api/agent-task", post(agent_task))
             .route("/api/settings", get(settings_get).post(settings_set))
             .route("/api/retention/preview", get(retention_preview))
             .route("/api/assignments", get(assignments))
@@ -482,6 +508,38 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
             if !mine(origin, "http://") {
                 return err(StatusCode::FORBIDDEN, "다른 사이트에서 온 요청은 받지 않습니다");
             }
+        }
+    }
+    // 앱 비밀 값: 화면은 처음 주소의 ?k= 로 받아 쿠키로 갖고, MCP·훅·설치 스크립트는 secret 파일을 읽어 머리글로 보낸다
+    let path = req.uri().path().to_string();
+    let query = req.uri().query().unwrap_or("").to_string();
+    if req.method() == Method::GET && !path.starts_with("/api/") {
+        let (k, rest): (Vec<&str>, Vec<&str>) = query.split('&').filter(|p| !p.is_empty()).partition(|p| p.starts_with("k="));
+        if let Some(k) = k.first().map(|p| &p[2..]) {
+            if !fleet_core::secret::same(k, &st.secret) {
+                return err(StatusCode::FORBIDDEN, "앱 비밀 값이 맞지 않아요. 앱에서 창을 다시 열어 주세요");
+            }
+            // 화면은 그대로 주면서 쿠키도 준다 (화면이 주소에서 k 를 빼고 그 창에 기억해 요청마다 붙인다)
+            let _ = rest;
+            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", fleet_core::secret::COOKIE, st.secret);
+            let mut res = next.run(req).await;
+            if let Ok(v) = header::HeaderValue::from_str(&cookie) {
+                res.headers_mut().insert(header::SET_COOKIE, v);
+            }
+            res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            return res;
+        }
+    }
+    if path.starts_with("/api/") && path != "/api/status" {
+        // 머리글(MCP·화면) · 쿠키(화면) · 주소의 k(화면의 웹소켓: 머리글을 못 붙인다)
+        let by_query = query.split('&').find_map(|p| p.strip_prefix("k=")).map(String::from);
+        let by_header = req.headers().get(fleet_core::secret::HEADER).and_then(|v| v.to_str().ok()).map(String::from).or(by_query);
+        let by_cookie = req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| {
+            let (k, v) = c.trim().split_once('=')?;
+            (k == fleet_core::secret::COOKIE).then(|| v.to_string())
+        });
+        if !by_header.or(by_cookie).is_some_and(|k| fleet_core::secret::same(&k, &st.secret)) {
+            return err(StatusCode::UNAUTHORIZED, "앱 비밀 값이 없거나 맞지 않아요. 앱에서 창을 다시 열거나, 기록 폴더의 secret 을 X-HF-Key 머리글로 보내 주세요");
         }
     }
     next.run(req).await
@@ -2424,6 +2482,54 @@ async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
         })
         .await,
     )
+}
+
+/// 작업 기록 도구(MCP)가 부르는 길: {op, sid, …} → records::agent_task. MCP 는 DB 를 직접 열지 않고 여기로 보낸다
+async fn agent_task(State(st): S, Json(b): Json<Value>) -> Response {
+    match blocking(move || st.db.agent_task(&b)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+/// 앱이 꺼져 있던 동안 MCP 가 들고 있다가 끝내 보내지 못한 기록(기록 폴더 outbox/mcp-<pid>.jsonl)을 넣는다.
+/// 그 MCP 가 아직 살아 있으면 스스로 보내므로 건드리지 않는다. 줄마다 {payload, temp}: temp 는 그때 준 임시 번호(음수)
+fn import_outbox(st: &AppState) {
+    let dir = st.data_dir.join("outbox");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Some(pid) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("mcp-")).and_then(|p| p.parse::<i64>().ok()) else { continue };
+        if fleet_core::live::alive(pid) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let mut map: HashMap<i64, i64> = HashMap::new();
+        let mut done = 0;
+        for line in text.lines() {
+            let Ok(item) = serde_json::from_str::<Value>(line) else { continue };
+            let mut payload = item["payload"].clone();
+            if let Some(id) = payload["id"].as_i64().filter(|i| *i < 0) {
+                match map.get(&id) {
+                    Some(real) => payload["id"] = json!(real),
+                    None => continue, // 임시 번호의 작업을 못 넣었으면 그 뒤 고치기도 건너뛴다
+                }
+            }
+            match st.db.agent_task(&payload) {
+                Ok(r) => {
+                    done += 1;
+                    if let (Some(t), Some(real)) = (item["temp"].as_i64(), r["id"].as_i64()) {
+                        map.insert(t, real);
+                    }
+                }
+                Err(e) => eprintln!("보낼 함의 기록 하나를 넣지 못함: {e}"),
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        if done > 0 {
+            eprintln!("앱이 꺼져 있던 동안의 작업 기록 {done}개를 넣음 ({})", path.display());
+        }
+    }
 }
 
 /// 앱 설정: 기록 보관 기간, 지금 쌓인 양, 마지막 정리
