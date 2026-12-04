@@ -45,6 +45,8 @@ pub struct Live {
     hosted: Mutex<std::collections::HashSet<String>>,
     /// 그중 허락이나 답을 기다리는 세션 id
     asking: Mutex<std::collections::HashSet<String>>,
+    /// 대화 기록 → (읽은 때의 길이, 모델 정보). 기록이 늘지 않았으면 다시 읽지 않는다 (세션 목록이 2초마다 묻는다)
+    models: Mutex<HashMap<PathBuf, (u64, Option<Value>)>>,
 }
 
 impl Default for Live {
@@ -55,7 +57,7 @@ impl Default for Live {
 
 impl Live {
     pub fn new() -> Self {
-        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default() }
+        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default(), models: Mutex::default() }
     }
 
     /// 이 앱이 띄워 붙잡고 있는 세션(앱 세션)으로 표시하거나 지운다 (host 가 부른다)
@@ -236,7 +238,17 @@ impl Live {
 
     /// 모델·생각 깊이·컨텍스트: 대화 기록 끝 256KB 에서 마지막 assistant 줄
     pub fn model_of(&self, sid: &str) -> Option<Value> {
-        model_in(&self.transcript(sid)?)
+        let path = self.transcript(sid)?;
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut g = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = g.get(&path)
+            && *at == len
+        {
+            return v.clone();
+        }
+        let v = model_in(&path);
+        g.insert(path, (len, v.clone()));
+        v
     }
 
     /// 서브에이전트: (id, 설명, 끝났는지)

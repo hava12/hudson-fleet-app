@@ -1133,7 +1133,21 @@ window.HFViews = (() => {
   }
   window.addEventListener('pagehide', () => { if (draftT) saveDrafts() })
   const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: loadDrafts(), stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
-  const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
+  const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], inner: ['g-inner', '도우미 답 기다림'], closed: ['', '끝남'] }
+  // 세션의 칸: 일하는 중인데 도우미(다른 세션)에게 맡긴 부탁의 답을 기다리는 중이면 따로 (사람이 답할 것은 아님)
+  const gOf = (x) => (!x?.live ? 'closed' : x.group === 'work' && x.waiting_on ? 'inner' : x.group)
+  // 상태 글: 도우미 답 기다림 (그림 그리기) · 부탁 처리 중 (○○ 세션)
+  const innerText = (x) => [
+    gOf(x) === 'inner' ? `도우미 답 기다림 (${x.waiting_on.role})` : x?.live && x.waiting_on ? `도우미에게 맡김 (${x.waiting_on.role})` : null,
+    x?.live && x.serving ? `부탁 처리 중 (${short(x.serving.owner || '', 20)})` : null,
+  ].filter(Boolean)
+  // 칸 위 띠의 LLM 표시: "Claude · Opus 5.5" / "Codex · GPT-5.5"
+  const agentTag = (x) => {
+    const codex = x?.agent === 'codex'
+    const model = x?.model ? x.model_name || modelName(x.model) : ''
+    return HF.h('span', { class: `ptag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` },
+      codex ? 'Codex' : 'Claude', model ? HF.h('span', { class: 'ptag-m' }, model) : null)
+  }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
 
@@ -1155,10 +1169,10 @@ window.HFViews = (() => {
     const item = (x) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}${x.helper_of && x.live ? ' shelper' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
       // 여러 칸 보기에서 칸에 끌어다 놓기
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
-      h('span', { class: `sdot g-${x.group}`, 'aria-hidden': 'true' }),
+      h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live
-        ? [GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
+        ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
     const live0 = list.filter((x) => x.live)
@@ -1615,11 +1629,12 @@ window.HFViews = (() => {
     box.classList.toggle('ag-claude', !codex)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent])) {
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent, x.waiting_on, x.serving])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
-        gpill2(d.live ? d.group : 'closed'),
+        gpill2(d.live ? (d.group === 'work' && x.waiting_on ? 'inner' : d.group) : 'closed'),
+        d.live ? innerText(x).map((t) => h('span', { class: 'sub' }, t)) : null,
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
@@ -2423,14 +2438,16 @@ window.HFViews = (() => {
       lay.els = info.names.map((name, i) => {
         const bar = h('div', { class: 'pbar', ondblclick: (e) => { if (!e.target.closest('select, button')) toggleZoom(i) } })
         const body = h('div', { class: 'pbody' })
+        // 띠 아래 얇은 줄: 도우미(다른 세션)의 답을 기다리는 중·부탁을 처리하는 중 (좁은 칸에서도 다 보이게 따로)
+        const strip = h('div', { class: 'pstrip', hidden: true, 'aria-live': 'polite' })
         const root = h('div', {
           class: 'spane', style: `grid-area: ${name}`, role: 'region',
           onpointerdown: () => activatePane(i),
           ondragover: (e) => { if (e.dataTransfer.types.includes('text/x-hf-sid')) { e.preventDefault(); root.classList.add('drop') } },
           ondragleave: (e) => { if (!root.contains(e.relatedTarget)) root.classList.remove('drop') },
           ondrop: (e) => { root.classList.remove('drop'); const sid = e.dataTransfer.getData('text/x-hf-sid'); if (sid) { e.preventDefault(); assignPane(i, sid) } },
-        }, bar, body)
-        return { root, bar, body, term: null, chat: null, sig: '', barSig: '' }
+        }, bar, strip, body)
+        return { root, bar, strip, body, term: null, chat: null, sig: '', barSig: '' }
       })
       grid.replaceChildren(...lay.els.map((p) => p.root), ...splitters(info))
     }
@@ -2470,14 +2487,19 @@ window.HFViews = (() => {
     const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? sst.view[sid] || 'term' : 'chat'
     p.root.classList.toggle('ag-codex', !!x && codex)
     p.root.classList.toggle('ag-claude', !!x && !codex)
-    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent])
+    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent, x?.model, x?.model_name, x?.waiting_on, x?.serving])
     if (barSig !== p.barSig) {
       p.barSig = barSig
       const known = [...opts.live, ...opts.closed].some((o) => o.sid === sid)
       const opt = (o) => h('option', { value: o.sid, selected: o.sid === sid || null }, o.label)
       const where = x ? (x.live ? (x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : '')) : '끝남') : ''
+      const inner = x ? innerText(x) : []
+      p.strip.hidden = !inner.length
+      p.strip.classList.toggle('wait', !!x && gOf(x) === 'inner')
+      p.strip.textContent = inner.join(' · ')
       HF.fill(p.bar,
-        h('span', { class: `sdot g-${x?.live ? x.group : 'closed'}`, 'aria-hidden': 'true' }),
+        h('span', { class: `sdot g-${x ? gOf(x) : 'closed'}`, 'aria-hidden': 'true', title: x ? (inner.join(' · ') || GL[gOf(x)]?.[1]) : null }),
+        x ? agentTag(x) : null,
         h('select', { class: 'psel', 'aria-label': `칸 ${i + 1}에 둘 세션`, title: '이 칸에 둘 세션 바꾸기', onchange: (e) => assignPane(i, e.target.value || null) },
           h('option', { value: '', selected: !sid || null }, '빈 칸'),
           sid && !known ? h('option', { value: sid, selected: true }, x ? short(x.title || x.name || sid.slice(0, 8), 40) : sid.slice(0, 8)) : null,

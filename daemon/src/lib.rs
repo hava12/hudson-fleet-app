@@ -1565,10 +1565,12 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 if title.is_empty() {
                     title = h.first.clone().unwrap_or_else(|| "새 앱 세션".into());
                 }
+                let m = st.live.model_of(&h.sid).unwrap_or(Value::Null);
                 out.push(json!({
                     "sid": h.sid, "title": title, "name": null, "cwd": h.folder,
                     "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
                     "kind": "app", "app": null, "last": null, "closable": true,
+                    "model": h.model.clone().map(Value::from).unwrap_or(m["model"].clone()), "effort": m["effort"],
                 }));
             }
             let agents = live_agents(&st.live);
@@ -1591,9 +1593,19 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     if title.is_empty() { a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string() } else { title }
                 };
                 let group = screen_group(&st, &t, fleet_core::live::group(&status));
+                // 어떤 모델인지 (칸 위 띠에 보인다): Claude Code 는 대화 기록의 마지막 답, Codex 는 그 대화의 설정
+                let (model, model_name, effort) = if t.agent == "codex" {
+                    let info = t.thread.as_deref().and_then(|th| st.codex.cached(th)).unwrap_or(Value::Null);
+                    let name = info["model"].as_str().and_then(|m| codex_models().into_iter().find(|x| x["id"] == m)).map(|x| x["name"].clone());
+                    (info["model"].clone(), name.unwrap_or(Value::Null), info["reasoningEffort"].clone())
+                } else {
+                    let m = st.live.model_of(&sid).unwrap_or(Value::Null);
+                    (m["model"].clone(), Value::Null, m["effort"].clone())
+                };
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
                     "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true, "agent": t.agent,
+                    "model": model, "model_name": model_name, "effort": effort,
                 }));
             }
             for a in agents.into_iter().filter(|s| s["kind"] != "auto") {
@@ -1606,8 +1618,10 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 if title.is_empty() {
                     title = a["name"].as_str().unwrap_or("").to_string();
                 }
+                let m = st.live.model_of(&sid).unwrap_or(Value::Null);
                 out.push(json!({
                     "sid": sid, "title": title, "name": a["name"], "cwd": a["cwd"], "live": true,
+                    "model": m["model"], "effort": m["effort"],
                     "group": fleet_core::live::group(&status), "kind": a["kind"],
                     "app": a["pid"].as_i64().and_then(|p| st.live.host_app(p)), "last": null,
                     // 앱 터미널로 옮길 수 있는지 (터미널에서 연 세션, 뒤에서 도는 세션)
@@ -1639,6 +1653,16 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 let n = links.iter().filter(|l| l.owner == sid).count();
                 if n > 0 {
                     x["helpers"] = json!(n);
+                }
+                // 다른 세션(도우미)의 답을 기다리는 중 / 다른 세션의 부탁을 처리하는 중
+                if x["live"] == true {
+                    let (mine, got) = st.helpers.asks_of(&sid);
+                    if let Some(a) = mine.iter().find(|a| a.active()) {
+                        x["waiting_on"] = json!({ "id": a.id, "role": a.role, "status": a.status });
+                    }
+                    if let Some(a) = got.iter().find(|a| a.active() && a.sent.is_some()) {
+                        x["serving"] = json!({ "id": a.id, "role": a.role, "owner": a.owner_title });
+                    }
                 }
             }
             json!(out)
