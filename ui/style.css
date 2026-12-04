@@ -833,12 +833,6 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .sitem.ag-claude.sel { box-shadow: inset 0 0 0 2.5px var(--ag-claude); }
 .sitem.ag-codex.sel { box-shadow: inset 0 0 0 2.5px var(--ag-codex); }
 .sitem { margin-bottom: 4px; }
-.schat.ag-claude { border: 2px solid var(--ag-claude); }
-.schat.ag-codex { border: 2px solid var(--ag-codex); }
-.spane.ag-claude { box-shadow: 0 0 0 2px rgba(217, 119, 87, .8); }
-.spane.ag-codex { box-shadow: 0 0 0 2px rgba(16, 163, 127, .85); }
-.spane.ag-claude.on { box-shadow: 0 0 0 3px var(--ag-claude), 0 0 0 7px rgba(217, 119, 87, .18); }
-.spane.ag-codex.on { box-shadow: 0 0 0 3px var(--ag-codex), 0 0 0 7px rgba(16, 163, 127, .18); }
 .spane.drop { box-shadow: 0 0 0 2px var(--blue), 0 0 0 6px rgba(31, 94, 255, .25); }
 .scard.ag-claude { border: 2px solid rgba(217, 119, 87, .7); }
 .scard.ag-codex { border: 2px solid var(--ag-codex); }
@@ -903,19 +897,18 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .parch { display: flex; flex-direction: column; gap: 4px; }
 .parch-notes { margin-left: 18px; padding-left: 12px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
 
-/* 칸 위 띠의 LLM 표시 (테두리와 같은 색) */
-.ptag { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 6px; font-size: 12px; font-weight: 700; color: #fff; letter-spacing: .01em; white-space: nowrap; }
-.ptag.ag-claude { background: var(--ag-claude); }
-.ptag.ag-codex { background: var(--ag-codex); }
-.ptag-m { font-weight: 500; opacity: .92; }
+/* 왼쪽 세션 목록의 LLM 표시 (에이전트 색) */
+.stag { display: inline-flex; align-items: center; gap: 4px; height: 17px; margin-right: 6px; padding: 0 6px; border-radius: 5px; font-size: 11px; font-weight: 700; color: #fff; vertical-align: 1px; white-space: nowrap; }
+.stag.ag-claude { background: var(--ag-claude); }
+.stag.ag-codex { background: var(--ag-codex); }
+.stag-m { font-weight: 500; opacity: .92; }
 /* 도우미(다른 세션)의 답을 기다리는 중 */
 .sdot.g-inner { background: #8b5cf6; box-shadow: 0 0 0 3px rgba(139, 92, 246, .25); }
 .pill.g-inner { background: #ede9fe; color: #5b21b6; }
 .pill.g-inner .pdot { background: #8b5cf6; }
-.pstrip { flex: none; padding: 4px 12px; background: #24212e; color: #c4b5fd; font-size: 12.5px; border-bottom: 1px solid #2b2d33; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pstrip { flex: none; display: flex; align-items: center; gap: 7px; padding: 4px 12px; background: #24212e; color: #c4b5fd; font-size: 12.5px; line-height: 18px; border-bottom: 1px solid #2b2d33; }
+.pstrip[hidden] { display: none; }
+.pstrip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pstrip.wait { background: #2e2545; color: #ddd6fe; }
-.pstrip.wait::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: #8b5cf6; vertical-align: middle; position: relative; top: -1px; animation: pulse 1.2s ease-in-out infinite; }
-/* 좁은 칸: 모델 이름은 줄여 보이고 띠 안에서 넘치지 않게 */
-.ptag { min-width: 0; max-width: 34%; overflow: hidden; }
-.ptag-m { overflow: hidden; text-overflow: ellipsis; }
+.pstrip.wait::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #8b5cf6; animation: pulse 1.2s ease-in-out infinite; }
 .pbar { min-width: 0; overflow: hidden; }

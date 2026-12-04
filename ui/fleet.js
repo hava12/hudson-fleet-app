@@ -1141,12 +1141,12 @@ window.HFViews = (() => {
     gOf(x) === 'inner' ? `도우미 답 기다림 (${x.waiting_on.role})` : x?.live && x.waiting_on ? `도우미에게 맡김 (${x.waiting_on.role})` : null,
     x?.live && x.serving ? `부탁 처리 중 (${short(x.serving.owner || '', 20)})` : null,
   ].filter(Boolean)
-  // 칸 위 띠의 LLM 표시: "Claude · Opus 5.5" / "Codex · GPT-5.5"
+  // 왼쪽 세션 목록의 LLM 표시: "Claude Opus 5.5" / "Codex GPT-5.5"
   const agentTag = (x) => {
     const codex = x?.agent === 'codex'
     const model = x?.model ? x.model_name || modelName(x.model) : ''
-    return HF.h('span', { class: `ptag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` },
-      codex ? 'Codex' : 'Claude', model ? HF.h('span', { class: 'ptag-m' }, model) : null)
+    return HF.h('span', { class: `stag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` },
+      codex ? 'Codex' : 'Claude', model ? HF.h('span', { class: 'stag-m' }, model) : null)
   }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
@@ -1171,7 +1171,7 @@ window.HFViews = (() => {
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
-      h('span', { class: 'smeta' }, x.live
+      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.live
         ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
@@ -2505,10 +2505,9 @@ window.HFViews = (() => {
       const inner = x ? innerText(x) : []
       p.strip.hidden = !inner.length
       p.strip.classList.toggle('wait', !!x && gOf(x) === 'inner')
-      p.strip.textContent = inner.join(' · ')
+      p.strip.replaceChildren(h('span', { class: 'pstrip-t' }, inner.join(' · ')))
       HF.fill(p.bar,
         h('span', { class: `sdot g-${x ? gOf(x) : 'closed'}`, 'aria-hidden': 'true', title: x ? (inner.join(' · ') || GL[gOf(x)]?.[1]) : null }),
-        x ? agentTag(x) : null,
         h('select', { class: 'psel', 'aria-label': `칸 ${i + 1}에 둘 세션`, title: '이 칸에 둘 세션 바꾸기', onchange: (e) => assignPane(i, e.target.value || null) },
           h('option', { value: '', selected: !sid || null }, '빈 칸'),
           sid && !known ? h('option', { value: sid, selected: true }, x ? short(x.title || x.name || sid.slice(0, 8), 40) : sid.slice(0, 8)) : null,
