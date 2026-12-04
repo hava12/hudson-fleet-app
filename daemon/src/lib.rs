@@ -2517,7 +2517,7 @@ async fn save_area(State(st): S, Json(b): Json<Value>) -> Response {
 
 async fn delete_resource(State(st): S, Json(b): Json<Value>) -> Response {
     let id = b["id"].as_i64().unwrap_or(-1);
-    if st.db.delete_resource(id) { Json(json!({ "ok": true })).into_response() } else { err(StatusCode::NOT_FOUND, "자료를 찾지 못했습니다") }
+    if st.db.delete_resource(id) { Json(json!({ "ok": true })).into_response() } else { err(StatusCode::NOT_FOUND, "정리를 찾지 못했습니다") }
 }
 
 /// 작업 고치기 {id, status?, tag?, sort?, project?, note?, brief?, delete?} · 옮기기 {id, to}
