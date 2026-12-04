@@ -451,6 +451,7 @@ impl Server {
             .route("/api/assignments/{id}", get(assignment_detail))
             .route("/api/assignments/{id}/decide", post(assignment_decide))
             .route("/api/assignments/{id}/takeover", post(assignment_takeover))
+            .route("/api/assignments/{id}/open", post(assignment_open))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
         // 끄라는 신호가 오면 하던 요청을 길어야 5초 기다린다 (도우미 답을 기다리는 긴 요청 때문에 몇 분씩 꺼지지 않는 일이 없게)
@@ -2077,7 +2078,17 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
                     if st.host.is_hosted(sid) || live_agents(&st.live).iter().any(|a| a["sessionId"] == sid) {
                         return Err("이미 열린 세션이에요. 열린 곳에서 이어 가요".into());
                     }
-                    let folder = st.live.cwd_of(sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?;
+                    // 폴더를 주면 그 폴더에서 이어 연다 (맡긴 일의 복사본에서 하던 대화를 원래 폴더로 옮겨 이어 할 때)
+                    let folder = match b.folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                        Some(f) => {
+                            let p = expand(f);
+                            if !p.is_dir() {
+                                return Err(format!("폴더가 없어요: {f}"));
+                            }
+                            p.to_string_lossy().into_owned()
+                        }
+                        None => st.live.cwd_of(sid).ok_or("그 세션의 대화 기록이나 폴더를 찾지 못했어요")?,
+                    };
                     args.extend(["--resume".to_string(), sid.to_string()]);
                     (folder, sid.to_string())
                 }
@@ -2450,6 +2461,7 @@ async fn request_session(State(st): S, Json(b): Json<SessionRequest>) -> Respons
 }
 
 /// 맡긴 일을 앱 터미널에서 이어 하기: 그 실행의 대화를 앱 터미널로 열고(claude --resume), 맡긴 일은 그만둔다.
+/// 복사본에서 하던 일이면 바뀐 내용을 원래 폴더에 넣고 원래 폴더에서 이어 연다 (넣지 못하면 확인 대기로 되돌리고 알린다).
 /// 그때부터는 세션에 요청한 것처럼 그 세션이 작업 기록을 닫는다
 async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
     reply(
@@ -2463,7 +2475,7 @@ async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
             if st.live.cwd_of(&sid).is_none() {
                 return Err("그 실행의 대화 기록을 찾지 못했어요. 진행 기록에서 확인해 주세요".into());
             }
-            st.assigner.decide(id, "cancel", None)?;
+            st.assigner.begin_handover(id)?;
             // 실행(claude -p)이 끝나고 열린 세션 목록에서 빠질 때까지 기다린다: 아직 보이면 "이미 열린 세션" 으로 못 연다
             for _ in 0..24 {
                 st.live.refresh();
@@ -2473,12 +2485,36 @@ async fn assignment_takeover(State(st): S, Path(id): Path<i64>) -> Response {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
+            let (origin, brought) = st.assigner.finish_handover(id)?;
+            let moved = match &brought {
+                Some(files) => format!(
+                    "\n앞 대화는 프로젝트 복사본 폴더에서 했어요. {}이제부터 이 폴더({origin})에서 이어 하세요. 앞 대화에 나온 복사본 경로는 이 폴더의 같은 경로로 바꿔 읽으세요.",
+                    if files.is_empty() { String::new() } else { format!("그때 바꾼 파일 {}개는 이제 이 폴더에 들어 있어요. ", files.len()) }
+                ),
+                None => String::new(),
+            };
             let text = format!(
-                "[hudson-fleet] 사람이 이 일(작업 #{task_id})을 앱 터미널에서 이어서 해요. 앞에서 하던 대로 이어 가되, 사람이 묻거나 답하면 따라 주세요.\n                 이제는 작업 기록 도구(mcp__hudson-fleet__*)를 써도 돼요: 끝나면 task_update(id={task_id}, status=\"done\") 로 닫고, 끝내지 못하면 stopped 로 이유를 적어 주세요."
+                "[hudson-fleet] 사람이 이 일(작업 #{task_id})을 앱 터미널에서 이어서 해요. 앞에서 하던 대로 이어 가되, 사람이 묻거나 답하면 따라 주세요.{moved}\n                 이제는 작업 기록 도구(mcp__hudson-fleet__*)를 써도 돼요: 끝나면 task_update(id={task_id}, status=\"done\") 로 닫고, 끝내지 못하면 stopped 로 이유를 적어 주세요."
             );
-            let r = open_term(&st, &TermStartBody { resume: Some(sid.clone()), text: Some(text), ..Default::default() })?;
-            st.assigner.record_request(task_id, Some(&sid), &run.folder, "takeover", "")?;
+            let folder = brought.is_some().then(|| origin.clone());
+            let r = open_term(&st, &TermStartBody { resume: Some(sid.clone()), folder, text: Some(text), ..Default::default() })?;
+            st.assigner.record_request(task_id, Some(&sid), &origin, "takeover", "")?;
             Ok(json!({ "sid": sid, "term": r["id"] }))
+        })
+        .await,
+    )
+}
+
+/// 맡긴 일의 복사본 폴더를 Finder 로 연다 (DB 에 적힌 그 맡긴 일의 복사본만)
+async fn assignment_open(State(st): S, Path(id): Path<i64>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let dir = st.assigner.copy_dir(id)?;
+            match std::process::Command::new("open").arg(&dir).status() {
+                Ok(s) if s.success() => Ok(json!({ "ok": true, "dir": dir })),
+                Ok(s) => Err(format!("열지 못했어요 ({s})")),
+                Err(e) => Err(format!("열지 못했어요: {e}")),
+            }
         })
         .await,
     )

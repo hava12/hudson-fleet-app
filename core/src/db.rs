@@ -363,6 +363,7 @@ impl Db {
             "ALTER TABLE flow_steps ADD COLUMN context TEXT",
             "ALTER TABLE flow_steps ADD COLUMN opts TEXT",
             "ALTER TABLE assignments ADD COLUMN questions TEXT",
+            "ALTER TABLE assignments ADD COLUMN wt TEXT",
             "ALTER TABLE session_tasks ADD COLUMN brief TEXT",
             "ALTER TABLE runs ADD COLUMN trigger TEXT",
             "ALTER TABLE flow_runs ADD COLUMN trigger TEXT",
@@ -395,10 +396,11 @@ impl Db {
                AND flow_run_id IN (SELECT id FROM flow_runs WHERE status = 'running')",
             params![t],
         )?;
-        // 맡긴 일의 실행이 서버와 함께 꺼졌으면 사람이 보고 정하게 확인 대기로 둔다
+        // 맡긴 일의 실행이 서버와 함께 꺼졌으면 사람이 보고 정하게 확인 대기로 둔다 (앱 터미널로 넘기던 중에 꺼진 것도)
         c.execute(
             "UPDATE assignments SET state = 'review', updated_at = ?1
-             WHERE state = 'running' AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM runs WHERE status = 'running'))",
+             WHERE (state = 'running' AND (run_id IS NULL OR run_id NOT IN (SELECT id FROM runs WHERE status = 'running')))
+                OR state = 'handover'",
             params![t],
         )?;
         Ok(())
@@ -523,7 +525,7 @@ impl Db {
         self.query(
             "SELECT id FROM runs
              WHERE status != 'running' AND pruned_at IS NULL AND coalesce(ended_at, started_at) < ?1
-               AND id NOT IN (SELECT run_id FROM assignments WHERE run_id IS NOT NULL AND state IN ('running', 'review'))
+               AND id NOT IN (SELECT run_id FROM assignments WHERE run_id IS NOT NULL AND state IN ('running', 'review', 'handover'))
                AND id NOT IN (SELECT s.run_id FROM flow_steps s JOIN flow_runs f ON f.id = s.flow_run_id
                               WHERE f.status = 'running' AND s.run_id IS NOT NULL)
              ORDER BY id",

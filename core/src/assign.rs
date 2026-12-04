@@ -5,7 +5,11 @@
 //! - 실행은 Job 실행기로 돌린다 (Job id `task-<작업 번호>`). 진행 기록·멈추기는 Job 화면과 같다.
 //! - 끝나면 '확인 대기'로 두고 알린다. 사람이 [승인]하면 작업을 완료로 닫고(결과 한 줄과 한 일을 적음),
 //!   [돌려보내기]하면 의견을 붙여 그 실행의 대화를 이어 다시 돌리고, [그만두기]하면 작업은 그대로 둔다.
-//! - 맡긴 claude 는 커밋·push 를 못 하게 막는다. 바뀐 내용은 맡길 때의 git 상태(`git stash create`, 없으면 HEAD)와 비교해 보여 준다.
+//! - 고치기는 git 저장소면 프로젝트 복사본(git worktree, `worktree` 모듈)에서 한다. 원래 폴더는 사람이 승인할 때만 바뀌고,
+//!   바뀐 내용에는 맡긴 일이 복사본에서 바꾼 것만 보인다 (같은 폴더에서 다른 세션이 고친 것이 섞이지 않음).
+//!   승인하면 원래 폴더에 넣고(커밋은 사람이), 그사이 같은 곳이 바뀌어 안 들어가면 `hudson/task-<번호>` 브랜치로 남길 수 있다.
+//!   승인·그만두기 뒤에는 복사본을 지운다. git 저장소가 아닌 폴더와 조사만은 원래 폴더에서 돌린다.
+//! - 맡긴 claude 는 커밋·push 를 못 하게 막는다. 복사본이 아니면 바뀐 내용은 맡길 때의 git 상태(`git stash create`, 없으면 HEAD)와 비교해 보여 준다.
 //! - 작업 기록은 이 앱이 한다. 맡긴 claude 에게는 기록 도구를 쓰지 말고, 마지막 답을 `결과:`·`한 일:` 형식으로 끝내라고 한다.
 //!
 //! 세션에 요청: 맡기기와 달리 고른 세션이 직접 이어서 한다 (`claude --bg --resume <sid> "요청"`).
@@ -19,6 +23,7 @@ use crate::{
     now,
     records::{cut, rows_json},
     runner::{Launch, Runner},
+    worktree::{self, Copy, Refused},
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -116,6 +121,46 @@ impl Assigner {
         Self { db, runner, hooks, projects_dir: home().join(".claude/projects"), gate: Mutex::new(()) }
     }
 
+    /// 맡긴 일의 프로젝트 복사본을 두는 곳 (기록 폴더/worktrees)
+    fn copies_dir(&self) -> PathBuf {
+        self.runner.data_dir().join("worktrees")
+    }
+
+    /// 맡긴 일 줄의 복사본 (없으면 None)
+    fn copy_of(a: &Value) -> Option<Copy> {
+        a["wt"].as_str().and_then(|w| serde_json::from_str(w).ok())
+    }
+
+    /// 끝난(승인·그만둠) 맡긴 일의 복사본과 주인 없는 복사본을 지운다. 실행이 아직 돌면 끝난 뒤에 지운다.
+    /// 맡기기와 겹치지 않게 gate 를 쥔 채로 부른다
+    fn tidy(&self) {
+        let Ok(dir) = self.copies_dir().canonicalize() else { return };
+        let rows = rows_json(
+            &self.db.conn(),
+            "SELECT a.state, a.wt, r.status AS run_status FROM assignments a LEFT JOIN runs r ON r.id = a.run_id WHERE a.wt IS NOT NULL",
+            [],
+        );
+        let mut keep = HashSet::new();
+        for r in &rows {
+            let Some(c) = Self::copy_of(r) else { continue };
+            let root = PathBuf::from(&c.root);
+            let ended = ["done", "cancelled"].contains(&r["state"].as_str().unwrap_or("")) && r["run_status"].as_str() != Some("running");
+            if !ended {
+                keep.insert(root);
+            } else if root.starts_with(&dir) {
+                worktree::discard(&root);
+            }
+        }
+        // 앱이 꺼진 사이 끝났거나 만들다 만 복사본
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if !keep.contains(&e.path()) {
+                    worktree::discard(&e.path());
+                }
+            }
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -196,7 +241,7 @@ impl Assigner {
     pub fn preview(&self, task_id: i64) -> Result<Value, String> {
         let t = self.task(task_id)?;
         let show = |p: Result<Plan, String>| match p {
-            Ok(p) => json!({ "ok": true, "folder": p.folder, "mode": p.mode, "note": p.note }),
+            Ok(p) => json!({ "ok": true, "copy": worktree::can_copy(Path::new(&p.folder)), "folder": p.folder, "mode": p.mode, "note": p.note }),
             Err(e) => json!({ "ok": false, "error": e }),
         };
         Ok(json!({
@@ -221,10 +266,15 @@ impl Assigner {
             .flatten()
     }
 
-    fn job(t: &Task, folder: &str, power: &str, prompt: String) -> Job {
+    fn job(t: &Task, folder: &str, power: &str, prompt: String, copy: Option<&Copy>) -> Job {
         let mut tools: Vec<String> = READ_TOOLS.iter().map(|s| s.to_string()).collect();
         if power == "edit" {
             tools.extend(EDIT_TOOLS.iter().map(|s| s.to_string()));
+        }
+        let mut deny: Vec<String> = DENY.iter().map(|s| s.to_string()).collect();
+        // 복사본에서 일하면 원래 저장소의 파일은 고치지 못하게 (Edit 규칙은 Write·MultiEdit 에도 적용, // 는 절대 경로)
+        if let Some(c) = copy {
+            deny.push(format!("Edit(/{}/**)", c.top));
         }
         Job {
             id: format!("task-{}", t.id),
@@ -234,7 +284,7 @@ impl Assigner {
             prompt,
             check: None,
             tools,
-            deny: DENY.iter().map(|s| s.to_string()).collect(),
+            deny,
             model: None,
             effort: None,
             session: None,
@@ -274,10 +324,18 @@ impl Assigner {
         p
     }
 
-    fn prompt(t: &Task, power: &str) -> String {
+    /// copy: 복사본에서 할 때 (원래 폴더, 복사본)
+    fn prompt(t: &Task, power: &str, copy: Option<(&str, &Copy)>) -> String {
         let mut p = format!("[맡긴 일] 작업 #{}: {}\n", t.id, t.text);
         p.push_str(&Self::describe(t));
         p.push_str("\n지킬 것:\n- 이 일만 하고 끝나면 멈추세요. 사람이 결과를 확인한 뒤 승인합니다.\n");
+        if let Some((origin, c)) = copy {
+            p.push_str(&format!(
+                "- 이 일은 프로젝트 복사본 폴더({})에서 합니다. 원래 폴더({origin})의 파일은 고치지 마세요. 앞 대화나 기록에 원래 폴더 경로가 나오면 이 복사본의 같은 경로로 바꿔 읽으세요. 사람이 승인하면 앱이 바뀐 내용을 원래 폴더에 넣습니다.\n",
+                c.dir
+            ));
+            p.push_str("- 이 복사본에는 git 에 올리지 않는 빌드 결과(target, dist 등)가 없습니다. 빌드·시험이 필요하면 새로 만들어도 됩니다.\n");
+        }
         p.push_str("- 커밋·push·되돌리기는 하지 마세요. 바꾼 내용은 사람이 확인하고 커밋합니다.\n");
         p.push_str("- 작업 기록 도구(mcp__hudson-fleet__*)는 쓰지 마세요. 이 앱이 대신 기록합니다.\n");
         if power != "edit" {
@@ -425,22 +483,41 @@ impl Assigner {
         }
         let plan = self.plan(&t, mode)?;
         let base = git_base(&plan.folder);
-        let job = Self::job(&t, &plan.folder, power, Self::prompt(&t, power));
-        let run_id = self.runner.start_with(job, Launch { resume: plan.resume.clone(), ..Launch::default() })?;
+        // 고치기는 프로젝트 복사본에서 (커밋이 있는 git 저장소일 때). 원래 폴더는 승인할 때만 바뀐다
+        let copy = match (&base, power) {
+            (Some(base), "edit") => Some(
+                worktree::create(Path::new(&plan.folder), &self.copies_dir().join(format!("task-{}-{}", t.id, now())), base)
+                    .map_err(|e| format!("프로젝트 복사본을 만들지 못했어요: {e}"))?,
+            ),
+            _ => None,
+        };
+        let run_folder = copy.as_ref().map_or_else(|| plan.folder.clone(), |c| c.dir.clone());
+        let prompt = Self::prompt(&t, power, copy.as_ref().map(|c| (plan.folder.as_str(), c)));
+        let job = Self::job(&t, &run_folder, power, prompt, copy.as_ref());
+        let run_id = match self.runner.start_with(job, Launch { resume: plan.resume.clone(), ..Launch::default() }) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(c) = &copy {
+                    worktree::discard(Path::new(&c.root));
+                }
+                return Err(e);
+            }
+        };
         let t0 = now();
+        let wt = copy.as_ref().and_then(|c| serde_json::to_string(c).ok());
         let id = {
             let c = self.db.conn();
             c.execute(
-                "INSERT INTO assignments (task_id, run_id, mode, power, from_sid, folder, base, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8)",
-                params![task_id, run_id, plan.mode, power, plan.resume, plan.folder, base, t0],
+                "INSERT INTO assignments (task_id, run_id, mode, power, from_sid, folder, base, state, created_at, updated_at, wt)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8, ?8, ?9)",
+                params![task_id, run_id, plan.mode, power, plan.resume, plan.folder, base, t0, wt],
             )
             .map_err(|e| e.to_string())?;
             c.last_insert_rowid()
         };
         // 아주 빨리 끝났으면 끝남 알림을 놓쳤을 수 있다
         self.settle(run_id);
-        Ok(json!({ "id": id, "run_id": run_id, "mode": plan.mode, "folder": plan.folder, "note": plan.note }))
+        Ok(json!({ "id": id, "run_id": run_id, "mode": plan.mode, "folder": plan.folder, "copy": copy.map(|c| c.dir), "note": plan.note }))
     }
 
     /// 실행이 끝났으면 그 맡긴 일을 확인 대기로 옮긴다. 이미 옮겼으면 아무것도 안 한다.
@@ -483,13 +560,21 @@ impl Assigner {
     /// 실행이 끝날 때마다 맡긴 일인지 보고 확인 대기로 옮긴다 (앱 서버가 켜질 때 한 번 띄운다).
     pub async fn listen(self: Arc<Self>) {
         let mut done = self.runner.subscribe();
+        // 앱이 꺼진 사이 끝났거나 남은 복사본 정리
+        let me = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _g = me.lock();
+            me.tidy();
+        })
+        .await;
         loop {
             match done.recv().await {
                 Ok(run_id) => {
                     let me = self.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let _g = me.lock();
-                        me.settle(run_id)
+                        me.settle(run_id);
+                        me.tidy();
                     })
                     .await;
                 }
@@ -524,22 +609,44 @@ impl Assigner {
             .ok_or_else(|| format!("맡긴 일 #{id} 이 없습니다"))
     }
 
-    /// 사람의 결정. approve: 작업을 완료로 닫음 · return: 의견을 붙여 다시 맡김 · cancel: 그만둠 (작업은 그대로)
+    /// 사람의 결정. approve: 작업을 완료로 닫음 (복사본이면 바뀐 내용을 원래 폴더에 넣고) · branch: 복사본 모습을 브랜치로 남기고 완료로 닫음
+    /// · return: 의견을 붙여 다시 맡김 · answer: 물은 것에 답하고 이어서 · cancel: 그만둠 (작업은 그대로, 복사본은 지움)
+    /// 원래 폴더에 넣지 못하면(그사이 같은 곳이 바뀜) 아무것도 바꾸지 않고 {conflict: true, files} 를 돌려준다
     pub fn decide(&self, id: i64, action: &str, feedback: Option<&str>) -> Result<Value, String> {
         let _g = self.lock();
         let a = self.row(id)?;
         let state = a["state"].as_str().unwrap_or("");
         let task_id = a["task_id"].as_i64().unwrap_or(0);
         let run_id = a["run_id"].as_i64();
+        let copy = Self::copy_of(&a);
         let t0 = now();
+        let mut out = json!({});
         match action {
-            "approve" => {
+            "approve" | "branch" => {
                 if state != "review" {
                     return Err("확인 대기인 맡긴 일만 승인할 수 있어요".into());
                 }
+                let how = match (action, &copy) {
+                    ("approve", Some(c)) => match worktree::bring_back(c) {
+                        Ok(files) => {
+                            out["applied"] = json!(files.len());
+                            (!files.is_empty()).then(|| format!("원래 폴더에 넣음: 파일 {}개", files.len()))
+                        }
+                        Err(Refused::Conflict(files)) => return Ok(json!({ "id": id, "conflict": true, "files": files })),
+                        Err(Refused::Failed(e)) => return Err(format!("바뀐 내용을 원래 폴더에 넣지 못했어요: {e}")),
+                    },
+                    ("branch", Some(c)) => {
+                        let text = self.task(task_id).map(|t| t.text).unwrap_or_default();
+                        let name = worktree::keep_branch(c, task_id, &format!("hudson-fleet 맡긴 일 #{id}: {text}"))?;
+                        out["branch"] = json!(name);
+                        Some(format!("브랜치 {name} 에 남김"))
+                    }
+                    ("branch", None) => return Err("복사본에서 한 맡긴 일만 브랜치로 남길 수 있어요".into()),
+                    _ => None,
+                };
                 let details: Vec<String> = a["details"].as_str().and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
                 let note = a["result"].as_str().filter(|r| !r.is_empty()).map(String::from).unwrap_or_else(|| "맡긴 일을 확인하고 승인함".into());
-                let note = format!("{note} (맡긴 일 #{id} 승인)");
+                let note = format!("{note} (맡긴 일 #{id} 승인{})", how.map(|h| format!(", {h}")).unwrap_or_default());
                 let details = (!details.is_empty()).then(|| json!(details));
                 if !self.db.set_task(task_id, "human", Some("done"), None, None, details.as_ref(), Some(&note), None, None, None, false) {
                     return Err(format!("작업 #{task_id} 을 닫지 못했어요 (지운 작업일 수 있어요)"));
@@ -554,7 +661,13 @@ impl Assigner {
                 let feedback = feedback.map(str::trim).filter(|f| !f.is_empty()).ok_or(if answer { "답을 적어 주세요" } else { "돌려보낼 때는 의견을 적어 주세요" })?;
                 let t = self.task(task_id)?;
                 let power = a["power"].as_str().unwrap_or("edit").to_string();
-                let folder = a["folder"].as_str().unwrap_or("").to_string();
+                let origin = a["folder"].as_str().unwrap_or("").to_string();
+                // 복사본에서 하던 일은 같은 복사본에서 이어서
+                let folder = match &copy {
+                    Some(c) if Path::new(&c.dir).is_dir() => c.dir.clone(),
+                    Some(_) => return Err("이 맡긴 일의 복사본이 없어요. 그만두고 다시 맡겨 주세요".into()),
+                    None => origin.clone(),
+                };
                 let last = run_id.and_then(|r| self.db.get(r));
                 let resume = last.as_ref().and_then(|r| r.session_id.clone());
                 let prompt = match (&resume, answer) {
@@ -565,10 +678,10 @@ impl Assigner {
                     ),
                     (Some(_), true) => format!("[답] 작업 #{} 에서 물은 것에 사람이 답했습니다.\n사람의 답: {feedback}\n\n이 답대로 이어서 하세요. 지킬 것은 앞과 같습니다.\n{FORMAT}", t.id),
                     // 대화를 이을 수 없으면 처음 지시에 붙인다
-                    (None, false) => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power)),
-                    (None, true) => format!("{}\n[답] 앞서 물은 것에 대한 사람의 답: {feedback}\n", Self::prompt(&t, &power)),
+                    (None, false) => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power, copy.as_ref().map(|c| (origin.as_str(), c)))),
+                    (None, true) => format!("{}\n[답] 앞서 물은 것에 대한 사람의 답: {feedback}\n", Self::prompt(&t, &power, copy.as_ref().map(|c| (origin.as_str(), c)))),
                 };
-                let job = Self::job(&t, &folder, &power, prompt);
+                let job = Self::job(&t, &folder, &power, prompt, copy.as_ref());
                 let new_run = self.runner.start_with(job, Launch { resume, ..Launch::default() })?;
                 let all = match a["feedback"].as_str().filter(|f| !f.is_empty()) {
                     Some(old) => format!("{old}\n{feedback}"),
@@ -593,10 +706,80 @@ impl Assigner {
                 }
                 self.set_state(id, "cancelled", t0)?;
             }
-            _ => return Err("approve·return·answer·cancel 만 됩니다".into()),
+            _ => return Err("approve·branch·return·answer·cancel 만 됩니다".into()),
+        }
+        self.tidy();
+        self.count_changed();
+        let mut row = self.row(id)?;
+        if let (Some(r), Some(o)) = (row.as_object_mut(), out.as_object()) {
+            r.extend(o.clone());
+        }
+        Ok(row)
+    }
+
+    /// 앱 터미널로 넘기기 1: 넘기는 중으로 두고(끝남 알림·복사본 정리가 끼어들지 않게) 도는 실행을 멈춘다
+    pub fn begin_handover(&self, id: i64) -> Result<(), String> {
+        let _g = self.lock();
+        let a = self.row(id)?;
+        if !["running", "review"].contains(&a["state"].as_str().unwrap_or("")) {
+            return Err("이미 끝난 맡긴 일이에요".into());
+        }
+        self.set_state(id, "handover", now())?;
+        if let Some(r) = a["run_id"].as_i64() {
+            self.runner.stop(r);
         }
         self.count_changed();
-        self.row(id)
+        Ok(())
+    }
+
+    /// 앱 터미널로 넘기기 2 (실행이 멈춘 뒤): 복사본에서 바꾼 것을 원래 폴더에 넣고 맡긴 일을 그만둔다
+    /// → (이어 할 폴더 = 원래 폴더, 복사본에서 했으면 넣은 파일들). 넣지 못하면 확인 대기로 되돌리고 까닭을 돌려준다
+    pub fn finish_handover(&self, id: i64) -> Result<(String, Option<Vec<String>>), String> {
+        let _g = self.lock();
+        let a = self.row(id)?;
+        if a["state"] != "handover" {
+            return Err("넘기는 중인 맡긴 일이 아니에요".into());
+        }
+        let folder = a["folder"].as_str().unwrap_or("").to_string();
+        let brought = match Self::copy_of(&a) {
+            None => None,
+            Some(c) => match worktree::bring_back(&c) {
+                Ok(files) => Some(files),
+                Err(e) => {
+                    self.set_state(id, "review", now())?;
+                    self.count_changed();
+                    return Err(match e {
+                        Refused::Conflict(files) => format!(
+                            "그사이 원래 폴더에서 같은 곳이 바뀌어 바뀐 내용을 넣지 못했어요 ({}). 맡긴 일 화면에서 [브랜치로 남기기]를 쓰세요",
+                            files.join(", ")
+                        ),
+                        Refused::Failed(e) => format!("바뀐 내용을 원래 폴더에 넣지 못했어요: {e}"),
+                    });
+                }
+            },
+        };
+        self.set_state(id, "cancelled", now())?;
+        self.tidy();
+        self.count_changed();
+        Ok((folder, brought))
+    }
+
+    /// 넘기기를 이어 가지 못했을 때 확인 대기로 되돌린다
+    pub fn abort_handover(&self, id: i64) {
+        let _g = self.lock();
+        if self.row(id).is_ok_and(|a| a["state"] == "handover") {
+            let _ = self.set_state(id, "review", now());
+            self.count_changed();
+        }
+    }
+
+    /// 맡긴 일의 복사본 폴더 (Finder 로 열 때). 없으면 까닭
+    pub fn copy_dir(&self, id: i64) -> Result<String, String> {
+        let c = Self::copy_of(&self.row(id)?).ok_or("원래 폴더에서 한 맡긴 일이에요 (복사본 없음)")?;
+        if !Path::new(&c.dir).is_dir() {
+            return Err("복사본은 이미 정리했어요".into());
+        }
+        Ok(c.dir)
     }
 
     fn set_state(&self, id: i64, state: &str, t: i64) -> Result<(), String> {
@@ -607,7 +790,7 @@ impl Assigner {
             .map_err(|e| e.to_string())
     }
 
-    const LIST: &'static str = "SELECT a.id, a.task_id, a.run_id, a.mode, a.power, a.folder, a.state, a.result, a.details, a.questions, a.feedback,
+    const LIST: &'static str = "SELECT a.id, a.task_id, a.run_id, a.mode, a.power, a.folder, a.wt, a.state, a.result, a.details, a.questions, a.feedback,
               a.rounds, a.created_at, a.updated_at, coalesce(t.text, '(지운 작업)') AS text, t.project_id, p.name AS project,
               r.status AS run_status, r.started_at AS run_started, r.ended_at AS run_ended
          FROM assignments a
@@ -642,10 +825,14 @@ impl Assigner {
             "SELECT id, status, started_at, ended_at, result, cost_usd FROM runs WHERE job_id = ?1 AND started_at >= ?2 ORDER BY id",
             params![format!("task-{task_id}"), since],
         );
-        let base: Option<String> = self.db.conn().query_row("SELECT base FROM assignments WHERE id = ?1", params![id], |r| r.get(0)).ok().flatten();
+        let (base, wt): (Option<String>, Option<String>) =
+            self.db.conn().query_row("SELECT base, wt FROM assignments WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or_default();
         let folder = a["folder"].as_str().unwrap_or("").to_string();
         a["runs"] = json!(runs);
-        a["changes"] = changes(&folder, base.as_deref(), since);
+        a["changes"] = match wt.as_deref().and_then(|w| serde_json::from_str::<Copy>(w).ok()) {
+            Some(c) => worktree::changes(&c, DIFF_MAX),
+            None => changes(&folder, base.as_deref(), since),
+        };
         Ok(a)
     }
 }
@@ -657,6 +844,11 @@ const FORMAT: &str = "\n마지막 답은 이렇게 끝내세요:\n결과: (한 �
 fn decode_details(r: &mut Value) {
     let d = r["details"].as_str().and_then(|d| serde_json::from_str::<Value>(d).ok()).unwrap_or(json!([]));
     r["details"] = d;
+    // 복사본: {dir, gone} 만 화면에 (없으면 null)
+    r["wt"] = match r["wt"].as_str().and_then(|w| serde_json::from_str::<Copy>(w).ok()) {
+        Some(c) => json!({ "dir": c.dir, "gone": !Path::new(&c.root).is_dir() }),
+        None => Value::Null,
+    };
 }
 
 /// 마지막 답에서 `결과:` 한 줄과 `한 일:` 아래 줄들(최대 3)을 꺼낸다.
@@ -950,6 +1142,12 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
 
         let first = &calls(&b)[0];
         assert!(first.contains(&format!("--resume {SID} --fork-session")), "{first}");
+        // 고치기는 프로젝트 복사본에서: 원래 폴더 파일 고치기는 막고, 지시문에 알린다
+        let work = b.dir.join("work").canonicalize().unwrap();
+        assert!(first.contains("/worktrees/task-"), "복사본에서 돈다: {first}");
+        assert!(first.contains(&format!("Edit(/{}/**)", work.display())), "{first}");
+        assert!(first.contains("프로젝트 복사본 폴더("), "{first}");
+        assert!(!work.join("notes.txt").exists(), "원래 폴더는 그대로");
         assert!(first.contains("--disallowedTools Bash(git commit:*)"), "{first}");
         assert!(first.contains("Bash(git push:*)") && first.contains("mcp__hudson-fleet"), "{first}");
         assert!(first.contains("--allowedTools Read") && first.contains(" Edit "), "{first}");
@@ -960,7 +1158,11 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert_eq!(d["result"], "notes.txt 를 만들었어요");
         assert_eq!(d["details"], json!(["notes.txt 를 만들었다", "내용을 적었다"]));
         assert_eq!(d["changes"]["git"], true);
+        assert_eq!(d["changes"]["copy"], true);
         assert_eq!(d["changes"]["new_files"], json!(["notes.txt"]));
+        let copy_dir = d["wt"]["dir"].as_str().unwrap().to_string();
+        assert_eq!(d["wt"]["gone"], false);
+        assert_eq!(b.asg.copy_dir(id).unwrap(), copy_dir);
 
         // 돌려보내기: 의견이 있어야 하고, 앞 실행의 대화를 이어 다시 돈다
         assert!(b.asg.decide(id, "return", Some("  ")).is_err());
@@ -969,20 +1171,79 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         until("다시 확인 대기", || state(&b, id) == "review").await;
         let second = &calls(&b)[1];
         assert!(second.contains(&format!("--resume run")), "앞 실행의 세션을 이어 감: {second}");
+        assert!(second.contains(&format!("CWD {copy_dir}")), "같은 복사본에서 이어서: {second}");
         assert!(second.contains("사람의 의견: 한 줄 더 적어 줘"), "{second}");
         let a = b.asg.row(id).unwrap();
         assert_ne!(a["run_id"].as_i64().unwrap(), first_run);
         assert_eq!(a["rounds"], 2);
         assert_eq!(a["result"], "의견대로 고쳤어요");
 
-        // 승인: 작업이 완료로 닫히고 결과가 비고로 남는다
-        b.asg.decide(id, "approve", None).unwrap();
+        // 승인: 바뀐 내용이 원래 폴더에 들어가고, 작업이 완료로 닫히고 결과가 비고로 남고, 복사본은 지운다
+        let r = b.asg.decide(id, "approve", None).unwrap();
+        assert_eq!(r["applied"], 1);
         assert_eq!(state(&b, id), "done");
+        assert_eq!(std::fs::read_to_string(work.join("notes.txt")).unwrap(), "처음\n고침\n");
+        assert!(!Path::new(&copy_dir).exists(), "복사본은 지운다");
         let t = rows_json(&b.db.conn(), "SELECT status, note, details FROM session_tasks WHERE id = ?1", params![task]).remove(0);
         assert_eq!(t["status"], "done");
         assert!(t["note"].as_str().unwrap().starts_with("의견대로 고쳤어요"), "{t}");
+        assert!(t["note"].as_str().unwrap().contains("원래 폴더에 넣음: 파일 1개"), "{t}");
         assert_eq!(b.db.waiting_count(), 0);
         assert!(b.asg.active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn copy_keeps_other_work_apart_and_branches_on_conflict() {
+        let b = bench("copy");
+        let work = b.dir.join("work").canonicalize().unwrap();
+        let task = b.db.add_task(SID, "notes 파일 만들기", "agent", None, None, None).unwrap();
+        let id = b.asg.assign(task, "fresh", "edit").unwrap()["id"].as_i64().unwrap();
+        until("확인 대기", || state(&b, id) == "review").await;
+        // 그사이 원래 폴더에서 다른 세션이 다른 파일과 같은 파일(notes.txt)을 만든다
+        std::fs::write(work.join("other.txt"), "다른 세션\n").unwrap();
+        let d = b.asg.detail(id).unwrap();
+        assert!(!d["changes"]["stat"].as_str().unwrap().contains("other.txt"), "다른 세션이 고친 것은 섞이지 않는다");
+        std::fs::write(work.join("notes.txt"), "원래 폴더에서\n").unwrap();
+        // 승인: 같은 파일이 걸려 넣지 않고 알린다 (아무것도 안 바뀜)
+        let r = b.asg.decide(id, "approve", None).unwrap();
+        assert_eq!(r["conflict"], true);
+        assert_eq!(r["files"], json!(["notes.txt"]));
+        assert_eq!(state(&b, id), "review");
+        assert_eq!(std::fs::read_to_string(work.join("notes.txt")).unwrap(), "원래 폴더에서\n");
+        // 브랜치로 남기고 승인
+        let r = b.asg.decide(id, "branch", None).unwrap();
+        assert_eq!(r["branch"], format!("hudson/task-{task}"));
+        assert_eq!(state(&b, id), "done");
+        let show = Command::new("git").arg("-C").arg(&work).args(["show", &format!("hudson/task-{task}:notes.txt")]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "처음\n");
+        let t = rows_json(&b.db.conn(), "SELECT status, note FROM session_tasks WHERE id = ?1", params![task]).remove(0);
+        assert!(t["note"].as_str().unwrap().contains(&format!("브랜치 hudson/task-{task} 에 남김")), "{t}");
+        assert!(std::fs::read_dir(b.dir.join("worktrees")).unwrap().next().is_none(), "복사본은 지운다");
+
+        // 앱 터미널로 넘기기: 멈추고, 복사본에서 바꾼 것을 원래 폴더에 넣고, 그만둔다
+        std::fs::remove_file(work.join("notes.txt")).unwrap();
+        let task2 = b.db.add_task(SID, "두 번째", "agent", None, None, None).unwrap();
+        let id2 = b.asg.assign(task2, "fresh", "edit").unwrap()["id"].as_i64().unwrap();
+        until("확인 대기", || state(&b, id2) == "review").await;
+        b.asg.begin_handover(id2).unwrap();
+        assert_eq!(state(&b, id2), "handover");
+        assert!(b.asg.active().is_empty(), "넘기는 중에는 목록에 없다");
+        let (folder, brought) = b.asg.finish_handover(id2).unwrap();
+        assert_eq!(Path::new(&folder).canonicalize().unwrap(), work);
+        assert_eq!(brought, Some(vec!["notes.txt".to_string()]));
+        assert_eq!(state(&b, id2), "cancelled");
+        assert_eq!(std::fs::read_to_string(work.join("notes.txt")).unwrap(), "처음\n");
+
+        // 그만두기: 복사본에서 바꾼 것은 버리고 원래 폴더는 그대로
+        std::fs::remove_file(work.join("notes.txt")).unwrap();
+        let task3 = b.db.add_task(SID, "세 번째", "agent", None, None, None).unwrap();
+        let id3 = b.asg.assign(task3, "fresh", "edit").unwrap()["id"].as_i64().unwrap();
+        until("확인 대기", || state(&b, id3) == "review").await;
+        b.asg.decide(id3, "cancel", None).unwrap();
+        assert!(!work.join("notes.txt").exists());
+        assert!(std::fs::read_dir(b.dir.join("worktrees")).unwrap().next().is_none(), "복사본은 지운다");
+        let list = Command::new("git").arg("-C").arg(&work).args(["worktree", "list", "--porcelain"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&list.stdout).matches("worktree ").count(), 1, "git 의 복사본 목록도 정리");
     }
 
     #[tokio::test]
@@ -994,6 +1255,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         let task = b.db.add_task("99999999-2222-3333-4444-555555555555", "구조 조사하기", "agent", None, None, Some(pid)).unwrap();
         let r = b.asg.assign(task, "continue", "read").unwrap();
         assert_eq!(r["mode"], "fresh");
+        assert!(r["copy"].is_null(), "조사만은 원래 폴더에서");
         assert!(r["note"].as_str().unwrap().contains("찾지 못해"));
         let id = r["id"].as_i64().unwrap();
         until("확인 대기", || state(&b, id) == "review").await;

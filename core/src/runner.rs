@@ -164,6 +164,11 @@ impl Runner {
         &self.claude
     }
 
+    /// 기록 폴더 (logs/·artifacts/·worktrees/ 가 이 안에 있다)
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data
+    }
+
     pub fn with_claude(db: Arc<Db>, data: PathBuf, claude: String) -> Self {
         Self {
             db,

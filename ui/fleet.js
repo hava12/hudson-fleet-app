@@ -121,7 +121,7 @@ window.HFViews = (() => {
     if (!first) { HF.toast(pv.fresh.error || '맡길 수 없어요'); return false }
     const r = await HF.ask({
       title: '이 일을 Claude 에게 맡길까요?',
-      body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요. 커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
+      body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요.${(pv.continue.copy || pv.fresh.copy) ? '\n고치기는 프로젝트 복사본에서 해요. 원래 폴더는 승인할 때만 바뀌고, 같은 폴더의 다른 세션 작업과 섞이지 않아요.' : ''}\n커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
       ok: '맡기기',
       fields: [
         { label: '어떻게', options: modes, value: first.value },
@@ -170,14 +170,16 @@ window.HFViews = (() => {
   function changesView(ch) {
     const { h } = HF
     if (!ch || !ch.git) return h('p', { class: 'sub' }, 'git 저장소가 아니라 바뀐 내용을 비교할 수 없어요. 진행 기록에서 확인하세요.')
+    if (ch.gone) return HF.block('바뀐 내용', h('p', { class: 'sub' }, '복사본은 정리했어요.'))
+    if (ch.error) return HF.block('바뀐 내용', h('p', { class: 'error' }, `바뀐 내용을 읽지 못했어요: ${ch.error}`))
     const cls = (l) => (l.startsWith('+++') || l.startsWith('---') || l.startsWith('diff ') ? 'dh' : l.startsWith('+') ? 'da' : l.startsWith('-') ? 'dd' : l.startsWith('@@') ? 'dk' : '')
-    return HF.block('바뀐 내용 (맡긴 뒤, 아직 커밋 안 됨)', h('div', { class: 'changes' },
+    return HF.block(ch.copy ? '바뀐 내용 (복사본, 원래 폴더에는 승인할 때 들어가요)' : '바뀐 내용 (맡긴 뒤, 아직 커밋 안 됨)', h('div', { class: 'changes' },
       ch.stat ? h('pre', { class: 'stat' }, ch.stat) : h('p', { class: 'sub' }, '고친 파일이 없어요.'),
       ch.new_files?.length ? h('p', {}, h('b', {}, '새 파일 '), ch.new_files.join(', ')) : null,
       ch.diff ? h('details', { class: 'diffbox', 'data-k': 'diff' }, h('summary', {}, '바뀐 줄 보기'),
         h('pre', { class: 'diff' }, ch.diff.split('\n').map((l) => h('span', { class: cls(l) }, `${l}\n`))),
         ch.truncated ? h('p', { class: 'sub' }, '너무 길어서 앞부분만 보여요.') : null) : null,
-      h('p', { class: 'sub' }, '맡긴 뒤 이 폴더에서 직접 바꾼 것도 섞여 보일 수 있어요.')))
+      ch.copy ? null : h('p', { class: 'sub' }, '맡긴 뒤 이 폴더에서 직접 바꾼 것도 섞여 보일 수 있어요.')))
   }
 
   function assignDetail(d) {
@@ -188,8 +190,9 @@ window.HFViews = (() => {
     const btn = (action, label, cls) => h('button', { class: cls, type: 'button', onclick: () => decideAssign(d, action) }, label)
     const qs = asgQs(d)
     const take = ['running', 'review'].includes(d.state) ? h('button', { class: 'btn ghost', type: 'button', title: '이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요', onclick: () => takeoverAssign(d) }, '앱 터미널에서 이어 하기') : null
+    const copy = d.wt && !d.wt.gone ? d.wt : null
     const acts = d.state === 'review'
-      ? [btn('approve', '승인', 'btn'), btn('return', '돌려보내기', 'btn ghost'), btn('cancel', '그만두기', 'btn ghost'), take]
+      ? [btn('approve', copy ? '승인 (원래 폴더에 넣기)' : '승인', 'btn'), btn('return', '돌려보내기', 'btn ghost'), copy ? btn('branch', '브랜치로 남기기', 'btn ghost') : null, btn('cancel', '그만두기', 'btn ghost'), take].filter(Boolean)
       : d.state === 'running' ? [btn('cancel', '멈추고 그만두기', 'btn ghost'), take] : []
     const ans = h('textarea', { id: `asg-answer-${d.id}`, rows: 3, placeholder: '답을 적어요. 같은 대화로 이어서 해요' })
     const ask = d.state === 'review' && qs.length ? h('div', { class: 'aask' },
@@ -205,6 +208,8 @@ window.HFViews = (() => {
         row('방식', d.mode === 'continue' ? '그 일을 남긴 세션 이어서' : '새로 시작'),
         row('권한', d.power === 'edit' ? '고치기' : '조사만'),
         row('폴더', tilde(d.folder, st.graph?.home)),
+        copy ? row('복사본', h('span', {}, `${tilde(copy.dir, st.graph?.home)} `,
+          h('button', { class: 'btn ghost sm', type: 'button', title: '맡긴 일이 일하는 복사본 폴더를 Finder 에서 열어요 (직접 돌려 볼 수 있어요)', onclick: () => HF.api(`/api/assignments/${d.id}/open`, {}).catch((e) => HF.toast(e.message)) }, 'Finder'))) : null,
         row('회차', `${d.rounds}번째`),
         d.run_status ? row('실행', RUN[d.run_status] || d.run_status) : null),
       d.result ? h('p', { class: 'aresult' }, h('b', {}, '결과 '), d.result)
@@ -218,7 +223,8 @@ window.HFViews = (() => {
 
   // 맡긴 일을 앱 터미널에서 이어 하기: 그 대화를 앱 터미널로 열고 맡긴 일은 그만둔다 (그 세션이 작업 기록을 닫음)
   async function takeoverAssign(d) {
-    if (!(await HF.ask({ title: '앱 터미널에서 이어 할까요?', body: `이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요. ${d.state === 'running' ? '도는 실행은 멈추고, ' : ''}맡긴 일은 그만두고 그 세션이 이어서 해요. 끝나면 그 세션이 작업 #${d.task_id} 을 완료로 기록해요.`, ok: '앱 터미널에서 열기' }))) return false
+    const copy = d.wt && !d.wt.gone ? '복사본에서 바꾼 내용을 원래 폴더에 넣고, 원래 폴더에서 대화를 이어 열어요. ' : ''
+    if (!(await HF.ask({ title: '앱 터미널에서 이어 할까요?', body: `이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요. ${d.state === 'running' ? '도는 실행은 멈추고, ' : ''}${copy}맡긴 일은 그만두고 그 세션이 이어서 해요. 끝나면 그 세션이 작업 #${d.task_id} 을 완료로 기록해요.`, ok: '앱 터미널에서 열기' }))) return false
     try {
       const q = await HF.api(`/api/assignments/${d.id}/takeover`, {})
       HF.toast('앱 터미널에서 이어서 열었어요')
@@ -227,25 +233,53 @@ window.HFViews = (() => {
       await loadAssignments()
       HF.go(`#session-${q.sid}`)
       return true
-    } catch (e) { HF.toast(e.message); return false }
+    } catch (e) {
+      HF.toast(e.message)
+      // 넣지 못하면 확인 대기로 되돌아온다
+      ast.detail = null
+      HF.changed('assign', null)
+      await loadAssignments()
+      return false
+    }
   }
 
-  // 맡긴 일 승인·돌려보내기·답하기·그만두기. 했으면 true
+  // 맡긴 일 승인·브랜치로 남기기·돌려보내기·답하기·그만두기. 했으면 true
   async function decideAssign(d, action, text) {
     let feedback = null
+    const copy = d.wt && !d.wt.gone
+    const branchAsk = (why) => HF.ask({
+      title: '브랜치로 남길까요?',
+      body: `${why}복사본의 지금 모습을 브랜치 hudson/task-${d.task_id} 로 남기고 작업 #${d.task_id} 을 완료로 닫아요. 원래 폴더는 그대로 두니, 브랜치를 보고 직접 합치세요. 맡길 때 커밋하지 않았던 변경도 그 브랜치에 함께 들어가요.`,
+      ok: '브랜치로 남기기',
+    })
     if (action === 'answer') {
       feedback = String(text || '').trim()
       if (!feedback) { HF.toast('답을 적어 주세요'); return false }
     } else if (action === 'approve') {
-      if (!(await HF.ask({ title: '승인할까요?', body: `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`, ok: '승인' }))) return false
+      const body = copy
+        ? `바뀐 내용을 원래 폴더(${tilde(d.folder, st.graph?.home)})에 넣고 작업 #${d.task_id} 을 완료로 닫아요. 커밋은 직접 하세요.`
+        : `작업 #${d.task_id} 을 완료로 닫고 결과를 비고로 남겨요. 바뀐 내용은 직접 커밋하세요.`
+      if (!(await HF.ask({ title: '승인할까요?', body, ok: '승인' }))) return false
+    } else if (action === 'branch') {
+      if (!(await branchAsk(''))) return false
     } else if (action === 'return') {
       const r = await HF.ask({ title: '돌려보낼까요?', body: '의견을 붙여 같은 대화를 이어 다시 맡겨요.', ok: '돌려보내기', fields: [{ label: '의견', value: '', multiline: true, placeholder: '예: 버튼 색은 그대로 두고 글자만 바꿔 줘' }] })
       if (!r) return false
       feedback = r[0]
-    } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 두고, 바뀐 파일은 되돌리지 않아요.`, ok: '그만두기', danger: true }))) return false
+    } else if (!(await HF.ask({ title: '그만둘까요?', body: `${d.state === 'running' ? '도는 실행을 멈춰요. ' : ''}작업은 남은 일로 그대로 둬요. ${copy ? '복사본에서 바꾼 내용은 버리고, 원래 폴더는 그대로예요. 남기려면 먼저 [브랜치로 남기기]를 쓰세요.' : '바뀐 파일은 되돌리지 않아요.'}`, ok: '그만두기', danger: true }))) return false
     try {
-      await HF.api(`/api/assignments/${d.id}/decide`, { action, feedback })
-      HF.toast({ approve: '승인했어요. 작업을 완료로 닫았어요', return: '돌려보냈어요. 다시 돌아요', answer: '답을 보냈어요. 같은 대화로 이어서 돌아요', cancel: '그만뒀어요' }[action])
+      let r = await HF.api(`/api/assignments/${d.id}/decide`, { action, feedback })
+      if (r.conflict) {
+        const files = (r.files || []).join(', ')
+        if (!(await branchAsk(`그사이 원래 폴더에서 같은 곳이 바뀌어 바뀐 내용을 넣지 못했어요${files ? ` (${files})` : ''}. 아무것도 바꾸지 않았어요.\n\n`))) return false
+        action = 'branch'
+        r = await HF.api(`/api/assignments/${d.id}/decide`, { action })
+      }
+      HF.toast({
+        approve: r.applied ? `승인했어요. 바뀐 파일 ${r.applied}개를 원래 폴더에 넣고 작업을 완료로 닫았어요` : '승인했어요. 작업을 완료로 닫았어요',
+        branch: `브랜치 ${r.branch || ''} 로 남기고 작업을 완료로 닫았어요`,
+        return: '돌려보냈어요. 다시 돌아요', answer: '답을 보냈어요. 같은 대화로 이어서 돌아요', cancel: '그만뒀어요',
+      }[action])
       ast.detail = null
       HF.changed('assign', null)
       await loadAssignments()
@@ -1038,7 +1072,7 @@ window.HFViews = (() => {
     const a = asgOf(t)
     const mv = (to, label, cls = 'btn ghost') => h('button', { class: cls, type: 'button', onclick: () => moveTask(t, to) }, label)
     let acts
-    const takeBtn = a ? h('button', { class: 'btn ghost', type: 'button', title: '이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요', onclick: () => takeoverAssign({ id: a.id, task_id: t.id, state: a.state }) }, '앱 터미널에서 이어 하기') : null
+    const takeBtn = a ? h('button', { class: 'btn ghost', type: 'button', title: '이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요', onclick: () => takeoverAssign({ id: a.id, task_id: t.id, state: a.state, wt: a.wt }) }, '앱 터미널에서 이어 하기') : null
     if (a?.state === 'review' && asgQs(a).length) acts = [h('a', { class: 'btn linkbtn', href: `#assign-${a.id}` }, '답하기'), mv('done', '승인'), mv('todo', '그만두기'), takeBtn]
     else if (a?.state === 'review') acts = [mv('done', '승인', 'btn'), mv('doing', '돌려보내기'), mv('todo', '그만두기'), h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '바뀐 내용 보기'), takeBtn]
     else if (a?.state === 'running') acts = [h('a', { class: 'btn ghost linkbtn', href: `#assign-${a.id}` }, '맡긴 일 보기'), mv('todo', '멈추고 그만두기'), takeBtn]
