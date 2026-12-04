@@ -899,3 +899,7 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .vtabs a:hover { color: var(--ink); }
 .vtabs a.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .12); }
 
+/* Projects → 보관: 끝난 프로젝트 아래에 보관할 때 남긴 정리 */
+.parch { display: flex; flex-direction: column; gap: 4px; }
+.parch-notes { margin-left: 18px; padding-left: 12px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
+

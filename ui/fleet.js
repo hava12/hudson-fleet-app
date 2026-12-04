@@ -412,7 +412,7 @@ window.HFViews = (() => {
 
   // ── PARA ──
 
-  const pst = { tab: store.get('paratab', 'p'), open: new Set(), data: null, flowSel: {} }
+  const pst = { tab: ['p', 'a', 'x'].includes(store.get('paratab', 'p')) ? store.get('paratab', 'p') : 'p', open: new Set(), data: null, flowSel: {} }
 
   // 프로젝트 흐름: 이 프로젝트 일을 한 세션들을 시간 순서로 놓고, 이어진 곳을 화살표로
   function flowGraph(pid, f) {
@@ -523,8 +523,9 @@ window.HFViews = (() => {
     const visible = d.projects.filter((p) => !p.hidden_at)
     const live = visible.filter((p) => p.status !== 'done')
     const areasLive = d.areas.filter((a) => !a.archived_at)
-    const counts = { a: areasLive.length, p: live.length, r: d.resources.length, x: visible.filter((p) => p.status === 'done').length + d.areas.filter((a) => a.archived_at).length }
-    const TABS = { a: '영역', p: '프로젝트', r: '자료', x: '보관' }
+    const counts = { a: areasLive.length, p: live.length, x: visible.filter((p) => p.status === 'done').length + d.areas.filter((a) => a.archived_at).length }
+    // 프로젝트 · 영역 · 보관 (자료 칸은 두지 않는다: 세션 대화·실행 기록이 다 자료라서. 보관할 때 남긴 정리는 보관의 그 프로젝트에 붙는다)
+    const TABS = { p: '프로젝트', a: '영역', x: '보관' }
     $('para-tabs').replaceChildren(...Object.entries(TABS).map(([k, v]) => h('button', { type: 'button', role: 'tab', class: `art-tab${pst.tab === k ? ' on' : ''}`, 'aria-selected': pst.tab === k ? 'true' : 'false', onclick: () => { pst.tab = k; store.set('paratab', k); HF.changed('para', null); renderPara() } }, `${v} ${counts[k]}`)))
     let body
     if (pst.tab === 'p') {
@@ -552,20 +553,20 @@ window.HFViews = (() => {
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const r = await HF.ask({ title: '영역 고치기', ok: '저장', fields: [{ label: '영역 이름', value: a.name }, { label: '유지할 상태', value: a.keep || '' }] }); if (r) post('/api/area', { id: a.id, name: r[0], keep: r[1] }) } }, '고치기'),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: true }) }, '보관'),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))) : h('p', { class: 'sub' }, '영역은 끝나지 않고 계속 지킬 책임이에요. 예: 건강, 회사 백엔드'))
-    } else if (pst.tab === 'r') {
-      const q = h('input', { 'aria-label': '자료 찾기', placeholder: '낱말로 찾기', value: pst.q || '', oninput: (e) => { pst.q = e.target.value; HF.changed('para', null); renderPara(); const el = document.querySelector('#para-body input'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) } } })
-      const words = (pst.q || '').toLowerCase().split(/\s+/).filter(Boolean)
-      const list = d.resources.filter((r) => words.every((w) => `${r.title} ${r.summary} ${r.body || ''}`.toLowerCase().includes(w)))
-      body = h('div', { class: 'pgroup' }, q,
-        list.length ? list.map((r) => h('details', { class: 'res' },
-          h('summary', {}, h('b', {}, r.title), h('span', { class: 'sub' }, `  ${r.summary}${r.project ? `, ${r.project}` : ''}${r.area ? `, ${r.area}` : ''}`)),
-          HF.md(r.body || ''),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${r.title}" 자료를 지울까요?`, ok: '지우기', danger: true })) post('/api/resource', { id: r.id }) } }, '지우기'))) : h('p', { class: 'sub' }, '자료가 없어요. 에이전트에게 "자료로 남겨 줘"라고 하면 여기에 쌓여요.'))
     } else {
       const doneP = visible.filter((p) => p.status === 'done')
       const archived = d.areas.filter((a) => a.archived_at)
+      // 보관할 때 남긴 정리 한 장: 그 프로젝트 아래에, 프로젝트가 없거나 아직 진행 중인 프로젝트의 것은 "따로 남긴 정리" 로
+      const note = (r) => h('details', { class: 'res' },
+        h('summary', {}, h('b', {}, r.title), h('span', { class: 'sub' }, `  ${r.summary || ''}`)),
+        HF.md(r.body || ''),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${r.title}" 정리를 지울까요?`, ok: '지우기', danger: true })) post('/api/resource', { id: r.id }) } }, '지우기'))
+      const doneIds = new Set(doneP.map((p) => p.id))
+      const loose = d.resources.filter((r) => !doneIds.has(r.project_id))
       body = h('div', { class: 'pgroup' },
-        h('h3', {}, `끝난 프로젝트 ${doneP.length}`), doneP.map((p) => projectRow(p, d.areas)),
+        h('h3', {}, `끝난 프로젝트 ${doneP.length}`),
+        doneP.map((p) => { const notes = d.resources.filter((r) => r.project_id === p.id); return notes.length ? h('div', { class: 'parch' }, projectRow(p, d.areas), h('div', { class: 'parch-notes' }, notes.map(note))) : projectRow(p, d.areas) }),
+        loose.length ? h('details', { class: 'tgroup' }, h('summary', {}, `따로 남긴 정리 ${loose.length}`), loose.map(note)) : null,
         h('h3', {}, `보관한 영역 ${archived.length}`), archived.map((a) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, a.name),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: false }) }, '되살리기'),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
