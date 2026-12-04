@@ -893,3 +893,9 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .aask ol { margin: 0; padding-left: 20px; font-size: 14.5px; }
 .aask textarea { min-height: 72px; border-radius: 8px; border: 1px solid #8d9299; padding: 8px 10px; font: inherit; font-size: 14.5px; resize: vertical; background: #fff; }
 
+/* Workflows 안의 칸: 워크플로우 | Job */
+.vtabs { display: inline-flex; gap: 2px; padding: 3px; background: #e2e4e7; border-radius: 9px; align-self: flex-start; margin: 2px 0 2px; }
+.vtabs a { padding: 5px 16px; border-radius: 7px; font-size: 14px; font-weight: 600; color: var(--ink2); text-decoration: none; }
+.vtabs a:hover { color: var(--ink); }
+.vtabs a.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .12); }
+

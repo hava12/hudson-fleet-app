@@ -329,7 +329,8 @@
     // 지금 화면 (세션 화면의 크게 보기처럼 화면마다 틀을 바꾸는 스타일이 쓴다)
     document.body.dataset.view = sel.view
     for (const a of document.querySelectorAll('.menu .item[data-view]')) {
-      const on = a.dataset.view === sel.view
+      // Job 은 Workflows 안의 칸이라 Workflows 를 켠다
+      const on = a.dataset.view === (sel.view === 'jobs' ? 'flows' : sel.view)
       a.classList.toggle('on', on)
       if (on) a.setAttribute('aria-current', 'page')
       else a.removeAttribute('aria-current')
