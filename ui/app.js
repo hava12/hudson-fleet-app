@@ -57,12 +57,55 @@
     return true
   }
 
-  async function api(path, body) {
+  // 읽기(GET)는 20초 안에 답이 없으면 그만둔다 (한 요청이 멈추면 2초마다 새로 읽기가 다 멈추므로).
+  // 사람이 누른 동작(POST)은 서버가 오래 걸릴 수 있어(세션 옮기기, Finder 고르기) 기본으로 끊지 않는다. timeout 으로 따로 줄 수 있다
+  async function api(path, body, { timeout = body ? 0 : 20000 } = {}) {
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
-    const r = await fetch(path, opts)
+    const ctl = timeout ? new AbortController() : null
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null
+    if (ctl) opts.signal = ctl.signal
+    let r
+    try { r = await fetch(path, opts) } catch (e) { throw new Error(ctl?.signal.aborted ? '서버 응답이 늦어요 (시간 초과)' : e.message) } finally { clearTimeout(timer) }
     const data = await r.json().catch(() => ({}))
     if (!r.ok) throw new Error(data.error || `요청 실패 (${r.status})`)
     return data
+  }
+
+  // 손이 닿은 목록: 누르는 중이거나 키보드 초점이 안에 있으면 다시 그리지 않는다
+  // (2초마다 새로 그리면 누르던 버튼이 바뀌어 눌림이 사라지고, 키보드 초점이 빠진다)
+  let pressed = null
+  document.addEventListener('pointerdown', (e) => { pressed = e.target }, true)
+  document.addEventListener('pointerup', () => setTimeout(() => { pressed = null }, 0), true)
+  document.addEventListener('pointercancel', () => { pressed = null }, true)
+  function handsOn(el) {
+    if (!el) return false
+    if (pressed && el.contains(pressed)) return true
+    const a = document.activeElement
+    return !!a && a !== document.body && el.contains(a) && a.matches(':focus-visible')
+  }
+  // 안에서 글을 고르는 중인가 (다시 그리면 고른 것이 풀린다)
+  function selecting(el) {
+    const sel = window.getSelection?.()
+    return !!sel && !sel.isCollapsed && !!sel.anchorNode && el.contains(sel.anchorNode)
+  }
+  // 다시 그려도 쓰던 글과 펼친 칸이 남게: id 가 있는 입력칸의 값·초점·커서, data-k 가 있는 <details> 의 펼침
+  function keep(box, render) {
+    const vals = {}
+    for (const el of box.querySelectorAll('textarea[id], input[id], select[id]')) {
+      if (el.type === 'checkbox' || el.type === 'radio' || el.type === 'hidden') continue
+      vals[el.id] = { v: el.value, f: document.activeElement === el, s: el.selectionStart, e: el.selectionEnd }
+    }
+    const open = {}
+    for (const d of box.querySelectorAll('details[data-k]')) open[d.dataset.k] = d.open
+    render()
+    for (const [id, k] of Object.entries(vals)) {
+      const el = document.getElementById(id)
+      if (!el || !box.contains(el)) continue
+      if (el.tagName === 'SELECT' && ![...el.options].some((o) => o.value === k.v)) continue
+      el.value = k.v
+      if (k.f) { el.focus(); try { if (k.s != null) el.setSelectionRange(k.s, k.e) } catch { /* 커서가 없는 칸 */ } }
+    }
+    for (const d of box.querySelectorAll('details[data-k]')) if (d.dataset.k in open) d.open = open[d.dataset.k]
   }
 
   function toast(msg) {
@@ -319,8 +362,15 @@
     else if ((m = hash.match(/^#sessions?(?:-([0-9a-f-]{36}))?$/))) Object.assign(sel, { view: 'sessions', session: m[1] || null })
     else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
     else Object.assign(sel, { view: 'live', assign: null })
-    if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) { shownFlow = null; sel.step = null; shownStep = null }
-    if (sel.view === 'jobs' && sel.run !== shownRun?.id) shownRun = null
+    if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) {
+      shownFlow = null; sel.step = null; shownStep = null
+      // 지난 실행의 승인 버튼이 새로 고른 실행에 눌리지 않게 바로 감춘다 (새 실행을 읽으면 다시 보인다)
+      $('flow-detail').hidden = true; $('step-detail').hidden = true
+      changed('flow', null); changed('step', null)
+    }
+    if (sel.view === 'jobs' && sel.run !== shownRun?.id) { shownRun = null; $('detail').hidden = true; changed('run', null) }
+    // 세션 화면: 지금 도는 차례가 늦어도 입력창이 바로 새 세션 것으로 바뀌게 (지난 세션에 보내지 않게)
+    if (sel.view === 'sessions') window.HFViews?.sessions.select?.(sel.session)
     for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
     // 워크플로우 그래프 편집기: 열려 있으면 목록·실행 칸을 숨긴다
     const editing = sel.view === 'flows' && sel.edit !== null
@@ -388,7 +438,10 @@
     const badge = $('waiting-count')
     badge.hidden = n === 0
     badge.textContent = String(n)
-    $('waiting').replaceChildren(...(n
+    const wbox = $('waiting')
+    if (handsOn(wbox)) return
+    if (!changed('waiting', [sessions.map((x) => [x.sid, x.group, x.title]), reviews.map((a) => [a.id, a.text, a.questions]), failures.map((f) => [f.id, f.status, f.trigger_label, f.flow_name]), list.map((w) => [w.flow_run_id, w.flow_name, w.message])])) return
+    wbox.replaceChildren(...(n
       ? [
           ...sessions.map((x) => h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
@@ -457,6 +510,7 @@
   async function refreshFlows() {
     let data
     try { data = await api('/api/flows') } catch { return }
+    if (handsOn($('flows')) || !changed('flows', data)) return
     const nameOf = (id) => data.flows.find((x) => x.flow.id === id)?.flow.name || id
     const rows = data.flows.map(({ flow, last_run: last, schedule: sc, downstream = [] }) =>
       h('div', { class: 'row' },
@@ -472,7 +526,7 @@
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
           h('a', { class: 'btn quiet linkbtn', href: `#flowedit-${encodeURIComponent(flow.id)}` }, '고치기'),
-          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${flow.name} 지우기`, onclick: async () => { if (await window.HFEdit.removeFlow(flow.id, flow.name, downstream)) refreshFlows() } }, '지우기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${flow.name} 지우기`, onclick: async () => { if (await window.HFEdit.removeFlow(flow.id, flow.name, downstream)) { changed('flows', null); refreshFlows() } } }, '지우기'),
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runFlow(flow.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
@@ -483,6 +537,7 @@
   async function refreshFlowRuns() {
     let data
     try { data = await api('/api/flow-runs') } catch { return }
+    if (handsOn($('flow-runs')) || !changed('flow-runs', [data.runs.map((r) => [r.id, r.status, r.waiting, r.flow_name, r.trigger_label, when(r.started_at), took(r.started_at, r.ended_at)]), sel.flowRun])) return
     const rows = data.runs.map((r) =>
       h('button', { class: `row run${r.id === sel.flowRun ? ' sel' : ''}`, type: 'button', onclick: () => go(`#flow-${r.id}`) },
         pill(r.waiting ? 'waiting' : r.status),
@@ -579,7 +634,7 @@
   }
 
   // 승인 칸: 앞 단계들의 결과를 보여 주고 승인·거절을 받는다
-  function approvalCard(st, steps) {
+  function approvalCard(st, steps, runId) {
     const noteId = `note-${st.step_id}`
     const note = h('textarea', { id: noteId, rows: 2, 'data-step': st.step_id, placeholder: '거절하면 이 메모가 이유로 남아요' })
     const before = st.needs.map((n) => steps.find((x) => x.step_id === n)).filter(Boolean)
@@ -593,13 +648,13 @@
       h('label', { for: noteId, class: 'sub' }, '메모'),
       note,
       h('div', { class: 'actions' },
-        h('button', { class: 'btn', type: 'button', onclick: () => decide(st.step_id, true, note.value) }, '승인'),
-        h('button', { class: 'btn ghost', type: 'button', onclick: () => decide(st.step_id, false, note.value) }, '거절')))
+        h('button', { class: 'btn', type: 'button', onclick: () => decide(runId, st.step_id, true, note.value) }, '승인'),
+        h('button', { class: 'btn ghost', type: 'button', onclick: () => decide(runId, st.step_id, false, note.value) }, '거절')))
   }
 
-  async function decide(step, ok, note) {
+  async function decide(runId, step, ok, note) {
     try {
-      await api(`/api/flow-runs/${sel.flowRun}/decide`, { step, ok, note })
+      await api(`/api/flow-runs/${runId}/decide`, { step, ok, note })
       shownFlow = null
       tick()
     } catch (e) {
@@ -614,13 +669,20 @@
 
   async function refreshFlowDetail() {
     if (!sel.flowRun) return
+    const want = sel.flowRun
     let data
-    try { data = await api(`/api/flow-runs/${sel.flowRun}`) } catch (e) { toast(e.message); return }
+    try { data = await api(`/api/flow-runs/${want}`) } catch (e) { if (sel.flowRun === want) toast(e.message); return }
+    if (sel.flowRun !== want) return
     const fr = data.flow_run
     const steps = data.steps
     shownFlow = fr
     const box = $('flow-detail')
     box.hidden = false
+    // 고른 단계의 진행 기록: 워크플로우 쪽 데이터가 그대로여도 그 Job 이 도는 동안은 새로 읽는다
+    if (sel.step) {
+      const st = steps.find((x) => x.step_id === sel.step)
+      if (st?.run_id && (!shownStep || shownStep.id !== st.run_id || shownStep.status === 'running')) refreshStepDetail(st)
+    }
     if (!changed('flow', [data, sel.step])) return
     const waiting = steps.filter((st) => st.status === 'waiting')
     // 다시 그려도 쓰던 메모가 지워지지 않게
@@ -637,36 +699,34 @@
       progress(steps),
       fr.error ? h('p', { class: 'error' }, fr.error) : null,
       graph(steps),
-      ...waiting.map((st) => approvalCard(st, steps)),
+      ...waiting.map((st) => approvalCard(st, steps, fr.id)),
       h('p', { class: 'sub' }, '단계를 누르면 그 Job 의 진행 기록이 아래에 보여요.'))
     for (const t of box.querySelectorAll('textarea[data-step]')) {
       const k = kept[t.dataset.step]
       if (k) { t.value = k.v; if (k.f) t.focus() }
-    }
-    if (sel.step) {
-      const st = steps.find((x) => x.step_id === sel.step)
-      if (st?.run_id && (!shownStep || shownStep.id !== st.run_id || shownStep.status === 'running')) refreshStepDetail(st)
     }
   }
 
   function pickStep(stepId) {
     sel.step = stepId
     shownStep = null
-    refreshFlowDetail()
+    // 같은 단계를 다시 고르거나 다른 단계를 거쳐 돌아와도 다시 그리게 (지난번과 같은 데이터라 건너뛰지 않게)
+    changed('flow', null)
+    changed('step', null)
     const box = $('step-detail')
     box.hidden = false
     box.replaceChildren(h('p', { class: 'sub' }, 'Job 을 아직 시작하지 않았거나 Job 이 아닌 단계예요.'))
+    refreshFlowDetail()
   }
 
   async function refreshStepDetail(st) {
     let data, arts
     try { [data, arts] = await Promise.all([api(`/api/runs/${st.run_id}`), api(`/api/runs/${st.run_id}/artifacts`)]) } catch { return }
+    if (sel.step !== st.step_id) return
     shownStep = data.run
     const box = $('step-detail')
     box.hidden = false
-    if (!changed('step', [data, arts])) return
-    box.replaceChildren(...runView(data, { title: `${st.title} 단계`, jobLink: true, artifacts: arts.artifacts }))
-    scrollEvents(box, data.run)
+    paintRun(box, 'step', [data, arts], () => runView(data, { title: `${st.title} 단계`, jobLink: true, artifacts: arts.artifacts }), data.run)
   }
 
   // ── Job ──
@@ -685,6 +745,7 @@
   async function refreshJobs() {
     let data
     try { data = await api('/api/jobs') } catch { return }
+    if (handsOn($('jobs')) || !changed('jobs', data)) return
     const rows = data.jobs.map(({ job, last_run: last, schedule: sc, session: ses }) =>
       h('div', { class: 'row' },
         h('div', { class: 'grow' },
@@ -697,8 +758,8 @@
           ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
-          h('button', { class: 'btn quiet', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) refreshJobs() } }, '고치기'),
-          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) refreshJobs() } }, '지우기'),
+          h('button', { class: 'btn quiet', type: 'button', onclick: async () => { if (await window.HFEdit.editJob(job.id)) { changed('jobs', null); refreshJobs() } } }, '고치기'),
+          h('button', { class: 'btn quiet danger-text', type: 'button', 'aria-label': `${job.name} 지우기`, onclick: async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) { changed('jobs', null); refreshJobs() } } }, '지우기'),
           h('button', { class: 'btn ghost', type: 'button', disabled: last?.status === 'running', onclick: () => runJob(job.id) }, '실행'))))
     const problems = data.problems.map((p) => h('div', { class: 'problem' }, h('b', {}, p.file), h('span', {}, p.message)))
     const empty = h('div', { class: 'empty' },
@@ -709,6 +770,7 @@
   async function refreshRuns() {
     let data
     try { data = await api('/api/runs') } catch { return }
+    if (handsOn($('runs')) || !changed('runs', [data.runs.map((r) => [r.id, r.status, r.job_name, r.trigger, when(r.started_at), took(r.started_at, r.ended_at)]), sel.run])) return
     const rows = data.runs.map((r) =>
       h('button', { class: `row run${r.id === sel.run ? ' sel' : ''}`, type: 'button', onclick: () => go(`#run-${r.id}`) },
         pill(r.status),
@@ -762,22 +824,35 @@
     ]
   }
 
-  function scrollEvents(box, run) {
-    if (run.status !== 'running') return
+  // 실행 하나를 그린다. 진행 기록은 맨 아래를 보던 때(또는 처음)만 맨 아래로 따라가고, 위로 올려 읽던 중이면 그 자리에 둔다.
+  // 그 안에서 글을 고르는 중이면 이번에는 다시 그리지 않는다 (고른 것이 풀리지 않게, 다음 차례에 그린다)
+  function paintRun(box, key, sig, build, run) {
+    if (selecting(box)) return
+    if (!changed(key, sig)) return
+    const old = box.querySelector('.events')
+    const first = !old
+    const atBottom = old ? old.scrollHeight - old.scrollTop - old.clientHeight < 40 : true
+    const top = old ? old.scrollTop : 0
+    const open = {}
+    for (const d of box.querySelectorAll('details[data-k]')) open[d.dataset.k] = d.open
+    box.replaceChildren(...build())
+    for (const d of box.querySelectorAll('details[data-k]')) if (d.dataset.k in open) d.open = open[d.dataset.k]
     const ev = box.querySelector('.events')
-    if (ev) ev.scrollTop = ev.scrollHeight
+    if (!ev) return
+    if ((first || atBottom) && run.status === 'running') ev.scrollTop = ev.scrollHeight
+    else if (!first) ev.scrollTop = top
   }
 
   async function refreshDetail() {
     if (!sel.run) return
+    const want = sel.run
     let data, arts
-    try { [data, arts] = await Promise.all([api(`/api/runs/${sel.run}`), api(`/api/runs/${sel.run}/artifacts`)]) } catch (e) { toast(e.message); return }
+    try { [data, arts] = await Promise.all([api(`/api/runs/${want}`), api(`/api/runs/${want}/artifacts`)]) } catch (e) { if (sel.run === want) toast(e.message); return }
+    if (sel.run !== want) return
     shownRun = data.run
     const box = $('detail')
     box.hidden = false
-    if (!changed('run', [data, arts])) return
-    box.replaceChildren(...runView(data, { artifacts: arts.artifacts }))
-    scrollEvents(box, data.run)
+    paintRun(box, 'run', [data, arts], () => runView(data, { artifacts: arts.artifacts }), data.run)
   }
 
   // ── 2초마다 새로 읽기 ──
@@ -806,7 +881,8 @@
       } else if (sel.view === 'settings') {
         jobs.push(window.HFViews.settings.tick())
       }
-      jobs.push(window.HFViews.mcpDot())
+      // MCP 연결 확인(claude mcp get)은 느릴 수 있어 이 차례를 붙잡지 않게 따로 돈다
+      window.HFViews.mcpDot()
       await Promise.all(jobs)
     } finally {
       busy = false
@@ -817,7 +893,7 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, tilde: tildeHome, home: null }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, tilde: tildeHome, home: null }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()

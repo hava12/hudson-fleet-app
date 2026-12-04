@@ -62,7 +62,7 @@ window.HFViews = (() => {
       h('div', { class: 'grow' },
         h('span', { class: 'ttext' }, t.text),
         h('span', { class: 'sub' }, `  #${t.id}${t.tag ? `, ${t.tag}` : ''}`),
-        extra ? h('details', { class: 'tmore' }, h('summary', {}, '자세히'),
+        extra ? h('details', { class: 'tmore', 'data-k': `task-${t.id}` }, h('summary', {}, '자세히'),
           details.length ? h('ul', {}, details.map((d) => h('li', {}, d))) : null,
           t.brief ? h('div', { class: 'bbrief' }, HF.md(t.brief)) : null,
           t.note && t.status !== 'todo' ? h('p', { class: 'sub' }, `결과: ${t.note}`) : null,
@@ -154,7 +154,7 @@ window.HFViews = (() => {
     const list = st.asgList
     if (!list.length && !selId) { box.hidden = true; return }
     box.hidden = false
-    if (HF.changed('assign', [list, ast.detail, selId])) {
+    if (HF.changed('assign', [list, ast.detail, selId])) HF.keep(box, () => {
       HF.fill(box,
         h('h2', {}, '맡긴 일'),
         list.length
@@ -162,7 +162,7 @@ window.HFViews = (() => {
               apill(a.state), h('span', { class: 'grow' }, a.text), h('span', { class: 'sub' }, `${a.project ? `${a.project}, ` : ''}작업 #${a.task_id}`))))
           : h('p', { class: 'sub' }, '도는 중이거나 확인을 기다리는 맡긴 일이 없어요.'),
         ast.detail ? assignDetail(ast.detail) : null)
-    }
+    })
     if (selId && ast.scrolled !== selId) { ast.scrolled = selId; box.scrollIntoView({ block: 'start' }) }
     if (!selId) ast.scrolled = null
   }
@@ -174,7 +174,7 @@ window.HFViews = (() => {
     return HF.block('바뀐 내용 (맡긴 뒤, 아직 커밋 안 됨)', h('div', { class: 'changes' },
       ch.stat ? h('pre', { class: 'stat' }, ch.stat) : h('p', { class: 'sub' }, '고친 파일이 없어요.'),
       ch.new_files?.length ? h('p', {}, h('b', {}, '새 파일 '), ch.new_files.join(', ')) : null,
-      ch.diff ? h('details', { class: 'diffbox' }, h('summary', {}, '바뀐 줄 보기'),
+      ch.diff ? h('details', { class: 'diffbox', 'data-k': 'diff' }, h('summary', {}, '바뀐 줄 보기'),
         h('pre', { class: 'diff' }, ch.diff.split('\n').map((l) => h('span', { class: cls(l) }, `${l}\n`))),
         ch.truncated ? h('p', { class: 'sub' }, '너무 길어서 앞부분만 보여요.') : null) : null,
       h('p', { class: 'sub' }, '맡긴 뒤 이 폴더에서 직접 바꾼 것도 섞여 보일 수 있어요.')))
@@ -368,15 +368,17 @@ window.HFViews = (() => {
     const { h } = HF
     const box = $('live-panel')
     if (!st.panel) { box.hidden = true; return }
+    const want = st.panel
     let d
-    try { d = await HF.api(`/api/session?sid=${encodeURIComponent(st.panel)}`) } catch (e) { HF.toast(e.message); return }
+    try { d = await HF.api(`/api/session?sid=${encodeURIComponent(want)}`) } catch (e) { if (st.panel === want) HF.toast(e.message); return }
+    if (st.panel !== want) return
     box.hidden = false
     const node = liveSessions().find((n) => n.sessionId === st.panel)
     if (!HF.changed('panel', [d, node?.status])) return
     const o = d.overview || {}
     const sid = st.panel
     const reload = () => { HF.changed('panel', null); refreshPanel(); HF.changed('todo', null); refreshTodo() }
-    HF.fill(box,
+    HF.keep(box, () => HF.fill(box,
       h('div', { class: 'dhead' },
         h('h2', {}, o.title || node?.label || sid.slice(0, 8)),
         node ? gpill(grp(node.status)) : h('span', { class: 'pill' }, '끝남'),
@@ -396,7 +398,7 @@ window.HFViews = (() => {
       // 최근 활동은 접어 둔다 (펼친 상태는 새로 그려도 유지). 대화 전체는 Sessions 탭에서
       d.activity?.length ? h('details', { class: 'tmore pact', open: st.actOpen || null, ontoggle: (e) => { st.actOpen = e.target.open } },
         h('summary', {}, `최근 활동 ${d.activity.length}줄: 이 세션이 쓴 도구와 결과, 주고받은 말 (대화 전체는 [대화 열기])`),
-        eventList(d.activity)) : null)
+        eventList(d.activity)) : null))
   }
 
   const live = {
@@ -476,8 +478,13 @@ window.HFViews = (() => {
   }
 
   const post = async (path, body) => {
-    try { await HF.api(path, body); HF.changed('para', null); para.tick() } catch (e) { HF.toast(e.message) }
+    try { await HF.api(path, body) } catch (e) { HF.toast(e.message); return false }
+    HF.changed('para', null)
+    para.tick()
+    return true
   }
+  // 만들기 칸들: 만들고 나면 비운다 (다시 그릴 때 HF.keep 이 쓰던 글을 되살리므로 id 로 찾아 비운다)
+  const clearIds = (...ids) => { for (const id of ids) { const el = document.getElementById(id); if (el) el.value = '' } }
 
   function projectRow(p, areas) {
     const { h } = HF
@@ -531,24 +538,24 @@ window.HFViews = (() => {
     $('para-tabs').replaceChildren(...Object.entries(TABS).map(([k, v]) => h('button', { type: 'button', role: 'tab', class: `art-tab${pst.tab === k ? ' on' : ''}`, 'aria-selected': pst.tab === k ? 'true' : 'false', onclick: () => { pst.tab = k; store.set('paratab', k); HF.changed('para', null); renderPara() } }, `${v} ${counts[k]}`)))
     let body
     if (pst.tab === 'p') {
-      const f = { name: h('input', { 'aria-label': '이름', placeholder: '프로젝트 이름' }), done: h('input', { 'aria-label': '완료 조건', placeholder: '완료 조건 (한 줄)' }), folder: h('input', { 'aria-label': '코드 폴더', placeholder: '코드 폴더 (선택, 예: ~/dev/이름)' }) }
-      const area = h('select', { 'aria-label': '영역' }, h('option', { value: '' }, '영역 없음'), areasLive.map((a) => h('option', { value: a.id }, a.name)))
+      const f = { name: h('input', { id: 'pnew-name', 'aria-label': '이름', placeholder: '프로젝트 이름' }), done: h('input', { id: 'pnew-done', 'aria-label': '완료 조건', placeholder: '완료 조건 (한 줄)' }), folder: h('input', { id: 'pnew-folder', 'aria-label': '코드 폴더', placeholder: '코드 폴더 (선택, 예: ~/dev/이름)' }) }
+      const area = h('select', { id: 'pnew-area', 'aria-label': '영역' }, h('option', { value: '' }, '영역 없음'), areasLive.map((a) => h('option', { value: a.id }, a.name)))
       const hidden = d.projects.filter((p) => p.hidden_at)
       body = h('div', { class: 'pgroup' },
-        h('form', { class: 'pform', onsubmit: (e) => { e.preventDefault(); post('/api/project', { name: f.name.value, done_when: f.done.value, folder: f.folder.value, area_id: Number(area.value) || null }) } },
+        h('form', { class: 'pform', onsubmit: async (e) => { e.preventDefault(); if (await post('/api/project', { name: f.name.value, done_when: f.done.value, folder: f.folder.value, area_id: Number(area.value) || null })) clearIds('pnew-name', 'pnew-done', 'pnew-folder') } },
           f.name, f.done, f.folder, area, h('button', { class: 'btn', type: 'submit' }, '만들기')),
         ['active', 'pending'].map((k) => {
           const list = live.filter((p) => p.status === k)
           return list.length ? h('section', {}, h('h3', {}, `${PST[k]} ${list.length}`), list.map((p) => projectRow(p, d.areas))) : null
         }),
         live.length ? null : h('p', { class: 'sub' }, '진행 중인 프로젝트가 없어요. 끝나는 때와 완료 조건이 있는 일을 프로젝트로 만들어요.'),
-        hidden.length ? h('details', { class: 'tgroup' }, h('summary', {}, `숨긴 프로젝트 ${hidden.length}`),
+        hidden.length ? h('details', { class: 'tgroup', 'data-k': 'hidden' }, h('summary', {}, `숨긴 프로젝트 ${hidden.length}`),
           hidden.map((p) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, p.name), h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/project', { id: p.id, hidden: false }) }, '다시 보이기')))) : null)
     } else if (pst.tab === 'a') {
-      const name = h('input', { 'aria-label': '영역 이름', placeholder: '영역 이름' })
-      const keep = h('input', { 'aria-label': '유지할 상태', placeholder: '유지할 상태 (한 줄, 선택)' })
+      const name = h('input', { id: 'anew-name', 'aria-label': '영역 이름', placeholder: '영역 이름' })
+      const keep = h('input', { id: 'anew-keep', 'aria-label': '유지할 상태', placeholder: '유지할 상태 (한 줄, 선택)' })
       body = h('div', { class: 'pgroup' },
-        h('form', { class: 'pform', onsubmit: (e) => { e.preventDefault(); post('/api/area', { name: name.value, keep: keep.value }) } }, name, keep, h('button', { class: 'btn', type: 'submit' }, '만들기')),
+        h('form', { class: 'pform', onsubmit: async (e) => { e.preventDefault(); if (await post('/api/area', { name: name.value, keep: keep.value })) clearIds('anew-name', 'anew-keep') } }, name, keep, h('button', { class: 'btn', type: 'submit' }, '만들기')),
         areasLive.length ? areasLive.map((a) => h('div', { class: 'trow' },
           h('div', { class: 'grow' }, h('b', {}, a.name), a.keep ? h('span', { class: 'sub' }, `  ${a.keep}`) : null,
             h('div', { class: 'chips' }, d.projects.filter((p) => p.area_id === a.id && p.status !== 'done' && !p.hidden_at).map((p) => h('span', { class: 'pill' }, p.name)))),
@@ -559,19 +566,19 @@ window.HFViews = (() => {
       const doneP = visible.filter((p) => p.status === 'done')
       const archived = d.areas.filter((a) => a.archived_at)
       // 보관할 때 남긴 정리 한 장: 그 프로젝트 아래에, 프로젝트가 없거나 아직 진행 중인 프로젝트의 것은 "따로 남긴 정리" 로
-      const note = (r, where) => h('details', { class: 'res' },
+      const note = (r, where) => h('details', { class: 'res', 'data-k': `res-${r.id}` },
         h('summary', {}, h('b', {}, r.title), h('span', { class: 'sub' }, `  ${r.summary || ''}${where && r.project ? `, ${r.project}` : ''}${where && r.area ? `, ${r.area}` : ''}`)),
         HF.md(r.body || ''),
         h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${r.title}" 정리를 지울까요?`, ok: '지우기', danger: true })) post('/api/resource', { id: r.id }) } }, '지우기'))
       body = h('div', { class: 'pgroup' },
         h('h3', {}, `끝난 프로젝트 ${doneP.length}`),
         doneP.map((p) => { const notes = d.resources.filter((r) => r.project_id === p.id); return notes.length ? h('div', { class: 'parch' }, projectRow(p, d.areas), h('div', { class: 'parch-notes' }, notes.map((r) => note(r, false)))) : projectRow(p, d.areas) }),
-        loose.length ? h('details', { class: 'tgroup' }, h('summary', {}, `따로 남긴 정리 ${loose.length}`), loose.map((r) => note(r, true))) : null,
+        loose.length ? h('details', { class: 'tgroup', 'data-k': 'loose' }, h('summary', {}, `따로 남긴 정리 ${loose.length}`), loose.map((r) => note(r, true))) : null,
         h('h3', {}, `보관한 영역 ${archived.length}`), archived.map((a) => h('div', { class: 'trow' }, h('span', { class: 'grow' }, a.name),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: () => post('/api/area', { id: a.id, archive: false }) }, '되살리기'),
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
     }
-    $('para-body').replaceChildren(body)
+    HF.keep($('para-body'), () => $('para-body').replaceChildren(body))
   }
 
   const para = {
@@ -1099,7 +1106,33 @@ window.HFViews = (() => {
 
   // ── Sessions: 세션 대화를 보고 이어서 말한다 ──
   // 열린 세션에는 세션 간 메시지로(전달용 작은 Claude 가 몇 초 걸려 보냄), 끝난 세션은 같은 번호로 뒤에서 다시 띄워 이어서.
-  const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: {}, stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
+  // 쓰다 만 말: 앱을 다시 켜거나(설치) 화면을 새로 고쳐도 남게 이 브라우저에 세션별로 적어 둔다 (보내면 지운다, 7일 지나면 버린다)
+  const DRAFTS = 'hfdrafts'
+  const draftAt = {}
+  const loadDrafts = () => {
+    try {
+      const o = JSON.parse(localStorage.getItem(DRAFTS) || '{}')
+      const out = {}
+      for (const [k, v] of Object.entries(o)) if (v?.t && Date.now() - v.at < 7 * 864e5) { out[k] = v.t; draftAt[k] = v.at }
+      return out
+    } catch { return {} }
+  }
+  let draftT = null
+  const saveDrafts = () => {
+    clearTimeout(draftT)
+    draftT = null
+    const o = {}
+    for (const [k, t] of Object.entries(sst.drafts)) if (t) o[k] = { t, at: draftAt[k] || Date.now() }
+    try { localStorage.setItem(DRAFTS, JSON.stringify(o)) } catch { /* 못 적어도 됨 */ }
+  }
+  const setDraft = (sid, t) => {
+    if (!sid) return
+    sst.drafts[sid] = t
+    draftAt[sid] = Date.now()
+    if (!draftT) draftT = setTimeout(saveDrafts, 400)
+  }
+  window.addEventListener('pagehide', () => { if (draftT) saveDrafts() })
+  const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: loadDrafts(), stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
   const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], closed: ['', '끝남'] }
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
@@ -1485,7 +1518,7 @@ window.HFViews = (() => {
     const m = c.ac.items[i]
     if (!m || !c.el) return
     c.el.ta.value = `/${m.name} `
-    sst.drafts[c.sid] = c.el.ta.value
+    setDraft(c.sid, c.el.ta.value)
     c.el.ac.hidden = true
     c.el.ta.focus()
   }
@@ -1497,7 +1530,7 @@ window.HFViews = (() => {
     const k = c.key ? `-${c.key}` : ''
     const ta = h('textarea', { id: `sess-input${k}`, class: 'sess-input', rows: 2, 'aria-label': '이 세션에 할 말', placeholder: '이 세션에 할 말 (Enter 보내기, Shift+Enter 줄바꿈)',
       'aria-autocomplete': 'list', 'aria-controls': `sess-ac${k}`,
-      oninput: () => { sst.drafts[c.sid] = ta.value; c.ac.i = 0; updateAc(c) },
+      oninput: () => { setDraft(c.sid, ta.value); c.ac.i = 0; updateAc(c) },
       onblur: () => { setTimeout(() => { if (c.el) c.el.ac.hidden = true }, 150) },
       onkeydown: (e) => {
         const open = !c.el.ac.hidden && c.ac.items.length
@@ -1539,21 +1572,23 @@ window.HFViews = (() => {
     const toolBox = (items) => {
       const names = [...new Set(items.filter((e) => e.kind === 'tool').map((e) => e.text.split(' ')[0]))]
       const bad = items.some((e) => e.ok === false)
-      return h('details', { class: `tools${bad ? ' bad' : ''}` },
+      return h('details', { class: `tools${bad ? ' bad' : ''}`, 'data-k': `t:${items[0].at || ''}:${String(items[0].text).slice(0, 40)}` },
         h('summary', {}, `도구 ${items.filter((e) => e.kind === 'tool').length}번${names.length ? `: ${short(names.join(', '), 60)}` : ''}${bad ? ' (오류 있음)' : ''}`),
         h('ol', {}, items.map((e) => h('li', { class: `${e.kind === 'tool_result' ? 'r' : ''}${e.ok === false ? ' bad' : ''}` }, e.kind === 'tool_result' ? `↳ ${short(e.text.replace(/\s+/g, ' '), 200)}` : e.text))))
     }
-    const bubble = (cls, who, body, at) => h('div', { class: `msg ${cls}` }, h('span', { class: 'who' }, who, at ? ` · ${hm(at)}` : ''), h('div', { class: 'bub' }, body))
+    let k = ''
+    const bubble = (cls, who, body, at) => h('div', { class: `msg ${cls}`, 'data-k': k }, h('span', { class: 'who' }, who, at ? ` · ${hm(at)}` : ''), h('div', { class: 'bub' }, body))
     for (const e of events) {
       if (e.kind === 'tool' || e.kind === 'tool_result') { (tools ||= []).push(e); continue }
       if (tools) { out.push(toolBox(tools)); tools = null }
+      k = `${e.kind}:${e.at || ''}:${String(e.text).slice(0, 40)}`
       if (e.kind === 'text' || e.kind === 'result') out.push(bubble('ai', who, HF.md(e.text), e.at))
       else if (e.kind === 'app') out.push(bubble('me', '나 (앱에서)', e.text, e.at))
       else if (e.kind === 'user') out.push(bubble(app ? 'me' : 'me term', app ? '나' : '사용자', e.text, e.at))
       else if (e.kind === 'command') out.push(bubble(`me cmd${app ? '' : ' term'}`, app ? '나 · 명령' : '사용자 · 명령', e.text, e.at))
       else if (e.kind === 'cmdout') out.push(bubble('ai out', '명령 결과', HF.md(e.text), e.at))
       else if (e.kind === 'peer') out.push(bubble('peer', '다른 세션의 메시지', e.text, e.at))
-      else out.push(h('p', { class: 'sys' }, e.text))
+      else out.push(h('p', { class: 'sys', 'data-k': k }, e.text))
     }
     if (tools) out.push(toolBox(tools))
     for (const p of pending) {
@@ -1635,8 +1670,10 @@ window.HFViews = (() => {
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
     // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
     const canOwn = d.kind !== 'auto' && (d.live || links.length)
-    const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed], Math.floor(nowS / 5)])
-    if (box.dataset.sig === sig) return
+    const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
+    // 걸린 시간은 글자만 바꾼다 (통째로 다시 그리면 크게 본 그림이 작아진다)
+    const times = () => { for (const t of box.querySelectorAll('[data-from]')) t.textContent = mmss((Number(t.dataset.to) || Date.now() / 1000) - Number(t.dataset.from)) }
+    if (box.dataset.sig === sig) { times(); return }
     box.dataset.sig = sig
     const rows = []
     if (canOwn) {
@@ -1655,12 +1692,12 @@ window.HFViews = (() => {
     }
     for (const a of asks) {
       const act = askActive(a)
-      const took = mmss((a.done || nowS) - a.created)
+      const took = h('span', { 'data-from': a.created, 'data-to': a.done || '' }, mmss((a.done || nowS) - a.created))
       const imgs = (a.images || []).map((path, i) => h('figure', { class: 'shimg' },
         h('img', { src: `/api/helper/image?id=${a.id}&i=${i}`, alt: path.split('/').pop(), loading: 'lazy', onclick: (e) => e.currentTarget.classList.toggle('big') }),
         h('figcaption', { title: path }, path.split('/').pop())))
       rows.push(h('div', { class: `shask s-${a.status}` },
-        h('div', { class: 'shhead' }, h('b', {}, `${a.role} 에 부탁`), h('span', { class: `shstate s-${a.status}` }, `${ASK_LABEL[a.status] || a.status} ${took}`)),
+        h('div', { class: 'shhead' }, h('b', {}, `${a.role} 에 부탁`), h('span', { class: `shstate s-${a.status}` }, `${ASK_LABEL[a.status] || a.status} `, took)),
         h('p', { class: 'shmsg' }, short(a.message, 220)),
         a.status === 'done' ? h('div', { class: 'shans' }, h('div', { class: 'md' }, HF.md(short(a.answer || '', 1200))), imgs.length ? h('div', { class: 'shimgs' }, imgs) : null) : null,
         a.error ? h('p', { class: 'sherr' }, a.error) : null,
@@ -1672,7 +1709,7 @@ window.HFViews = (() => {
     }
     for (const a of incoming) {
       rows.push(h('div', { class: 'shin' },
-        h('span', {}, h('b', {}, a.owner_title), ` 세션의 부탁을 처리 중 · ${ASK_LABEL[a.status] || a.status} ${mmss(nowS - a.created)}`),
+        h('span', {}, h('b', {}, a.owner_title), ` 세션의 부탁을 처리 중 · ${ASK_LABEL[a.status] || a.status} `, h('span', { 'data-from': a.created }, mmss(nowS - a.created))),
         h('span', { class: 'shmsg' }, short(a.message, 120)),
         h('span', { class: 'shacts' },
           h('a', { class: 'btn quiet sm', href: `#session-${a.owner}` }, '부탁한 세션 보기'),
@@ -1728,11 +1765,26 @@ window.HFViews = (() => {
     })
     sst.pending[c.sid] = pend
     const sig = JSON.stringify([d.events, pend, app])
-    if (sig !== c.sig) {
+    if (sig !== c.sig && !HF.selecting(el.msgs)) {
       c.sig = sig
       const stick = c.stick
-      el.msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
-      if (stick) el.msgs.scrollTop = el.msgs.scrollHeight
+      const msgs = el.msgs
+      const open = {}
+      for (const x of msgs.querySelectorAll('details[data-k]')) open[x.dataset.k] = x.open
+      // 읽던 자리: 맨 위에 걸친 줄과 그 줄의 위치 (앞쪽 기록이 밀려나도 같은 줄을 같은 자리에)
+      let anchor = null
+      if (!stick) {
+        const top = msgs.getBoundingClientRect().top
+        const row = [...msgs.children].find((r) => r.dataset.k && r.getBoundingClientRect().bottom > top)
+        if (row) anchor = { k: row.dataset.k, off: row.getBoundingClientRect().top - top }
+      }
+      msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
+      for (const x of msgs.querySelectorAll('details[data-k]')) if (x.dataset.k in open) x.open = open[x.dataset.k]
+      if (stick) msgs.scrollTop = msgs.scrollHeight
+      else if (anchor) {
+        const row = [...msgs.children].find((r) => r.dataset.k === anchor.k)
+        if (row) msgs.scrollTop += row.getBoundingClientRect().top - msgs.getBoundingClientRect().top - anchor.off
+      }
     }
     renderAsks(c, d)
     const can = d.kind !== 'auto'
@@ -1883,26 +1935,48 @@ window.HFViews = (() => {
     }
     me.focus = () => { try { T.focus() } catch { /* 아직 안 열림 */ } }
     const send = (o) => { if (me.ws?.readyState === 1) me.ws.send(JSON.stringify(o)) }
-    T.onData((d) => { if (!me.muted) send({ t: 'i', d }) })
+    // 사람이 친 키: 지난 출력을 다시 트는 중(muted)이거나 연결이 끊긴 동안에는 모아 두었다가 이어지면 보낸다.
+    // xterm 이 터미널 질문에 스스로 하는 답(기기 정보 ESC[?…c, 커서 위치 ESC[…R 등)은 다시 트는 동안 버린다.
+    // 10초 넘게 묵은 키는 버린다 (한참 뒤에 엉뚱한 화면에 들어가지 않게)
+    const REPLY = /^\x1b(\[[?>=]?[\d;]*[cRnt]|\[\?[\d;]*\$y|\][\d;]*[^\x07\x1b]*(\x07|\x1b\\)|P[\s\S]*\x1b\\)$/
+    const held = []
+    const flush = () => {
+      if (me.muted || me.ws?.readyState !== 1) return
+      const now = Date.now()
+      const d = held.splice(0).filter((x) => now - x.at < 10000).map((x) => x.d).join('')
+      if (d) send({ t: 'i', d })
+    }
+    const input = (d, auto) => {
+      if (!me.muted && me.ws?.readyState === 1) { flush(); send({ t: 'i', d }); return }
+      if (auto && me.muted && REPLY.test(d)) return
+      if (held.reduce((n, x) => n + x.d.length, 0) < 4096) held.push({ d, at: Date.now() })
+    }
+    T.onData((d) => input(d, true))
     T.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }))
-    termKeys(me, inner, (d) => { if (!me.muted) send({ t: 'i', d }) })
+    termKeys(me, inner, (d) => input(d, false))
     const refit = () => { try { if (inner.clientWidth > 0 && inner.clientHeight > 0) fit.fit() } catch { /* 숨겨진 동안 */ } }
     const connect = () => {
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term/ws?id=${encodeURIComponent(id)}`)
       ws.binaryType = 'arraybuffer'
       me.ws = ws
-      ws.onopen = () => { note.hidden = true; refit(); send({ t: 'r', c: T.cols, r: T.rows }) }
+      ws.onopen = () => { note.hidden = true; refit(); send({ t: 'r', c: T.cols, r: T.rows }); flush() }
       ws.onmessage = (e) => {
         if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data)); return }
         let m = {}
         try { m = JSON.parse(e.data) } catch { return }
         if (m.t === 'replay') { me.muted = true; T.reset() }
         // 앞서 넣은 지난 출력을 xterm 이 다 처리한 뒤에 답을 다시 보낸다
-        if (m.t === 'live') T.write('', () => { me.muted = false })
+        if (m.t === 'live') T.write('', () => { me.muted = false; flush() })
         if (m.t === 'exit') { me.dead = true; note.hidden = false; note.textContent = `Claude Code 가 끝났어요${m.code != null ? ` (코드 ${m.code})` : ''}. 대화는 남아 있어 [터미널로 이어 열기]로 다시 열 수 있어요.` }
         if (m.t === 'gone') { me.dead = true; note.hidden = false; note.textContent = '이 터미널은 이제 없어요 (앱을 다시 켰거나 닫은 터미널).' }
       }
-      ws.onclose = () => { if (!me.dead) me.timer = setTimeout(connect, 1500) }
+      ws.onclose = () => {
+        if (me.dead) return
+        // 끊긴 동안 친 키는 모아 두었다가 다시 이어지면 보낸다
+        note.hidden = false
+        note.textContent = '터미널 연결이 끊겼어요. 다시 잇는 중이에요 (그동안 친 키는 이어지면 보내요).'
+        me.timer = setTimeout(connect, 1500)
+      }
     }
     requestAnimationFrame(() => {
       if (me.gone) return
@@ -2044,20 +2118,30 @@ window.HFViews = (() => {
     if (st.menu) {
       const m = st.menu
       const cur = Math.max(0, m.opts.findIndex((o) => o.on))
+      const hold = Date.now() < (c.pickUntil || 0)
+      const send = async (keys) => {
+        if (Date.now() < (c.pickUntil || 0) || !c.mirror) return
+        c.pickUntil = Infinity
+        el.live.querySelectorAll('.tmenu button').forEach((b) => { if (b.dataset.pick) b.disabled = true })
+        try { await c.mirror.keys(keys) } finally {
+          c.pickUntil = Date.now() + 800
+          setTimeout(() => renderTermState(c), 820)
+        }
+      }
       const pick = (k) => {
         const d = k - cur
         const keys = Array(Math.abs(d)).fill(d > 0 ? '\x1b[B' : '\x1b[A')
         keys.push('\r')
-        c.mirror?.keys(keys)
+        send(keys)
       }
       el.live.hidden = false
       el.live.replaceChildren(h('div', { class: 'tmenu' },
         h('p', { class: 'tmhead' }, '터미널이 묻고 있어요'),
         m.ctx.length ? h('pre', { class: 'tmctx' }, m.ctx.join('\n')) : null,
-        h('div', { class: 'tmopts' }, m.opts.map((o, k) => h('button', { type: 'button', class: `tmopt${o.on ? ' on' : ''}`, 'aria-current': o.on ? 'true' : null, onclick: () => pick(k) },
+        h('div', { class: 'tmopts' }, m.opts.map((o, k) => h('button', { type: 'button', class: `tmopt${o.on ? ' on' : ''}`, 'aria-current': o.on ? 'true' : null, 'data-pick': '1', disabled: hold || null, onclick: () => pick(k) },
           h('b', {}, o.text), o.desc ? h('span', {}, o.desc) : null))),
         h('div', { class: 'tmacts' },
-          h('button', { class: 'btn quiet sm', type: 'button', onclick: () => c.mirror?.keys(['\x1b']) }, '취소 (Esc)'),
+          h('button', { class: 'btn quiet sm', type: 'button', 'data-pick': '1', disabled: hold || null, onclick: () => send(['\x1b']) }, '취소 (Esc)'),
           h('button', { class: 'btn quiet sm', type: 'button', onclick: () => c.toTerm?.() }, '터미널로 보기'))))
     } else if (st.busy) {
       el.live.hidden = false
@@ -2573,7 +2657,7 @@ window.HFViews = (() => {
     ;(sst.pending[sid] ||= []).push(p)
     el.ta.value = ''
     el.ac.hidden = true
-    sst.drafts[sid] = ''
+    setDraft(sid, '')
     c.stick = true
     c.sig = ''
     c.rerender()
@@ -2589,6 +2673,11 @@ window.HFViews = (() => {
       p.state = 'failed'
       p.error = e.message
       p.at = Date.now()
+      // 못 보낸 말은 입력창이 비어 있으면 되돌려 둔다 (다시 보내기 쉽게, 앱을 다시 켜도 남게)
+      if (!sst.drafts[sid]) {
+        setDraft(sid, text)
+        if (c.sid === sid && el && !el.ta.value) el.ta.value = text
+      }
     }
     c.sig = ''
     if (c.sid === sid) c.rerender()
@@ -2606,21 +2695,30 @@ window.HFViews = (() => {
     try { localStorage.setItem('hfseen', JSON.stringify(seen)) } catch { /* 못 적어도 됨 */ }
   }
 
+  // 한 칸 보기에서 보는 세션을 바꾼다 (쓰던 말은 세션별로 남기고, 입력창은 새 세션 것으로)
+  function switchSession(sid) {
+    if (sid === sst.sid) return
+    if (sst.el && sst.sid) setDraft(sst.sid, sst.el.ta.value)
+    dropMirror(sst)
+    sst.sid = sid
+    sst.data = null
+    sst.sig = ''
+    sst.askSig = null
+    sst.stick = true
+    HF.changed('sess-head', null)
+    if (sid) { renderChat(); sst.el.ta.value = sst.drafts[sid] || ''; sst.el.model.value = ''; sst.el.effort.value = '' } else renderChatEmpty()
+  }
+
   const sessions = {
+    // 주소가 바뀌자마자 (읽는 중인 차례를 기다리지 않고) 보는 세션을 바꾼다: 입력창이 지난 세션에 보내지 않게
+    select(sid) {
+      if (!lay.init || multi()) return
+      switchSession(sid)
+    },
     async tick(sid) {
       if (!lay.init) { lay.init = true; applyChrome(); renderBar() }
       if (multi()) return gridTick(sid)
-      if (sid !== sst.sid) {
-        if (sst.el && sst.sid) sst.drafts[sst.sid] = sst.el.ta.value
-        dropMirror(sst)
-        sst.sid = sid
-        sst.data = null
-        sst.sig = ''
-        sst.askSig = null
-        sst.stick = true
-        HF.changed('sess-head', null)
-        if (sid) { renderChat(); sst.el.ta.value = sst.drafts[sid] || ''; sst.el.model.value = ''; sst.el.effort.value = '' } else renderChatEmpty()
-      }
+      switchSession(sid)
       let list = null
       try { list = await HF.api('/api/sessions') } catch { /* 그대로 */ }
       if (list) { sst.list = list; if (HF.changed('sess-list', [list, sst.sid])) renderSessList() }
@@ -2646,10 +2744,15 @@ window.HFViews = (() => {
     no_claude: ['off', 'Claude Code 를 찾지 못함', ''],
   }
 
+  let mcpReq = null // 묻는 중인 요청 (한 번에 하나만)
   async function loadMcp(force, maxAge = 30000) {
     // claude mcp get 은 Claude Code 를 한 번 띄워 0.5초쯤 걸리므로 자주 묻지 않는다 (설정 화면 30초, 그 밖 5분)
     if (!force && mcp && Date.now() - mcpAt < maxAge) return
-    try { mcp = await HF.api('/api/mcp'); mcpAt = Date.now() } catch { /* 그대로 */ }
+    if (mcpReq) { await mcpReq; if (!force) return }
+    mcpReq = (async () => {
+      try { mcp = await HF.api('/api/mcp', null, { timeout: 30000 }); mcpAt = Date.now() } catch { /* 그대로 */ } finally { mcpReq = null }
+    })()
+    return mcpReq
   }
 
   async function mcpDot() {
@@ -2795,8 +2898,8 @@ window.HFViews = (() => {
       renderSettings()
       if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
       renderDirs()
-      await loadMcp(false)
-      renderSettings()
+      // MCP 확인은 느릴 수 있어 기다리지 않고, 답이 오면 그린다
+      loadMcp(false).then(renderSettings)
       await loadHook()
       renderHook()
     },
