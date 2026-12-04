@@ -1629,7 +1629,7 @@ window.HFViews = (() => {
     box.classList.toggle('ag-claude', !codex)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent, x.waiting_on, x.serving])) {
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent, x.waiting_on, x.serving, fileCounts[sst.sid]])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
@@ -1637,6 +1637,7 @@ window.HFViews = (() => {
         d.live ? innerText(x).map((t) => h('span', { class: 'sub' }, t)) : null,
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
+        filesBtn(sst.sid, 'btn quiet sm hfiles'),
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
@@ -1733,6 +1734,122 @@ window.HFViews = (() => {
     }
     box.hidden = !rows.length
     box.replaceChildren(...rows)
+  }
+
+  // ── 세션이 만들거나 고친 파일 ──
+  // 칸 위 띠·대화 위쪽의 [파일 N · 미확인 M] → 창: 미확인/전체, 만듦/고침으로 나눠 보고, 누르면 앱 안에서 보기·경로·Finder.
+  // 앱 안에서 보거나 열거나 [확인함]을 누르면 확인. 확인한 뒤 세션이 또 고치면 다시 미확인
+  const fileCounts = {} // 세션 id → { total, unseen }
+  const fileLoaded = {} // 세션 id → 마지막으로 읽은 때 (ms)
+  async function loadFileCounts(sids, force = false) {
+    const now = Date.now()
+    await Promise.all(sids.map(async (sid) => {
+      if (!force && now - (fileLoaded[sid] || 0) < 8000) return
+      fileLoaded[sid] = now
+      try { const r = await HF.api(`/api/session/files?sid=${encodeURIComponent(sid)}`); fileCounts[sid] = { total: r.total, unseen: r.unseen } } catch { /* 다음에 */ }
+    }))
+  }
+  function filesBtn(sid, cls) {
+    const c = fileCounts[sid]
+    if (!c?.total) return null
+    return HF.h('button', { class: `${cls}${c.unseen ? ' has-unseen' : ''}`, type: 'button', title: '이 세션이 만들거나 고친 파일', onclick: () => openFiles(sid) },
+      `파일 ${c.total}`, c.unseen ? HF.h('span', { class: 'fbadge' }, `미확인 ${c.unseen}`) : null)
+  }
+  // justSeen: 이 창에서 방금 확인한 파일 (미확인 칸에서 보자마자 사라지지 않게, 칸을 바꾸거나 창을 다시 열 때까지 둔다)
+  const fst = { sid: null, files: [], tab: 'unseen', kind: 'all', pick: null, dlg: null, justSeen: new Set() }
+  async function openFiles(sid) {
+    const { h } = HF
+    if (!fst.dlg) {
+      fst.dlg = h('dialog', { class: 'ask fdlg', 'aria-labelledby': 'fdlg-title', onclose: () => { fst.sid = null } })
+      document.body.append(fst.dlg)
+    }
+    fst.sid = sid
+    fst.pick = null
+    fst.justSeen = new Set()
+    await reloadFiles()
+    fst.tab = fileCounts[sid]?.unseen ? 'unseen' : 'all'
+    renderFiles()
+    if (!fst.dlg.open) fst.dlg.showModal()
+  }
+  async function reloadFiles() {
+    try {
+      const r = await HF.api(`/api/session/files?sid=${encodeURIComponent(fst.sid)}`)
+      fst.files = r.files
+      fileCounts[fst.sid] = { total: r.total, unseen: r.unseen }
+      fileLoaded[fst.sid] = Date.now()
+    } catch (e) { HF.toast(e.message) }
+  }
+  // 긴 폴더 경로는 앞을 줄여 끝(가까운 폴더)이 보이게: …/project/src/docs
+  const shortDir = (d, n = 52) => { const t = HF.tilde(d); if (t.length <= n) return t; const parts = t.split('/'); let out = ''; for (let i = parts.length - 1; i >= 0; i--) { const next = `${parts[i]}${out ? `/${out}` : ''}`; if (next.length + 2 > n) break; out = next } return `…/${out || parts[parts.length - 1]}` }
+  async function markFiles(paths, keep = true) {
+    try { await HF.api('/api/session/files/seen', { sid: fst.sid, paths }) } catch (e) { HF.toast(e.message); return }
+    for (const f of fst.files) if ((!paths || paths.includes(f.path)) && !f.seen) { f.seen = true; if (keep) fst.justSeen.add(f.path) }
+    fileCounts[fst.sid] = { total: fst.files.length, unseen: fst.files.filter((f) => f.exists && !f.seen).length }
+    HF.changed('sess-head', null)
+    for (const p of lay.els || []) p.barSig = ''
+    if (multi()) renderGrid()
+    else renderChat()
+  }
+  async function openFile(f, how) {
+    try { await HF.api('/api/session/file/open', { sid: fst.sid, path: f.path, how }) } catch (e) { HF.toast(e.message); return }
+    if (how === 'app' && !f.seen) markFiles([f.path]).then(renderFiles)
+  }
+  function renderFiles() {
+    const { h } = HF
+    const all = fst.files
+    const unseen = all.filter((f) => f.exists && !f.seen)
+    const base = fst.tab === 'unseen' ? all.filter((f) => f.exists && (!f.seen || fst.justSeen.has(f.path))) : all
+    const list = fst.kind === 'all' ? base : base.filter((f) => f.kind === fst.kind)
+    const nNew = base.filter((f) => f.kind === 'new').length
+    const tab = (k, label) => h('button', { type: 'button', role: 'tab', class: `art-tab${fst.tab === k ? ' on' : ''}`, 'aria-selected': String(fst.tab === k), onclick: () => { fst.tab = k; fst.justSeen = new Set(); renderFiles() } }, label)
+    const seg = (k, label) => h('button', { type: 'button', class: fst.kind === k ? 'on' : null, 'aria-pressed': String(fst.kind === k), onclick: () => { fst.kind = k; renderFiles() } }, label)
+    const pick = all.find((f) => f.path === fst.pick) || null
+    const when = (f) => (f.at ? HF.when(Math.floor(Date.parse(f.at) / 1000)) : '')
+    const row = (f) => h('li', { class: `frow${f.path === fst.pick ? ' on' : ''}${f.exists ? '' : ' gone'}` },
+      h('button', { type: 'button', class: 'fmain', title: f.path, onclick: () => {
+        fst.pick = f.path
+        if (f.exists && !f.seen) markFiles([f.path]).then(renderFiles)
+        else renderFiles()
+      } },
+        h('span', { class: 'fline' },
+          f.exists && !f.seen ? h('span', { class: 'fdot', title: '미확인' }) : null,
+          h('b', { class: 'fname' }, f.name || f.path),
+          h('span', { class: `fkind k-${f.kind}` }, f.kind === 'new' ? '만듦' : '고침'),
+          f.exists ? null : h('span', { class: 'fkind k-gone' }, '지금 없음')),
+        h('span', { class: 'fdir', title: f.dir }, shortDir(f.dir)),
+        h('span', { class: 'fmeta' }, [when(f), f.size != null ? HF.bytes(f.size) : ''].filter(Boolean).join(' · '))),
+      h('span', { class: 'facts' },
+        h('button', { class: 'btn ghost sm', type: 'button', title: '그 파일이 있는 폴더를 Finder 에서 열고 파일을 골라 둬요', onclick: () => openFile(f, 'finder') }, 'Finder'),
+        f.exists ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openFile(f, 'app') }, '열기') : null))
+    const side = pick
+      ? h('div', { class: 'fview' },
+          h('div', { class: 'art-head' },
+            h('code', {}, HF.tilde(pick.path)),
+            h('button', { class: 'btn ghost sm', type: 'button', title: '경로 복사', onclick: (e) => copyText(pick.path, e.currentTarget) }, '경로 복사'),
+            h('span', { class: 'art-actions' },
+              h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openFile(pick, 'finder') }, 'Finder 에서 보기'),
+              pick.exists ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => openFile(pick, 'app') }, '기본 앱으로 열기') : null)),
+          pick.exists
+            ? HF.preview(pick.type, `/api/session/file?sid=${encodeURIComponent(fst.sid)}&path=${encodeURIComponent(pick.path)}`, pick.name)
+            : h('p', { class: 'sub art-none' }, '이 파일은 지금 없어요 (지워졌거나 옮겨졌어요). [Finder 에서 보기] 로 남은 폴더를 열 수 있어요.'))
+      : h('div', { class: 'fview fempty' }, h('p', { class: 'sub' }, list.length ? '왼쪽에서 파일을 고르면 여기서 보여요.' : ''))
+    HF.fill(fst.dlg,
+      h('div', { class: 'fhead' },
+        h('h2', { id: 'fdlg-title' }, '이 세션이 만들거나 고친 파일'),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => reloadFiles().then(renderFiles) }, '새로 읽기'),
+        h('button', { class: 'pbtn fclose', type: 'button', 'aria-label': '닫기', onclick: () => fst.dlg.close() }, '✕')),
+      h('div', { class: 'fbar' },
+        h('div', { class: 'art-tabs', role: 'tablist' }, tab('unseen', `미확인 ${unseen.length}`), tab('all', `전체 ${all.length}`)),
+        h('div', { class: 'fseg', role: 'group', 'aria-label': '종류' }, seg('all', `모두 ${base.length}`), seg('new', `만듦 ${nNew}`), seg('edit', `고침 ${base.length - nNew}`)),
+        fst.tab === 'unseen' && unseen.length ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { fst.justSeen = new Set(); markFiles(unseen.map((f) => f.path), false).then(renderFiles) } }, '모두 확인함') : null),
+      h('div', { class: 'fbody' },
+        list.length
+          ? h('ul', { class: 'flist' }, list.map(row))
+          : h('p', { class: 'sub fnone' }, fst.tab === 'unseen' ? '확인하지 않은 파일이 없어요.' : '이 세션이 만들거나 고친 파일이 없어요.'),
+        side))
+  }
+  function copyText(text, btn) {
+    navigator.clipboard?.writeText(text).then(() => { const t = btn.textContent; btn.textContent = '복사했어요'; setTimeout(() => { btn.textContent = t }, 1200) }).catch(() => HF.toast(text))
   }
 
   // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께.
@@ -2402,6 +2519,7 @@ window.HFViews = (() => {
     try { list = await HF.api('/api/sessions') } catch { /* 그대로 */ }
     if (list) { sst.list = list; if (HF.changed('sess-list', [list, sst.sid])) renderSessList() }
     if (!multi()) return
+    await loadFileCounts(lay.panes.filter(Boolean))
     renderGrid()
     markSeen(lay.panes)
     // 대화 모드인 칸: 그 세션의 대화를 새로 읽는다
@@ -2496,7 +2614,7 @@ window.HFViews = (() => {
     const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? sst.view[sid] || 'term' : 'chat'
     p.root.classList.toggle('ag-codex', !!x && codex)
     p.root.classList.toggle('ag-claude', !!x && !codex)
-    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent, x?.model, x?.model_name, x?.waiting_on, x?.serving])
+    const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent, x?.model, x?.model_name, x?.waiting_on, x?.serving, sid ? fileCounts[sid] : null])
     if (barSig !== p.barSig) {
       p.barSig = barSig
       const known = [...opts.live, ...opts.closed].some((o) => o.sid === sid)
@@ -2517,6 +2635,7 @@ window.HFViews = (() => {
         termId ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
           ['term', 'chat'].map((v) => h('button', { type: 'button', class: mode === v ? 'on' : null, 'aria-pressed': String(mode === v),
             onclick: () => { sst.view[sid] = v; renderPane(p, i); if (v === 'chat') gridTick(null) } }, v === 'term' ? '터미널' : '대화'))) : null,
+        sid ? filesBtn(sid, 'pfiles') : null,
         sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,
         h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
     }
@@ -2757,6 +2876,7 @@ window.HFViews = (() => {
       try { d = await HF.api(`/api/session/activity?sid=${encodeURIComponent(sid)}&max=200`) } catch { return }
       if (sid !== sst.sid) return
       sst.data = d
+      await loadFileCounts([sid])
       renderChat()
       markSeen([sid])
     },

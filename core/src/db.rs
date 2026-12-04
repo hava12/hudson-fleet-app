@@ -294,6 +294,13 @@ impl Db {
              CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts (run_id);
              CREATE INDEX IF NOT EXISTS artifacts_versions ON artifacts (job_id, path, run_id);
              -- 남은 일 맡기기 (assign.rs): 작업 하나를 Claude 에게 넘긴 기록. state: running · review · done · cancelled
+             -- 세션이 만들거나 고친 파일 중 사람이 확인한 것: 확인한 때의 그 파일 시각(at). 그 뒤에 또 고치면 at 이 바뀌어 다시 미확인
+             CREATE TABLE IF NOT EXISTS file_seen (
+               sid TEXT NOT NULL,
+               path TEXT NOT NULL,
+               at TEXT NOT NULL,
+               PRIMARY KEY (sid, path)
+             );
              CREATE TABLE IF NOT EXISTS assignments (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                task_id INTEGER NOT NULL,
@@ -380,6 +387,24 @@ impl Db {
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 이 세션에서 사람이 확인한 파일: 경로 → 확인한 때의 그 파일 시각
+    pub fn seen_files(&self, sid: &str) -> std::collections::HashMap<String, String> {
+        self.query("SELECT path, at FROM file_seen WHERE sid = ?1", params![sid], |r| Ok((r.get(0)?, r.get(1)?))).into_iter().collect()
+    }
+
+    /// 파일을 확인했다고 적는다: (경로, 그 파일 시각)
+    pub fn mark_files_seen(&self, sid: &str, items: &[(String, String)]) {
+        let mut c = self.conn();
+        let Ok(tx) = c.transaction() else { return };
+        for (path, at) in items {
+            let _ = tx.execute(
+                "INSERT INTO file_seen (sid, path, at) VALUES (?1, ?2, ?3) ON CONFLICT(sid, path) DO UPDATE SET at = excluded.at",
+                params![sid, path, at],
+            );
+        }
+        let _ = tx.commit();
     }
 
     /// 이 Job 이 지금 도는 중인가

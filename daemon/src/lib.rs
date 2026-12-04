@@ -371,6 +371,10 @@ impl Server {
             .route("/api/live", get(live_graph))
             .route("/api/session", get(session_detail))
             .route("/api/session/activity", get(session_activity))
+            .route("/api/session/files", get(session_files))
+            .route("/api/session/file", get(session_file_raw))
+            .route("/api/session/file/open", post(session_file_open))
+            .route("/api/session/files/seen", post(session_files_seen))
             .route("/api/session/say", post(session_say))
             .route("/api/host/start", post(host_start))
             .route("/api/host/interrupt", post(host_interrupt))
@@ -2539,6 +2543,198 @@ async fn live_graph(State(st): S) -> Json<Value> {
 #[derive(Deserialize)]
 struct SidQuery {
     sid: String,
+}
+
+// ── 세션이 만들거나 고친 파일 ──
+
+/// 세션이 만들거나 고친 파일, 최근 것부터. Claude Code 는 대화 기록의 파일 도구(Write·Edit…), Codex 는 대화의 파일 바꾸기·그림
+fn session_touches(st: &AppState, sid: &str) -> Vec<fleet_core::live::Touch> {
+    match st.terms.by_sid(sid).filter(|t| t.agent == "codex") {
+        Some(t) => codex_touches(st, &t),
+        None => st.live.files_of(sid),
+    }
+}
+
+fn codex_touches(st: &AppState, t: &TermInfo) -> Vec<fleet_core::live::Touch> {
+    use fleet_core::live::Touch;
+    let Some(program) = which("codex") else { return Vec::new() };
+    let Some(thread) = codex_thread(st, t) else { return Vec::new() };
+    let Ok(turns) = st.codex.turns(&program, &thread, 50) else { return Vec::new() };
+    let mut out: Vec<Touch> = Vec::new();
+    // 차례는 오래된 것부터 온다: 나중 것이 시각을 덮는다
+    for turn in &turns {
+        let at = fleet_core::records::iso_utc(turn["startedAt"].as_i64().unwrap_or(0));
+        for item in turn["items"].as_array().into_iter().flatten() {
+            let found: Vec<(String, &'static str)> = match item["type"].as_str() {
+                Some("fileChange") if !matches!(item["status"].as_str(), Some("failed" | "declined")) => item["changes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| {
+                        let kind = match c["kind"]["type"].as_str() {
+                            Some("add") => "new",
+                            Some("delete") => return None,
+                            _ => "edit",
+                        };
+                        Some((c["path"].as_str()?.to_string(), kind))
+                    })
+                    .collect(),
+                Some("imageGeneration") => item["savedPath"].as_str().filter(|p| !p.is_empty()).map(|p| vec![(p.to_string(), "new")]).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for (p, kind) in found {
+                let p = if std::path::Path::new(&p).is_absolute() { p } else { std::path::Path::new(&t.folder).join(&p).to_string_lossy().into_owned() };
+                match out.iter_mut().find(|o| o.path == p) {
+                    Some(o) => {
+                        o.at = at.clone();
+                        if o.kind != "new" {
+                            o.kind = kind;
+                        }
+                    }
+                    None => out.push(Touch { path: p, kind, at: at.clone() }),
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.at.cmp(&a.at));
+    out
+}
+
+/// 그 세션이 만들거나 고친 파일 목록 (확인했는지, 지금 있는지·크기·보기 종류)
+async fn session_files(State(st): S, axum::extract::Query(q): axum::extract::Query<SidQuery>) -> Response {
+    if !fleet_core::records::valid_sid(&q.sid) {
+        return err(StatusCode::BAD_REQUEST, "세션 번호가 올바르지 않아요");
+    }
+    Json(blocking(move || {
+        let seen = st.db.seen_files(&q.sid);
+        let files: Vec<Value> = session_touches(&st, &q.sid)
+            .into_iter()
+            .map(|t| {
+                let p = std::path::Path::new(&t.path);
+                let meta = std::fs::metadata(p).ok().filter(|m| m.is_file());
+                json!({
+                    "path": t.path, "kind": t.kind, "at": t.at,
+                    "name": p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    "dir": p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
+                    "exists": meta.is_some(), "size": meta.map(|m| m.len()),
+                    "type": fleet_core::artifact::kind_of(&t.path),
+                    "seen": seen.get(&t.path) == Some(&t.at),
+                })
+            })
+            .collect();
+        let unseen = files.iter().filter(|f| f["exists"] == true && f["seen"] == false).count();
+        json!({ "total": files.len(), "unseen": unseen, "files": files })
+    })
+    .await)
+    .into_response()
+}
+
+/// 그 세션이 만들거나 고친 파일인지 (목록에 있는 경로만 열어 준다)
+fn touched(st: &AppState, sid: &str, path: &str) -> Option<fleet_core::live::Touch> {
+    if !fleet_core::records::valid_sid(sid) {
+        return None;
+    }
+    session_touches(st, sid).into_iter().find(|t| t.path == path)
+}
+
+#[derive(Deserialize)]
+struct SessFileQuery {
+    sid: String,
+    path: String,
+}
+
+/// 파일 그대로 (그 세션이 만들거나 고친 파일만, 30MB 까지, HTML 은 떼어 띄우는 머리글)
+async fn session_file_raw(State(st): S, axum::extract::Query(q): axum::extract::Query<SessFileQuery>) -> Response {
+    let r = blocking(move || -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+        touched(&st, &q.sid, &q.path).ok_or((StatusCode::NOT_FOUND, "이 세션이 만들거나 고친 파일이 아니에요".into()))?;
+        let meta = std::fs::metadata(&q.path).ok().filter(|m| m.is_file()).ok_or((StatusCode::NOT_FOUND, "파일이 없어요 (지워졌거나 옮겨졌어요)".into()))?;
+        if meta.len() > 30 * 1024 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "30MB 넘는 파일은 기본 앱으로 열어 주세요".into()));
+        }
+        let bytes = std::fs::read(&q.path).map_err(|e| (StatusCode::NOT_FOUND, format!("읽지 못했어요: {e}")))?;
+        Ok((bytes, fleet_core::artifact::content_type(&q.path)))
+    })
+    .await;
+    match r {
+        Ok((bytes, ct)) => (
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err((code, msg)) => err(code, &msg),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessFileOpen {
+    sid: String,
+    path: String,
+    /// app: 기본 앱으로 열기 · finder: Finder 에서 그 파일이 있는 폴더를 열고 파일을 고른다
+    how: String,
+}
+
+async fn session_file_open(State(st): S, Json(b): Json<SessFileOpen>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            touched(&st, &b.sid, &b.path).ok_or("이 세션이 만들거나 고친 파일이 아니에요")?;
+            let p = std::path::Path::new(&b.path);
+            let mut cmd = std::process::Command::new("open");
+            match (b.how.as_str(), p.is_file()) {
+                ("app", true) => {
+                    cmd.arg(p);
+                }
+                ("finder", true) => {
+                    cmd.arg("-R").arg(p);
+                }
+                // 파일이 없으면 남아 있는 폴더라도 연다
+                ("finder", false) => match p.parent().filter(|d| d.is_dir()) {
+                    Some(d) => {
+                        cmd.arg(d);
+                    }
+                    None => return Err("파일도 폴더도 없어요 (지워졌거나 옮겨졌어요)".into()),
+                },
+                _ => return Err("파일이 없어요 (지워졌거나 옮겨졌어요)".into()),
+            }
+            match cmd.status() {
+                Ok(s) if s.success() => Ok(json!({ "ok": true })),
+                Ok(s) => Err(format!("열지 못했어요 ({s})")),
+                Err(e) => Err(format!("열지 못했어요: {e}")),
+            }
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct SessFilesSeen {
+    sid: String,
+    /// 확인한 파일들 (없으면 지금 목록 전부)
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+}
+
+/// 파일을 확인했다고 적는다 (그 파일의 지금 시각으로: 그 뒤에 또 고치면 다시 미확인)
+async fn session_files_seen(State(st): S, Json(b): Json<SessFilesSeen>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            if !fleet_core::records::valid_sid(&b.sid) {
+                return Err("세션 번호가 올바르지 않아요".into());
+            }
+            let items: Vec<(String, String)> = session_touches(&st, &b.sid)
+                .into_iter()
+                .filter(|t| b.paths.as_ref().is_none_or(|ps| ps.contains(&t.path)))
+                .map(|t| (t.path, t.at))
+                .collect();
+            st.db.mark_files_seen(&b.sid, &items);
+            Ok(json!({ "seen": items.len() }))
+        })
+        .await,
+    )
 }
 
 /// 세션 옆 칸: 프로세스 줄기, 대화 요약, 작업 목록

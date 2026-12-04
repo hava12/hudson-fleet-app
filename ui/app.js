@@ -292,6 +292,24 @@
       body.length > 200 ? h('p', { class: 'sub' }, `${body.length}줄 중 200줄만 보여요`) : null)
   }
 
+  // 파일 미리 보기 (결과물·세션이 만든 파일 같이 쓴다): HTML 은 떼어 띄우고, 마크다운·CSV·글자는 읽어서 그린다
+  function preview(kind, raw, title) {
+    const body = h('div', { class: 'art-body' })
+    if (kind === 'html') body.append(h('iframe', { src: raw, sandbox: 'allow-scripts', title }))
+    else if (kind === 'image') body.append(h('img', { src: raw, alt: title }))
+    else if (kind === 'file') body.append(h('p', { class: 'sub art-none' }, '여기서 미리 볼 수 없는 파일이에요. 기본 앱으로 열어 보세요.'))
+    else {
+      body.append(h('p', { class: 'sub art-none' }, '불러오는 중…'))
+      fetch(raw, { cache: 'no-store' }).then(async (r) => {
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || '읽지 못했어요.')
+        return r.text()
+      }).then((t) => {
+        body.replaceChildren(kind === 'markdown' ? md(t) : kind === 'csv' ? csvTable(t) : h('pre', {}, t.length > 200000 ? `${t.slice(0, 200000)}\n…` : t))
+      }).catch((e) => body.replaceChildren(h('p', { class: 'sub art-none' }, e.message || '읽지 못했어요.')))
+    }
+    return body
+  }
+
   async function openArtifact(id, how) {
     try { await api(`/api/artifacts/${id}/open`, { how }) } catch (e) { toast(e.message) }
   }
@@ -316,17 +334,7 @@
       ? h('select', { 'aria-label': '버전', onchange: (e) => pick(base, Number(e.target.value)) },
           versions.map((v, i) => h('option', { value: v.id, selected: v.id === viewId }, `버전 ${versions.length - i} · ${when(v.created_at)}${v.run_id === base.run_id ? ' (이 실행)' : ''}`)))
       : null
-    const raw = `/api/artifacts/${viewId}/raw`
-    const body = h('div', { class: 'art-body' })
-    if (base.kind === 'html') body.append(h('iframe', { src: raw, sandbox: 'allow-scripts', title: base.path }))
-    else if (base.kind === 'image') body.append(h('img', { src: raw, alt: base.path }))
-    else if (base.kind === 'file') body.append(h('p', { class: 'sub' }, '여기서 미리 볼 수 없는 파일이에요. 기본 앱으로 열어 보세요.'))
-    else {
-      body.append(h('p', { class: 'sub' }, '불러오는 중…'))
-      fetch(raw, { cache: 'no-store' }).then((r) => r.text()).then((t) => {
-        body.replaceChildren(base.kind === 'markdown' ? md(t) : base.kind === 'csv' ? csvTable(t) : h('pre', {}, t.length > 200000 ? `${t.slice(0, 200000)}\n…` : t))
-      }).catch(() => body.replaceChildren(h('p', { class: 'sub' }, '읽지 못했어요.')))
-    }
+    const body = preview(base.kind, `/api/artifacts/${viewId}/raw`, base.path)
     const box = h('div', { class: 'art' },
       tabs,
       h('div', { class: 'art-head' },
@@ -895,7 +903,7 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, tilde: tildeHome, home: null }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()

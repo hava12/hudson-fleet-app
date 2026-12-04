@@ -915,3 +915,49 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .pstrip.wait { background: #2e2545; color: #ddd6fe; }
 .pstrip.wait::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #8b5cf6; animation: pulse 1.2s ease-in-out infinite; }
 .pbar { min-width: 0; overflow: hidden; }
+
+/* 세션이 만들거나 고친 파일: 칸 위 띠·대화 위쪽 버튼 */
+.pfiles { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid #3a3d44; border-radius: 7px; background: none; color: var(--side-ink2); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+.pfiles:hover, .pfiles:focus-visible { color: var(--side-ink); background: #26282d; outline: none; }
+.fbadge { padding: 0 6px; border-radius: 999px; background: var(--blue); color: #fff; font-size: 11px; font-weight: 600; line-height: 17px; }
+.hfiles { display: inline-flex; align-items: center; gap: 6px; }
+/* 파일 창 */
+.fdlg { width: min(1100px, calc(100vw - 32px)); height: min(760px, calc(100vh - 48px)); display: none; flex-direction: column; gap: 10px; padding: 16px 18px; }
+.fdlg[open] { display: flex; }
+.fhead { display: flex; align-items: center; gap: 8px; }
+.fhead h2 { flex: 1; font-size: 17px; margin: 0; }
+.fclose { color: var(--ink2); }
+.fclose:hover { background: var(--soft); color: var(--ink); }
+.fbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fseg { display: inline-flex; border: 1px solid #c4c8ce; border-radius: 8px; overflow: hidden; }
+.fseg button { height: 30px; padding: 0 11px; border: 0; background: #fff; font: inherit; font-size: 13px; color: var(--ink2); cursor: pointer; }
+.fseg button + button { border-left: 1px solid #c4c8ce; }
+.fseg button.on { background: var(--ink); color: #fff; }
+.fbody { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 38%) minmax(0, 1fr); gap: 12px; }
+.flist { margin: 0; padding: 0; list-style: none; overflow-y: auto; border: 1px solid var(--line2); border-radius: 12px; }
+.fnone { margin: 0; padding: 20px; border: 1px dashed var(--line2); border-radius: 12px; }
+.frow { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line2); }
+.frow:last-child { border-bottom: 0; }
+.frow.on { background: #eef3ff; }
+.frow.gone .fname { color: var(--ink3); text-decoration: line-through; }
+.fmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 7px 10px; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.fline { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.fdot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--blue); }
+.fkind { flex: none; padding: 0 6px; border-radius: 5px; font-size: 11px; line-height: 17px; background: var(--soft); color: var(--ink2); }
+.fkind.k-new { background: #e7f6ee; color: #0b6b3a; }
+.fkind.k-edit { background: #eef1f6; color: #3a4a66; }
+.fkind.k-gone { background: #fdecec; color: #9b1c1c; }
+.fdir, .fmeta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--ink3); }
+.fdir { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.facts { flex: none; display: flex; gap: 4px; }
+.fview { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.fview .art-body { flex: 1; min-height: 0; overflow: auto; }
+.fview .art-body iframe { height: 100%; min-height: 420px; }
+.fview .art-body img { display: block; max-width: 100%; margin: 0 auto; }
+.fview .art-body pre { margin: 0; padding: 12px 14px; white-space: pre-wrap; font-size: 12.5px; }
+.fview .art-head code { flex: 1 1 260px; min-width: 0; font-size: 12px; }
+.fempty { align-items: center; justify-content: center; border: 1px dashed var(--line2); border-radius: 12px; }
+.art-none { padding: 16px; margin: 0; }
+@media (max-width: 760px) { .fbody { grid-template-columns: 1fr; grid-template-rows: minmax(160px, 40%) 1fr; } }
+

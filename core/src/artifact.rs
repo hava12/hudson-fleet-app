@@ -35,6 +35,9 @@ pub fn kind_of(path: &str) -> &'static str {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => "image",
         "csv" => "csv",
         "txt" | "json" | "log" | "toml" | "yaml" | "yml" | "xml" | "diff" | "patch" => "text",
+        // 코드·설정 파일도 글자로 보여 준다 (세션이 고친 파일 보기)
+        "rs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "py" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "c" | "h" | "cc" | "cpp" | "hpp"
+        | "cs" | "sh" | "zsh" | "bash" | "css" | "scss" | "sql" | "vue" | "svelte" | "lua" | "ini" | "cfg" | "conf" | "gradle" | "dart" | "r" => "text",
         _ => "file",
     }
 }

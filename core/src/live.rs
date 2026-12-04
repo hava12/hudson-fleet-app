@@ -47,6 +47,91 @@ pub struct Live {
     asking: Mutex<std::collections::HashSet<String>>,
     /// 대화 기록 → (읽은 때의 길이, 모델 정보). 기록이 늘지 않았으면 다시 읽지 않는다 (세션 목록이 2초마다 묻는다)
     models: Mutex<HashMap<PathBuf, (u64, Option<Value>)>>,
+    /// 대화 기록 → 그 세션이 만들거나 고친 파일 (늘어난 만큼만 이어 읽는다)
+    files: Mutex<HashMap<PathBuf, FileScan>>,
+}
+
+/// 세션이 만들거나 고친 파일 하나
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Touch {
+    pub path: String,
+    /// new 새로 만듦 · edit 고침 (만든 뒤 고쳐도 new)
+    pub kind: &'static str,
+    /// 마지막으로 만들거나 고친 때 (대화 기록에 적힌 시각 그대로)
+    pub at: String,
+}
+
+/// 대화 기록 하나를 어디까지 읽었고 무엇을 찾았나
+#[derive(Default)]
+pub struct FileScan {
+    offset: u64,
+    touches: Vec<Touch>,
+    /// 결과를 아직 못 본 파일 도구 부르기: 도구 id → (경로, Write 인지, 시각)
+    pending: HashMap<String, (String, bool, String)>,
+}
+
+impl FileScan {
+    /// 늘어난 줄만 읽어 파일 도구(Write·Edit·MultiEdit·NotebookEdit)와 그 결과를 짝짓는다. 실패한 것은 뺀다
+    fn read(&mut self, path: &Path) {
+        let Ok(mut f) = std::fs::File::open(path) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            *self = FileScan::default();
+        }
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        // 다 쓰인 줄까지만 (마지막 줄은 아직 쓰는 중일 수 있다)
+        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
+        self.offset += end as u64 + 1;
+        for line in String::from_utf8_lossy(&buf[..end]).lines() {
+            if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+            let at = rec["timestamp"].as_str().unwrap_or("").to_string();
+            for item in rec["message"]["content"].as_array().into_iter().flatten() {
+                match item["type"].as_str() {
+                    Some("tool_use") => {
+                        let name = item["name"].as_str().unwrap_or("");
+                        if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+                            continue;
+                        }
+                        let input = &item["input"];
+                        let Some(p) = input["file_path"].as_str().or(input["notebook_path"].as_str()).filter(|p| !p.is_empty()) else { continue };
+                        if let Some(id) = item["id"].as_str() {
+                            self.pending.insert(id.to_string(), (p.to_string(), name == "Write", at.clone()));
+                        }
+                    }
+                    Some("tool_result") => {
+                        let Some((p, write, at)) = item["tool_use_id"].as_str().and_then(|id| self.pending.remove(id)) else { continue };
+                        if item["is_error"] == true {
+                            continue;
+                        }
+                        let text = match &item["content"] {
+                            Value::String(s) => s.clone(),
+                            Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join(" "),
+                            _ => String::new(),
+                        };
+                        // Write 는 결과 글로 새 파일인지 덮어썼는지 안다 ("File created successfully" · "has been updated")
+                        let kind = if write && !text.contains("updated") { "new" } else { "edit" };
+                        match self.touches.iter_mut().find(|t| t.path == p) {
+                            Some(t) => {
+                                t.at = at;
+                                if t.kind != "new" {
+                                    t.kind = kind;
+                                }
+                            }
+                            None => self.touches.push(Touch { path: p, kind, at }),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 impl Default for Live {
@@ -57,7 +142,7 @@ impl Default for Live {
 
 impl Live {
     pub fn new() -> Self {
-        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default(), models: Mutex::default() }
+        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default(), models: Mutex::default(), files: Mutex::default() }
     }
 
     /// 이 앱이 띄워 붙잡고 있는 세션(앱 세션)으로 표시하거나 지운다 (host 가 부른다)
@@ -249,6 +334,36 @@ impl Live {
         let v = model_in(&path);
         g.insert(path, (len, v.clone()));
         v
+    }
+
+    /// 이 세션(과 그 서브에이전트)이 만들거나 고친 파일, 최근 것부터. 같은 파일은 한 줄 (만든 적이 있으면 new)
+    pub fn files_of(&self, sid: &str) -> Vec<Touch> {
+        let Some(path) = self.transcript(sid) else { return Vec::new() };
+        let mut sources = vec![path.clone()];
+        if let Ok(rd) = std::fs::read_dir(path.with_extension("").join("subagents")) {
+            sources.extend(rd.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"))));
+        }
+        let mut g = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<Touch> = Vec::new();
+        for src in sources {
+            let scan = g.entry(src.clone()).or_default();
+            scan.read(&src);
+            for t in &scan.touches {
+                match out.iter_mut().find(|o| o.path == t.path) {
+                    Some(o) => {
+                        if t.at > o.at {
+                            o.at = t.at.clone();
+                        }
+                        if t.kind == "new" {
+                            o.kind = "new";
+                        }
+                    }
+                    None => out.push(t.clone()),
+                }
+            }
+        }
+        out.sort_by(|a, b| b.at.cmp(&a.at));
+        out
     }
 
     /// 서브에이전트: (id, 설명, 끝났는지)
@@ -649,6 +764,53 @@ fn prompt_text(rec: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_files_a_session_wrote_or_edited() {
+        let dir = std::env::temp_dir().join(format!("fleet-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let use_ = |id: &str, name: &str, path: &str, at: &str| {
+            format!(r#"{{"type":"assistant","timestamp":"{at}","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{{"file_path":"{path}"}}}}]}}}}"#)
+        };
+        let res = |id: &str, text: &str, err: bool| {
+            format!(r#"{{"type":"user","message":{{"content":[{{"type":"tool_result","tool_use_id":"{id}","is_error":{err},"content":"{text}"}}]}}}}"#)
+        };
+        let lines = [
+            use_("a", "Write", "/w/new.md", "2026-12-04T01:00:00Z"),
+            res("a", "File created successfully at: /w/new.md", false),
+            use_("b", "Edit", "/w/old.rs", "2026-12-04T01:01:00Z"),
+            res("b", "The file /w/old.rs has been updated.", false),
+            use_("c", "Edit", "/w/bad.rs", "2026-12-04T01:02:00Z"),
+            res("c", "String not found", true),
+            use_("d", "Read", "/w/read.rs", "2026-12-04T01:03:00Z"),
+            res("d", "...", false),
+            use_("e", "Write", "/w/over.txt", "2026-12-04T01:04:00Z"),
+            res("e", "The file /w/over.txt has been updated.", false),
+            use_("f", "Edit", "/w/new.md", "2026-12-04T01:05:00Z"),
+            res("f", "The file /w/new.md has been updated.", false),
+        ];
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let mut scan = FileScan::default();
+        scan.read(&p);
+        let got: Vec<(&str, &str, &str)> = scan.touches.iter().map(|t| (t.path.as_str(), t.kind, t.at.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![("/w/new.md", "new", "2026-12-04T01:05:00Z"), ("/w/old.rs", "edit", "2026-12-04T01:01:00Z"), ("/w/over.txt", "edit", "2026-12-04T01:04:00Z")],
+            "실패한 고치기·읽기는 빼고, 덮어쓴 것은 고침, 만든 뒤 고친 것은 만듦"
+        );
+        // 늘어난 줄만 이어 읽는다 (아직 결과가 안 온 것은 결과가 오면)
+        let more = [use_("g", "Write", "/w/later.md", "2026-12-04T02:00:00Z")];
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all((more.join("\n") + "\n").as_bytes()).unwrap();
+        scan.read(&p);
+        assert_eq!(scan.touches.len(), 3);
+        f.write_all((res("g", "File created successfully at: /w/later.md", false) + "\n").as_bytes()).unwrap();
+        scan.read(&p);
+        assert_eq!(scan.touches.last().map(|t| (t.path.as_str(), t.kind)), Some(("/w/later.md", "new")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn renames_a_closed_session() {
