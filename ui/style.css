@@ -897,11 +897,14 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .parch { display: flex; flex-direction: column; gap: 4px; }
 .parch-notes { margin-left: 18px; padding-left: 12px; border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
 
-/* 왼쪽 세션 목록의 LLM 표시 (에이전트 색) */
-.stag { display: inline-flex; align-items: center; gap: 4px; height: 17px; margin-right: 6px; padding: 0 6px; border-radius: 5px; font-size: 11px; font-weight: 700; color: #fff; vertical-align: 1px; white-space: nowrap; }
-.stag.ag-claude { background: var(--ag-claude); }
-.stag.ag-codex { background: var(--ag-codex); }
-.stag-m { font-weight: 500; opacity: .92; }
+/* 왼쪽 세션 목록의 LLM 표시: 대화창 위쪽 칩(.agchip)과 같은 모양 — 둥근 테두리 + 에이전트 색 점 */
+.stag { display: inline-flex; align-items: center; gap: 5px; height: 18px; margin-right: 6px; padding: 0 8px 0 7px; border-radius: 999px; border: 1px solid var(--c-line); background: #fff; font-size: 11.5px; font-weight: 500; color: var(--ink2); vertical-align: 1px; white-space: nowrap; }
+.stag::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; }
+.stag.ag-claude { border-color: rgba(217, 119, 87, .55); }
+.stag.ag-claude::before { background: var(--ag-claude); }
+.stag.ag-codex { border-color: rgba(16, 163, 127, .6); }
+.stag.ag-codex::before { background: var(--ag-codex); }
+.stag-m { font-weight: 400; color: var(--ink3); }
 /* 도우미(다른 세션)의 답을 기다리는 중 */
 .sdot.g-inner { background: #8b5cf6; box-shadow: 0 0 0 3px rgba(139, 92, 246, .25); }
 .pill.g-inner { background: #ede9fe; color: #5b21b6; }
