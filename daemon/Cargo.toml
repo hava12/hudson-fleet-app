@@ -17,4 +17,6 @@ axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+# Claude Code 설정 파일을 키 순서 그대로 고치려고 (도우미 알림 훅)
+indexmap = { version = "2.14", features = ["serde"] }

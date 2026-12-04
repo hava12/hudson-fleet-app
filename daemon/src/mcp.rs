@@ -5,6 +5,8 @@
 //! - 기존과 달리 앱 서버를 거치지 않고 같은 DB 에 바로 적는다. 앱이 꺼져 있어도 기록된다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
+//! - 앱이 띄운 Codex 도 이 도구를 쓴다: 앱이 `-c mcp_servers.hudson-fleet.*` 로 넘기며 HUDSON_FLEET_MCP_AGENT=codex 와
+//!   그 세션 id(HUDSON_FLEET_MCP_SID)를 준다. 그때는 도우미 도구만 보인다 (작업 기록은 Claude Code 세션 기준이라).
 //! - 도우미 도구(helper_*)는 앱이 도우미 터미널에 입력해야 해서 앱 서버(127.0.0.1:포트)에 묻는다. 앱이 꺼져 있으면 쓸 수 없다.
 
 use crate::Config;
@@ -17,6 +19,12 @@ use std::{
 
 const TOOLS: &str = include_str!("mcp_tools.json");
 
+/// 앱이 띄운 Codex 에 주는 규칙 (도우미 도구만)
+const CODEX_RULES: &str = "hudson-fleet 도우미 — 사용자가 hudson-fleet 앱에서 이 세션에 도우미(다른 에이전트 세션, 예: 코드 리뷰를 맡는 Claude Code)를 연결해 두었으면, \
+그 역할에 맞는 일은 helper_ask 로 맡기고 돌아온 답·파일 경로로 이어서 일한다. 어떤 도우미가 있는지는 helper_list 로 본다. \
+도우미에게 보내는 말은 그 세션이 이 대화를 모른다고 보고 필요한 것(무엇을, 형식, 저장할 곳 등)을 다 적는다. \
+오래 걸려 \"아직 일하는 중\" 이 오면 helper_wait 로 이어서 기다린다.";
+
 /// 표준 입력이 닫힐 때까지 요청에 답한다.
 pub fn run(cfg: &Config) -> ExitCode {
     let spec: Value = match serde_json::from_str(TOOLS) {
@@ -26,6 +34,25 @@ pub fn run(cfg: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // 앱이 띄운 Codex: 도우미 도구만, 규칙도 도우미 것만
+    let codex = std::env::var("HUDSON_FLEET_MCP_AGENT").is_ok_and(|a| a == "codex");
+    let tools: Value = if codex {
+        json!(spec["tools"].as_array().into_iter().flatten().filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("helper_"))).collect::<Vec<_>>())
+    } else {
+        spec["tools"].clone()
+    };
+    let instructions: Value = if codex {
+        json!(CODEX_RULES)
+    } else {
+        spec["instructions"].clone()
+    };
+    // 이 세션에 연결된 도우미 (세션이 시작될 때 기준): 규칙 글과 helper_ask 설명에 덧붙여 Claude 가 helper_list 없이도 바로 알게 한다.
+    // 앱이 꺼져 있거나 세션을 못 찾거나 도우미가 없으면 덧붙이지 않는다 (그 뒤에 연결한 것은 [도우미 알림] 훅이 말할 때마다 알린다)
+    let note = my_session().and_then(|sid| helpers_note(cfg.port, &sid));
+    if let Ok(path) = std::env::var("HUDSON_FLEET_MCP_DEBUG") {
+        let _ = std::fs::write(path, format!("sid={:?}\nnote={:?}\n", my_session(), note));
+    }
+    let (instructions, tools) = with_helpers_note(instructions, tools, note.as_deref());
     let _ = std::fs::create_dir_all(&cfg.data_dir);
     let db = Db::open(&cfg.data_dir.join("fleet.db")).map_err(|e| format!("기록 DB 를 열지 못했습니다: {e}"));
     let stdin = std::io::stdin();
@@ -44,10 +71,10 @@ pub fn run(cfg: &Config) -> ExitCode {
             "initialize" => ok(&id, json!({
                 "protocolVersion": params.get("protocolVersion").cloned().unwrap_or_else(|| json!("2025-06-18")),
                 "capabilities": { "tools": {} },
-                "instructions": spec["instructions"],
+                "instructions": instructions,
                 "serverInfo": { "name": "hudson-fleet", "version": fleet_core::VERSION },
             })),
-            "tools/list" => ok(&id, json!({ "tools": spec["tools"] })),
+            "tools/list" => ok(&id, json!({ "tools": tools })),
             "tools/call" => {
                 let (text, is_error) = call(db.as_ref(), cfg.port, &params);
                 ok(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
@@ -75,6 +102,9 @@ fn call(db: Result<&Db, &String>, port: u16, p: &Value) -> (String, bool) {
     let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
     if name.starts_with("helper_") {
         return helper_call(port, &sid, name, &args);
+    }
+    if std::env::var("HUDSON_FLEET_MCP_AGENT").is_ok_and(|a| a == "codex") {
+        return (format!("{name} 은 Claude Code 세션에서만 써요"), true);
     }
     let db = match db {
         Ok(db) => db,
@@ -155,6 +185,40 @@ fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
         _ => Err(format!("없는 도구: {name}")),
     };
     r.unwrap_or_else(|e| (e, true))
+}
+
+/// 이 세션에 연결된 도우미를 Claude 에게 알리는 글 (세션 시작 때의 규칙·도구 설명, 말할 때마다의 [도우미 알림] 훅).
+/// 도우미가 없거나 앱이 꺼져 있으면 None
+pub(crate) fn helpers_note(port: u16, sid: &str) -> Option<String> {
+    let v = app_http(port, "GET", &format!("/api/helpers?sid={sid}"), None, 2).ok()?;
+    helpers_note_text(&v)
+}
+
+fn helpers_note_text(v: &Value) -> Option<String> {
+    let links = v["links"].as_array().filter(|l| !l.is_empty())?;
+    let list: Vec<String> = links
+        .iter()
+        .map(|l| {
+            let who = l["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("도우미 세션");
+            let state = if l["alive"].as_bool() == Some(true) { "열려 있음" } else { "꺼져 있으면 부탁할 때 띄움" };
+            format!("role \"{}\" → {who} ({}, {state})", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("codex"))
+        })
+        .collect();
+    Some(format!(
+        "이 세션에 연결된 도우미가 있다: {}. 그 역할에 맞는 일(예: 그림 그리기는 그림 도우미)은 mcp__hudson-fleet__helper_ask 로 그 도우미에게 맡기고, 돌아온 답·파일 경로로 이어서 일한다. 도우미는 이 대화를 모르니 부탁에 필요한 것을 다 적는다.",
+        list.join("; ")
+    ))
+}
+
+/// 세션 시작 때 받은 도우미 글을 규칙 끝과 helper_ask 설명 끝에 덧붙인다
+fn with_helpers_note(instructions: Value, mut tools: Value, note: Option<&str>) -> (Value, Value) {
+    let Some(n) = note else { return (instructions, tools) };
+    let instructions = json!(format!("{}\n\n지금 이 세션에 연결된 도우미 (hudson-fleet 앱): {n}", instructions.as_str().unwrap_or("")));
+    if let Some(t) = tools.as_array_mut().and_then(|a| a.iter_mut().find(|t| t["name"] == "helper_ask")) {
+        let d = t["description"].as_str().unwrap_or("").to_string();
+        t["description"] = json!(format!("{d}\n\n{n}"));
+    }
+    (instructions, tools)
 }
 
 fn helper_list_text(v: &Value) -> String {
@@ -305,5 +369,21 @@ mod tests {
         let t = super::helper_list_text(&v);
         assert!(t.contains("role \"그림 그리기\"") && t.contains("프리셋으로 띄움"));
         assert!(super::helper_list_text(&serde_json::json!({ "links": [] })).contains("연결된 도우미가 없어요"));
+    }
+
+    #[test]
+    fn tells_claude_about_this_sessions_helpers_at_start() {
+        let v = serde_json::json!({ "links": [{ "role": "그림 그리기", "title": "그림 그리기 도우미", "agent": "codex", "alive": true }] });
+        let note = super::helpers_note_text(&v).unwrap();
+        assert!(note.contains("role \"그림 그리기\" → 그림 그리기 도우미 (codex, 열려 있음)") && note.contains("helper_ask"));
+        assert!(super::helpers_note_text(&serde_json::json!({ "links": [] })).is_none());
+        let tools = serde_json::json!([{ "name": "task_start", "description": "a" }, { "name": "helper_ask", "description": "맡긴다." }]);
+        let (ins, tools) = super::with_helpers_note(serde_json::json!("규칙"), tools, Some(&note));
+        assert!(ins.as_str().unwrap().starts_with("규칙\n\n지금 이 세션에 연결된 도우미"));
+        assert!(tools[1]["description"].as_str().unwrap().starts_with("맡긴다.\n\n이 세션에 연결된 도우미가 있다"));
+        assert_eq!(tools[0]["description"], "a");
+        // 도우미가 없으면 그대로
+        let (ins, _) = super::with_helpers_note(serde_json::json!("규칙"), serde_json::json!([]), None);
+        assert_eq!(ins, "규칙");
     }
 }

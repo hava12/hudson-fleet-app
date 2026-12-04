@@ -94,6 +94,14 @@ fn hooks(app: &AppHandle) -> Hooks {
 }
 
 fn main() {
+    // Claude Code 훅이 `hook prompt` 로 부르면 창 없이 그 세션의 도우미만 알리고 끝난다
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        let which = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(match hudson_fleet::hook::run(&Config::from_env(), &which) {
+            c if c == std::process::ExitCode::SUCCESS => 0,
+            _ => 1,
+        });
+    }
     // 플러그인이 이 실행 파일을 `mcp` 로 띄우면 창 없이 작업 기록 도구로만 돈다
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         std::process::exit(match hudson_fleet::mcp::run(&Config::from_env()) {

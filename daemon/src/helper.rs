@@ -1,13 +1,16 @@
-//! 도우미: 사람이 Claude 세션에 다른 에이전트 세션(Codex 앱 터미널 등)을 "도우미"로 연결해 두면,
+//! 도우미: 사람이 세션에 다른 에이전트 세션(앱 터미널의 Codex·Claude Code)을 "도우미"로 연결해 두면,
 //! Claude 가 작업 기록 도구(MCP)의 helper_ask 로 부탁하고, 앱이 그 도우미 터미널에 입력한 뒤 답과 만든 그림 경로를 돌려준다.
 //!
 //! - 연결은 기록 폴더의 helpers.json 에 적는다: {id, owner(부탁하는 세션), role(역할 이름), sid(도우미 세션), preset(꺼져 있으면 띄울 프리셋)}
 //! - 부탁은 메모리에 둔다 (앱을 다시 켜면 사라짐). 1초마다 한 걸음씩 나아간다:
 //!   queued(차례) → starting(도우미 띄우는 중) → sent(보냄) → working(일하는 중) / waiting(도우미가 허락·믿기를 기다림) → done · failed · cancelled
 //! - 한 도우미에는 한 번에 부탁 하나. 도우미 화면이 쉬는 중(일하는 중 줄·메뉴가 없고 입력창이 보임)일 때 보낸다.
-//! - 끝남: 보낸 뒤 화면이 몇 초 동안 쉬는 중이고, 보낸 뒤에 시작한 Codex 차례가 있으면 그 차례의 답과 만든 그림을 모은다.
+//! - 끝남: 보낸 뒤 몇 초 동안 쉬는 중이고 답이 있으면 모은다. Codex 도우미는 보낸 뒤에 시작한 Codex 차례의 답과 만든 그림,
+//!   Claude Code 도우미는 대화 기록에서 그 부탁 글 뒤의 Claude 답. 쉬는 중은 Codex 는 화면, Claude Code 는 Claude Code 가 알려 준 상태로 본다.
+//! - Codex 가 부르는 쪽일 수도 있다: 앱이 띄운 Codex 에는 도우미 도구가 붙는다 (lib.rs codex_mcp_args).
+//! - 서로를 기다리게 되는 부탁(A 가 B 를 기다리는데 B 가 A 에게 부탁)은 받지 않는다.
 
-use super::{AppState, TermStartBody, busy_on_screen, codex_thread, menu_on_screen, open_term, which};
+use super::{AppState, TermStartBody, busy_on_screen, codex_thread, menu_on_screen, open_term, term_group, which};
 use fleet_core::term::TermInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -165,8 +168,14 @@ impl Helpers {
             None => None,
         }
         .ok_or_else(|| format!("어느 도우미에게 맡길지 role 로 정해 주세요: {}", mine.iter().map(|l| l.role.as_str()).collect::<Vec<_>>().join(", ")))?;
+        let mut asks = lock(&self.asks);
+        if let Some(target) = link.sid.as_deref()
+            && waits_on(&asks, target, owner)
+        {
+            return Err(format!("도우미 \"{}\" 는 지금 이 세션의 일을 기다리는 중이라(서로 부탁하면 둘 다 멈춰요) 부탁할 수 없어요. 이 일은 직접 해 주세요", link.role));
+        }
         let id = self.seq.fetch_add(1, Ordering::SeqCst);
-        lock(&self.asks).push(Ask {
+        asks.push(Ask {
             id,
             owner: owner.to_string(),
             owner_title: owner_title.to_string(),
@@ -185,6 +194,31 @@ impl Helpers {
             launched: None,
         });
         Ok(id)
+    }
+
+    /// 시험용: 부탁을 직접 넣는다
+    #[cfg(test)]
+    fn push_test(&self, owner: &str, helper: &str) {
+        let mut a = Ask {
+            id: self.seq.fetch_add(1, Ordering::SeqCst),
+            owner: owner.into(),
+            owner_title: String::new(),
+            link: String::new(),
+            role: String::new(),
+            helper: Some(helper.into()),
+            message: "x".into(),
+            status: "working",
+            created: now(),
+            sent: Some(now()),
+            done: None,
+            answer: None,
+            images: Vec::new(),
+            error: None,
+            calm: 0,
+            launched: None,
+        };
+        a.calm = 0;
+        lock(&self.asks).push(a);
     }
 
     pub fn get(&self, id: u64) -> Option<Ask> {
@@ -235,6 +269,22 @@ impl Helpers {
     }
 }
 
+/// from 세션이 (부탁을 따라가) who 세션을 기다리는 중인가: from 이 한 부탁의 도우미, 그 도우미가 한 부탁의 도우미 … 에 who 가 있나
+fn waits_on(asks: &[Ask], from: &str, who: &str) -> bool {
+    let mut todo = vec![from.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(x) = todo.pop() {
+        if x == who {
+            return true;
+        }
+        if !seen.insert(x.clone()) {
+            continue;
+        }
+        todo.extend(asks.iter().filter(|a| a.active() && a.owner == x).filter_map(|a| a.helper.clone()));
+    }
+    false
+}
+
 /// 1초마다: 도는 부탁을 한 걸음씩
 pub fn tick(st: &AppState) {
     let active: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
@@ -254,9 +304,22 @@ fn fail(mut a: Ask, why: &str) -> Ask {
     a
 }
 
-/// 도우미 화면이 입력을 받을 수 있나 (입력창 안내가 보이고, 일하는 중·메뉴가 아님)
+/// Codex 도우미 화면이 입력을 받을 수 있나 (입력창 안내가 보이고, 일하는 중·메뉴가 아님)
 fn ready(screen: &str) -> bool {
     !busy_on_screen(screen) && !menu_on_screen(screen) && (screen.contains("for shortcuts") || screen.contains("Ask Codex"))
+}
+
+/// 도우미가 입력을 받을 수 있나: Codex 는 화면, Claude Code 는 쉬는 중 상태 + 입력창(❯)이 보이고 메뉴가 아님
+fn helper_ready(st: &AppState, t: &TermInfo, screen: &str) -> bool {
+    if t.agent == "codex" {
+        return ready(screen);
+    }
+    term_group(st, t) == "idle" && !busy_on_screen(screen) && !menu_on_screen(screen) && screen.lines().any(|l| l.trim_start().starts_with('❯'))
+}
+
+/// 도우미가 일하는 중인가 (Codex 는 화면의 일하는 중 줄, Claude Code 는 그 줄이나 Claude Code 가 알려 준 상태)
+fn helper_busy(st: &AppState, t: &TermInfo, screen: &str) -> bool {
+    busy_on_screen(screen) || (t.agent != "codex" && term_group(st, t) == "work")
 }
 
 fn step(st: &AppState, mut a: Ask) -> Ask {
@@ -266,7 +329,9 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     let Some(link) = st.helpers.links().into_iter().find(|l| l.id == a.link) else {
         return fail(a, "도우미 연결이 없어졌어요");
     };
-    let term: Option<TermInfo> = a.helper.clone().or(link.sid.clone()).and_then(|s| st.terms.by_sid(&s)).filter(|t| t.alive);
+    // 보내기 전에는 지금 연결된 도우미(사람이 그 사이 다시 연결했을 수 있음), 보낸 뒤에는 보낸 그 도우미
+    let pick = if a.sent.is_none() { link.sid.clone().or(a.helper.clone()) } else { a.helper.clone() };
+    let term: Option<TermInfo> = pick.and_then(|s| st.terms.by_sid(&s)).filter(|t| t.alive);
     if a.sent.is_none() {
         // 아직 보내기 전: 도우미를 찾거나 띄우고, 쉬는 중일 때 보낸다
         let Some(t) = term else {
@@ -304,7 +369,7 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
             a.calm = 0;
             return a;
         }
-        if !ready(&screen) {
+        if !helper_ready(st, &t, &screen) {
             if a.status == "waiting" {
                 a.status = if a.launched.is_some() { "starting" } else { "queued" };
             }
@@ -334,7 +399,7 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         a.calm = 0;
         return a;
     }
-    if busy_on_screen(&screen) {
+    if helper_busy(st, &t, &screen) {
         a.status = "working";
         a.calm = 0;
         return a;
@@ -344,7 +409,8 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     if now() - sent < 4 || a.calm < 3 {
         return a;
     }
-    match collect(st, &t, sent) {
+    let found = if t.agent == "codex" { collect(st, &t, sent) } else { collect_claude(st, &t, &a.owner_title) };
+    match found {
         Some((answer, images)) => {
             a.answer = Some(answer);
             a.images = images;
@@ -357,11 +423,21 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     }
 }
 
-/// 보낸 뒤에 시작한 도우미의 차례들 → (답, 만든 그림). 차례가 아직 없으면 None
-fn collect(st: &AppState, t: &TermInfo, sent: i64) -> Option<(String, Vec<String>)> {
-    if t.agent != "codex" {
+/// Claude Code 도우미: 대화 기록에서 마지막 "[<부탁한 세션> 세션의 부탁] …" 글 뒤의 Claude 답 → (답, 그림 없음). 아직 없으면 None
+fn collect_claude(st: &AppState, t: &TermInfo, owner_title: &str) -> Option<(String, Vec<String>)> {
+    let sid = t.sid.as_deref()?;
+    let events = st.live.activity(sid, 300);
+    let prefix = format!("[{owner_title} 세션의 부탁]");
+    let at = events.iter().rposition(|e| e.kind == "user" && e.text.trim_start().starts_with(&prefix))?;
+    let texts: Vec<&str> = events[at + 1..].iter().filter(|e| e.kind == "text" || e.kind == "result").map(|e| e.text.trim()).filter(|t| !t.is_empty()).collect();
+    if texts.is_empty() {
         return None;
     }
+    Some((fleet_core::records::cut(&texts.join("\n\n"), 8000), Vec::new()))
+}
+
+/// Codex 도우미: 보낸 뒤에 시작한 차례들 → (답, 만든 그림). 차례가 아직 없으면 None
+fn collect(st: &AppState, t: &TermInfo, sent: i64) -> Option<(String, Vec<String>)> {
     let program = which("codex")?;
     let thread = codex_thread(st, t)?;
     let turns = st.codex.turns(&program, &thread, 8).ok()?;
@@ -433,7 +509,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 (_, Some(s)) => st.db.my_title(s).filter(|x| !x.is_empty()).unwrap_or_else(|| st.live.title_of(s)),
                 _ => String::new(),
             };
-            let group = t.map(|t| super::screen_group(st, t, "idle")).unwrap_or("closed");
+            let group = t.map(|t| term_group(st, t)).unwrap_or("closed");
             json!({
                 "id": l.id, "role": l.role, "sid": l.sid, "preset": l.preset,
                 "preset_name": l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p)).map(|x| x.name.clone()),
@@ -442,7 +518,10 @@ pub fn view(st: &AppState, sid: &str) -> Value {
         })
         .collect();
     let (asks, incoming) = st.helpers.asks_of(sid);
-    json!({ "links": links, "asks": asks, "incoming": incoming })
+    // 이 세션이 도우미 도구를 쓸 수 있나: Claude Code 는 작업 기록 도구 연결로, 앱이 띄운 Codex 는 실행 인자로 붙는다
+    let me = terms.iter().find(|t| t.alive && t.sid.as_deref() == Some(sid));
+    let can_call = me.is_none_or(|t| t.agent != "codex" || t.cmd.iter().any(|c| c.starts_with("mcp_servers.hudson-fleet.")));
+    json!({ "links": links, "asks": asks, "incoming": incoming, "can_call": can_call })
 }
 
 #[cfg(test)]
@@ -474,6 +553,24 @@ mod tests {
         assert_eq!((mine.len(), got.len()), (1, 0));
         h.unlink(&id).unwrap();
         assert!(h.unlink(&id).is_err());
+    }
+
+    #[test]
+    fn refuses_asks_that_would_wait_on_each_other() {
+        let dir = std::env::temp_dir().join(format!("fleet-helper-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Helpers::new(&dir);
+        let (a, b, c) = ("aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222", "cccccccc-3333-4333-8333-333333333333");
+        h.link(b, "리뷰", Some(a.into()), None).unwrap(); // B 가 A 를 도우미로
+        h.link(c, "그림", Some(b.into()), None).unwrap(); // C 가 B 를 도우미로
+        // A 가 B 를 기다리는 중 (A → B 부탁이 도는 중)
+        h.push_test(a, b);
+        // B 가 A 에게 부탁하면 서로 기다림
+        assert!(h.ask(b, "B", Some("리뷰"), "봐 줘").unwrap_err().contains("기다리는 중"));
+        // C 가 B 에게 부탁하는 것은 괜찮다 (B 는 C 를 기다리지 않음)
+        assert!(h.ask(c, "C", Some("그림"), "그려 줘").is_ok());
+        assert!(!waits_on(&lock(&h.asks), b, c));
     }
 
     #[test]

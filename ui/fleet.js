@@ -1590,9 +1590,9 @@ window.HFViews = (() => {
     const nowS = Date.now() / 1000
     const asks = (hp.asks || []).filter((a) => askActive(a) || (!dismissed.has(a.id) && nowS - (a.done || a.created) < 900)).slice(0, 4)
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
-    // Claude 세션만 도우미를 둔다 (Codex 세션은 도우미가 되는 쪽)
-    const canOwn = d.agent !== 'codex' && d.kind !== 'auto' && (d.live || links.length)
-    const sig = JSON.stringify([d.sid, canOwn, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed], Math.floor(nowS / 5)])
+    // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
+    const canOwn = d.kind !== 'auto' && (d.live || links.length)
+    const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed], Math.floor(nowS / 5)])
     if (box.dataset.sig === sig) return
     box.dataset.sig = sig
     const rows = []
@@ -1607,7 +1607,8 @@ window.HFViews = (() => {
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
         } }, '×'))
       rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...links.map(chip),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => linkHelper(d.sid) }, '+ 도우미 연결')))
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => linkHelper(d.sid, d.agent) }, '+ 도우미 연결'),
+        hp.can_call === false && links.length ? h('span', { class: 'sherr' }, '이 Codex 세션은 도우미 도구 없이 띄워졌어요. 터미널을 닫았다 다시 열면(앱을 다시 켜면) 부탁할 수 있어요') : null))
     }
     for (const a of asks) {
       const act = askActive(a)
@@ -1638,24 +1639,31 @@ window.HFViews = (() => {
     box.replaceChildren(...rows)
   }
 
-  // [+ 도우미 연결]: 열린 Codex 세션이나 꺼져 있을 때 띄울 Codex 프리셋을 역할 이름과 함께
-  async function linkHelper(owner) {
-    const presets = (await loadPresets()).filter((p) => p.agent === 'codex')
-    const open = sst.list.filter((x) => x.live && x.term && x.agent === 'codex' && x.sid !== owner)
+  // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께
+  async function linkHelper(owner, ownerAgent) {
+    const AG = { claude: 'Claude Code', codex: 'Codex' }
+    const me = AG[ownerAgent] || 'Claude Code'
+    const presets = await loadPresets()
+    const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner)
+    // 다른 에이전트를 먼저 (Claude → Codex, Codex → Claude 가 흔한 짝)
+    const other = (x) => ((x.agent || 'claude') === (ownerAgent || 'claude') ? 1 : 0)
+    open.sort((a, b) => other(a) - other(b))
+    presets.sort((a, b) => other(a) - other(b))
     const r = await HF.ask({
       title: '도우미 연결', wide: true, ok: '연결',
-      body: '이 세션(Claude)이 일을 맡길 Codex 세션을 연결해요. Claude 는 역할에 맞는 일(예: 그림)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답과 만든 그림 파일 경로를 Claude 에게 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.',
+      body: `이 세션(${me})이 일을 맡길 다른 세션을 연결해요. ${me} 는 역할에 맞는 일(예: 그림, 코드 리뷰)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답(Codex 가 그림을 만들면 그 파일 경로도)을 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.`,
       fields: [
-        { label: '역할 이름 (Claude 에게 보여요)', value: '', placeholder: '예: 그림 그리기' },
-        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '열린 Codex 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${lastDir(x.cwd)}` }))], value: open[0]?.sid || '' },
-        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (Codex 프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: p.name }))], value: presets[0]?.id || '',
-          note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 프리셋으로 이 세션의 폴더에 Codex 를 띄워요.' },
+        { label: `역할 이름 (${me} 에게 보여요)`, value: '', placeholder: ownerAgent === 'codex' ? '예: 코드 리뷰' : '예: 그림 그리기' },
+        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: open[0]?.sid || '' },
+        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: `${p.name} · ${AG[p.agent] || p.agent}` }))], value: presets[0]?.id || '',
+          note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 프리셋으로 이 세션의 폴더에 띄워요.' },
       ],
     })
     if (!r) return
     const [role, sid, preset] = r
     try { await HF.api('/api/helper/link', { owner, role, sid: sid || null, preset: preset || null }); HF.toast('도우미를 연결했어요'); sst.refresh() } catch (e) { HF.toast(e.message) }
   }
+
 
   // 대화 칸의 말 목록·묻는 것·입력창 (한 칸 보기와 여러 칸의 대화 모드가 같이 쓴다)
   function renderChatBody(c, d, termId) {
@@ -2689,6 +2697,56 @@ window.HFViews = (() => {
         h('div', {}, h('dt', {}, '버전'), h('dd', { class: 'mono' }, dirs.version))))
   }
 
+  // [도우미 알림]: Claude Code 훅(UserPromptSubmit)으로 사람이 말을 보낼 때마다, 그 세션에 연결된 도우미를 Claude 에게 알린다.
+  // 켜고 끄는 것은 Claude Code 사용자 설정(~/.claude/settings.json)의 한 줄이라 사람이 버튼으로 정한다
+  let hook = null
+  let hookBusy = false
+  const HOOK_STATE = {
+    on: ['on', '켜짐', '사람이 말을 보낼 때마다, 그 세션에 연결된 도우미가 있으면 Claude 에게 알려요. 방금 연결한 도우미도 다음 말부터 바로 써요.'],
+    elsewhere: ['warn', '다른 곳을 가리킴', '다른 위치의 이 앱이 훅으로 등록돼 있어요. 앱을 옮겼거나 개발용으로 넣은 것일 수 있어요. [다시 켜기]를 누르면 이 앱으로 바꿔요.'],
+    off: ['off', '꺼짐', '켜면 사람이 말을 보낼 때마다, 그 세션에 도우미가 연결돼 있을 때만 "연결된 도우미: 그림 그리기 → Codex" 같은 한 줄을 Claude 에게 덧붙여요. 꺼져 있어도 세션이 시작될 때는 작업 기록 도구가 알려요.'],
+  }
+  async function loadHook() { try { hook = await HF.api('/api/hook') } catch { /* 그대로 */ } }
+  async function hookAction(action) {
+    const file = hook?.file ? tilde(hook.file, dirs?.home) : '~/.claude/settings.json'
+    const yes = await HF.ask(action === 'off'
+      ? { title: '도우미 알림을 끌까요?', body: `Claude Code 사용자 설정(${file})에서 이 앱의 훅 한 줄만 빼요. 다른 설정은 그대로예요.`, ok: '끄기', danger: true }
+      : { title: 'Claude Code 에 도우미 알림 훅을 넣을까요?', body: `Claude Code 사용자 설정(${file})의 hooks.UserPromptSubmit 에 한 줄을 더해요. 다른 설정은 글자 그대로 두고, 바꾸기 전 설정은 앱 기록 폴더에 복사해 둬요.\n넣을 명령: ${hook?.command || '(이 앱) hook prompt'}`, ok: hook?.state === 'elsewhere' ? '다시 켜기' : '켜기' })
+    if (!yes) return
+    hookBusy = true
+    renderHook()
+    try {
+      hook = await HF.api('/api/hook', { action })
+      HF.toast(action === 'on' ? '도우미 알림을 켰어요. 열려 있는 세션도 다음 말부터 알려요.' : '도우미 알림을 껐어요')
+    } catch (e) { HF.toast(e.message); await loadHook() }
+    hookBusy = false
+    renderHook()
+  }
+  function renderHook() {
+    const box = document.getElementById('settings-hook')
+    if (!box) return
+    const { h } = HF
+    if (!hook) { box.replaceChildren(h('h2', { id: 'settings-hook-title' }, '도우미 알림'), h('p', { class: 'sub' }, '확인 중…')); return }
+    if (!HF.changed('settings-hook', JSON.stringify([hook, hookBusy]))) return
+    const [tone, label, text] = HOOK_STATE[hook.state] || ['off', hook.state, '']
+    const btn = (action, name, cls) => h('button', { class: cls, type: 'button', disabled: hookBusy, onclick: () => hookAction(action) }, hookBusy ? '처리 중…' : name)
+    const acts = hook.state === 'on' ? [btn('off', '끄기', 'btn ghost')] : hook.state === 'elsewhere' ? [btn('on', '다시 켜기', 'btn'), btn('off', '끄기', 'btn ghost')] : [btn('on', '켜기', 'btn')]
+    box.replaceChildren(
+      h('div', { class: 'dhead' }, h('h2', { id: 'settings-hook-title' }, '도우미 알림 (Claude Code 훅)'), h('span', { class: `pill mcp-${tone}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), label)),
+      h('p', { class: 'mcp-text' }, text),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, '이 앱의 명령'), h('dd', { class: 'mono' }, hook.command)),
+        hook.current && hook.current !== hook.command ? h('div', {}, h('dt', {}, '지금 등록된 명령'), h('dd', { class: 'mono' }, hook.current)) : null,
+        h('div', {}, h('dt', {}, '설정 파일'), h('dd', { class: 'mono' }, tilde(hook.file, dirs?.home)))),
+      h('div', { class: 'acts' }, acts),
+      h('details', { class: 'tmore' }, h('summary', {}, '무엇을 하나요'),
+        h('ul', {},
+          h('li', {}, '켜기: Claude Code 사용자 설정의 hooks.UserPromptSubmit 에 "(이 앱) hook prompt" 를 더해요. 같은 것이 있으면 바꿔요.'),
+          h('li', {}, '사람이 말을 보낼 때마다 Claude Code 가 이 명령을 불러, 그 세션에 연결된 도우미가 있으면 한 줄을 Claude 에게 덧붙여요. 도우미가 없거나 앱이 꺼져 있으면 아무것도 덧붙이지 않아요.'),
+          h('li', {}, '세션이 시작될 때는 켜지 않아도 작업 기록 도구가 그 세션의 도우미를 알려요. 이 훅은 그 뒤에 연결한 도우미까지 바로 알게 해요.'),
+          h('li', {}, '끄기: 이 앱의 한 줄만 빼요. 바꾸기 전 설정은 앱 기록 폴더의 claude-settings.before-hook.json 에 남아요.'))))
+  }
+
   const settings = {
     async tick() {
       renderSettings()
@@ -2696,6 +2754,8 @@ window.HFViews = (() => {
       renderDirs()
       await loadMcp(false)
       renderSettings()
+      await loadHook()
+      renderHook()
     },
   }
 

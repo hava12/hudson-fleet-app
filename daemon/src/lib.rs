@@ -35,6 +35,7 @@ use tokio::{
 };
 
 mod helper;
+pub mod hook;
 pub mod mcp;
 pub mod mcp_link;
 
@@ -111,6 +112,8 @@ struct AppState {
     on_session: Option<ApprovalHook>,
     /// [MCP 연결]: 작업 기록 도구를 Claude Code 에 등록
     mcp_link: mcp_link::McpLink,
+    /// [도우미 알림]: Claude Code 훅으로 말할 때마다 연결된 도우미를 알림
+    hook_link: hook::HookLink,
 }
 
 type S = State<Arc<AppState>>;
@@ -206,6 +209,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let engine = Arc::new(Engine::new(db.clone(), runner.clone(), cfg.jobs_dir.clone(), hooks));
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
+    let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
     // 앱 터미널: 다시 켤 때 이어 열 세션을 기록 폴더의 terms.json 에 적어 둔다
@@ -230,6 +234,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         watcher,
         on_session,
         mcp_link,
+        hook_link,
     });
     Ok(Start::Ready(Server { listener, state }))
 }
@@ -386,6 +391,7 @@ impl Server {
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
+            .route("/api/hook", get(hook_status).post(hook_change))
             .route("/api/assign", post(assign))
             .route("/api/assign/preview", get(assign_preview))
             .route("/api/request", post(request_session))
@@ -942,6 +948,50 @@ fn screen_group(st: &AppState, t: &TermInfo, base: &'static str) -> &'static str
     }
 }
 
+/// 앱 터미널의 Codex 에 도우미 도구(작업 기록 도구의 helper_*)를 붙이는 Codex 실행 인자.
+/// 설정 파일을 바꾸지 않고 `-c mcp_servers.hudson-fleet.*` 로 이 실행에만 넘기고, 이 세션 id·앱 포트·기록 폴더를 환경 변수로 준다
+/// (Codex 는 MCP 서버에 환경 변수를 다 넘기지 않으므로 env 로 정해 준다). 도구가 오래 기다리므로 시간 제한을 늘린다
+fn codex_mcp_args(st: &AppState, sid: &str) -> Vec<String> {
+    let Ok(exe) = std::env::current_exe().map(|p| p.canonicalize().unwrap_or(p)) else { return Vec::new() };
+    let q = |v: &str| serde_json::to_string(v).unwrap_or_default(); // TOML 기본 글자(따옴표, \ 이스케이프)
+    let env = format!(
+        "{{HUDSON_FLEET_MCP_SID={},HUDSON_FLEET_MCP_AGENT=\"codex\",HUDSON_FLEET_APP_PORT={},HUDSON_FLEET_APP_DATA={},HUDSON_FLEET_JOBS_DIR={}}}",
+        q(sid),
+        q(&st.port.to_string()),
+        q(&st.data_dir.to_string_lossy()),
+        q(&st.jobs_dir.to_string_lossy())
+    );
+    [
+        format!("mcp_servers.hudson-fleet.command={}", q(&exe.to_string_lossy())),
+        "mcp_servers.hudson-fleet.args=[\"mcp\"]".to_string(),
+        format!("mcp_servers.hudson-fleet.env={env}"),
+        "mcp_servers.hudson-fleet.tool_timeout_sec=660".to_string(),
+    ]
+    .into_iter()
+    .flat_map(|v| ["-c".to_string(), v])
+    .collect()
+}
+
+/// 앱 터미널 세션의 칸 (화면 포함): Claude Code 는 Claude Code 가 알려 준 상태, Codex 는 화면으로
+fn term_group(st: &AppState, t: &TermInfo) -> &'static str {
+    let base = if t.agent == "codex" {
+        "idle"
+    } else {
+        let a = live_agents(&st.live).into_iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
+        let status = a.as_ref().and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
+        fleet_core::live::group(&status)
+    };
+    screen_group(st, t, base)
+}
+
+/// 세션 제목 (사람이 붙인 이름 → Codex 는 codex_title, Claude 는 대화 기록 제목)
+fn session_title(st: &AppState, sid: &str) -> String {
+    if let Some(t) = st.terms.by_sid(sid).filter(|t| t.alive && t.agent == "codex") {
+        return codex_title(st, sid, &t);
+    }
+    st.db.my_title(sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(sid))
+}
+
 /// 앱 터미널의 Codex 가 지금 쓰는 대화. 정해지거나 바뀌면(/new 등) 터미널 기록에도 적는다.
 /// 아직 잠금을 잡지 않았으면(첫 마디 전, 이어 연 직후) 적어 둔 대화
 fn codex_thread(st: &AppState, t: &TermInfo) -> Option<String> {
@@ -1058,6 +1108,7 @@ fn restore_terms(st: &AppState) {
             // 적어 둔 대화가 있으면 그 대화로, 없으면 (예전 기록) 그 폴더의 마지막 대화로
             let mut args = vec!["resume".to_string(), k.thread.clone().unwrap_or_else(|| "--last".to_string())];
             args.extend(k.extra.iter().cloned());
+            args.extend(codex_mcp_args(st, &k.sid));
             let r = st.terms.start(TermStart { folder: &k.folder, program: &codex, args: &args, title: "Codex", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "codex" });
             match r {
                 Ok(id) => eprintln!("앱 터미널 다시 엶 (Codex): {} → {id}", k.folder),
@@ -1171,7 +1222,7 @@ struct HelperAskBody {
 async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
     reply(
         blocking(move || {
-            let title = st.db.my_title(&b.owner).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&b.owner));
+            let title = session_title(&st, &b.owner);
             let title = if title.is_empty() { b.owner.chars().take(8).collect() } else { fleet_core::records::cut(&title, 40) };
             st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message).map(|id| json!({ "id": id }))
         })
@@ -1702,12 +1753,14 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     let folder = expand(f).to_string_lossy().into_owned();
     let mut extra = codex_args(b.model.as_deref(), b.effort.as_deref())?;
     extra.extend(b.perm_args("codex")?);
+    let sid = fleet_core::host::new_sid();
     let mut args = vec!["-C".to_string(), folder.clone()];
     args.extend(extra.iter().cloned());
+    // 도우미 도구(helper_*): 이 Codex 만 쓰도록 실행할 때 넘긴다 (~/.codex/config.toml 은 건드리지 않음)
+    args.extend(codex_mcp_args(st, &sid));
     if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
     }
-    let sid = fleet_core::host::new_sid();
     let id = st.terms.start(TermStart {
         folder: &folder,
         program: &codex,
@@ -2302,6 +2355,23 @@ async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
             }
             st.live.refresh();
             Ok(json!({ "text": format!("{from}에서 도는 세션을 닫았어요. 창은 셸로 돌아갔어요") }))
+        })
+        .await,
+    )
+}
+
+/// [도우미 알림] 상태: Claude Code 사용자 설정의 UserPromptSubmit 훅에 이 앱이 있나
+async fn hook_status(State(st): S) -> Json<Value> {
+    Json(blocking(move || st.hook_link.status()).await)
+}
+
+/// [도우미 알림] 켜기·끄기 {action: on · off}
+async fn hook_change(State(st): S, Json(b): Json<McpRequest>) -> Response {
+    reply(
+        blocking(move || match b.action.as_str() {
+            "on" => st.hook_link.set(true),
+            "off" => st.hook_link.set(false),
+            _ => Err("on 이나 off 만 됩니다".into()),
         })
         .await,
     )

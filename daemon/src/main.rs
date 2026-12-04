@@ -29,6 +29,10 @@ enum Cmd {
     },
     /// 작업 기록 도구(MCP). Claude Code 가 세션마다 띄운다 (표준 입출력)
     Mcp,
+    /// Claude Code 훅으로 불린다. prompt: 말을 보낼 때마다 그 세션에 연결된 도우미를 알린다
+    Hook {
+        which: String,
+    },
     /// 기존 hudson-fleet 의 작업 기록·PARA 를 번호 그대로 가져온다 (기존 파일은 읽기만)
     ImportOld {
         /// 기존 DB 파일
@@ -41,6 +45,7 @@ enum Cmd {
 async fn main() -> ExitCode {
     let (port, jobs_dir, data_dir) = match Cli::parse().cmd {
         Cmd::Mcp => return hudson_fleet::mcp::run(&Config::from_env()),
+        Cmd::Hook { which } => return hudson_fleet::hook::run(&Config::from_env(), &which),
         Cmd::ImportOld { from } => {
             let cfg = Config::from_env();
             let _ = std::fs::create_dir_all(&cfg.data_dir);
