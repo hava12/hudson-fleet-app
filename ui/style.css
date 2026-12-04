@@ -1076,3 +1076,17 @@ input[type=checkbox], input[type=radio] { accent-color: var(--blue); width: 16px
 /* 칸마다 높이·여백을 정하지 않은 입력란의 기본값 (:where 라 칸마다 정한 것이 이긴다) */
 :where(input:not([type=checkbox], [type=radio], [type=range], [type=file], [type=color], [type=hidden]), select):not(.psel) { min-height: 36px; padding: 0 12px; font-size: 14px; }
 :where(textarea):not(.xterm-helper-textarea) { padding: 9px 12px; font-size: 14px; }
+
+/* 우클릭 메뉴: 나눔 줄, 지금 고른 것 */
+.ctxsep { margin: 4px 6px; border: 0; border-top: 1px solid var(--line2); }
+.ctxmenu button.on { font-weight: 600; }
+.ctxmenu button.danger-text { color: var(--fail); }
+/* 워크플로우 편집기: 끌어서 넣기·판 옮기기 */
+.fedghost { position: fixed; z-index: 60; pointer-events: none; padding: 8px 12px; border-radius: 10px; background: #fff; border: 1px solid var(--blue); box-shadow: 0 8px 22px rgba(17, 18, 20, .18); font-size: 13.5px; font-weight: 600; }
+body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-select: none; }
+.fedwrap.drop { box-shadow: inset 0 0 0 2px var(--blue); }
+.fedwrap { cursor: grab; }
+.fedwrap.panning, .fedwrap.panning * { cursor: grabbing !important; user-select: none; }
+.fednode { cursor: move; }
+
+.fedcanvas { min-width: 100%; min-height: 100%; }

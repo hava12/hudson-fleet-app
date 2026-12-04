@@ -253,25 +253,17 @@ window.HFEdit = (() => {
     const items = h('div', { class: 'fedjobs', role: 'list' })
     const palette = h('aside', { class: 'fedpal', 'aria-label': '단계로 넣을 것' },
       h('p', { class: 'fedhint' }, '끌어다 판에 놓거나 눌러서 넣어요'),
-      h('button', { class: 'fedjob approve', type: 'button', draggable: 'true', title: '사람이 승인해야 다음 단계로',
-        ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-step', JSON.stringify({ approve: true })); e.dataTransfer.effectAllowed = 'copy' },
-        onclick: () => addStep({ approve: true }) }, h('b', {}, '승인 칸'), h('span', {}, '사람이 확인하고 넘김')),
+      h('button', { class: 'fedjob approve', type: 'button', title: '사람이 승인해야 다음 단계로',
+        onpointerdown: (e) => startPaletteDrag(e, { approve: true }, '승인 칸'),
+        onclick: () => { if (!dropped()) addStep({ approve: true }) } }, h('b', {}, '승인 칸'), h('span', {}, '사람이 확인하고 넘김')),
       q, items,
       h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editJob(null); if (id) { await loadLists(); renderPalette() } } }, '+ 새 Job'))
     // 가운데: 판
     const svg = HF().s('svg', { class: 'fededges', 'aria-hidden': 'true' })
-    const canvas = h('div', { class: 'fedcanvas', tabindex: '0', role: 'application', 'aria-label': '워크플로우 판. 상자를 끌어 옮기고, 오른쪽 점을 끌어 다음 상자에 놓으면 이어져요. 고른 것은 Delete 키로 지워요.',
-      onpointerdown: (e) => { if (e.target === canvas || e.target === svg) { ed.sel = null; render() } },
-      onkeydown: (e) => { if ((e.key === 'Delete' || e.key === 'Backspace') && ed.sel && e.target === canvas) { e.preventDefault(); removeSel() } },
-      ondragover: (e) => { if (e.dataTransfer.types.includes('text/x-hf-step')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy' } },
-      ondrop: (e) => {
-        const raw = e.dataTransfer.getData('text/x-hf-step')
-        if (!raw) return
-        e.preventDefault()
-        // 판의 자리 (판이 스크롤과 함께 움직이므로 판 기준 좌표가 곧 자리)
-        const r = canvas.getBoundingClientRect()
-        addStep(JSON.parse(raw), e.clientX - r.left - W / 2, e.clientY - r.top - NH / 2)
-      } }, svg)
+    const canvas = h('div', { class: 'fedcanvas', tabindex: '0', role: 'application', 'aria-label': '워크플로우 판. 상자를 끌어 옮기고, 오른쪽 점을 끌어 다음 상자에 놓으면 이어져요. 빈 곳을 끌면 판이 움직이고, 우클릭하면 메뉴가 나와요. 고른 것은 Delete 키로 지워요.',
+      onpointerdown: (e) => { if (e.target === canvas || e.target === svg) startPan(e) },
+      oncontextmenu: (e) => { if (e.target === canvas || e.target === svg) canvasMenu(e) },
+      onkeydown: (e) => { if ((e.key === 'Delete' || e.key === 'Backspace') && ed.sel && e.target === canvas) { e.preventDefault(); removeSel() } } }, svg)
     const wrap = h('div', { class: 'fedwrap' }, canvas)
     // 오른쪽: 고른 것 설정
     const insp = h('aside', { class: 'fedinsp', 'aria-label': '고른 단계 설정' })
@@ -312,9 +304,9 @@ window.HFEdit = (() => {
     const words = el.q.value.toLowerCase().split(/\s+/).filter(Boolean)
     const list = ed.jobs.filter((j) => words.every((w) => `${j.name} ${j.id} ${j.folder}`.toLowerCase().includes(w)))
     el.items.replaceChildren(...(list.length ? list.map((j) => h('button', {
-      class: 'fedjob', type: 'button', role: 'listitem', draggable: 'true', title: `${j.name}\n${j.folder}\n\n${short(j.prompt, 200)}`,
-      ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-step', JSON.stringify({ job: j.id })); e.dataTransfer.effectAllowed = 'copy' },
-      onclick: () => addStep({ job: j.id }),
+      class: 'fedjob', type: 'button', role: 'listitem', title: `${j.name}\n${j.folder}\n\n${short(j.prompt, 200)}`,
+      onpointerdown: (e) => startPaletteDrag(e, { job: j.id }, j.name),
+      onclick: () => { if (!dropped()) addStep({ job: j.id }) },
     }, h('b', {}, j.name), h('span', {}, j.id))) : [h('p', { class: 'sub' }, ed.jobs.length ? '찾는 Job 이 없어요' : 'Job 이 없어요. [+ 새 Job] 으로 만들어요')]))
   }
 
@@ -338,8 +330,8 @@ window.HFEdit = (() => {
         const mx = (a.x + W + st.x) / 2, my = (a.y + NH / 2 + st.y + NH / 2) / 2
         edges.push(s('g', { class: `fedge c-${condKind(cond)}${on ? ' on' : ''}` },
           s('path', { d, class: 'line', 'marker-end': 'url(#fed-arrow)' }),
-          s('path', { d, class: 'hit', onpointerdown: pick }),
-          cond !== 'success' ? s('text', { x: mx, y: my - 6, class: 'fedlabel', 'text-anchor': 'middle', onpointerdown: pick }, condLabel(cond, a)) : null))
+          s('path', { d, class: 'hit', onpointerdown: pick, oncontextmenu: (e) => edgeMenu(e, n, st.id) }),
+          cond !== 'success' ? s('text', { x: mx, y: my - 6, class: 'fedlabel', 'text-anchor': 'middle', onpointerdown: pick, oncontextmenu: (e) => edgeMenu(e, n, st.id) }, condLabel(cond, a)) : null))
       }
     }
     if (drag?.type === 'link') edges.push(s('path', { d: curve(drag.x1, drag.y1, drag.x2, drag.y2), class: 'fedtmp' }))
@@ -357,6 +349,7 @@ window.HFEdit = (() => {
         class: `fednode ${st.kind}${on ? ' on' : ''}`, style: `left:${st.x}px;top:${st.y}px;width:${W}px;height:${NH}px`,
         tabindex: '0', role: 'button', 'aria-label': `${title} 단계${st.needs.length ? `, 앞 단계 ${st.needs.length}개` : ''}`,
         onpointerdown: (e) => startMove(e, st),
+        oncontextmenu: (e) => nodeMenu(e, st),
         onkeydown: (e) => {
           if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ed.sel = { type: 'node', id: st.id }; render() }
           if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); ed.sel = { type: 'node', id: st.id }; removeSel() }
@@ -390,6 +383,7 @@ window.HFEdit = (() => {
           h('li', {}, '선으로 이어진 앞 단계가 성공하면 다음 단계가 돌아요. 선을 누르면 "실패하면"·"끝나면" 갈래로 바꿀 수 있어요.'),
           h('li', {}, '승인 칸에 보기 버튼(예: 배포, 고쳐 줘)을 적으면 사람이 고른 보기에 따라 갈래가 나뉘어요. 고르지 않은 갈래는 건너뛰어요.'),
           h('li', {}, '이어지지 않은 상자들은 동시에 돌아요.'),
+          h('li', {}, '왼쪽 Job 을 끌어 판에 놓으면 그 자리에 넣어요. 빈 곳을 끌면 판이 움직여요. 상자·선·빈 곳을 우클릭하면 복제·지우기·조건 바꾸기·승인 칸 넣기가 나와요.'),
           h('li', {}, 'Job 단계는 앞 단계의 대화를 이어받아요. 단계마다 Job 설정대로·다른 세션 부르기·새로 시작으로 바꾸고, 세션이 없을 때 폴더·모델·effort 도 따로 정할 수 있어요.')))
       return
     }
@@ -551,6 +545,113 @@ window.HFEdit = (() => {
   }
 
   // 상자 옮기기 (끌기). 조금만 움직이면 고르기로 본다
+  // ── 끌어서 넣기 (포인터): 왼쪽 목록의 Job·승인 칸을 끌어 판 위에 놓으면 그 자리에 단계가 생긴다 ──
+  let dropAt = 0
+  const dropped = () => Date.now() - dropAt < 400 // 막 끌어다 놓았으면 뒤따르는 누르기(click)는 넣지 않는다
+  function startPaletteDrag(e, what, label) {
+    if (e.button !== 0) return
+    const start = { x: e.clientX, y: e.clientY }
+    let ghost = null
+    const over = (ev) => { const r = el.wrap.getBoundingClientRect(); return ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom }
+    const move = (ev) => {
+      if (!ghost) {
+        if (Math.abs(ev.clientX - start.x) + Math.abs(ev.clientY - start.y) < 6) return
+        ghost = HF().h('div', { class: 'fedghost', 'aria-hidden': 'true' }, label)
+        document.body.append(ghost)
+        document.body.classList.add('fed-dragging')
+      }
+      ghost.style.left = `${ev.clientX + 12}px`
+      ghost.style.top = `${ev.clientY + 10}px`
+      el.wrap.classList.toggle('drop', over(ev))
+    }
+    const up = (ev) => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', cancel)
+      if (!ghost) return
+      ghost.remove()
+      document.body.classList.remove('fed-dragging')
+      el.wrap.classList.remove('drop')
+      dropAt = Date.now()
+      if (ev.type === 'pointerup' && over(ev)) {
+        // 판 기준 자리 (판이 스크롤과 함께 움직이므로 판의 화면 위치를 빼면 된다)
+        const r = el.canvas.getBoundingClientRect()
+        addStep(what, Math.max(0, ev.clientX - r.left - W / 2), Math.max(0, ev.clientY - r.top - NH / 2))
+      }
+    }
+    const cancel = (ev) => up(ev)
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', cancel)
+  }
+
+  // 판의 빈 곳을 끌면 판이 따라 움직인다 (넓은 워크플로우). 끌지 않고 누르기만 하면 고른 것을 푼다
+  function startPan(e) {
+    if (e.button !== 0) return
+    const start = { x: e.clientX, y: e.clientY, l: el.wrap.scrollLeft, t: el.wrap.scrollTop }
+    let moved = false
+    const move = (ev) => {
+      const dx = ev.clientX - start.x, dy = ev.clientY - start.y
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 4) return
+      moved = true
+      el.wrap.classList.add('panning')
+      el.wrap.scrollLeft = start.l - dx
+      el.wrap.scrollTop = start.t - dy
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      el.wrap.classList.remove('panning')
+      if (!moved && ed.sel) { ed.sel = null; render() }
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
+  // ── 우클릭 메뉴 ──
+  const menu = (e, label, items) => window.HFViews?.menu?.(e, label, items)
+  function nodeMenu(e, st) {
+    e.stopPropagation()
+    ed.sel = { type: 'node', id: st.id }
+    render()
+    const name = st.kind === 'approve' ? '승인 칸' : jobName(st.job)
+    const items = [['설정 보기', () => { ed.sel = { type: 'node', id: st.id }; render(); el.insp.querySelector('input, select, textarea')?.focus() }]]
+    if (st.kind === 'job') items.push(['Job 고치기', async () => { if (await editJob(st.job)) { await loadLists(); render() } }])
+    items.push(['복제', () => duplicate(st)], null, ['단계 빼기', () => { ed.sel = { type: 'node', id: st.id }; removeSel() }, { danger: true }])
+    menu(e, name, items)
+  }
+  function edgeMenu(e, from, to) {
+    e.preventDefault()
+    e.stopPropagation()
+    const a = stepOf(from), b = stepOf(to)
+    if (!a || !b) return
+    ed.sel = { type: 'edge', from, to }
+    render()
+    b.when ||= {}
+    const cur = b.when[from] || 'success'
+    const set = (v) => () => { if (v === 'success') delete b.when[from]; else b.when[from] = v; touch(); render() }
+    const opts = a.kind === 'approve' && a.choices?.length
+      ? [...a.choices.map((c) => [`"${c}" 을(를) 고르면`, c]), ['무엇을 고르든', 'always']]
+      : [[a.kind === 'approve' ? '승인하면' : '성공하면', 'success'], [a.kind === 'approve' ? '거절하면' : '실패하면', 'failure'], ['끝나면 (성공·실패 모두)', 'always']]
+    menu(e, '선', [...opts.map(([l, v]) => [l, set(v), { on: v === cur }]), null, ['선 지우기', () => { ed.sel = { type: 'edge', from, to }; removeSel() }, { danger: true }]])
+  }
+  function canvasMenu(e) {
+    const r = el.canvas.getBoundingClientRect()
+    const x = Math.max(0, e.clientX - r.left - W / 2), y = Math.max(0, e.clientY - r.top - NH / 2)
+    menu(e, '판', [
+      ['여기에 승인 칸 넣기', () => addStep({ approve: true }, x, y)],
+      ed.steps.length ? ['상자 자동 정렬', () => { for (const s of ed.steps) { s.x = null; s.y = null } autoLayout(ed.steps); touch(); render() }] : null,
+    ].filter(Boolean))
+  }
+  // 같은 설정의 단계를 하나 더 (앞 단계·조건도 같게, 오른쪽 아래에)
+  function duplicate(st) {
+    const copy = { ...st, key: ++ed.seq, id: freshId(st.kind === 'approve' ? 'approve' : st.job), needs: [...st.needs], when: { ...(st.when || {}) }, choices: [...(st.choices || [])], x: snap(st.x + 30), y: snap(st.y + NH + 30) }
+    ed.steps.push(copy)
+    ed.sel = { type: 'node', id: copy.id }
+    touch()
+    render()
+  }
+
   function startMove(e, st) {
     if (e.button !== 0 || e.target.closest('.fedport.out')) return
     e.preventDefault()

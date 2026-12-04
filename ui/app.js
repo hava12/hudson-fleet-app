@@ -533,8 +533,15 @@
     try { data = await api('/api/flows') } catch { return }
     if (handsOn($('flows')) || !changed('flows', data)) return
     const nameOf = (id) => data.flows.find((x) => x.flow.id === id)?.flow.name || id
+    const flowMenu = (e, flow, downstream) => window.HFViews?.menu?.(e, flow.name, [
+      ['자세히', () => go(`#wf-${encodeURIComponent(flow.id)}`)],
+      ['고치기', () => go(`#flowedit-${encodeURIComponent(flow.id)}`)],
+      ['실행', () => runFlow(flow.id)],
+      null,
+      ['지우기', async () => { if (await window.HFEdit.removeFlow(flow.id, flow.name, downstream)) { changed('flows', null); refreshFlows() } }, { danger: true }],
+    ])
     const rows = data.flows.map(({ flow, last_run: last, schedule: sc, downstream = [] }) =>
-      h('div', { class: 'row' },
+      h('div', { class: 'row', oncontextmenu: (e) => flowMenu(e, flow, downstream) },
         h('div', { class: 'grow' },
           h('a', { class: 'title tlink', href: `#wf-${encodeURIComponent(flow.id)}` }, flow.name),
           h('div', { class: 'sub' }, h('code', {}, flow.id), `  단계 ${flow.steps.length}개`),
@@ -927,8 +934,15 @@
     let data
     try { data = await api('/api/jobs') } catch { return }
     if (handsOn($('jobs')) || !changed('jobs', data)) return
+    const jobMenu = (e, job) => window.HFViews?.menu?.(e, job.name, [
+      ['자세히', () => go(`#job-${encodeURIComponent(job.id)}`)],
+      ['고치기', async () => { if (await window.HFEdit.editJob(job.id)) { changed('jobs', null); refreshJobs() } }],
+      ['실행', () => runJob(job.id)],
+      null,
+      ['지우기', async () => { if (await window.HFEdit.deleteJob(job.id, job.name)) { changed('jobs', null); refreshJobs() } }, { danger: true }],
+    ])
     const rows = data.jobs.map(({ job, last_run: last, schedule: sc, session: ses }) =>
-      h('div', { class: 'row' },
+      h('div', { class: 'row', oncontextmenu: (e) => jobMenu(e, job) },
         h('div', { class: 'grow' },
           h('a', { class: 'title tlink', href: `#job-${encodeURIComponent(job.id)}` }, job.name),
           h('div', { class: 'sub' }, h('code', {}, job.id), `  ${job.folder || '부를 세션의 폴더에서 일해요'}`),

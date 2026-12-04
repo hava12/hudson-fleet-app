@@ -1227,8 +1227,9 @@ window.HFViews = (() => {
     e.preventDefault()
     closeMenu()
     const { h } = HF
+    // 항목: [글, 할 일, {danger, on}] · null 은 나눔 줄
     const menu = h('div', { class: 'ctxmenu', role: 'menu', 'aria-label': short(label, 40) },
-      items.map(([text, run]) => h('button', { type: 'button', role: 'menuitem', onclick: () => { closeMenu(); run() } }, text)))
+      items.map((it) => (it ? h('button', { type: 'button', role: 'menuitem', class: [it[2]?.danger ? 'danger-text' : '', it[2]?.on ? 'on' : ''].filter(Boolean).join(' ') || null, onclick: () => { closeMenu(); it[1]() } }, it[2]?.on ? `✓ ${it[0]}` : it[0]) : h('hr', { class: 'ctxsep' }))))
     document.body.append(menu)
     // 키보드로 연 메뉴(좌표 0)는 그 줄 아래에
     let { clientX: left, clientY: top } = e
@@ -3122,5 +3123,5 @@ window.HFViews = (() => {
     },
   }
 
-  return { live, para, tasks, sessions, settings, mcpDot }
+  return { live, para, tasks, sessions, settings, mcpDot, menu: showMenu }
 })()
