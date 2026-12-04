@@ -998,3 +998,18 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 
 .dinfo a.row, .dinfo a.last { text-decoration: none; color: inherit; }
 .dinfo a.row:hover .title, .dinfo a.last:hover .sub { text-decoration: underline; }
+
+/* 갈림길 조건: 선 위 글자와 색 */
+.fedge.c-fail .line { stroke: #d14343; }
+.fedge.c-choice .line { stroke: #c27c0e; }
+.fedge.c-always .line { stroke: #6b7079; stroke-dasharray: 5 4; }
+.fedlabel { font-size: 12px; font-weight: 600; fill: var(--ink2); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; cursor: pointer; }
+.fedge.c-fail .fedlabel { fill: #b42318; }
+.fedge.c-choice .fedlabel { fill: #8a5300; }
+.edge.dead { stroke: #d0d3d8; stroke-dasharray: 3 5; }
+.elabel { font-size: 12px; font-weight: 600; paint-order: stroke; stroke: #f6f7f9; stroke-width: 4px; stroke-linejoin: round; fill: var(--ink2); }
+.elabel.c-fail { fill: #b42318; }
+.elabel.c-choice { fill: #8a5300; }
+.elabel.dead { fill: #a3a8af; }
+
+.fedlabel { pointer-events: all; }

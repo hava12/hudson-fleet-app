@@ -115,6 +115,19 @@ pub struct FlowStep {
     pub context: Option<String>,
     /// 이 단계에서만 Job 설정 대신 쓸 부를 세션·폴더·모델·effort
     pub opts: crate::flow::StepOpts,
+    /// 앞 단계 id → 언제 이 단계로 오나 (failure · always · 보기 이름. 없으면 success)
+    pub when: std::collections::BTreeMap<String, String>,
+    /// 승인 칸의 보기 버튼
+    pub choices: Vec<String>,
+    /// 승인 칸에서 사람이 고른 보기
+    pub choice: Option<String>,
+}
+
+impl FlowStep {
+    /// 앞 단계 `need` 에서 이 단계로 오는 조건 (적지 않았으면 success)
+    pub fn cond(&self, need: &str) -> &str {
+        self.when.get(need).map(String::as_str).unwrap_or("success")
+    }
 }
 
 /// 사람의 승인을 기다리는 단계 (사이드바의 "나를 기다리는 일").
@@ -187,7 +200,7 @@ fn flow_row(r: &rusqlite::Row) -> rusqlite::Result<FlowRun> {
     })
 }
 
-const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at, context, opts";
+const STEP_COLS: &str = "step_id, ord, kind, job_id, message, needs, status, run_id, note, started_at, ended_at, context, opts, cond, choices, choice";
 
 fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
     let needs: String = r.get(5)?;
@@ -205,6 +218,9 @@ fn step_row(r: &rusqlite::Row) -> rusqlite::Result<FlowStep> {
         ended_at: r.get(10)?,
         context: r.get(11)?,
         opts: r.get::<_, Option<String>>(12)?.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default(),
+        when: r.get::<_, Option<String>>(13)?.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default(),
+        choices: r.get::<_, Option<String>>(14)?.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default(),
+        choice: r.get(15)?,
     })
 }
 
@@ -353,6 +369,9 @@ impl Db {
             "ALTER TABLE flow_runs ADD COLUMN upstream TEXT",
             "ALTER TABLE flow_runs ADD COLUMN ack INTEGER",
             "ALTER TABLE runs ADD COLUMN pruned_at INTEGER",
+            "ALTER TABLE flow_steps ADD COLUMN cond TEXT",
+            "ALTER TABLE flow_steps ADD COLUMN choices TEXT",
+            "ALTER TABLE flow_steps ADD COLUMN choice TEXT",
         ] {
             let _ = c.execute(sql, []);
         }
@@ -580,9 +599,14 @@ impl Db {
         for (i, s) in flow.steps.iter().enumerate() {
             let needs = serde_json::to_string(&s.needs).unwrap_or_else(|_| "[]".into());
             tx.execute(
-                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status, context, opts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
-                params![id, s.id, i as i64, s.kind, s.job, s.message, needs, s.context, (!s.opts.is_empty()).then(|| serde_json::to_string(&s.opts).unwrap_or_default())],
+                "INSERT INTO flow_steps (flow_run_id, step_id, ord, kind, job_id, message, needs, status, context, opts, cond, choices)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11)",
+                params![
+                    id, s.id, i as i64, s.kind, s.job, s.message, needs, s.context,
+                    (!s.opts.is_empty()).then(|| serde_json::to_string(&s.opts).unwrap_or_default()),
+                    (!s.when.is_empty()).then(|| serde_json::to_string(&s.when).unwrap_or_default()),
+                    (!s.choices.is_empty()).then(|| serde_json::to_string(&s.choices).unwrap_or_default()),
+                ],
             )
             .map_err(e2s)?;
         }
@@ -605,13 +629,22 @@ impl Db {
     }
 
     /// 승인 칸에 사람의 결정을 적는다. 승인을 기다리는 단계가 아니면 오류.
-    pub fn decide(&self, flow_run_id: i64, step_id: &str, ok: bool, note: Option<&str>) -> Result<(), String> {
+    /// 보기가 있는 승인 칸은 그중 하나(choice)를 골라야 하고, 고르면 승인(성공)으로 친다
+    pub fn decide(&self, flow_run_id: i64, step_id: &str, ok: bool, note: Option<&str>, choice: Option<&str>) -> Result<(), String> {
+        let step = self.flow_steps(flow_run_id).into_iter().find(|s| s.step_id == step_id);
+        let (ok, choice) = match step.as_ref().map(|s| &s.choices).filter(|c| !c.is_empty()) {
+            Some(choices) => match choice.map(str::trim).filter(|c| choices.iter().any(|x| x == c)) {
+                Some(c) => (true, Some(c.to_string())),
+                None => return Err(format!("보기 중 하나를 골라 주세요: {}", choices.join(", "))),
+            },
+            None => (ok, None),
+        };
         let n = self
             .conn()
             .execute(
-                "UPDATE flow_steps SET status = ?1, note = ?2, ended_at = ?3
+                "UPDATE flow_steps SET status = ?1, note = ?2, ended_at = ?3, choice = ?6
                  WHERE flow_run_id = ?4 AND step_id = ?5 AND status = 'waiting'",
-                params![if ok { "success" } else { "failed" }, note, now(), flow_run_id, step_id],
+                params![if ok { "success" } else { "failed" }, note, now(), flow_run_id, step_id, choice],
             )
             .map_err(e2s)?;
         if n == 0 {

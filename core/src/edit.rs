@@ -110,6 +110,12 @@ pub struct StepForm {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos: Option<[i32; 2]>,
+    /// 승인 칸의 보기 버튼 (적으면 승인·거절 대신)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// 앞 단계 id → 언제 이 단계로 오나 (failure · always · 보기 이름). 표라서 맨 끝에 둔다 (TOML 은 값 다음에 표)
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub when: std::collections::BTreeMap<String, String>,
 }
 
 /// 빈 글은 None, 앞뒤 빈칸은 뺀다
@@ -297,6 +303,16 @@ pub fn save_flow(jobs_dir: &Path, id: Option<&str>, mut f: FlowForm, jobs: &[Job
             return Err(format!("단계 \"{}\" 의 일할 폴더가 없어요: {d}", s.job.as_deref().unwrap_or("?")));
         }
         tidy_list(&mut s.needs);
+        tidy_list(&mut s.choices);
+        if s.approve.is_none() {
+            s.choices.clear();
+        }
+        // 기본(success)과 앞 단계가 아닌 것은 적지 않는다 (선을 지운 뒤 남은 조건 등)
+        let needs = s.needs.clone();
+        s.when.retain(|k, v| {
+            *v = v.trim().to_string();
+            !v.is_empty() && v != "success" && needs.contains(k)
+        });
         if let Some(a) = &mut s.approve {
             *a = a.trim().to_string();
             if a.is_empty() {
@@ -469,6 +485,26 @@ mod tests {
         g.after = Some(AfterForm { flow: "nope".into(), when: None });
         assert!(save_flow(&d, None, g, &jobs, &["nightly".to_string()]).unwrap_err().contains("없어요"));
         // 검사: 고리, 없는 Job, 빈 단계
+        // 갈림길: 실패 갈래와 승인 칸 보기가 TOML 로 저장되고 다시 읽힌다
+        let br = FlowForm {
+            name: "갈림길".into(),
+            steps: vec![
+                step(Some("a"), Some("a"), None, &[], [0, 0]),
+                StepForm { when: [("a".to_string(), "failure".to_string())].into_iter().collect(), ..step(Some("b"), Some("b"), None, &["a"], [200, 0]) },
+                StepForm { choices: vec!["배포".into(), " 그만 ".into()], when: [("a".to_string(), "success".to_string())].into_iter().collect(), ..step(Some("ok"), None, Some("어떻게?"), &["a"], [200, 100]) },
+                StepForm { when: [("ok".to_string(), "배포".to_string()), ("zz".to_string(), "failure".to_string())].into_iter().collect(), ..step(Some("a-2"), Some("a"), None, &["ok"], [400, 100]) },
+            ],
+            ..Default::default()
+        };
+        let bid = save_flow(&d, None, br, &jobs, &[]).unwrap();
+        let back = read_flow(&d, &bid).unwrap();
+        assert_eq!(back.steps[1].when.get("a").map(String::as_str), Some("failure"));
+        assert_eq!(back.steps[2].choices, vec!["배포".to_string(), "그만".to_string()]);
+        assert!(back.steps[2].when.is_empty(), "success 는 적지 않는다");
+        assert_eq!(back.steps[3].when.len(), 1, "앞 단계가 아닌 조건은 뺀다");
+        let bad = FlowForm { name: "나쁜 갈림길".into(), steps: vec![step(Some("a"), Some("a"), None, &[], [0, 0]), StepForm { when: [("a".to_string(), "몰라".to_string())].into_iter().collect(), ..step(Some("b"), Some("b"), None, &["a"], [0, 0]) }], ..Default::default() };
+        assert!(save_flow(&d, None, bad, &jobs, &[]).unwrap_err().contains("모르는 조건"));
+
         let cyc = FlowForm { name: "고리".into(), steps: vec![step(Some("a"), Some("a"), None, &["b"], [0, 0]), step(Some("b"), Some("b"), None, &["a"], [0, 0])], ..Default::default() };
         assert!(save_flow(&d, None, cyc, &jobs, &[]).unwrap_err().contains("서로를 기다려"));
         let unknown = FlowForm { name: "없음".into(), steps: vec![step(None, Some("zzz"), None, &[], [0, 0])], ..Default::default() };

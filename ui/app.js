@@ -593,7 +593,8 @@
   }
 
   function nodeSub(st) {
-    if (st.kind === 'approve') return { waiting: '나를 기다림', success: '승인함', failed: '거절함', pending: '앞 단계를 기다림', skipped: '건너뜀', stopped: '멈춤' }[st.status] || st.status
+    if (st.kind === 'approve') return st.choice ? `고른 것: ${st.choice}` : ({ waiting: '나를 기다림', success: '승인함', failed: '거절함', pending: '앞 단계를 기다림', skipped: '건너뜀', stopped: '멈춤' }[st.status] || st.status)
+    if (st.status === 'skipped' && st.note === '고르지 않은 갈래') return '건너뜀 (고르지 않은 갈래)'
     const t = st.run ? took(st.run.started_at, st.run.ended_at) : ''
     if (st.status === 'pending') return st.context === 'fresh' ? '앞 단계를 기다림, 새 대화' : '앞 단계를 기다림'
     const extra = [st.run?.resumed_from ? '대화 이어 감' : '', st.artifacts?.length ? `결과물 ${st.artifacts.length}` : ''].filter(Boolean).join(', ')
@@ -633,8 +634,17 @@
         const a = pos.get(n), b = pos.get(st.step_id)
         if (!a || !b) continue
         const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x - 3, y2 = b.y + H / 2, mx = (x1 + x2) / 2
-        const ok = byId.get(n)?.status === 'success'
-        edges.append(s('path', { d: `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`, class: ok ? 'edge done' : 'edge', 'marker-end': `url(#${ok ? 'ah-done' : 'ah-todo'})` }))
+        // 갈림길 조건: 앞 단계 결과가 그 조건에 맞으면 진하게, 끝났는데 안 맞으면 흐리게
+        const up = byId.get(n)
+        const cond = st.when?.[n] || 'success'
+        const met = up?.status === 'success' ? (cond === 'success' || cond === 'always' || (cond !== 'failure' && up.choice === cond))
+          : up?.status === 'failed' ? (cond === 'failure' || cond === 'always') : false
+        const dead = !met && ['success', 'failed', 'skipped'].includes(up?.status)
+        edges.append(s('path', { d: `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`, class: met ? 'edge done' : dead ? 'edge dead' : 'edge', 'marker-end': `url(#${met ? 'ah-done' : 'ah-todo'})` }))
+        if (cond !== 'success') {
+          const label = cond === 'failure' ? (up?.kind === 'approve' ? '거절하면' : '실패하면') : cond === 'always' ? '끝나면' : cond
+          edges.append(s('text', { x: mx, y: (y1 + y2) / 2 - 7, class: `elabel c-${cond === 'failure' ? 'fail' : cond === 'always' ? 'always' : 'choice'}${dead ? ' dead' : ''}`, 'text-anchor': 'middle' }, label))
+        }
       }
     }
     const nodes = steps.map((st) => {
@@ -651,10 +661,13 @@
   }
 
   function progress(steps) {
-    const done = steps.filter((st) => st.status === 'success').length
+    // 끝난 것: 성공, 처리된 실패(실패 갈래로 감), 고르지 않은 갈래(건너뜀)
+    const done = steps.filter((st) => ['success', 'failed', 'skipped'].includes(st.status)).length
+    const skipped = steps.filter((st) => st.status === 'skipped' && st.note === '고르지 않은 갈래').length
+    const text = `${steps.length}단계 중 ${done}단계 끝${skipped ? ` (고르지 않은 갈래 ${skipped}개 건너뜀)` : ''}`
     return h('div', { class: 'progress' },
-      h('div', { class: 'bar', role: 'img', 'aria-label': `${steps.length}단계 중 ${done}단계 끝` }, steps.map((st) => h('span', { class: `seg ${st.status}` }))),
-      h('span', { class: 'sub' }, `${steps.length}단계 중 ${done}단계 끝`))
+      h('div', { class: 'bar', role: 'img', 'aria-label': text }, steps.map((st) => h('span', { class: `seg ${st.status}` }))),
+      h('span', { class: 'sub' }, text))
   }
 
   // 승인 칸: 앞 단계들의 결과를 보여 주고 승인·거절을 받는다
@@ -671,14 +684,16 @@
         h('details', { class: 'preview', open: true }, h('summary', {}, `${b.title} 결과물 미리 보기`), artifactsBlock(`approve-${st.step_id}-${b.step_id}`, b.artifacts))),
       h('label', { for: noteId, class: 'sub' }, '메모'),
       note,
-      h('div', { class: 'actions' },
-        h('button', { class: 'btn', type: 'button', onclick: () => decide(runId, st.step_id, true, note.value) }, '승인'),
-        h('button', { class: 'btn ghost', type: 'button', onclick: () => decide(runId, st.step_id, false, note.value) }, '거절')))
+      st.choices?.length
+        ? h('div', { class: 'actions' }, st.choices.map((c, i) => h('button', { class: i ? 'btn ghost' : 'btn', type: 'button', onclick: () => decide(runId, st.step_id, true, note.value, c) }, c)))
+        : h('div', { class: 'actions' },
+            h('button', { class: 'btn', type: 'button', onclick: () => decide(runId, st.step_id, true, note.value) }, '승인'),
+            h('button', { class: 'btn ghost', type: 'button', title: steps.some((x) => x.needs.includes(st.step_id) && x.when?.[st.step_id] === 'failure') ? '거절하면 거절 갈래로 가요' : '거절하면 워크플로우가 멈춰요', onclick: () => decide(runId, st.step_id, false, note.value) }, '거절')))
   }
 
-  async function decide(runId, step, ok, note) {
+  async function decide(runId, step, ok, note, choice = null) {
     try {
-      await api(`/api/flow-runs/${runId}/decide`, { step, ok, note })
+      await api(`/api/flow-runs/${runId}/decide`, { step, ok, note, choice })
       shownFlow = null
       tick()
     } catch (e) {
@@ -845,10 +860,12 @@
     const OVR = { session: '부를 세션', folder: '폴더', model: '모델', effort: 'effort' }
     const overrides = (s) => Object.keys(OVR).filter((k) => s[k])
     // 그래프용 단계 (정의라 상태 없음)
-    const gsteps = f.steps.map((s) => ({ step_id: s.id, needs: s.needs, status: 'pending', kind: s.kind, title: jobName(s), s }))
+    const gsteps = f.steps.map((s) => ({ step_id: s.id, needs: s.needs, when: s.when || {}, status: 'pending', kind: s.kind, title: jobName(s), s }))
+    const condText = (s, n) => { const c = s.when?.[n]; const up = f.steps.find((x) => x.id === n); return !c ? '' : c === 'failure' ? (up?.kind === 'approve' ? ' (거절하면)' : ' (실패하면)') : c === 'always' ? ' (끝나면)' : ` ("${c}" 고르면)` }
+    const needsText = (s) => s.needs.map((n) => `${n}${condText(s, n)}`).join(', ')
     const subOf = (g) => {
       const s = g.s
-      if (s.kind === 'approve') { const m = s.message || '다음으로 넘어갈까요?'; return m.length > 40 ? `${m.slice(0, 40)}…` : m }
+      if (s.kind === 'approve') { if (s.choices?.length) return `보기: ${s.choices.join(' · ')}`; const m = s.message || '다음으로 넘어갈까요?'; return m.length > 40 ? `${m.slice(0, 40)}…` : m }
       const o = overrides(s)
       return [s.id, o.length ? `이 단계만: ${o.map((k) => OVR[k]).join('·')}` : null, s.context === 'fresh' ? '새 대화' : null].filter(Boolean).join(' · ')
     }
@@ -856,15 +873,18 @@
     const st = f.steps.find((s) => s.id === sel.infoStep)
     const stepCard = (s) => {
       if (s.kind === 'approve') {
+        const out = f.steps.filter((x) => x.needs.includes(s.id))
         return h('div', { class: 'dstep' }, h('h4', {}, `✋ 승인 칸 · ${s.id}`), h('p', {}, s.message || '다음으로 넘어갈까요?'),
-          h('p', { class: 'sub' }, `앞 단계: ${s.needs.join(', ') || '없음'}. 사람이 승인하면 다음 단계로, 거절하면 워크플로우가 멈춰요. 승인할 때 남긴 메모는 다음 단계에 전해져요.`))
+          s.choices?.length ? h('div', { class: 'dchips' }, h('span', { class: 'sub' }, '보기 버튼'), ...s.choices.map((c) => h('span', { class: 'dchip' }, c))) : null,
+          out.length ? h('ul', { class: 'dused' }, out.map((x) => h('li', {}, `${condText(x, s.id).replace(/^ \(|\)$/g, '') || (s.choices?.length ? '무엇을 고르든' : '승인하면')} → ${jobName(x)} (${x.id})`))) : null,
+          h('p', { class: 'sub' }, `앞 단계: ${needsText(s) || '없음'}. ${s.choices?.length ? '사람이 고른 보기의 갈래만 돌고 나머지는 건너뛰어요.' : '승인하면 다음 단계로, 거절하면 (거절 갈래가 없으면) 워크플로우가 멈춰요.'} 메모와 고른 보기는 다음 단계에 전해져요.`))
       }
       const j = d.jobs[s.job] || {}
       const val = (k, base) => (s[k] ? h('span', {}, h('b', {}, k === 'session' && s[k] === 'none' ? '부르지 않음' : k === 'folder' ? HF.tilde(s[k]) : s[k]), h('span', { class: 'sub' }, ' (이 단계만)')) : base)
       return h('div', { class: 'dstep' },
         h('h4', {}, `▶ ${jobName(s)} · ${s.id}`, h('a', { class: 'more', href: `#job-${encodeURIComponent(s.job)}` }, 'Job 자세히')),
         h('dl', { class: 'meta dmeta' },
-          item('앞 단계', s.needs.join(', ') || '없음 (처음에 시작)'),
+          item('앞 단계', needsText(s) || '없음 (처음에 시작)'),
           item('대화', s.context === 'fresh' ? '새 대화로 시작' : s.needs.length ? '앞 단계 대화를 이어 감' : '새 대화로 시작'),
           item('부를 세션', val('session', j.session ? j.session.slice(0, 8) : '없음')),
           item('폴더', val('folder', j.folder ? HF.tilde(j.folder) : '부를 세션의 폴더')),

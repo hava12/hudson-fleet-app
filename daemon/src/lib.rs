@@ -957,14 +957,18 @@ async fn flow_stop(State(st): S, Path(id): Path<i64>) -> Response {
 #[derive(Deserialize)]
 struct Decision {
     step: String,
+    #[serde(default)]
     ok: bool,
     note: Option<String>,
+    /// 보기가 있는 승인 칸에서 고른 보기
+    #[serde(default)]
+    choice: Option<String>,
 }
 
 /// 승인 칸에 승인(ok: true)이나 거절(ok: false)을 적는다.
 async fn flow_decide(State(st): S, Path(id): Path<i64>, Json(d): Json<Decision>) -> Response {
     let note = d.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-    match st.engine.decide(id, &d.step, d.ok, note) {
+    match st.engine.decide(id, &d.step, d.ok, note, d.choice) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::CONFLICT, &e),
     }

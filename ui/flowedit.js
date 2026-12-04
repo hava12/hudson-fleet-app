@@ -205,6 +205,7 @@ window.HFEdit = (() => {
         ed.steps = (f.steps || []).map((s) => ({
           key: ++ed.seq, id: s.id || s.job || 'approve', kind: s.job ? 'job' : 'approve', job: s.job || null,
           message: s.approve || '', needs: s.needs || [], context: s.context || null, x: s.pos?.[0] ?? null, y: s.pos?.[1] ?? null,
+          choices: s.choices || [], when: { ...(s.when || {}) },
           session: s.session || null, folder: s.folder || '', model: s.model || '', effort: s.effort || '',
         }))
         autoLayout(ed.steps)
@@ -332,9 +333,13 @@ window.HFEdit = (() => {
         if (!a) continue
         const on = ed.sel?.type === 'edge' && ed.sel.from === n && ed.sel.to === st.id
         const d = curve(a.x + W, a.y + NH / 2, st.x, st.y + NH / 2)
-        edges.push(s('g', { class: `fedge${on ? ' on' : ''}` },
+        const cond = st.when?.[n] || 'success'
+        const pick = (e) => { e.stopPropagation(); ed.sel = { type: 'edge', from: n, to: st.id }; render(); el.canvas.focus() }
+        const mx = (a.x + W + st.x) / 2, my = (a.y + NH / 2 + st.y + NH / 2) / 2
+        edges.push(s('g', { class: `fedge c-${condKind(cond)}${on ? ' on' : ''}` },
           s('path', { d, class: 'line', 'marker-end': 'url(#fed-arrow)' }),
-          s('path', { d, class: 'hit', onpointerdown: (e) => { e.stopPropagation(); ed.sel = { type: 'edge', from: n, to: st.id }; render(); el.canvas.focus() } })))
+          s('path', { d, class: 'hit', onpointerdown: pick }),
+          cond !== 'success' ? s('text', { x: mx, y: my - 6, class: 'fedlabel', 'text-anchor': 'middle', onpointerdown: pick }, condLabel(cond, a)) : null))
       }
     }
     if (drag?.type === 'link') edges.push(s('path', { d: curve(drag.x1, drag.y1, drag.x2, drag.y2), class: 'fedtmp' }))
@@ -347,7 +352,7 @@ window.HFEdit = (() => {
       const on = ed.sel?.type === 'node' && ed.sel.id === st.id
       const title = st.kind === 'approve' ? '승인' : jobName(st.job)
       const how = { prev: '', job: ' · Job 설정', call: ` · ${st.session ? sesName(st.session) : '세션'} 부름`, new: ' · 새로' }[startMode(st)]
-      const sub = st.kind === 'approve' ? short(st.message || '다음으로 넘어가도 될까요?', 40) : short(`${st.job}${how}`, 34)
+      const sub = st.kind === 'approve' ? (st.choices?.length ? short(`보기: ${st.choices.join(' · ')}`, 40) : short(st.message || '다음으로 넘어가도 될까요?', 40)) : short(`${st.job}${how}`, 34)
       const node = h('div', {
         class: `fednode ${st.kind}${on ? ' on' : ''}`, style: `left:${st.x}px;top:${st.y}px;width:${W}px;height:${NH}px`,
         tabindex: '0', role: 'button', 'aria-label': `${title} 단계${st.needs.length ? `, 앞 단계 ${st.needs.length}개` : ''}`,
@@ -367,6 +372,10 @@ window.HFEdit = (() => {
     }
   }
 
+  // 선 조건: 글자와 색 종류
+  const condKind = (c) => (c === 'success' ? 'ok' : c === 'failure' ? 'fail' : c === 'always' ? 'always' : 'choice')
+  const condLabel = (c, from) => (c === 'failure' ? (from?.kind === 'approve' ? '거절하면' : '실패하면') : c === 'always' ? '끝나면' : c)
+
   function curve(x1, y1, x2, y2) {
     const dx = Math.max(40, Math.abs(x2 - x1) / 2)
     return `M${x1} ${y1} C${x1 + dx} ${y1} ${x2 - dx} ${y2} ${x2} ${y2}`
@@ -378,7 +387,8 @@ window.HFEdit = (() => {
     if (!sel) {
       el.insp.replaceChildren(h('h3', {}, '설정'), h('p', { class: 'sub' }, '상자나 선을 누르면 여기서 고쳐요.'),
         h('ul', { class: 'fedtips sub' },
-          h('li', {}, '선으로 이어진 앞 단계가 성공하면 다음 단계가 돌아요.'),
+          h('li', {}, '선으로 이어진 앞 단계가 성공하면 다음 단계가 돌아요. 선을 누르면 "실패하면"·"끝나면" 갈래로 바꿀 수 있어요.'),
+          h('li', {}, '승인 칸에 보기 버튼(예: 배포, 고쳐 줘)을 적으면 사람이 고른 보기에 따라 갈래가 나뉘어요. 고르지 않은 갈래는 건너뛰어요.'),
           h('li', {}, '이어지지 않은 상자들은 동시에 돌아요.'),
           h('li', {}, 'Job 단계는 앞 단계의 대화를 이어받아요. 단계마다 Job 설정대로·다른 세션 부르기·새로 시작으로 바꾸고, 세션이 없을 때 폴더·모델·effort 도 따로 정할 수 있어요.')))
       return
@@ -387,7 +397,21 @@ window.HFEdit = (() => {
       const a = stepOf(sel.from)
       const b = stepOf(sel.to)
       const nm = (x) => (x.kind === 'approve' ? '승인' : jobName(x.job))
-      el.insp.replaceChildren(h('h3', {}, '선'), h('p', {}, `"${nm(a)}" 이(가) 성공하면 "${nm(b)}" 이(가) 돌아요.`),
+      b.when ||= {}
+      const cur = b.when[sel.from] || 'success'
+      const opts = a.kind === 'approve' && a.choices?.length
+        ? [...a.choices.map((c) => [c, `"${c}" 을(를) 고르면`]), ['always', '무엇을 고르든']]
+        : [['success', a.kind === 'approve' ? '승인하면' : '성공하면'], ['failure', a.kind === 'approve' ? '거절하면' : '실패하면'], ['always', '끝나면 (성공·실패 모두)']]
+      const condSel = h('select', { id: 'fed-cond', onchange: (e) => { const v = e.target.value; if (v === 'success') delete b.when[sel.from]; else b.when[sel.from] = v; touch(); render() } },
+        opts.map(([v, l]) => h('option', { value: v, selected: v === cur }, l)))
+      // 보기 이름이 바뀌어 지금 조건이 보기에 없으면 첫 보기로 보이게
+      if (!opts.some(([v]) => v === cur)) condSel.value = opts[0][0]
+      el.insp.replaceChildren(h('h3', {}, '선 (갈림길 조건)'),
+        h('label', { class: 'fedf col', for: 'fed-cond' }, `"${nm(a)}" 이(가) 어떻게 되면 "${nm(b)}" 으로 갈까요?`, condSel),
+        h('p', { class: 'sub' }, cur === 'failure' ? '앞 단계가 실패해도 워크플로우는 멈추지 않고 이 갈래로 가요. 성공하면 이 갈래는 건너뛰어요.'
+          : cur === 'always' ? '앞 단계가 성공해도 실패해도 이 갈래로 가요.'
+          : a.choices?.includes(cur) ? `승인 칸에서 "${cur}" 을(를) 누르면 이 갈래로 가고, 다른 보기를 누르면 건너뛰어요.`
+          : '앞 단계가 성공하면 이 갈래로 가요. 실패하면 (실패 갈래가 없으면) 워크플로우가 멈춰요.'),
         h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: () => removeSel() }, '선 지우기'))
       return
     }
@@ -400,6 +424,21 @@ window.HFEdit = (() => {
       const ta = h('textarea', { id: 'fed-msg', rows: 3, placeholder: '다음으로 넘어가도 될까요?', oninput: (e) => { st.message = e.target.value; touch(); renderCanvas() } })
       ta.value = st.message || ''
       parts.push(h('label', { class: 'fedf col', for: 'fed-msg' }, '승인할 때 볼 질문', ta))
+      // 보기 버튼: 적으면 승인·거절 대신 이 버튼들이 보이고, 선마다 어느 보기일 때 갈지 정한다
+      const ch = h('input', { id: 'fed-choices', placeholder: '예: 배포, 고쳐 줘, 그만 (비우면 승인·거절)', value: (st.choices || []).join(', '),
+        onchange: (e) => {
+          const list = [...new Set(e.target.value.split(',').map((x) => x.trim()).filter(Boolean))].slice(0, 6)
+          st.choices = list.length >= 2 ? list : []
+          if (list.length === 1) HF().toast('보기는 두 개 이상 적어요')
+          // 없어진 보기를 조건으로 쓰던 선은 기본(승인하면·첫 보기)으로
+          for (const x of ed.steps) {
+            const c = x.when?.[st.id]
+            if (c && c !== 'always' && !(st.choices.length ? st.choices.includes(c) : ['success', 'failure'].includes(c))) delete x.when[st.id]
+          }
+          touch(); render()
+        } })
+      parts.push(h('label', { class: 'fedf col', for: 'fed-choices' }, '보기 버튼 (쉼표로, 2~6개)', ch),
+        h('p', { class: 'sub' }, st.choices?.length ? '이 칸에서 나가는 선을 눌러 어느 보기일 때 갈지 골라요. 아무 선도 없는 보기(예: 그만)를 누르면 거기서 끝나요.' : '비워 두면 승인·거절이에요. 나가는 선을 눌러 "거절하면" 갈래도 만들 수 있어요.'))
     } else {
       const job = ed.jobs.find((j) => j.id === st.job)
       if (!job) parts.push(h('p', { class: 'sub' }, `Job "${st.job}" 이 없어요`))
@@ -472,8 +511,8 @@ window.HFEdit = (() => {
   // ── 편집 ──
   function addStep(what, x, y) {
     const st = what.approve
-      ? { key: ++ed.seq, id: freshId('approve'), kind: 'approve', job: null, message: '', needs: [], context: null }
-      : { key: ++ed.seq, id: freshId(what.job), kind: 'job', job: what.job, message: '', needs: [], context: null, session: null, folder: '', model: '', effort: '' }
+      ? { key: ++ed.seq, id: freshId('approve'), kind: 'approve', job: null, message: '', needs: [], context: null, choices: [], when: {} }
+      : { key: ++ed.seq, id: freshId(what.job), kind: 'job', job: what.job, message: '', needs: [], context: null, session: null, folder: '', model: '', effort: '', choices: [], when: {} }
     if (x == null) {
       // 눌러서 넣으면: 고른 상자 오른쪽(그 다음 단계로 이어서), 없으면 빈 자리
       const prev = ed.sel?.type === 'node' ? stepOf(ed.sel.id) : null
@@ -500,10 +539,10 @@ window.HFEdit = (() => {
     if (!sel) return
     if (sel.type === 'edge') {
       const to = stepOf(sel.to)
-      if (to) to.needs = to.needs.filter((n) => n !== sel.from)
+      if (to) { to.needs = to.needs.filter((n) => n !== sel.from); delete to.when?.[sel.from] }
     } else {
       ed.steps = ed.steps.filter((x) => x.id !== sel.id)
-      for (const x of ed.steps) x.needs = x.needs.filter((n) => n !== sel.id)
+      for (const x of ed.steps) { x.needs = x.needs.filter((n) => n !== sel.id); delete x.when?.[sel.id] }
     }
     ed.sel = null
     touch()
@@ -592,6 +631,8 @@ window.HFEdit = (() => {
       steps: ed.steps.map((s) => ({
         id: s.id, job: s.kind === 'job' ? s.job : null, approve: s.kind === 'approve' ? s.message || '' : null,
         needs: s.needs, context: s.context || null, pos: [Math.round(s.x), Math.round(s.y)],
+        choices: s.kind === 'approve' ? s.choices || [] : [],
+        when: Object.fromEntries(Object.entries(s.when || {}).filter(([k, v]) => s.needs.includes(k) && v && v !== 'success')),
         ...(s.kind === 'job' ? { session: s.session || null, folder: (s.folder || '').trim() || null, model: s.model || null, effort: s.effort || null } : {}),
       })),
     }

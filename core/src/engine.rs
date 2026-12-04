@@ -94,9 +94,9 @@ impl Engine {
         }
     }
 
-    /// 승인 칸에 결정을 적고 그 워크플로우를 깨운다.
-    pub fn decide(&self, id: i64, step: &str, ok: bool, note: Option<String>) -> Result<(), String> {
-        self.db.decide(id, step, ok, note.as_deref())?;
+    /// 승인 칸에 결정을 적고 그 워크플로우를 깨운다. 보기가 있는 승인 칸은 choice 로 고른다
+    pub fn decide(&self, id: i64, step: &str, ok: bool, note: Option<String>, choice: Option<String>) -> Result<(), String> {
+        self.db.decide(id, step, ok, note.as_deref(), choice.as_deref())?;
         self.wake(id);
         self.count_changed();
         Ok(())
@@ -219,7 +219,9 @@ impl Engine {
 
         // 2. 멈추라고 했거나 실패한 단계가 있으면 더 시작하지 않고 정리한다
         let stopping = lock(&self.stopping).contains(&id);
-        let broken = steps.iter().find(|s| matches!(s.status.as_str(), "failed" | "stopped")).cloned();
+        // 실패 갈래(failure·always 선)가 있는 단계의 실패는 그 갈래로 처리되므로 멈추지 않는다
+        let handled = |s: &FlowStep| steps.iter().any(|x| x.needs.contains(&s.step_id) && matches!(x.cond(&s.step_id), "failure" | "always"));
+        let broken = steps.iter().find(|s| s.status == "stopped" || (s.status == "failed" && !handled(s))).cloned();
         if stopping || broken.is_some() {
             let mut was_waiting = false;
             for s in &steps {
@@ -250,13 +252,22 @@ impl Engine {
             };
         }
 
-        // 3. 앞 단계가 모두 성공한 단계를 시작한다
+        // 3. 앞 단계들이 다 끝난 단계를 본다: 조건에 맞는 선이 있으면 시작, 고르지 않은 갈래면 건너뜀 (건너뜀은 뒤로 이어서 번진다)
         let mut blocked = false;
-        let done: HashSet<&str> = steps.iter().filter(|s| s.status == "success").map(|s| s.step_id.as_str()).collect();
-        let ready: Vec<&FlowStep> = steps
-            .iter()
-            .filter(|s| s.status == "pending" && s.needs.iter().all(|n| done.contains(n.as_str())))
-            .collect();
+        loop {
+            let mut skipped = false;
+            for s in steps.iter().filter(|s| s.status == "pending" && !s.needs.is_empty()) {
+                if edges_of(s, &steps) == Gate::Skip {
+                    self.db.set_step(id, &s.step_id, "skipped", None, Some("고르지 않은 갈래"));
+                    skipped = true;
+                }
+            }
+            if !skipped {
+                break;
+            }
+            steps = self.db.flow_steps(id);
+        }
+        let ready: Vec<&FlowStep> = steps.iter().filter(|s| s.status == "pending" && (s.needs.is_empty() || edges_of(s, &steps) == Gate::Go)).collect();
         if !ready.is_empty() {
             let jobs = job::load_all(&self.jobs_dir).0; // 실행할 때마다 파일을 새로 읽는다
             let upstream = self.db.flow_upstream(id);
@@ -292,8 +303,8 @@ impl Engine {
             }
         }
 
-        // 4. 다 끝났는지 본다
-        if steps.iter().all(|s| s.status == "success") {
+        // 4. 다 끝났는지 본다 (건너뛴 갈래·처리된 실패는 끝난 것)
+        if steps.iter().all(|s| matches!(s.status.as_str(), "success" | "skipped" | "failed")) {
             return Advance::Done("success", None);
         }
         if blocked {
@@ -320,6 +331,9 @@ impl Engine {
                 continue;
             }
             if s.kind == "approve" {
+                if let Some(c) = &s.choice {
+                    notes.push(format!("고른 것: {c}"));
+                }
                 if let Some(n) = &s.note {
                     notes.push(n.clone());
                 }
@@ -362,6 +376,38 @@ impl Engine {
 }
 
 /// 워크플로우가 실패로 끝난 이유 한 줄.
+/// 단계 하나로 들어오는 선들을 보고: 아직 기다림 · 시작 · 건너뜀
+#[derive(PartialEq)]
+enum Gate {
+    Wait,
+    Go,
+    Skip,
+}
+
+/// 앞 단계가 모두 끝났을 때(건너뜀 포함) 조건에 안 맞는 선이 하나라도 있거나 맞는 선이 없으면 건너뜀, 맞는 선만 있으면(건너뛴 앞 단계는 빼고) 시작
+fn edges_of(s: &FlowStep, steps: &[FlowStep]) -> Gate {
+    let mut met = false;
+    for need in &s.needs {
+        let Some(up) = steps.iter().find(|x| &x.step_id == need) else { return Gate::Skip };
+        let cond = s.cond(need);
+        let ok = match up.status.as_str() {
+            "skipped" => continue,
+            "success" => match cond {
+                "success" | "always" => true,
+                "failure" => false,
+                c => up.choice.as_deref() == Some(c),
+            },
+            "failed" => matches!(cond, "failure" | "always"),
+            _ => return Gate::Wait,
+        };
+        if !ok {
+            return Gate::Skip;
+        }
+        met = true;
+    }
+    if met { Gate::Go } else { Gate::Skip }
+}
+
 fn why(s: &FlowStep) -> String {
     let note = s.note.as_deref().map(|n| format!(": {n}")).unwrap_or_default();
     match (s.kind.as_str(), s.status.as_str()) {
@@ -518,12 +564,12 @@ needs = ["approve"]
         assert_eq!(st[2].1, "waiting");
         assert_eq!(st[3].1, "pending");
         assert_eq!(b.approvals.load(Ordering::SeqCst), 1);
-        assert!(b.engine.decide(id, "approve", true, None).is_ok());
+        assert!(b.engine.decide(id, "approve", true, None, None).is_ok());
         until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
         assert_eq!(b.db.flow_run(id).unwrap().status, "success");
         assert!(statuses(&b.db, id).iter().all(|(_, s)| s == "success"));
         // 끝난 뒤에는 결정할 수 없다
-        assert!(b.engine.decide(id, "approve", true, None).is_err());
+        assert!(b.engine.decide(id, "approve", true, None, None).is_err());
     }
 
     #[tokio::test]
@@ -531,7 +577,7 @@ needs = ["approve"]
         let (b, flow) = bench("reject", FLOW, None);
         let id = b.engine.start(flow).unwrap();
         until("승인 대기", || b.db.waiting().len() == 1).await;
-        b.engine.decide(id, "approve", false, Some("아직 아님".into())).unwrap();
+        b.engine.decide(id, "approve", false, Some("아직 아님".into()), None).unwrap();
         until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
         let run = b.db.flow_run(id).unwrap();
         assert_eq!(run.status, "failed");
@@ -555,6 +601,87 @@ needs = ["approve"]
         assert_eq!(b.approvals.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn a_failure_branch_handles_the_failure() {
+        // a 가 실패하면 b(실패 갈래)만 돌고, c(성공 갈래)는 건너뜀. 둘이 만나는 approve 는 돈다 → 워크플로우는 성공
+        const BRANCH: &str = r#"
+name = "갈림길"
+[[steps]]
+job = "a"
+[[steps]]
+job = "b"
+needs = ["a"]
+when = { a = "failure" }
+[[steps]]
+job = "c"
+needs = ["a"]
+[[steps]]
+approve = "어땠나요?"
+needs = ["b", "c"]
+"#;
+        let (b, flow) = bench("branch-fail", BRANCH, Some("a"));
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        let st = statuses(&b.db, id);
+        assert_eq!(st[0].1, "failed");
+        assert_eq!(st[1].1, "success", "실패 갈래가 돈다");
+        assert_eq!(st[2].1, "skipped", "성공 갈래는 건너뜀");
+        b.engine.decide(id, "approve", true, None, None).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        assert_eq!(b.db.flow_run(id).unwrap().status, "success");
+
+        // 실패하지 않으면 반대로: b 건너뜀, c 돔
+        let (b2, flow2) = bench("branch-ok", BRANCH, None);
+        let id2 = b2.engine.start(flow2).unwrap();
+        until("승인 대기", || b2.db.waiting().len() == 1).await;
+        let st2 = statuses(&b2.db, id2);
+        assert_eq!((st2[1].1.as_str(), st2[2].1.as_str()), ("skipped", "success"));
+    }
+
+    #[tokio::test]
+    async fn approval_choices_pick_a_branch() {
+        const CHOICE: &str = r#"
+name = "고르기"
+[[steps]]
+job = "a"
+[[steps]]
+approve = "어떻게 할까요?"
+needs = ["a"]
+choices = ["배포", "고쳐 줘", "그만"]
+[[steps]]
+job = "b"
+needs = ["approve"]
+when = { approve = "배포" }
+[[steps]]
+job = "c"
+needs = ["approve"]
+when = { approve = "고쳐 줘" }
+"#;
+        let (b, flow) = bench("choice", CHOICE, None);
+        let id = b.engine.start(flow).unwrap();
+        until("승인 대기", || b.db.waiting().len() == 1).await;
+        assert!(b.engine.decide(id, "approve", true, None, None).unwrap_err().contains("보기 중 하나"));
+        assert!(b.engine.decide(id, "approve", true, None, Some("없는 것".into())).is_err());
+        b.engine.decide(id, "approve", true, Some("이걸로".into()), Some("고쳐 줘".into())).unwrap();
+        until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
+        let st = statuses(&b.db, id);
+        assert_eq!((st[2].1.as_str(), st[3].1.as_str()), ("skipped", "success"));
+        assert_eq!(b.db.flow_run(id).unwrap().status, "success");
+        assert_eq!(b.db.flow_steps(id)[1].choice.as_deref(), Some("고쳐 줘"));
+        // 고친 단계 지시문에 고른 보기와 메모가 붙는다
+        let (_, _, prompt) = call(&b.dir, "c 해 줘");
+        assert!(prompt.contains("고른 것: 고쳐 줘") && prompt.contains("이걸로"), "{prompt}");
+
+        // "그만": 이어지는 단계가 없으면 모두 건너뛰고 성공으로 끝난다
+        let (b2, flow2) = bench("choice-stop", CHOICE, None);
+        let id2 = b2.engine.start(flow2).unwrap();
+        until("승인 대기", || b2.db.waiting().len() == 1).await;
+        b2.engine.decide(id2, "approve", true, None, Some("그만".into())).unwrap();
+        until("끝", || b2.db.flow_run(id2).unwrap().status != "running").await;
+        assert_eq!(b2.db.flow_run(id2).unwrap().status, "success");
+        assert_eq!(statuses(&b2.db, id2).iter().filter(|(_, s)| s == "skipped").count(), 2);
+    }
+
     /// 지시문에 `marker` 가 든 호출 하나: (옵션, 그 호출의 세션 id, 지시문).
     /// 동시에 도는 단계끼리 줄이 섞이지 않게 호출마다 calls/<pid>.log 파일 하나다.
     fn call(dir: &std::path::Path, marker: &str) -> (String, String, String) {
@@ -575,7 +702,7 @@ needs = ["approve"]
         let (b, flow) = bench("session", FLOW, None);
         let id = b.engine.start(flow).unwrap();
         until("승인 대기", || b.db.waiting().len() == 1).await;
-        b.engine.decide(id, "approve", true, Some("좋아요".into())).unwrap();
+        b.engine.decide(id, "approve", true, Some("좋아요".into()), None).unwrap();
         until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
         assert_eq!(b.db.flow_run(id).unwrap().status, "success");
         let (a_args, a_sid, _) = call(&b.dir, "a 해 줘");
@@ -600,7 +727,7 @@ needs = ["approve"]
         let (b, flow) = bench("fresh", &flow, None);
         let id = b.engine.start(flow).unwrap();
         until("승인 대기", || b.db.waiting().len() == 1).await;
-        b.engine.decide(id, "approve", true, None).unwrap();
+        b.engine.decide(id, "approve", true, None, None).unwrap();
         until("끝", || b.db.flow_run(id).unwrap().status != "running").await;
         let (c_args, _, c_prompt) = call(&b.dir, "c 해 줘");
         assert!(!c_args.contains("--resume"), "{c_args}");

@@ -14,6 +14,20 @@
 //!
 //! 단계마다 `job` 이나 `approve` 중 하나를 적고, `needs` 에 먼저 끝나야 할 단계 id 를 적는다.
 //!
+//! 갈림길: `needs` 의 앞 단계마다 언제 이 단계로 올지 `when` 에 적는다 (안 적으면 "success").
+//! - `"success"` 앞 단계가 성공하면 · `"failure"` 실패하면(승인 칸이면 거절하면) · `"always"` 끝나면
+//! - 승인 칸에 `choices = ["배포", "고쳐 줘", "그만"]` 을 적으면 사람이 그중 하나를 누르고, 그 보기 이름을 `when` 에 적은 단계만 돈다
+//!
+//! ```toml
+//! [[steps]]
+//! job = "fix"
+//! needs = ["test"]
+//! when = { test = "failure" }      # 테스트가 실패하면 고치기
+//! ```
+//!
+//! 고르지 않은 갈래의 단계는 "건너뜀"(실패 아님). 여러 갈래가 다시 만나는 단계는 앞 단계가 모두 끝났고(건너뜀 포함)
+//! 하나 이상이 조건에 맞으면 돈다. 실패한 단계에서 나가는 "failure"·"always" 선이 있으면 그 실패는 워크플로우를 멈추지 않는다.
+//!
 //! Job 단계는 앞 단계의 대화(세션)를 이어서 시작한다. 새 대화로 시작하려면 `context = "fresh"`.
 //!
 //! 예약과 연계 (파일 맨 위에):
@@ -68,6 +82,12 @@ struct StepFile {
     effort: Option<String>,
     /// 그래프 편집 화면에서 둔 상자 자리 [x, y] (실행과는 상관없음)
     pos: Option<[i32; 2]>,
+    /// 앞 단계 id → 언제 이 단계로 오나 (success · failure · always · 승인 칸의 보기 이름)
+    #[serde(default)]
+    when: std::collections::BTreeMap<String, String>,
+    /// 승인 칸의 보기 버튼 (적으면 승인·거절 대신 이것 중 하나를 누른다)
+    #[serde(default)]
+    choices: Vec<String>,
 }
 
 /// 이 단계에서만 Job 설정 대신 쓸 값. 비어 있으면 Job 설정대로
@@ -167,6 +187,19 @@ pub struct Step {
     /// 그래프 편집 화면의 상자 자리 [x, y]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pos: Option<[i32; 2]>,
+    /// 앞 단계 id → 언제 이 단계로 오나 (failure · always · 승인 칸의 보기 이름. 적지 않은 앞 단계는 success)
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub when: std::collections::BTreeMap<String, String>,
+    /// 승인 칸의 보기 버튼
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+}
+
+impl Step {
+    /// 앞 단계 `need` 에서 이 단계로 오는 조건 (적지 않았으면 success)
+    pub fn cond(&self, need: &str) -> &str {
+        self.when.get(need).map(String::as_str).unwrap_or("success")
+    }
 }
 
 /// flows/ 아래 Flow 파일을 모두 읽는다. Job 이름은 jobs 에서 찾는다.
@@ -285,7 +318,25 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
         if let Some(e) = opts.effort.as_deref().filter(|e| !crate::job::EFFORTS.contains(e)) {
             return Err(format!("{n}번째 단계: effort \"{e}\" 은 없어요. {} 중 하나로 적어요", crate::job::EFFORTS.join(", ")));
         }
-        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context, opts, pos: s.pos });
+        let choices: Vec<String> = s.choices.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+        if !choices.is_empty() {
+            if kind != "approve" {
+                return Err(format!("{n}번째 단계: choices 는 승인 칸에만 적어요"));
+            }
+            if choices.len() < 2 || choices.len() > 6 {
+                return Err(format!("{n}번째 단계: 보기(choices)는 2~6개로 적어요"));
+            }
+            let uniq: HashSet<&str> = choices.iter().map(String::as_str).collect();
+            if uniq.len() != choices.len() {
+                return Err(format!("{n}번째 단계: 보기(choices)에 같은 이름이 두 번 있어요"));
+            }
+            if let Some(c) = choices.iter().find(|c| c.chars().count() > 20 || ["success", "failure", "always"].contains(&c.as_str())) {
+                return Err(format!("{n}번째 단계: 보기 \"{c}\" 는 20자 안으로, success·failure·always 가 아닌 이름으로 적어요"));
+            }
+        }
+        // 기본값(success)은 적지 않은 것과 같다
+        let when = s.when.into_iter().map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).filter(|(_, v)| v != "success" && !v.is_empty()).collect();
+        steps.push(Step { id: s.id.unwrap_or(default_id), kind, job: s.job, message: s.approve, needs: s.needs, context, opts, pos: s.pos, when, choices });
     }
     let mut seen = HashSet::new();
     for s in &steps {
@@ -300,6 +351,25 @@ fn parse(text: &str, known: &HashSet<&str>) -> Result<Parsed, String> {
             }
             if !seen.contains(need.as_str()) {
                 return Err(format!("단계 \"{}\" 의 needs 에 없는 단계 \"{need}\"", s.id));
+            }
+        }
+        // 갈림길 조건: 앞 단계로 적은 것에만, 아는 조건이나 그 승인 칸의 보기 이름으로
+        for (need, cond) in &s.when {
+            if !s.needs.contains(need) {
+                return Err(format!("단계 \"{}\" 의 when 에 적은 \"{need}\" 가 needs 에 없어요", s.id));
+            }
+            let up = steps.iter().find(|x| &x.id == need).expect("needs 에 있는 단계");
+            let ok = match cond.as_str() {
+                "always" => true,
+                "failure" if !up.choices.is_empty() => {
+                    return Err(format!("단계 \"{}\": 보기가 있는 승인 칸 \"{need}\" 에는 실패(거절) 갈래가 없어요. 보기 이름으로 적어요", s.id));
+                }
+                "failure" => true,
+                c => up.choices.iter().any(|x| x == c),
+            };
+            if !ok {
+                let hint = if up.choices.is_empty() { "\"success\", \"failure\", \"always\"".to_string() } else { format!("\"always\" 나 보기 {}", up.choices.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(", ")) };
+                return Err(format!("단계 \"{}\" 의 when 에 적은 \"{cond}\" 은 모르는 조건이에요. {hint} 중 하나로 적어요", s.id));
             }
         }
     }
