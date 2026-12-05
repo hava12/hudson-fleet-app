@@ -569,6 +569,22 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 8px 6px 6px 10px; }
 .stermx { flex: 1; min-height: 0; }
 .stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }
+/* 대화형 터미널: 터미널은 칸을 다 채워 그대로 돌고, 위를 대화 기록 판이 덮어 아래 입력부만 보인다.
+   판의 높이는 화면이 정한다 (입력창 위아래 선을 찾아서). 판 아래 띠가 터미널의 머리처럼 보인다 */
+.sduo { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; }
+.sduo > .sterm { flex: 1; }
+.sduo-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; height: calc(100% - 170px); display: flex; flex-direction: column; background: #f6f7f8; }
+.sduo-top .smsgs { flex: 1; }
+.sduo-edge { flex: none; display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 8px 0 14px; background: #141517; color: #8f949b; font-size: 12.5px; border-radius: 12px 12px 0 0; }
+.sduo-label { color: #e9eaec; font-weight: 600; }
+.sduo-hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sduo-btn { flex: none; margin-left: auto; height: 24px; padding: 0 9px; border: 1px solid #3a3d44; border-radius: 7px; background: #141517; color: #d5d8dd; font: inherit; font-size: 12.5px; cursor: pointer; }
+.sduo-btn:hover, .sduo-btn:focus-visible { background: #2c2f35; color: #fff; outline: none; }
+.sduo-back { position: absolute; z-index: 3; top: 8px; right: 14px; }
+.sduo.full .sduo-top { display: none; }
+.pbody .sduo { border-radius: 0; }
+.pbody .sduo .smsgs { padding: 12px 14px; }
+.pbody .sduo-hint { display: none; }
 
 /* ── 세션 화면 틀: 창 높이를 꽉 채운다. 제목은 화면 읽기 프로그램에만 ── */
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -627,12 +643,6 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .pbtns { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .pnote .btn { background: var(--side-ink); color: var(--ink); border-color: var(--side-ink); }
 .pnote .btn.ghost { background: none; color: var(--side-ink); border-color: #4a4d55; }
-/* 칸 위 띠의 [터미널|대화] */
-.pseg { flex: none; display: inline-flex; border: 1px solid #3a3d44; border-radius: 7px; overflow: hidden; }
-.pseg button { height: 24px; padding: 0 9px; border: 0; background: none; color: var(--side-ink2); font: inherit; font-size: 12.5px; cursor: pointer; }
-.pseg button + button { border-left: 1px solid #3a3d44; }
-.pseg button:hover, .pseg button:focus-visible { color: var(--side-ink); background: #26282d; outline: none; }
-.pseg button.on { background: #3a3d44; color: #fff; }
 /* 칸 안의 대화: 한 칸 보기와 같은 밝은 말풍선, 입력창은 조금 촘촘하게 */
 .pbody.pchat { background: var(--panel); }
 .pchat .smsgs { flex: 1; min-height: 0; padding: 12px 14px; }
@@ -652,11 +662,6 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
   .spane { min-height: 360px; }
   .gsplit { display: none; }
 }
-.svseg { display: inline-flex; gap: 2px; padding: 2px; background: #e2e4e7; border-radius: 8px; }
-.svb { min-height: 24px; padding: 0 12px; border: 0; border-radius: 6px; background: none; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; color: var(--ink3); }
-.svb:hover { color: var(--ink); background: rgba(255, 255, 255, .5); }
-.svb.on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(17, 18, 20, .14), 0 0 0 .5px rgba(17, 18, 20, .06); }
-.svb:focus-visible { outline: none; box-shadow: var(--ring); }
 .sasks { border-top: 2px solid var(--orange); background: #fff7f2; padding: 12px 18px; display: flex; flex-direction: column; gap: 10px; max-height: 46vh; overflow-y: auto; }
 .sask { background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
 .sasktitle { font-weight: 600; }
@@ -810,24 +815,6 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 }
 .ask-field textarea { min-height: 72px; }
 .ask-acts { gap: 6px; }
-
-/* ── 대화 보기의 지금 상태 (터미널 화면에서 읽음): 작업 중 한 줄, 고르기 메뉴 카드 ── */
-.slive { padding: 8px 18px; background: #f6f7f8; border-top: 1px solid var(--line2); max-height: 50vh; overflow-y: auto; }
-.pchat .slive { padding: 8px 12px; }
-.tbusy { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--ink2); }
-.tspin { flex: none; width: 13px; height: 13px; border-radius: 50%; border: 2px solid #c9d6ff; border-top-color: var(--blue); animation: tspin .8s linear infinite; }
-@keyframes tspin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .tspin { animation: none; } }
-.tmenu { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; background: #fff; border: 1px solid #f3c9b3; border-radius: 12px; box-shadow: 0 1px 2px rgba(17, 18, 20, .06); }
-.tmhead { font-weight: 600; font-size: 14px; }
-.tmctx { margin: 0; padding: 8px 10px; background: var(--soft); border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
-.tmopts { display: flex; flex-direction: column; gap: 4px; }
-.tmopt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 10px; border: 1px solid var(--c-line); border-radius: var(--c-r); background: #fff; font: inherit; font-size: 13.5px; text-align: left; cursor: pointer; color: var(--ink); }
-.tmopt span { font-size: 12.5px; color: var(--ink3); }
-.tmopt:hover { background: #f4f5f6; border-color: #bfc4ca; }
-.tmopt.on { border-color: var(--ink); }
-.tmopt:focus-visible { outline: none; box-shadow: var(--ring); }
-.tmacts { display: flex; gap: 4px; }
 
 /* ── 에이전트 테두리 색: Claude Code 주황 갈색, Codex 초록 ── */
 .sitem.ag-claude { box-shadow: inset 0 0 0 1.5px rgba(217, 119, 87, .6); }

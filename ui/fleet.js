@@ -1607,7 +1607,7 @@ window.HFViews = (() => {
     if (!draftT) draftT = setTimeout(saveDrafts, 400)
   }
   window.addEventListener('pagehide', () => { if (draftT) saveDrafts() })
-  const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: loadDrafts(), stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid), toTerm: () => { sst.view[sst.sid] = 'term'; HF.changed('sess-head', null); renderChat() } }
+  const sst = { list: [], q: store.get('sessq', ''), closedOpen: store.get('sclosed', '') === '1', sid: null, data: null, sig: '', pending: {}, drafts: loadDrafts(), stick: true, el: null, cmds: null, cmdsFor: null, ac: { items: [], i: 0 }, view: {}, key: '', rerender: () => renderChat(), refresh: () => sessions.tick(sst.sid) }
   const GL = { work: ['g-work', '작업 중'], wait: ['g-wait', '입력 대기'], idle: ['g-idle', '쉬는 중'], inner: ['g-inner', '도우미 답 기다림'], closed: ['', '끝남'] }
   // 세션의 칸: 일하는 중인데 도우미(다른 세션)에게 맡긴 부탁의 답을 기다리는 중이면 따로 (사람이 답할 것은 아님)
   const gOf = (x) => (!x?.live ? 'closed' : x.group === 'work' && x.waiting_on ? 'inner' : x.group)
@@ -1739,7 +1739,6 @@ window.HFViews = (() => {
     HF.toast('옮기는 중… (몇 초)')
     try {
       const q = await HF.api('/api/session/move', { sid: x.sid })
-      sst.view[q.sid] = 'term'
       HF.toast('앱 터미널로 옮겼어요')
       HF.changed('sess-head', null)
       HF.changed('sess-list', null)
@@ -1783,7 +1782,6 @@ window.HFViews = (() => {
   async function openClosedInTerm(sid) {
     try {
       const q = await HF.api('/api/term/start', { resume: sid })
-      sst.view[q.sid] = 'term'
       HF.toast('앱 터미널에서 이어 열었어요')
       HF.changed('sess-head', null)
       if (sst.sid === q.sid) sessions.tick(q.sid)
@@ -1955,7 +1953,6 @@ window.HFViews = (() => {
         const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, ...perm })
         store.set('spreset', p.id)
         dlg.close()
-        sst.view[q.sid] = 'term'
         HF.go(`#session-${q.sid}`)
       } catch (e2) { fail(e2.message); startBtn.disabled = false }
     } },
@@ -1981,7 +1978,7 @@ window.HFViews = (() => {
     if (c.cmdsFor === sid && c.cmds?.commands?.length) return
     try { c.cmds = await HF.api(`/api/host/commands?sid=${encodeURIComponent(sid)}`); c.cmdsFor = sid } catch { /* 다음에 */ }
   }
-  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && d.agent !== 'codex' && (d.kind === 'app' || !!d.term || !d.live) }
+  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && d.agent !== 'codex' && (d.kind === 'app' || !d.live) }
   function updateAc(c) {
     const el = c.el
     if (!el) return
@@ -2042,11 +2039,9 @@ window.HFViews = (() => {
     const msgs = h('div', { class: 'smsgs', onscroll: () => { c.stick = msgs.scrollHeight - msgs.scrollTop - msgs.clientHeight < 60 } })
     // 앱 세션이 묻는 것 (허락, 보기 질문): 대화 아래, 입력창 위에 늘 보이게
     const asks = h('div', { class: 'sasks', role: 'region', 'aria-label': '세션이 묻는 것', hidden: true })
-    // 앱 터미널 세션: 터미널 화면에서 읽은 지금 상태 (작업 중, 고르기 메뉴)
-    const live = h('div', { class: 'slive', role: 'region', 'aria-label': '터미널 지금 상태', 'aria-live': 'polite', hidden: true })
     // 도우미: 연결한 도우미 세션과 부탁 카드 (터미널 보기·대화 보기 모두 위쪽에)
     const help = h('div', { class: 'shelp', role: 'region', 'aria-label': '도우미', hidden: true })
-    c.el = { head, msgs, live, asks, form, ta, btn, hint, opts, model, effort, ac, help }
+    c.el = { head, msgs, asks, form, ta, btn, hint, opts, model, effort, ac, help }
     return c.el
   }
 
@@ -2093,19 +2088,18 @@ window.HFViews = (() => {
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!d) { termDetach(); if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.live, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
+    if (!d) { termDetach(); if (!box.contains(el.form)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
-    // 앱 안 터미널에서 도는 세션: 터미널 화면(기본)과 대화(말풍선) 중 고른다
+    // 앱 안 터미널에서 도는 세션: 대화형 터미널 (위는 대화 기록, 아래는 진짜 터미널의 입력부)
     const termId = d.term || null
     // Codex 도 대화 보기가 된다 (서버가 Codex 대화 기록을 같은 모양으로 준다)
     const codex = d.agent === 'codex'
-    const view = termId ? sst.view[sst.sid] || 'term' : 'chat'
     box.classList.toggle('ag-codex', codex)
     box.classList.toggle('ag-claude', !codex)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
-    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, view, d.agent, x.waiting_on, x.serving, fileCounts[sst.sid]])) {
+    if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, d.agent, x.waiting_on, x.serving, fileCounts[sst.sid]])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
         h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
@@ -2123,27 +2117,25 @@ window.HFViews = (() => {
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
-        termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
-          ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
-    // 보기에 맞춰 터미널 또는 대화·입력창을 놓는다
-    box.setAttribute('aria-live', view === 'term' ? 'off' : 'polite')
-    if (view === 'term') {
-      dropMirror(sst)
+    // 앱 터미널 세션은 대화형 터미널, 나머지는 대화·입력창
+    box.setAttribute('aria-live', termId ? 'off' : 'polite')
+    if (termId) {
       const tb = termView(termId)
-      if (!box.contains(tb) || box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, tb)
+      if (!box.contains(tb) || box.contains(el.form) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, tb)
       renderHelpers(el.help, d)
+      renderMsgs(sst, d)
       return
     }
     termDetach()
-    if (!box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, el.msgs, el.live, el.asks, el.form)
+    if (!box.contains(el.form) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, el.msgs, el.asks, el.form)
     renderHelpers(el.help, d)
-    renderChatBody(sst, d, termId)
+    renderChatBody(sst, d)
   }
 
   // ── 도우미: 이 세션(Claude)이 일을 맡길 다른 에이전트 세션(Codex)을 연결하고, 부탁을 카드로 보인다 ──
@@ -2377,17 +2369,10 @@ window.HFViews = (() => {
   }
 
 
-  // 대화 칸의 말 목록·묻는 것·입력창 (한 칸 보기와 여러 칸의 대화 모드가 같이 쓴다)
-  function renderChatBody(c, d, termId) {
+  // 대화 기록 (말풍선 목록). 대화 칸과 대화형 터미널의 위 판이 같이 쓴다
+  function renderMsgs(c, d) {
     const { h } = HF
     const el = c.el
-    // 앱 터미널 세션이면 터미널 화면의 거울을 붙여 지금 상태(작업 중·고르기 메뉴)를 대화에도 보인다
-    if (termId && d.live) {
-      if (!c.mirror || c.mirror.id !== termId) {
-        dropMirror(c)
-        c.mirror = mkMirror(termId, (now, prev) => { renderTermState(c); if (prev?.busy && !now.busy) setTimeout(() => c.refresh?.(), 400) })
-      }
-    } else dropMirror(c)
     const app = d.kind === 'app'
     // 앱에서 보낸 말이 대화 기록에 나타나면 기다리던 말풍선은 지운다
     const pend = (sst.pending[c.sid] || []).filter((p) => {
@@ -2410,7 +2395,8 @@ window.HFViews = (() => {
         const row = [...msgs.children].find((r) => r.dataset.k && r.getBoundingClientRect().bottom > top)
         if (row) anchor = { k: row.dataset.k, off: row.getBoundingClientRect().top - top }
       }
-      msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
+      const none = app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : d.term ? '아직 대화가 없어요. 아래 터미널에 바로 입력해요.' : '아직 대화가 없어요.'
+      msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, none)]))
       for (const x of msgs.querySelectorAll('details[data-k]')) if (x.dataset.k in open) x.open = open[x.dataset.k]
       if (stick) msgs.scrollTop = msgs.scrollHeight
       else if (anchor) {
@@ -2418,6 +2404,13 @@ window.HFViews = (() => {
         if (row) msgs.scrollTop += row.getBoundingClientRect().top - msgs.getBoundingClientRect().top - anchor.off
       }
     }
+  }
+
+  // 대화 칸의 말 목록·묻는 것·입력창 (한 칸 보기와 여러 칸의 대화 모드가 같이 쓴다)
+  function renderChatBody(c, d) {
+    const el = c.el
+    const app = d.kind === 'app'
+    renderMsgs(c, d)
     renderAsks(c, d)
     const can = d.kind !== 'auto'
     el.ta.disabled = !can
@@ -2428,7 +2421,6 @@ window.HFViews = (() => {
     el.effort.options[0].textContent = d.effort ? `그대로 (${d.effort})` : '그대로'
     const err = d.host?.error || d.host_error
     el.hint.textContent = !can ? '다른 프로그램이 띄운 자동 호출 세션이라 말을 걸 수 없어요.'
-      : termId ? '앱 터미널에서 도는 세션이에요. 여기 적은 말은 그 터미널에 그대로 입력해요 (/ 명령도 돼요). 터미널에 허락·보기 고르기가 뜨면 위에 카드로 보여요.'
       : app ? `앱 세션이에요. 입력창에 친 것처럼 사람의 말로 가요. 허락이 필요한 일은 이 위에 카드로 물어요. / 를 치면 명령을 골라요 (모델 /model, effort /effort, 정리 /compact 등).${err ? ` 마지막 오류: ${err}` : ''}`
       : d.live ? `열린 세션이라 메시지로 보내요 (몇 초). ${d.group === 'work' ? '지금 일하는 중이라 이 일을 마친 뒤 받아요. ' : ''}받는 세션은 동료 세션의 요청으로 받아 자기 권한 안에서 처리해요. 모델·effort 는 밖에서 바꿀 수 없어 그 세션 창에서 /model, /effort 로 바꿔요.`
         : `끝난 세션이에요. 보내면 같은 번호를 앱 터미널로 이어 열고 그 말을 보내요 (/ 명령도 돼요). 모델·effort 를 고르면 그걸로 열어요.${err ? ` 지난 앱 세션 오류: ${err}` : ''}`
@@ -2528,13 +2520,14 @@ window.HFViews = (() => {
   }
 
   // ── 앱 안 터미널 (xterm.js ↔ 서버 웹소켓 ↔ 가상 터미널) ──
-  // mkTerm 은 터미널 화면 하나를 만든다. 한 칸 보기는 대화 칸 자리에 하나(tv), 여러 칸 보기는 칸마다 하나씩 붙인다.
+  // mkTerm 은 터미널 화면 하나를 만든다. 대화형 터미널(mkDuo)이 감싸서, 한 칸 보기는 대화 칸 자리에 하나(tv), 여러 칸 보기는 칸마다 하나씩 붙인다.
   // 세션이나 보기를 바꾸면 떼고(터미널은 서버에서 계속 돈다), 다시 붙이면 지난 화면부터 이어 보인다
   let tv = null
   function termView(id) {
     if (tv?.id === id) return tv.box
     termDetach()
-    tv = mkTerm(id, { focus: true })
+    const sid = sst.sid
+    tv = mkDuo(id, sst, { focus: true, full: sst.view[sid] === 'full', onFull: (v) => { if (v) sst.view[sid] = 'full'; else delete sst.view[sid] } })
     return tv.box
   }
   function termDetach() {
@@ -2624,167 +2617,111 @@ window.HFViews = (() => {
     return me
   }
 
-  // ── 대화 보기의 거울: 보이지 않는 터미널 화면 ──
-  // 대화 보기에서도 터미널과 같은 세션이 보이게: 같은 터미널 출력을 그리지 않는 xterm 에 받아(크기는 서버가 알려 준 대로),
-  // 화면 글자에서 "작업 중"(esc to interrupt 줄)과 고르기 메뉴(❯ 표시가 붙은 보기들, "Enter to select · Esc to cancel" 같은 안내 줄)를 읽는다.
-  // 메뉴는 대화 안 카드로 보이고, 고르면 화살표·Enter 를 대신 친다. 이 화면은 키를 보내지 않는다 (터미널 질문에 답하지 않음).
-  // Claude Code 화면 모양이 바뀌면 못 읽을 수 있어 카드에 [터미널로 보기]를 둔다
-  function dropMirror(c) {
-    if (!c?.mirror) return
-    c.mirror.dispose()
-    c.mirror = null
-    renderTermState(c)
+  // ── 대화형 터미널: 위는 대화 기록(말풍선), 아래는 진짜 터미널의 입력부 ──
+  // 앱 터미널 세션은 [터미널|대화] 로 나누지 않고 한 화면에 둔다. 터미널은 칸 전체 크기로 그대로 돌고(가상 터미널 크기도 그대로),
+  // 그 위를 대화 기록 판이 덮어 아래 입력부(입력창 위아래 선과 그 위 몇 줄)만 보이게 한다. 치는 것은 진짜 터미널로 가므로
+  // / 명령·자동 완성·허락 메뉴가 Claude Code·Codex 그대로 된다.
+  // 고르기 메뉴가 뜨면 메뉴까지 보이게 판이 줄고, 입력창을 못 찾으면(/config 같은 큰 화면) 판을 걷어 터미널을 다 보인다.
+  // 띠의 [터미널 크게] 로 언제든 터미널만 볼 수 있다 (세션마다 기억: sst.view[sid] = 'full')
+
+  // 메뉴의 안내 줄과 고른 번호 보기("❯ 1. 예", Codex "› 1. Yes")
+  const MENU_FOOT = /Enter to (select|confirm)|Esc to (cancel|exit|go back)|to navigate|enter continue/i
+  const NUMSEL = /^\s*[❯›]\s*\d+\.\s/
+  const DUO_CTX = 3 // 입력창 위로 더 보일 줄 (작업 중 표시·막 나오는 답)
+  // 입력창 바로 위에 뜨는 고르기 목록의 줄: "/명령  설명", "+ 파일" (/ 나 @ 를 칠 때)
+  const SUGGEST = /^\s{2,}(\/[\w:.-]|\+ \S)/
+  // 터미널 화면에서 아래 입력부가 시작하는 줄 번호. 못 찾으면 null (터미널을 다 보인다)
+  function liveTop(T) {
+    const b = T.buffer.active
+    const n = T.rows
+    const lines = []
+    for (let i = 0; i < n; i++) lines.push(b.getLine(b.viewportY + i)?.translateToString(true) || '')
+    // 선 줄: 왼쪽 끝에서 시작해 화면 폭 절반(많아야 40칸) 넘게 이어진 ─ 줄 (Claude Code 는 선 오른쪽 끝에 세션 이름이 붙는다).
+    // ▔ 는 메뉴 창의 윗선. 메뉴 안의 미리보기 상자(들여 쓴 ╌ 줄)는 세지 않는다
+    const rules = []
+    lines.forEach((l, i) => { if (/^\s?[─━▔]/.test(l) && (l.match(/[─━▔]/g)?.length || 0) >= Math.min(40, T.cols / 2)) rules.push(i) })
+    // 입력창: 화면 아래쪽의 마지막 두 선 사이 (여러 줄로 쓰면 사이가 벌어진다). 선이 하나면 그 선부터
+    const last = rules[rules.length - 1]
+    const prev = rules[rules.length - 2]
+    let start = null
+    if (last != null && last >= n * 0.4) {
+      const top = prev != null && last - prev <= 20 ? prev : last
+      let k = top
+      while (k > 0 && SUGGEST.test(lines[k - 1])) k--
+      start = Math.min(top - DUO_CTX, k - 1)
+    }
+    // 고르기 메뉴(허락 묻기·보기 고르기): 안내 줄, 없으면 맨 아래쪽의 고른 번호 보기. 그 위 가장 가까운 선(메뉴 창의 윗선)부터 보인다.
+    // 윗선을 못 찾으면 터미널을 다 보인다
+    let m = -1
+    for (let i = n - 1; i >= Math.floor(n / 3); i--) if (MENU_FOOT.test(lines[i])) { m = i; break }
+    if (m < 0) for (let i = n - 1; i >= Math.max(0, n - 16); i--) if (NUMSEL.test(lines[i])) { m = i; break }
+    if (m >= 0) {
+      const above = rules.filter((r) => r < m).pop()
+      const top = above != null ? above - 1 : 0
+      start = start == null ? top : Math.min(start, top)
+    }
+    return start == null ? null : Math.max(0, start)
   }
-  function mkMirror(id, onChange) {
-    if (!window.Terminal) return null
-    const T = new window.Terminal({ cols: 100, rows: 30, scrollback: 50, allowProposedApi: true })
-    const me = { id, T, ws: null, dead: false, timer: null, scanT: null, state: { busy: null, menu: null }, sig: '' }
-    const scan = () => {
-      me.scanT = null
-      if (me.dead) return
-      const now = readScreen(T)
-      const sig = JSON.stringify(now)
-      if (sig === me.sig) return
-      const prev = me.state
-      me.sig = sig
-      me.state = now
-      onChange(now, prev)
+
+  // c: 대화 기록을 그릴 곳 (한 칸 보기는 sst, 여러 칸 보기는 칸의 대화). onFull: [터미널 크게] 를 바꿀 때 (기억용)
+  function mkDuo(id, c, { focus = false, full = false, onFull } = {}) {
+    const { h } = HF
+    const term = mkTerm(id, { focus })
+    const el = chatShell(c)
+    const me = { id, c, term, box: null, full, h: -1, t: null, wait: null, ro: null }
+    const setFull = (v) => {
+      me.full = v
+      me.box.classList.toggle('full', v)
+      back.hidden = !v
+      onFull?.(v)
+      me.h = -1
+      if (!v) layout()
+      term.focus()
     }
-    const later = () => { if (!me.scanT) me.scanT = setTimeout(scan, 120) }
-    me.send = (d) => { if (me.ws?.readyState === 1) me.ws.send(JSON.stringify({ t: 'i', d })) }
-    // 키를 하나씩 조금 띄워 보낸다 (한꺼번에 보내면 붙여넣기로 읽힐 수 있다)
-    me.keys = async (list) => { for (const k of list) { me.send(k); await new Promise((r) => setTimeout(r, 45)) } }
-    const connect = () => {
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term/ws?id=${encodeURIComponent(id)}`)
-      ws.binaryType = 'arraybuffer'
-      me.ws = ws
-      ws.onmessage = (e) => {
-        if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data), later); return }
-        let m = {}
-        try { m = JSON.parse(e.data) } catch { return }
-        if (m.t === 'size' && m.c > 0 && m.r > 0) { try { T.resize(m.c, m.r) } catch { /* 그대로 */ } later() }
-        if (m.t === 'replay') T.reset()
-        if (m.t === 'live') T.write('', later)
-        if (m.t === 'exit' || m.t === 'gone') { me.dead = true; const prev = me.state; me.state = { busy: null, menu: null }; me.sig = ''; onChange(me.state, prev) }
-      }
-      ws.onclose = () => { if (!me.dead) me.timer = setTimeout(connect, 1500) }
+    const edge = h('div', { class: 'sduo-edge' },
+      h('span', { class: 'sduo-label' }, '터미널'), h('span', { class: 'sduo-hint' }, '여기에 바로 입력해요 · / 명령·허락 고르기도 여기서'),
+      h('button', { class: 'sduo-btn', type: 'button', title: '대화 기록을 걷고 터미널만 크게 봐요', onclick: () => setFull(true) }, '⤢ 터미널 크게'))
+    // 대화 판을 누르면(글을 고르지 않았으면) 터미널에 초점을 돌려줘 바로 이어 칠 수 있게
+    const top = h('div', { class: 'sduo-top', onmouseup: (e) => {
+      if (String(getSelection() || '') || e.target.closest('a, button, summary, input, textarea, select, .tools ol')) return
+      term.focus()
+    } }, el.msgs, edge)
+    const back = h('button', { class: 'sduo-btn sduo-back', type: 'button', hidden: !full, title: '대화 기록과 터미널 입력부를 같이 봐요', onclick: () => setFull(false) }, '⤡ 대화와 같이 보기')
+    me.box = h('div', { class: `sduo${full ? ' full' : ''}` }, term.box, top, back)
+    // 판 높이 = 터미널 화면 위 끝부터 입력부가 시작하는 줄까지. 판이 너무 낮아지면(큰 메뉴) 판을 걷는다
+    const set = (px) => {
+      me.h = px
+      top.hidden = px === 0
+      if (px) top.style.height = `${px}px`
+      if (c.stick) el.msgs.scrollTop = el.msgs.scrollHeight
     }
-    connect()
+    function layout() {
+      me.t = null
+      const T = term.T
+      if (!T || me.full || !me.box.isConnected) return
+      const scr = term.box.querySelector('.xterm-screen')
+      const r = scr?.getBoundingClientRect()
+      if (!r?.height || !T.rows) return
+      const row = liveTop(T)
+      const px = row == null ? 0 : Math.round(r.top - me.box.getBoundingClientRect().top + row * (r.height / T.rows))
+      const want = px < 120 ? 0 : px
+      if (want === me.h) { clearTimeout(me.wait); me.wait = null; return }
+      // 입력부가 커지는 쪽(메뉴가 뜸)은 바로, 작아지는 쪽은 잠깐 지켜본 뒤에 (메뉴를 고르는 사이 깜박이지 않게)
+      if (me.h < 0 || want === 0 || (me.h > 0 && want < me.h)) { clearTimeout(me.wait); me.wait = null; set(want); return }
+      if (!me.wait) me.wait = setTimeout(() => { me.wait = null; me.h = -2; layout() }, 350)
+    }
+    const later = () => { if (!me.t) me.t = setTimeout(layout, 80) }
+    term.T?.onRender(later)
+    me.ro = new ResizeObserver(later)
+    me.ro.observe(me.box)
+    me.focus = () => term.focus()
     me.dispose = () => {
-      me.dead = true
-      clearTimeout(me.timer)
-      clearTimeout(me.scanT)
-      try { me.ws?.close() } catch { /* 이미 */ }
-      try { T.dispose() } catch { /* 이미 */ }
+      clearTimeout(me.t)
+      clearTimeout(me.wait)
+      try { me.ro.disconnect() } catch { /* 이미 */ }
+      term.dispose()
     }
     return me
-  }
-
-  // 터미널 화면 글자 읽기 → { busy: "작업 중 글" | null, menu: { ctx: [질문 줄], opts: [{text, desc, on}] } | null }
-  const MENU_FOOT = /Enter to (select|confirm)|Esc to (cancel|exit|go back)|to navigate|enter continue/i
-  // 고른 보기 표시: Claude Code 는 ❯, Codex 는 ›
-  const SEL = /^\s*[❯›]/
-  const NUMOPT = /^\s*[❯›]?\s*\d+\.\s/
-  function readScreen(T) {
-    const b = T.buffer.active
-    const lines = []
-    for (let i = 0; i < T.rows; i++) {
-      // 상자 테두리(│)는 빈칸으로 바꿔 들여쓰기 칸을 그대로 둔다
-      lines.push((b.getLine(b.viewportY + i)?.translateToString(true) || '').replace(/[│┃]/g, ' ').replace(/\s+$/, ''))
-    }
-    const out = { busy: null, menu: null }
-    if (lines.some((l) => /esc to interrupt/i.test(l))) {
-      // 진행 글: 돌아가는 별 표시 뒤의 "Symbioting…" 같은 줄 (괄호 안 시간·토큰은 뺀다)
-      const spin = lines.map((l) => /^\s*[✻✶✳✢✽✺*·⋆+]\s*(\S[^(]*?…)/.exec(l)?.[1]).filter(Boolean).pop()
-        // Codex: "• Working (3s • esc to interrupt)"
-        || lines.filter((l) => /esc to interrupt/i.test(l)).map((l) => /^\s*[•◦]\s*([^(•]+?)\s*\(/.exec(l)?.[1]).filter(Boolean).pop()
-      out.busy = spin ? spin.trim() : '일하는 중'
-    }
-    // 메뉴의 끝: 안내 줄, 없으면 번호 보기들의 마지막 줄 다음
-    let foot = -1
-    for (let i = lines.length - 1; i >= 0; i--) if (MENU_FOOT.test(lines[i])) { foot = i; break }
-    let sel = -1
-    for (let i = (foot < 0 ? lines.length : foot) - 1; i >= 0; i--) if (SEL.test(lines[i])) { sel = i; break }
-    if (sel < 0) return out
-    if (foot < 0) {
-      // 안내 줄이 없으면 번호 보기("❯ 1. 예")일 때만 메뉴로 본다 (입력창의 ❯ 와 가르려고)
-      if (!/^\s*[❯›]\s*\d+\.\s/.test(lines[sel]) || sel < lines.length - 16) return out
-      foot = sel + 1
-      while (foot < lines.length && (/^\s*\d+\.\s/.test(lines[foot]) || (lines[foot].trim() && lines[foot].search(/\S/) > 4))) foot++
-    }
-    const col = /^(\s*[❯›]\s*)/.exec(lines[sel])[1].length // 고른 보기의 글이 시작하는 칸
-    const ind = (l) => l.search(/\S/)
-    // 번호 보기("❯ 1. 예", Codex "› 1. Yes, proceed")면 번호 줄만 보기로 (Codex 는 질문 줄도 보기와 같은 칸에서 시작한다)
-    const numbered = NUMOPT.test(lines[sel])
-    const isOpt = (l) => SEL.test(l) || (numbered ? NUMOPT.test(l) && ind(l) <= col : !!l.trim() && ind(l) === col)
-    let top = sel
-    for (let i = sel - 1; i >= 0; i--) { const l = lines[i]; if (!l.trim() || isOpt(l) || ind(l) > col) top = i; else break }
-    const opts = []
-    for (let i = top; i < foot; i++) {
-      const l = lines[i]
-      if (isOpt(l)) opts.push({ text: l.replace(/^\s*[❯›]\s*/, '').trim(), desc: '', on: SEL.test(l) })
-      else if (opts.length && l.trim() && ind(l) > col) { const o = opts[opts.length - 1]; o.desc = o.desc ? `${o.desc} ${l.trim()}` : l.trim() }
-    }
-    if (opts.length < 2) return out
-    // 질문·설명: 보기 위의 줄들 (선 줄에서 멈춤, 빈 줄은 건너뜀, 길어야 8줄)
-    const ctx = []
-    let blank = 0
-    for (let i = top - 1; i >= 0 && ctx.length < 8; i--) {
-      const raw = lines[i]
-      if (/^[\s─━╭╮╰╯┌┐└┘├┤═]+$/.test(raw) && /[─━═]/.test(raw)) break
-      const t = raw.replace(/[─━╭╮╰╯┌┐└┘├┤]+/g, ' ').trim()
-      if (!t) { if (ctx.length && ++blank > 1) break; continue }
-      blank = 0
-      ctx.unshift(t)
-    }
-    out.menu = { ctx, opts }
-    return out
-  }
-
-  // 대화 칸의 "지금 상태" 칸: 고르기 메뉴 카드, 아니면 작업 중 한 줄
-  function renderTermState(c) {
-    const el = c?.el
-    if (!el?.live) return
-    const { h } = HF
-    const st = c.mirror?.state || {}
-    if (st.menu) {
-      const m = st.menu
-      const cur = Math.max(0, m.opts.findIndex((o) => o.on))
-      const hold = Date.now() < (c.pickUntil || 0)
-      const send = async (keys) => {
-        if (Date.now() < (c.pickUntil || 0) || !c.mirror) return
-        c.pickUntil = Infinity
-        el.live.querySelectorAll('.tmenu button').forEach((b) => { if (b.dataset.pick) b.disabled = true })
-        try { await c.mirror.keys(keys) } finally {
-          c.pickUntil = Date.now() + 800
-          setTimeout(() => renderTermState(c), 820)
-        }
-      }
-      const pick = (k) => {
-        const d = k - cur
-        const keys = Array(Math.abs(d)).fill(d > 0 ? '\x1b[B' : '\x1b[A')
-        keys.push('\r')
-        send(keys)
-      }
-      el.live.hidden = false
-      el.live.replaceChildren(h('div', { class: 'tmenu' },
-        h('p', { class: 'tmhead' }, '터미널이 묻고 있어요'),
-        m.ctx.length ? h('pre', { class: 'tmctx' }, m.ctx.join('\n')) : null,
-        h('div', { class: 'tmopts' }, m.opts.map((o, k) => h('button', { type: 'button', class: `tmopt${o.on ? ' on' : ''}`, 'aria-current': o.on ? 'true' : null, 'data-pick': '1', disabled: hold || null, onclick: () => pick(k) },
-          h('b', {}, o.text), o.desc ? h('span', {}, o.desc) : null))),
-        h('div', { class: 'tmacts' },
-          h('button', { class: 'btn quiet sm', type: 'button', 'data-pick': '1', disabled: hold || null, onclick: () => send(['\x1b']) }, '취소 (Esc)'),
-          h('button', { class: 'btn quiet sm', type: 'button', onclick: () => c.toTerm?.() }, '터미널로 보기'))))
-    } else if (st.busy) {
-      el.live.hidden = false
-      el.live.replaceChildren(h('div', { class: 'tbusy' },
-        h('span', { class: 'tspin', 'aria-hidden': 'true' }), h('span', { class: 'grow' }, `작업 중 · ${st.busy}`),
-        h('button', { class: 'btn quiet sm', type: 'button', title: '터미널에 Esc 를 보내 하던 일을 멈춰요', onclick: () => c.mirror?.keys(['\x1b']) }, '멈추기')))
-    } else {
-      el.live.hidden = true
-      el.live.replaceChildren()
-    }
-    if (c.stick) el.msgs.scrollTop = el.msgs.scrollHeight
   }
 
   // ── 터미널 키 입력: Mac 에서 기대하는 키와 Mac 앱 창의 한글 입력 ──
@@ -2990,7 +2927,7 @@ window.HFViews = (() => {
   }
 
   function disposePanes() {
-    for (const p of lay.els) { p.term?.dispose(); dropMirror(p.chat) }
+    for (const p of lay.els) p.term?.dispose()
     lay.els = []
     lay.splits = []
     lay.built = ''
@@ -3099,10 +3036,10 @@ window.HFViews = (() => {
     p.root.setAttribute('aria-label', x ? `칸 ${i + 1}: ${short(x.title || x.name || '', 40)}` : `칸 ${i + 1}`)
     // 위 띠: 상태 점, 세션 이름(누르면 다른 세션으로 바꾸는 고르기), 어디서 도는지, 크게 보기
     const opts = paneOptions()
-    // 이 칸에 보일 것: 앱 터미널 세션은 고른 보기(터미널·대화), 나머지는 대화
+    // 이 칸에 보일 것: 앱 터미널 세션은 대화형 터미널, 나머지는 대화
     const termId = x?.live && x.term ? x.term : null
     const codex = x?.agent === 'codex'
-    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? sst.view[sid] || 'term' : 'chat'
+    const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? 'duo' : 'chat'
     p.root.classList.toggle('ag-codex', !!x && codex)
     p.root.classList.toggle('ag-claude', !!x && !codex)
     const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent, x?.model, x?.model_name, x?.waiting_on, x?.serving, sid ? fileCounts[sid] : null])
@@ -3123,37 +3060,35 @@ window.HFViews = (() => {
           opts.live.length ? h('optgroup', { label: '열린 세션' }, opts.live.map(opt)) : null,
           opts.closed.length ? h('optgroup', { label: '최근 끝난 세션' }, opts.closed.map(opt)) : null),
         h('span', { class: 'pmeta' }, x ? [where, lastDir(x.cwd)].filter(Boolean).join(' · ') : ''),
-        termId ? h('div', { class: 'pseg', role: 'group', 'aria-label': `칸 ${i + 1} 보기` },
-          ['term', 'chat'].map((v) => h('button', { type: 'button', class: mode === v ? 'on' : null, 'aria-pressed': String(mode === v),
-            onclick: () => { sst.view[sid] = v; renderPane(p, i); if (v === 'chat') gridTick(null) } }, v === 'term' ? '터미널' : '대화'))) : null,
         sid ? filesBtn(sid, 'pfiles') : null,
         sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,
         h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
     }
-    // 본문: 앱 터미널 화면, 대화(말풍선+입력창), 또는 안내
+    // 본문: 대화형 터미널, 대화(말풍선+입력창), 또는 안내
     const sig = JSON.stringify([sid, mode, termId, !!x])
-    if (sig === p.sig) { if (mode === 'chat') renderPaneChat(p); return }
+    if (sig === p.sig) { if (mode !== 'none') renderPaneChat(p); return }
     p.sig = sig
-    if (mode === 'term') {
-      dropMirror(p.chat)
-      p.chat = null
+    if (mode !== 'none' && (!p.chat || p.chat.sid !== sid)) p.chat = paneChat(p, i, sid)
+    if (mode === 'duo') {
+      if (p.term?.id !== termId || p.term.c !== p.chat) {
+        p.term?.dispose()
+        p.term = mkDuo(termId, p.chat, { focus: i === lay.active, full: sst.view[sid] === 'full', onFull: (v) => { if (v) sst.view[sid] = 'full'; else delete sst.view[sid] } })
+      }
       p.body.classList.remove('pchat')
-      if (p.term?.id !== termId) { p.term?.dispose(); p.term = mkTerm(termId, { focus: i === lay.active }) }
       p.body.replaceChildren(p.term.box)
+      renderPaneChat(p)
       return
     }
     p.term?.dispose()
     p.term = null
     if (mode === 'chat') {
-      if (!p.chat || p.chat.sid !== sid) { dropMirror(p.chat); p.chat = paneChat(p, i, sid) }
       const el = chatShell(p.chat)
       p.body.classList.add('pchat')
-      p.body.replaceChildren(el.msgs, el.live, el.asks, el.form)
+      p.body.replaceChildren(el.msgs, el.asks, el.form)
       el.ta.value = sst.drafts[sid] || ''
       renderPaneChat(p)
       return
     }
-    dropMirror(p.chat)
     p.chat = null
     p.body.classList.remove('pchat')
     const btn = (label, run) => h('button', { class: 'btn sm', type: 'button', onclick: () => { activatePane(i); run() } }, label)
@@ -3168,7 +3103,6 @@ window.HFViews = (() => {
     const c = { key: `p${i}`, sid, data: null, el: null, sig: '', askSig: null, stick: true, ac: { items: [], i: 0 }, cmds: null, cmdsFor: null }
     c.rerender = () => { if (p.chat === c) renderPaneChat(p) }
     c.refresh = () => gridTick(null)
-    c.toTerm = () => { sst.view[sid] = 'term'; renderPane(p, i) }
     return c
   }
   function renderPaneChat(p) {
@@ -3176,8 +3110,9 @@ window.HFViews = (() => {
     if (!c?.el) return
     if (!c.data) { if (!c.el.msgs.childElementCount) c.el.msgs.replaceChildren(HF.h('p', { class: 'sempty' }, '불러오는 중…')); return }
     const d = c.data
-    const termId = d.term || null
-    renderChatBody(c, d, termId)
+    // 대화형 터미널이면 대화 기록만 (입력은 아래 터미널에서)
+    if (p.term?.c === c) { renderMsgs(c, d); return }
+    renderChatBody(c, d)
     // 여러 칸에서는 끝난 세션의 모델·effort 고르기를 접어 둔다 (한 칸 보기에서)
     c.el.opts.hidden = true
   }
@@ -3277,7 +3212,6 @@ window.HFViews = (() => {
     const el = sst.el
     try {
       const q = await HF.api('/api/term/start', { resume: sid, model: el?.model.value || undefined, effort: el?.effort.value || undefined })
-      sst.view[q.sid] = 'term'
       HF.toast('앱 터미널에서 이어 열었어요')
       HF.changed('sess-head', null)
       sessions.tick(sst.sid)
@@ -3308,7 +3242,7 @@ window.HFViews = (() => {
       p.state = 'sent'
       p.via = r.via
       p.started = !!r.started
-      if (r.started) { HF.toast('끝난 세션을 앱 터미널로 이어 열고 보냈어요'); sst.view[sid] = 'term' }
+      if (r.started) HF.toast('끝난 세션을 앱 터미널로 이어 열고 보냈어요')
     } catch (e) {
       p.state = 'failed'
       p.error = e.message
@@ -3339,7 +3273,6 @@ window.HFViews = (() => {
   function switchSession(sid) {
     if (sid === sst.sid) return
     if (sst.el && sst.sid) setDraft(sst.sid, sst.el.ta.value)
-    dropMirror(sst)
     sst.sid = sid
     sst.data = null
     sst.sig = ''
