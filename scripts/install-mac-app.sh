@@ -74,10 +74,10 @@ def get(path):
 try:
     sessions, runs = get("/api/sessions"), get("/api/runs")
 except urllib.error.URLError as e:
-    print("" if isinstance(e.reason, ConnectionRefusedError) else "앱 상태를 읽지 못함")
+    print("" if isinstance(e.reason, ConnectionRefusedError) else f"앱 상태를 읽지 못함 ({e.reason})")
     sys.exit()
-except Exception:
-    print("앱 상태를 읽지 못함")
+except Exception as e:
+    print(f"앱 상태를 읽지 못함 ({type(e).__name__}: {e})")
     sys.exit()
 busy = [(x.get("title") or x["sid"][:8]) for x in sessions if (x.get("term") or x.get("kind") == "app") and x.get("group") in ("work", "wait")]
 busy += [f"Job 실행 #{r.get('id')} {r.get('job_name') or r.get('job_id') or ''}".strip() for r in runs.get("runs", []) if r.get("status") == "running"]
