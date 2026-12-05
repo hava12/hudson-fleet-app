@@ -638,8 +638,7 @@ window.HFViews = (() => {
       again()
     }
     rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick))
-    const detail = mapDetail(mm, ui, pick)
-    if (detail) rows.push(detail)
+    renderMapSide(pid, mm, ui, pick)
     if (mm.gone?.length) rows.push(h('p', { class: 'sub' }, `지난 그림에서 빠진 것: ${mm.gone.join(', ')}`))
     return h('div', { class: 'mapv' }, rows)
   }
@@ -665,6 +664,34 @@ window.HFViews = (() => {
     parts.push(h('div', { class: 'fc-term end' }, h('b', {}, '결과'), (fl.outputs || []).join(' · ') || '—'))
     return h('div', { class: 'fc', role: 'group', 'aria-label': '플로우차트' }, parts)
   }
+
+  // 고른 기능·구성요소는 오른쪽 패널에 (Tasks 옆 칸과 같은 패널·같은 폭). 패널은 하나라 다른 프로젝트에서 고르면 그쪽 것은 놓는다
+  function renderMapSide(pid, mm, ui, pick) {
+    const box = $('map-detail')
+    if (!box) return
+    if (ui.sel) for (const [k, u] of Object.entries(pst.mapUi)) if (Number(k) !== pid) u.sel = null
+    const d = ui.sel ? mapDetail(mm, ui, pick) : null
+    if (!d) {
+      if (pst.mapSideFor === pid || pst.mapSideFor == null) { box.hidden = true; document.body.classList.remove('mpanel'); pst.mapSideFor = null }
+      return
+    }
+    pst.mapSideFor = pid
+    box.hidden = false
+    document.body.classList.add('mpanel')
+    box.replaceChildren(panelHandle(), d)
+  }
+  function closeMapSide() {
+    const pid = pst.mapSideFor
+    if (pid != null && pst.mapUi[pid]) pst.mapUi[pid].sel = null
+    pst.mapSideFor = null
+    const box = $('map-detail')
+    if (box) box.hidden = true
+    document.body.classList.remove('mpanel')
+    if (pid != null && pst.mapHost[pid]?.isConnected && pst.maps[pid]) pst.mapHost[pid].replaceChildren(mapView(pid, pst.maps[pid]))
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && pst.mapSideFor != null && !$('map-detail')?.hidden && !document.getElementById('ask')?.open) closeMapSide()
+  })
 
   const mdot = (st) => HF.h('span', { class: `mdot s-${st || 'none'}`, title: MST[st] || '' })
   const mnew = (mm, id) => ((mm.new || []).includes(id) ? HF.h('span', { class: 'mnew' }, '새로') : null)
@@ -807,7 +834,7 @@ window.HFViews = (() => {
     const links = c ? mm.dev.links.filter((k) => k.from === c.id || k.to === c.id) : []
     return h('div', { class: 'mdetail' },
       h('div', { class: 'mdhead' }, mdot(mm.status[it.id]), h('b', {}, it.name), h('span', { class: 'sub' }, f ? `기능 · ${f.group}` : `구성요소 · ${c.layer}${c.tech ? ` · ${c.tech}` : ''}`), h('span', { class: 'sub' }, MST[mm.status[it.id]] || ''),
-        h('button', { class: 'btn quiet sm', type: 'button', style: 'margin-left:auto', onclick: () => pick(it.id) }, '닫기')),
+        h('button', { class: 'btn ghost sm bclose', type: 'button', 'aria-label': '닫기', onclick: () => closeMapSide() }, '닫기')),
       it.desc ? h('p', {}, it.desc) : null,
       f ? [h('h4', {}, '흐름'), f.flow ? flowChart(f.flow, mm, pick) : h('p', { class: 'sub' }, '플로우차트가 없어요 (아직 코드가 없는 기능이거나, 플로우차트를 넣기 전에 그린 그림이에요. [다시 그리기]를 누르면 생겨요).')] : null,
       h('h4', {}, '작업'), taskRows,
@@ -911,6 +938,8 @@ window.HFViews = (() => {
           h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { if (await HF.ask({ title: `"${a.name}" 영역을 지울까요?`, ok: '지우기', danger: true })) post('/api/area', { id: a.id, delete: true }) } }, '지우기'))))
     }
     HF.keep($('para-body'), () => $('para-body').replaceChildren(body))
+    // 패널의 프로젝트가 접혔거나 다른 칸으로 가서 그림이 화면에 없으면 패널을 닫는다
+    if (pst.mapSideFor != null && !pst.mapHost[pst.mapSideFor]?.isConnected) closeMapSide()
   }
 
   const para = {
