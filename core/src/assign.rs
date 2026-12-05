@@ -42,7 +42,6 @@ const READ_TOOLS: &[&str] = &[
     "Grep",
     "Glob",
     "WebSearch",
-    "WebFetch",
     "TodoWrite",
     "Bash(git status:*)",
     "Bash(git diff:*)",
@@ -295,6 +294,17 @@ impl Assigner {
         }
     }
 
+    /// 실행 울타리 (Claude Code 샌드박스): 조사는 어디에도 못 쓰게, 고치기는 복사본(없으면 일하는 폴더)과 빌드 캐시에만 쓰고 원래 저장소는 막는다
+    fn fence(&self, power: &str, folder: &str, copy: Option<&Copy>) -> String {
+        let data = self.runner.data_dir();
+        if power == "edit" {
+            let root = copy.map_or(folder, |c| c.root.as_str());
+            crate::fence::editing(Path::new(root), copy.map(|c| Path::new(c.top.as_str())), &home(), data)
+        } else {
+            crate::fence::read_only(Path::new(folder), &home(), data)
+        }
+    }
+
     /// 작업 내용: 남은 일 형식이 있으면 그것, 없으면 설명 줄들. 멈춘 이유, 프로젝트와 완료 조건
     fn describe(t: &Task) -> String {
         let mut p = String::new();
@@ -493,8 +503,11 @@ impl Assigner {
         };
         let run_folder = copy.as_ref().map_or_else(|| plan.folder.clone(), |c| c.dir.clone());
         let prompt = Self::prompt(&t, power, copy.as_ref().map(|c| (plan.folder.as_str(), c)));
-        let job = Self::job(&t, &run_folder, power, prompt, copy.as_ref());
-        let run_id = match self.runner.start_with(job, Launch { resume: plan.resume.clone(), ..Launch::default() }) {
+        let mut job = Self::job(&t, &run_folder, power, prompt, copy.as_ref());
+        // 비밀 폴더(열쇠·토큰·앱 기록)는 읽기 도구로도 읽지 못하게 (명령은 샌드박스가 막는다)
+        job.deny.extend(crate::fence::deny_reads(&home(), self.runner.data_dir()));
+        let fence = self.fence(power, &run_folder, copy.as_ref());
+        let run_id = match self.runner.start_with(job, Launch { resume: plan.resume.clone(), settings: Some(fence), ..Launch::default() }) {
             Ok(r) => r,
             Err(e) => {
                 if let Some(c) = &copy {
@@ -681,8 +694,10 @@ impl Assigner {
                     (None, false) => format!("{}\n[돌려보냄] 앞서 한 결과에 대한 사람의 의견: {feedback}\n", Self::prompt(&t, &power, copy.as_ref().map(|c| (origin.as_str(), c)))),
                     (None, true) => format!("{}\n[답] 앞서 물은 것에 대한 사람의 답: {feedback}\n", Self::prompt(&t, &power, copy.as_ref().map(|c| (origin.as_str(), c)))),
                 };
-                let job = Self::job(&t, &folder, &power, prompt, copy.as_ref());
-                let new_run = self.runner.start_with(job, Launch { resume, ..Launch::default() })?;
+                let mut job = Self::job(&t, &folder, &power, prompt, copy.as_ref());
+                job.deny.extend(crate::fence::deny_reads(&home(), self.runner.data_dir()));
+                let fence = self.fence(&power, &folder, copy.as_ref());
+                let new_run = self.runner.start_with(job, Launch { resume, settings: Some(fence), ..Launch::default() })?;
                 let all = match a["feedback"].as_str().filter(|f| !f.is_empty()) {
                     Some(old) => format!("{old}\n{feedback}"),
                     None => feedback.to_string(),
@@ -1149,6 +1164,10 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert!(first.contains("프로젝트 복사본 폴더("), "{first}");
         assert!(!work.join("notes.txt").exists(), "원래 폴더는 그대로");
         assert!(first.contains("--disallowedTools Bash(git commit:*)"), "{first}");
+        // 고치기는 샌드박스 안에서: 원래 저장소에는 쓰지 못하고, 비밀 폴더는 읽지 못한다
+        assert!(first.contains("--settings {\"sandbox\"") && first.contains("\"allowUnsandboxedCommands\":false"), "{first}");
+        assert!(first.contains(&format!("\"denyWrite\":[\"{}\"]", work.display())), "원래 저장소 쓰기 막기: {first}");
+        assert!(first.contains("Read(//") && first.contains("/.ssh/**)"), "비밀 폴더 읽기 막기: {first}");
         assert!(first.contains("Bash(git push:*)") && first.contains("mcp__hudson-fleet"), "{first}");
         assert!(first.contains("--allowedTools Read") && first.contains(" Edit "), "{first}");
         assert!(first.contains("[맡긴 일] 작업 #") && first.contains("- 메모를 남긴다") && first.contains("완료 조건: 끝"), "{first}");
@@ -1263,6 +1282,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert!(!call.contains("--resume"), "{call}");
         assert!(!call.contains(" Edit ") && !call.contains(" Bash "), "조사만이면 고치는 도구가 없다: {call}");
         assert!(call.contains("파일을 바꾸지 말고"), "{call}");
+        assert!(call.contains("\"denyWrite\":[") && call.contains("\"allowedDomains\":[]"), "조사는 어디에도 못 쓰고 네트워크도 막는다: {call}");
+        assert!(!call.contains("WebFetch"), "웹 페이지 가져오기는 기본으로 주지 않는다: {call}");
 
         // 그만두기: 작업은 남은 일 그대로
         b.asg.decide(id, "cancel", None).unwrap();

@@ -59,9 +59,14 @@ if [ "$idle" != 0 ]; then
   deadline=$(( $(date +%s) + idle * 60 ))
   calm=0
   while :; do
-    busy=$(python3 - "$PORT" "$(key)" <<'PY' || echo "앱 상태를 읽지 못함"
+    busy=$(python3 - "$PORT" "$DATA/secret" <<'PY' || echo "앱 상태를 읽지 못함"
 import json, sys, urllib.request, urllib.error
-port, key = sys.argv[1], sys.argv[2]
+# 비밀 값은 명령 인자로 받지 않고 파일에서 읽는다 (인자는 같은 Mac 의 다른 계정도 프로세스 목록에서 볼 수 있다)
+port, secret_file = sys.argv[1], sys.argv[2]
+try:
+    key = open(secret_file).read().strip()
+except OSError:
+    key = ""
 def get(path):
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"X-HF-Key": key} if key else {})
     with urllib.request.urlopen(req, timeout=5) as r:
@@ -98,7 +103,8 @@ done
 
 # 지금 앱 터미널에서 도는 세션을 terms.json 에 더한다 (이미 적힌 것은 그대로)
 mkdir -p "$DATA"
-if terms=$(curl -s -m 5 -H "X-HF-Key: $(key)" "http://127.0.0.1:$PORT/api/terms"); then
+# 머리글은 표준 입력으로 넘긴다 (-H @-): curl 의 인자에 비밀 값이 남지 않게. printf 는 셸 안에서 돌아 프로세스 목록에 없다
+if terms=$(printf 'X-HF-Key: %s\n' "$(key)" | curl -s -m 5 -H @- "http://127.0.0.1:$PORT/api/terms"); then
   python3 - "$DATA/terms.json" "$terms" <<'PY'
 import json, subprocess, sys
 path, raw = sys.argv[1], sys.argv[2]

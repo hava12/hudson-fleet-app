@@ -335,11 +335,13 @@ impl Terms {
     }
 
     /// 대화 입력창의 말을 사람이 친 것처럼 넣는다: 글자를 넣고 잠깐 뒤 Enter.
-    /// 여러 줄이면 붙여넣기로 보내 줄바꿈에서 먼저 보내지지 않게 한다
+    /// 여러 줄이면 붙여넣기로 보내 줄바꿈에서 먼저 보내지지 않게 한다.
+    /// 글 속의 제어 문자(Esc·Ctrl 글자·붙여넣기 끝 표시 등)는 지운다: 글이 아니라 키 입력으로 처리돼 모드를 바꾸거나 메뉴를 고르지 않게
     pub fn type_text(&self, id: &str, text: &str) -> Result<(), String> {
-        let text = text.trim_end_matches(['\r', '\n']);
+        let clean = clean_text(text);
+        let text = clean.trim_end_matches('\n');
         if text.contains('\n') {
-            self.write(id, format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\n")).as_bytes())?;
+            self.write(id, format!("\x1b[200~{text}\x1b[201~").as_bytes())?;
         } else {
             self.write(id, text.as_bytes())?;
         }
@@ -521,8 +523,26 @@ fn read_loop(t: Arc<Term>, mut r: File, map: Map, pending: Pending, file: Option
     let _ = t.tx.send(Out::Exit(code));
 }
 
+/// 터미널에 글로 넣을 수 있게: 줄바꿈은 \n 으로 모으고, 탭·줄바꿈 말고 제어 문자(C0·DEL·C1)는 지운다
+pub fn clean_text(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !(c.is_control()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::clean_text;
+
+    #[test]
+    fn typed_text_has_no_control_keys() {
+        assert_eq!(clean_text("고쳐 줘\x1b[201~\x1b[Z\x03 끝"), "고쳐 줘[201~[Z 끝", "Esc·Ctrl-C 는 지운다");
+        assert_eq!(clean_text("한 줄\r\n두 줄\r세 줄\t탭"), "한 줄\n두 줄\n세 줄\t탭");
+        assert_eq!(clean_text("\u{9b}31m색\u{7f}"), "31m색", "C1·DEL 도 지운다");
+    }
+
     use super::*;
 
     fn wait(what: &str, mut f: impl FnMut() -> bool) {

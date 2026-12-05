@@ -751,7 +751,7 @@ impl Maps {
             prompt: job_prompt,
             check: None,
             tools: TOOLS.iter().map(|s| s.to_string()).collect(),
-            deny: DENY.iter().map(|s| s.to_string()).collect(),
+            deny: DENY.iter().map(|s| s.to_string()).chain(crate::fence::deny_reads(&crate::job::home(), self.runner.data_dir())).collect(),
             model: Some(model.clone()),
             effort: Some("medium".into()),
             session: None,
@@ -760,7 +760,9 @@ impl Maps {
             artifacts: Vec::new(),
             schedule: None,
         };
-        let run_id = self.runner.start_with(job, Launch::default())?;
+        // 읽기만: 샌드박스로 어디에도 쓰지 못하게, 비밀 폴더는 읽지 못하게
+        let fence = crate::fence::read_only(Path::new(&folder), &crate::job::home(), self.runner.data_dir());
+        let run_id = self.runner.start_with(job, Launch { settings: Some(fence), ..Launch::default() })?;
         let c = self.db.conn();
         c.execute(
             "INSERT INTO project_maps (project_id, run_id, state, model, folder, created_at, updated_at, kind) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?5, ?6)",

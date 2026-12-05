@@ -16,6 +16,7 @@ pub mod codex;
 pub mod db;
 pub mod edit;
 pub mod engine;
+pub mod fence;
 pub mod events;
 pub mod flow;
 pub mod host;

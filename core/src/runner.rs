@@ -128,6 +128,8 @@ pub struct Launch {
     pub preface: Option<String>,
     /// resume 이 Job 에 적은 "부를 세션"이다 (그 세션이 쓰던 모델·effort 로 이어 간다)
     pub called: bool,
+    /// 이 실행에만 줄 Claude Code 설정 (JSON, `--settings`). 맡긴 일·구조도는 샌드박스 울타리(`fence`)를 준다
+    pub settings: Option<String>,
 }
 
 enum Outcome {
@@ -361,6 +363,9 @@ impl Runner {
         }
         if let Some(effort) = &effort {
             cmd.args(["--effort", effort]);
+        }
+        if let Some(settings) = &launch.settings {
+            cmd.args(["--settings", settings]);
         }
         // 결과물 경로에는 쓸 수 있게 허락한다 (Edit 규칙은 Write 에도 적용되고, 경로는 Job 폴더 기준)
         let mut allowed = job.tools.clone();

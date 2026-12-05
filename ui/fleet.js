@@ -121,7 +121,7 @@ window.HFViews = (() => {
     if (!first) { HF.toast(pv.fresh.error || '맡길 수 없어요'); return false }
     const r = await HF.ask({
       title: '이 일을 Claude 에게 맡길까요?',
-      body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요.${(pv.continue.copy || pv.fresh.copy) ? '\n고치기는 프로젝트 복사본에서 해요. 원래 폴더는 승인할 때만 바뀌고, 같은 폴더의 다른 세션 작업과 섞이지 않아요.' : ''}\n커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
+      body: `#${t.id} ${t.text}\n뒤에서 돌고, 끝나면 "나를 기다리는 일"에 확인 대기로 올라와요.${(pv.continue.copy || pv.fresh.copy) ? '\n고치기는 프로젝트 복사본에서 해요. 원래 폴더는 승인할 때만 바뀌고, 같은 폴더의 다른 세션 작업과 섞이지 않아요.' : ''}\n명령은 샌드박스 안에서 돌아요: 조사는 어디에도 쓰지 못하고, 고치기는 복사본(과 빌드 캐시)에만 써요. 열쇠·토큰 폴더는 읽지 못하고, 네트워크는 패키지 저장소만 돼요.\n커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.`,
       ok: '맡기기',
       fields: [
         { label: '어떻게', options: modes, value: first.value },
