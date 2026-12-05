@@ -569,7 +569,7 @@ window.HFViews = (() => {
   pst.maps = {}
   pst.mapUi = {}
   pst.mapHost = {}
-  const mapUi = (pid) => (pst.mapUi[pid] = pst.mapUi[pid] || { tab: store.get('maptab', 'plan') === 'dev' ? 'dev' : 'plan', sel: null, model: 'sonnet' })
+  const mapUi = (pid) => (pst.mapUi[pid] = pst.mapUi[pid] || { tab: ['dev', 'sec'].includes(store.get('maptab', 'plan')) ? store.get('maptab', 'plan') : 'plan', sel: null, model: 'sonnet' })
 
   function mapBox(pid) {
     const host = HF.h('div', { class: 'pmap' }, pst.maps[pid] ? mapView(pid, pst.maps[pid]) : HF.h('p', { class: 'sub' }, '불러오는 중…'))
@@ -584,7 +584,7 @@ window.HFViews = (() => {
     try { m = await HF.api(`/api/project-map?id=${pid}`) } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)); return }
     pst.maps[pid] = m
     host.replaceChildren(mapView(pid, m))
-    if (m.running) setTimeout(() => { if (host.isConnected) loadMap(pid, host) }, 3000)
+    if (m.running || m.security?.running) setTimeout(() => { if (host.isConnected) loadMap(pid, host) }, 3000)
   }
 
   async function pickRoot(pid, start) {
@@ -602,6 +602,18 @@ window.HFViews = (() => {
     loadMap(pid)
   }
 
+  const SEV = { high: '높음', medium: '보통', low: '낮음' }
+  async function checkSecurity(pid) {
+    try { await HF.api('/api/project-map', { id: pid, model: mapUi(pid).model, kind: 'security' }) } catch (e) { HF.toast(e.message); return }
+    loadMap(pid)
+  }
+  async function findingTask(pid, check, finding) {
+    let r
+    try { r = await HF.api('/api/project-map/task', { id: pid, check, finding }) } catch (e) { HF.toast(e.message); return }
+    HF.toast(`남은 일 #${r.task} 로 남겼어요 (Tasks 에서 맡기거나 세션에 요청할 수 있어요)`)
+    loadMap(pid)
+  }
+
   function mapView(pid, m) {
     const { h } = HF
     const ui = mapUi(pid)
@@ -610,7 +622,23 @@ window.HFViews = (() => {
     const folder = m.project.folder
     const eff = m.project.effective
     const mm = m.map
+    const sec = m.security || {}
+    const chk = sec.check
+    const isSec = ui.tab === 'sec'
     const when = (s) => { const d = new Date(s * 1000); return `${day(d.toISOString())}${d.toDateString() === new Date().toDateString() ? '' : ` ${pad2(d.getHours())}:${pad2(d.getMinutes())}`}` }
+    const sevCount = (k) => (chk?.findings || []).filter((f) => f.severity === k).length
+    const running = isSec ? sec.running : m.running
+    const failed = isSec ? sec.failed : m.failed
+    const status = isSec
+      ? (sec.running ? ['점검하는 중… ', h('a', { href: `#run-${sec.running.run_id}` }, '진행 기록 보기')]
+        : chk ? `${when(chk.created_at)}에 점검 · ${chk.model === 'opus' ? 'Opus' : 'Sonnet'} · ${chk.findings.length ? ['high', 'medium', 'low'].filter(sevCount).map((k) => `${SEV[k]} ${sevCount(k)}`).join(' · ') : '찾은 문제 없음'}` : '아직 점검하지 않았어요')
+      : (m.running ? ['그리는 중… ', h('a', { href: `#run-${m.running.run_id}` }, '진행 기록 보기')]
+        : mm ? `${when(mm.created_at)}에 그림 · ${mm.model === 'opus' ? 'Opus' : 'Sonnet'}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요')
+    const action = isSec
+      ? h('button', { class: 'btn sm', type: 'button', disabled: !!sec.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => checkSecurity(pid) }, sec.running ? '점검하는 중…' : chk ? '다시 점검' : '보안 점검')
+      : h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')
+    const high = sevCount('high')
+    const tabs = [['plan', '기능 지도'], ['dev', '계층 구조도'], ['sec', chk?.findings.length ? `보안 점검 ${chk.findings.length}` : '보안 점검']]
     const rows = [
       h('div', { class: 'mrow' },
         h('span', { class: 'sub' }, '코드 폴더'),
@@ -618,30 +646,65 @@ window.HFViews = (() => {
         !folder && eff ? h('span', { class: 'sub' }, '(작업한 세션의 폴더를 쓰는 중)') : null,
         h('button', { class: 'btn ghost sm', type: 'button', onclick: () => pickRoot(pid, folder || eff) }, folder ? '바꾸기' : '정하기')),
       h('div', { class: 'mrow' },
-        h('nav', { class: 'vtabs', role: 'tablist', 'aria-label': '구조도' }, [['plan', '기능 지도'], ['dev', '계층 구조도']].map(([k, v]) =>
-          h('button', { type: 'button', role: 'tab', class: ui.tab === k ? 'on' : '', 'aria-selected': ui.tab === k ? 'true' : 'false', onclick: () => { ui.tab = k; store.set('maptab', k); again() } }, v))),
-        h('span', { class: 'sub grow' }, m.running ? ['그리는 중… ', h('a', { href: `#run-${m.running.run_id}` }, '진행 기록 보기')]
-          : mm ? `${when(mm.created_at)}에 그림 · ${mm.model === 'opus' ? 'Opus' : 'Sonnet'}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요'),
-        h('select', { 'aria-label': '그릴 모델', disabled: !!m.running, onchange: (e) => { ui.model = e.target.value; ui.modelSet = true } },
+        h('nav', { class: 'vtabs', role: 'tablist', 'aria-label': '구조도' }, tabs.map(([k, v]) =>
+          h('button', { type: 'button', role: 'tab', class: `${ui.tab === k ? 'on' : ''}${k === 'sec' && high ? ' hot' : ''}`, 'aria-selected': ui.tab === k ? 'true' : 'false', onclick: () => { ui.tab = k; store.set('maptab', k); again() } }, v))),
+        h('span', { class: 'sub grow' }, status),
+        h('select', { 'aria-label': '쓸 모델', disabled: !!running, onchange: (e) => { ui.model = e.target.value; ui.modelSet = true } },
           (m.models || ['sonnet']).map((x) => h('option', { value: x, selected: ui.model === x }, x === 'opus' ? 'Opus (꼼꼼, 비쌈)' : 'Sonnet'))),
-        h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')),
-      m.failed ? h('p', { class: 'merr' }, `지난번 그리기가 실패했어요: ${m.failed.error || ''} `, m.failed.run_id ? h('a', { href: `#run-${m.failed.run_id}` }, '진행 기록') : null) : null,
+        action),
+      failed ? h('p', { class: 'merr' }, `지난번 ${isSec ? '점검' : '그리기'}가 실패했어요: ${failed.error || ''} `, failed.run_id ? h('a', { href: `#run-${failed.run_id}` }, '진행 기록') : null) : null,
     ]
-    if (!mm) {
-      rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 계층 구조도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
-      return h('div', { class: 'mapv' }, rows)
-    }
     const pick = (id, tab, opt) => {
       if (opt && 'all' in opt) { ui.all = opt.all; again(); return }
+      if (opt && 'filter' in opt) { ui.filter = opt.filter; again(); return }
       ui.sel = ui.sel === id && !tab ? null : id
       if (tab) { ui.tab = tab; store.set('maptab', tab) }
       again()
     }
-    rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick))
+    if (isSec) {
+      rows.push(secView(pid, m, mm, pick))
+      if (mm) renderMapSide(pid, mm, ui, pick)
+      return h('div', { class: 'mapv' }, rows)
+    }
+    if (!mm) {
+      rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 계층 구조도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
+      return h('div', { class: 'mapv' }, rows)
+    }
+    rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick, chk))
     renderMapSide(pid, mm, ui, pick)
     if (mm.gone?.length) rows.push(h('p', { class: 'sub' }, `지난 그림에서 빠진 것: ${mm.gone.join(', ')}`))
     return h('div', { class: 'mapv' }, rows)
   }
+
+  // 보안 점검 탭: 찾은 문제를 위험도 순으로, 문제마다 왜·고치는 법·근거 파일·맡은 구성요소, [남은 일로 남기기]
+  function secView(pid, m, mm, pick) {
+    const { h } = HF
+    const chk = m.security?.check
+    if (!chk) {
+      return h('p', { class: 'sub mempty' }, '[보안 점검]을 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 비밀 값 노출, 권한 검사 빠짐, 입력 검사, 외부 명령·파일, 네트워크 노출 같은 문제를 근거 파일과 함께 찾아요. 구조도를 먼저 그려 두면 문제를 구성요소에 이어 보여 줘요. 점검할 때마다 Claude 를 한 번 써요.')
+    }
+    const comp = (id) => mm?.dev.layers.flatMap((l) => l.components).find((c) => c.id === id)
+    return h('div', { class: 'msec' },
+      chk.summary ? h('p', { class: 'msum' }, chk.summary) : null,
+      chk.checked?.length ? h('p', { class: 'sub' }, `살펴본 것: ${chk.checked.join(' · ')}`) : null,
+      chk.findings.length ? chk.findings.map((f) => {
+        const c = comp(f.comp)
+        return h('section', { class: `sfind sev-${f.severity}` },
+          h('div', { class: 'sfhead' },
+            h('span', { class: `pill sevp sev-${f.severity}` }, SEV[f.severity] || f.severity),
+            h('b', {}, f.title),
+            f.category ? h('span', { class: 'sub' }, f.category) : null,
+            c ? h('button', { type: 'button', class: 'pill mjump', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : null),
+          f.why ? h('p', {}, f.why) : null,
+          f.fix ? h('p', { class: 'sffix' }, h('b', {}, '고치는 법 '), f.fix) : null,
+          h('div', { class: 'sfoot' },
+            f.files?.length ? h('div', { class: 'chips' }, f.files.map((x) => h('code', { class: 'mfile' }, x))) : h('span'),
+            f.task ? h('a', { class: 'btn ghost sm', href: `#tasks-${f.task}` }, `남은 일 #${f.task} 보기`)
+              : h('button', { class: 'btn ghost sm', type: 'button', onclick: () => findingTask(pid, chk.id, f.id) }, '남은 일로 남기기')))
+      }) : h('p', { class: 'sfok' }, '찾은 문제가 없어요.'),
+      h('p', { class: 'sub' }, '자동 점검이라 놓친 것이 있을 수 있어요. 돈·개인 정보가 오가는 곳은 사람이 한 번 더 봐 주세요.'))
+  }
+
 
   // 기능별 플로우차트 (세로): 시작 → 단계 → 결과. 갈림길은 단계 아래 마름모로 옆으로 빠지고, 단계 오른쪽에 그 일을 맡은 구성요소 (누르면 계층 구조도에서 고름)
   function flowChart(fl, mm, pick) {
@@ -670,6 +733,7 @@ window.HFViews = (() => {
     const box = $('map-detail')
     if (!box) return
     if (ui.sel) for (const [k, u] of Object.entries(pst.mapUi)) if (Number(k) !== pid) u.sel = null
+    pst.mapSec = pst.maps[pid]?.security?.check || null
     const d = ui.sel ? mapDetail(mm, ui, pick) : null
     if (!d) {
       if (pst.mapSideFor === pid || pst.mapSideFor == null) { box.hidden = true; document.body.classList.remove('mpanel'); pst.mapSideFor = null }
@@ -696,33 +760,80 @@ window.HFViews = (() => {
   const mdot = (st) => HF.h('span', { class: `mdot s-${st || 'none'}`, title: MST[st] || '' })
   const mnew = (mm, id) => ((mm.new || []).includes(id) ? HF.h('span', { class: 'mnew' }, '새로') : null)
 
+  // 기능 지도 (영역 블록): 기능 묶음마다 색이 다른 영역, 그 안에 기능 타일. 타일 모양이 상태(끝남 채움·하는 중 파랑·남은 일 점선·멈춤 회색·기록 없음 옅은 점선).
+  // 기능이 많은 영역은 넓게 (12칸 격자에서 기능 수로 폭을 정하고 빈 곳을 채운다). 위에는 전체 진행 막대, 상태를 누르면 그 상태만 도드라진다
+  const ZONE_TINTS = 8
+  const zoneSpan = (n) => (n >= 7 ? 8 : n >= 5 ? 6 : n >= 3 ? 4 : 3)
+  // 줄마다 12칸을 채우게 폭을 늘린다 (차례는 그대로, 줄 끝이 비지 않게 남는 칸을 기능이 많은 영역부터 나눠 줌)
+  function zoneSpans(counts) {
+    const spans = counts.map(zoneSpan)
+    const rows = []
+    let row = []
+    let sum = 0
+    spans.forEach((w, i) => {
+      if (sum + w > 12 && row.length) { rows.push(row); row = []; sum = 0 }
+      row.push(i)
+      sum += w
+    })
+    if (row.length) rows.push(row)
+    for (const r of rows) {
+      let left = 12 - r.reduce((a, i) => a + spans[i], 0)
+      const byMany = [...r].sort((a, b) => counts[b] - counts[a])
+      for (let k = 0; left > 0; k = (k + 1) % byMany.length, left--) spans[byMany[k]]++
+    }
+    return spans
+  }
   function planView(mm, ui, pick) {
     const { h } = HF
     const selComp = mm.dev.layers.flatMap((l) => l.components).find((c) => c.id === ui.sel)
     const flows = mm.plan.groups.flatMap((g) => g.features.filter((f) => f.flow).map((f) => ({ ...f, group: g.name })))
+    const all = mm.plan.groups.flatMap((g) => g.features)
+    const count = (k) => all.filter((f) => (mm.status[f.id] || 'none') === k).length
+    const order = ['done', 'doing', 'todo', 'stopped', 'none']
+    const filt = ui.filter && count(ui.filter) ? ui.filter : null
+    const summary = h('div', { class: 'msummary' },
+      h('b', { class: 'mstotal' }, `기능 ${all.length}`),
+      h('div', { class: 'msbar', role: 'img', 'aria-label': order.map((k) => `${MST[k]} ${count(k)}`).join(', ') },
+        order.filter((k) => count(k)).map((k) => h('span', { class: `s-${k}`, style: `flex:${count(k)}` }))),
+      h('div', { class: 'mschips' }, order.filter((k) => count(k)).map((k) => h('button', {
+        type: 'button', class: `mschip${filt === k ? ' on' : ''}`, 'aria-pressed': filt === k ? 'true' : 'false',
+        title: filt === k ? '모두 보기' : `${MST[k]}만 도드라지게`, onclick: () => pick(null, null, { filter: filt === k ? null : k }),
+      }, mdot(k), MST[k], h('b', {}, String(count(k)))))))
+    const spans = zoneSpans(mm.plan.groups.map((g) => g.features.length))
+    const zones = h('div', { class: 'mzones' }, mm.plan.groups.map((g, gi) => {
+      const sts = g.features.map((f) => mm.status[f.id] || 'none')
+      const done = sts.filter((x) => x === 'done').length
+      return h('section', { class: `mzone z${gi % ZONE_TINTS}`, style: `grid-column: span ${spans[gi]}` },
+        h('div', { class: 'mzhead' },
+          h('b', {}, g.name), mnew(mm, g.id),
+          h('span', { class: 'mzcount' }, `${done}/${g.features.length}`)),
+        g.desc ? h('p', { class: 'mzdesc' }, g.desc) : null,
+        h('div', { class: 'mtiles' }, g.features.map((f) => {
+          const st = mm.status[f.id] || 'none'
+          const cls = ['mtile', `s-${st}`]
+          if (ui.sel === f.id) cls.push('sel')
+          if (selComp?.features.includes(f.id)) cls.push('rel')
+          if (filt && st !== filt) cls.push('dim')
+          return h('button', { type: 'button', class: cls.join(' '), title: [f.desc, MST[st]].filter(Boolean).join(' · '), onclick: () => pick(f.id) },
+            h('span', { class: 'mtname' }, mdot(st), h('span', {}, f.name)),
+            h('span', { class: 'mtmeta' }, f.tasks.length ? `작업 ${f.tasks.length}` : '작업 기록 없음', mnew(mm, f.id)))
+        })))
+    }))
     return h('div', { class: 'mplan' },
       h('div', { class: 'mrow' },
         mm.plan.summary ? h('p', { class: 'msum grow' }, mm.plan.summary) : h('span', { class: 'grow' }),
         flows.length ? h('button', { class: 'btn ghost sm', type: 'button', 'aria-pressed': ui.all ? 'true' : 'false', onclick: () => pick(null, null, { all: !ui.all }) }, ui.all ? '모아 보기 닫기' : `플로우차트 모아 보기 ${flows.length}`) : null),
-      h('div', { class: 'mgroups' }, mm.plan.groups.map((g) => {
-        const sts = g.features.map((f) => mm.status[f.id] || 'none')
-        return h('section', { class: 'mgroup' },
-          h('div', { class: 'mghead' }, h('b', {}, g.name), mnew(mm, g.id), h('span', { class: 'sub' }, `끝남 ${sts.filter((s) => s === 'done').length}/${g.features.length}`)),
-          h('div', { class: 'mbar', 'aria-hidden': 'true' }, sts.map((s) => h('span', { class: `s-${s}` }))),
-          g.desc ? h('p', { class: 'sub' }, g.desc) : null,
-          h('div', { class: 'mfeats' }, g.features.map((f) => h('button', { type: 'button', class: `mfeat${ui.sel === f.id ? ' sel' : ''}${selComp?.features.includes(f.id) ? ' rel' : ''}`, onclick: () => pick(f.id) },
-            mdot(mm.status[f.id]),
-            h('span', { class: 'mfname' }, f.name, mnew(mm, f.id)),
-            f.tasks.length ? h('span', { class: 'mtasks' }, `#${f.tasks[0]}${f.tasks.length > 1 ? ` 외 ${f.tasks.length - 1}` : ''}`) : null))))
-      })),
-      h('p', { class: 'sub mlegend' }, Object.entries(MST).map(([k, v]) => h('span', {}, mdot(k), v))),
+      summary,
+      zones,
       ui.all ? h('div', { class: 'mflows' }, flows.map((f) => h('section', { class: 'mflow' },
         h('div', { class: 'mdhead' }, mdot(mm.status[f.id]), h('b', {}, f.name), h('span', { class: 'sub' }, f.group), f.desc ? h('span', { class: 'sub' }, `· ${f.desc}`) : null),
         flowChart(f.flow, mm, pick)))) : null)
   }
 
-  function devView(mm, ui, pick) {
+
+  function devView(mm, ui, pick, chk) {
     const { h } = HF
+    const issues = (id) => (chk?.findings || []).filter((f) => f.comp === id)
     const compIds = new Set(mm.dev.layers.flatMap((l) => l.components.map((c) => c.id)))
     const selComp = compIds.has(ui.sel) ? ui.sel : null
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
@@ -731,7 +842,8 @@ window.HFViews = (() => {
     const layers = h('div', { class: 'mlayers' }, mm.dev.layers.map((l) => h('section', { class: 'mlayer' },
       h('div', { class: 'mlname' }, h('b', {}, l.name), mnew(mm, l.id), l.desc ? h('span', { class: 'sub' }, l.desc) : null),
       h('div', { class: 'mcomps' }, l.components.map((c) => h('button', { type: 'button', class: `mcomp s-${mm.status[c.id] || 'none'}${ui.sel === c.id ? ' sel' : ''}${c.features.includes(ui.sel) ? ' rel' : ''}`, 'data-id': c.id, onclick: () => pick(c.id) },
-        h('span', { class: 'mcname' }, mdot(mm.status[c.id]), h('b', {}, c.name), mnew(mm, c.id)),
+        h('span', { class: 'mcname' }, mdot(mm.status[c.id]), h('b', {}, c.name), mnew(mm, c.id),
+          issues(c.id).length ? h('span', { class: `msecb${issues(c.id).some((f) => f.severity === 'high') ? ' high' : ''}`, title: '보안 점검에서 찾은 문제' }, `보안 ${issues(c.id).length}`) : null),
         c.tech ? h('span', { class: 'mtech' }, c.tech) : null,
         c.desc ? h('span', { class: 'sub', title: c.desc }, c.desc) : null))))))
     const wrap = h('div', { class: 'mdev' }, svg, layers)
@@ -832,6 +944,7 @@ window.HFViews = (() => {
       ? comps.filter((x) => x.features.includes(f.id))
       : c.features.map((id) => feats.find((x) => x.id === id)).filter(Boolean)
     const links = c ? mm.dev.links.filter((k) => k.from === c.id || k.to === c.id) : []
+    const secOf = (id) => (pst.mapSec?.findings || []).filter((x) => x.comp === id)
     return h('div', { class: 'mdetail' },
       h('div', { class: 'mdhead' }, mdot(mm.status[it.id]), h('b', {}, it.name), h('span', { class: 'sub' }, f ? `기능 · ${f.group}` : `구성요소 · ${c.layer}${c.tech ? ` · ${c.tech}` : ''}`), h('span', { class: 'sub' }, MST[mm.status[it.id]] || ''),
         h('button', { class: 'btn ghost sm bclose', type: 'button', 'aria-label': '닫기', onclick: () => closeMapSide() }, '닫기')),
@@ -840,6 +953,7 @@ window.HFViews = (() => {
       h('h4', {}, '작업'), taskRows,
       files ? [h('h4', {}, '파일'), files] : null,
       rel.length ? [h('h4', {}, f ? '맡은 구성요소' : '맡은 기능'), h('div', { class: 'chips' }, rel.map((x) => h('button', { type: 'button', class: 'pill mjump', onclick: () => pick(x.id, f ? 'dev' : 'plan') }, x.name)))] : null,
+      c && secOf(c.id).length ? [h('h4', {}, '보안 점검'), h('ul', { class: 'mtlist' }, secOf(c.id).map((x) => h('li', {}, h('span', { class: `pill sevp sev-${x.severity}` }, SEV[x.severity] || x.severity), x.title)))] : null,
       links.length ? [h('h4', {}, '연결'), h('ul', { class: 'mtlist' }, links.map((k) => h('li', {}, k.from === c.id ? `→ ${name(k.to)}` : `← ${name(k.from)}`, k.label ? h('span', { class: 'sub' }, ` ${k.label}`) : null)))] : null)
   }
 

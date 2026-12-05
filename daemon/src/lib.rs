@@ -451,6 +451,7 @@ impl Server {
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
             .route("/api/project-map", get(project_map).post(project_map_draw))
+            .route("/api/project-map/task", post(project_map_task))
             .route("/api/usage", get(usage))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/hook", get(hook_status).post(hook_change))
@@ -3270,6 +3271,22 @@ async fn usage(State(st): S, axum::extract::Query(q): axum::extract::Query<Usage
     .await
 }
 
+#[derive(Deserialize)]
+struct MapTask {
+    id: i64,
+    check: i64,
+    finding: String,
+}
+
+/// 보안 점검에서 찾은 문제를 그 프로젝트의 남은 일로 → {task}
+async fn project_map_task(State(st): S, Json(b): Json<MapTask>) -> Response {
+    blocking(move || match st.maps.finding_task(b.id, b.check, &b.finding) {
+        Ok(t) => Json(json!({ "task": t })).into_response(),
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
+    })
+    .await
+}
+
 /// 프로젝트 구조도: 마지막 그림과 상자마다 지금 상태 (작업의 Tasks 칸으로)
 async fn project_map(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Response {
     blocking(move || {
@@ -3292,11 +3309,13 @@ async fn project_map(State(st): S, axum::extract::Query(q): axum::extract::Query
 struct MapDraw {
     id: i64,
     model: Option<String>,
+    /// "security" 면 보안 점검
+    kind: Option<String>,
 }
 
-/// 구조도 그리기 시작 → {id, run_id}
+/// 구조도 그리기(또는 보안 점검) 시작 → {id, run_id}
 async fn project_map_draw(State(st): S, Json(b): Json<MapDraw>) -> Response {
-    blocking(move || match st.maps.draw(b.id, b.model.as_deref()) {
+    blocking(move || match if b.kind.as_deref() == Some("security") { st.maps.check(b.id, b.model.as_deref()) } else { st.maps.draw(b.id, b.model.as_deref()) } {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
     })

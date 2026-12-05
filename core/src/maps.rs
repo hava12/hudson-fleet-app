@@ -152,6 +152,36 @@ pub struct Link {
     pub label: String,
 }
 
+/// 보안 점검: 코드에서 찾은 보안 문제 (근거 파일:줄이 있는 것만)
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Security {
+    pub summary: String,
+    /// 실제로 살펴본 항목 (비밀 값·인증·권한 등)
+    pub checked: Vec<String>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Finding {
+    pub id: String,
+    pub title: String,
+    /// high · medium · low
+    pub severity: String,
+    pub category: String,
+    /// 계층 구조도의 구성요소 id (없으면 빈 글)
+    #[serde(default)]
+    pub comp: String,
+    /// "경로:줄"
+    pub files: Vec<String>,
+    pub why: String,
+    pub fix: String,
+    /// [남은 일로 남기기] 로 만든 작업 번호
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<i64>,
+}
+
+const MAX_FINDINGS: usize = 20;
+
 impl Map {
     /// 모든 상자의 (id, 이름): 기능 묶음·기능·층·구성요소
     fn names(&self) -> Vec<(String, String)> {
@@ -417,6 +447,126 @@ pub fn normalize(raw: &Value, valid_tasks: &HashSet<i64>, root: &Path) -> Result
     Ok(Map { plan, dev })
 }
 
+/// 근거 파일: "경로:줄" 의 줄 번호는 남기고 경로만 확인한다 (폴더 밖·없는 파일은 뺀다)
+fn file_lines(v: &Value, root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in list(v, "files") {
+        let Some(raw) = x.as_str() else { continue };
+        let raw = raw.trim();
+        let (path, line) = match raw.rsplit_once(':') {
+            Some((p, l)) if !l.is_empty() && l.chars().all(|c| c.is_ascii_digit() || c == '-') => (p, Some(l)),
+            _ => (raw, None),
+        };
+        let Some(rel) = file_list(&json!({ "files": [path] }), root).pop() else { continue };
+        let shown = match line {
+            Some(l) => format!("{rel}:{l}"),
+            None => rel,
+        };
+        if !out.contains(&shown) {
+            out.push(shown);
+        }
+        if out.len() >= MAX_FILES {
+            break;
+        }
+    }
+    out
+}
+
+/// Claude 가 낸 보안 점검 JSON 을 고친다: 위험도는 high·medium·low 로, 없는 구성요소는 지우고, 위험한 것부터
+pub fn normalize_security(raw: &Value, comps: &HashSet<String>, root: &Path) -> Result<Security, String> {
+    if !raw.is_object() || !(raw["findings"].is_array() || raw["summary"].is_string()) {
+        return Err("보안 점검 답의 모양이 맞지 않아요 (findings 가 없음)".into());
+    }
+    let mut used = HashSet::new();
+    let mut findings: Vec<Finding> = list(raw, "findings")
+        .iter()
+        .filter_map(|f| {
+            let title = text(f, "title", 60);
+            if title.is_empty() {
+                return None;
+            }
+            let sev = text(f, "severity", 20).to_lowercase();
+            let severity = match sev.as_str() {
+                "high" | "critical" | "높음" | "심각" => "high",
+                "low" | "info" | "낮음" | "참고" => "low",
+                _ => "medium",
+            };
+            let comp = text(f, "comp", 60);
+            Some(Finding {
+                id: unique_id(&text(f, "id", 60), "s", &mut used),
+                title,
+                severity: severity.into(),
+                category: text(f, "category", 30),
+                comp: if comps.contains(&comp) { comp } else { String::new() },
+                files: file_lines(f, root),
+                why: text(f, "why", 300),
+                fix: text(f, "fix", 300),
+                task: None,
+            })
+        })
+        .take(MAX_FINDINGS)
+        .collect();
+    let rank = |s: &str| match s {
+        "high" => 0,
+        "medium" => 1,
+        _ => 2,
+    };
+    findings.sort_by_key(|f| rank(&f.severity));
+    let checked = list(raw, "checked").iter().filter_map(Value::as_str).map(|x| cut(x.trim(), 30)).filter(|x| !x.is_empty()).take(12).collect();
+    Ok(Security { summary: text(raw, "summary", 200), checked, findings })
+}
+
+const SEC_SHAPE: &str = r#"{ "summary": "높음 1, 보통 2. 웹훅 서명 검사가 빠진 것이 가장 급함",
+  "checked": ["비밀 값", "인증·권한", "입력 검사", "외부 명령·파일", "네트워크 노출", "의존성·설정", "데이터 보호"],
+  "findings": [
+    { "id": "s-webhook-sig", "title": "결제 웹훅 서명을 확인하지 않음", "severity": "high", "category": "인증·권한", "comp": "c-api",
+      "files": ["src/webhook.js:12"], "why": "누구나 가짜 결제 완료 요청을 보내 주문을 결제된 것으로 바꿀 수 있어요.",
+      "fix": "결제사가 주는 서명 머리글을 비밀 키로 검사하고, 맞지 않으면 거절해요." } ] }"#;
+
+/// 보안 점검 지시문: 살펴볼 것과 규칙, 계층 구조도 구성요소(이어 붙이게), 프로젝트
+pub fn security_prompt(history: &Value, map: Option<&Map>) -> String {
+    let p = &history["project"];
+    let mut s = format!(
+        "이 폴더는 프로젝트 \"{}\" 의 코드 폴더예요. 코드를 읽고 보안 문제를 찾아 JSON 하나로 알려 주세요.\n\
+         파일은 고치지 않아요 (읽기만). 작업 기록 도구(mcp__hudson-fleet__*)도 쓰지 않아요.\n\n\
+         ## 살펴볼 것\n\
+         - 비밀 값: 코드·설정·예시 파일에 박힌 키·토큰·비밀번호, 로그에 찍히는 비밀 값\n\
+         - 인증·권한: 로그인·권한 검사가 빠진 주소나 화면, 남의 데이터에 닿는 길\n\
+         - 입력 검사: SQL·명령·경로·HTML 에 바깥 입력이 그대로 들어가는 곳 (인젝션, 경로 넘나들기, XSS)\n\
+         - 외부 명령·파일: 셸 실행, 파일 읽기·쓰기·지우기가 닿는 범위\n\
+         - 네트워크 노출: 열어 둔 주소·포트, CORS, 웹훅 검증, 바깥으로 보내는 데이터\n\
+         - 의존성·설정: 위험한 기본값, 꺼 둔 보안 설정, 잠금 파일에 보이는 오래된 패키지\n\
+         - 데이터 보호: 개인 정보·기록의 저장 위치와 권한\n\n\
+         ## 규칙\n\
+         - 코드에서 근거(파일:줄)를 찾은 것만 써요. 추측이나 일반론은 쓰지 않아요. 문제가 없으면 findings 를 비워요\n\
+         - 많아야 15개, 위험한 것부터\n\
+         - severity: high(바로 악용될 수 있음) · medium(조건이 맞으면 문제) · low(지키면 좋은 것)\n\
+         - title 은 30자 안팎, why 는 무엇이 문제이고 어떤 일이 생길 수 있는지 쉬운 말 한두 문장, fix 는 어떻게 고치면 되는지 한두 문장\n\
+         - comp 는 아래 계층 구조도 구성요소의 id (맞는 것이 없으면 빈 글), files 는 근거 \"경로:줄\" 1~3개 (이 폴더 기준)\n\
+         - checked 에는 실제로 살펴본 항목 이름을, summary 에는 전체를 한 줄로\n\n\
+         ## 답 형식\n\
+         마지막 답은 아래 모양의 JSON 하나만 써요. 설명 글이나 코드 울타리(```)는 붙이지 않아요.\n{SEC_SHAPE}\n\n\
+         ## 계층 구조도 구성요소\n",
+        p["name"].as_str().unwrap_or("")
+    );
+    match map {
+        Some(m) => {
+            let comps: Vec<Value> = m
+                .dev
+                .layers
+                .iter()
+                .flat_map(|l| l.components.iter().map(move |c| json!({ "id": c.id, "name": c.name, "layer": l.name, "files": c.files })))
+                .collect();
+            s.push_str(&serde_json::to_string(&comps).unwrap_or_default());
+        }
+        None => s.push_str("(구조도를 아직 그리지 않았어요. comp 는 빈 글로)"),
+    }
+    s.push_str("\n\n## 프로젝트\n");
+    s.push_str(&serde_json::to_string(&json!({ "name": p["name"], "done_when": p["done_when"] })).unwrap_or_default());
+    s.push('\n');
+    s
+}
+
 // ── 지시문 ──
 
 /// 작업 하나를 한 줄 JSON 으로 (흐름도는 단계 제목·설명만)
@@ -538,6 +688,8 @@ impl Maps {
                model TEXT, folder TEXT, data TEXT, error TEXT, created_at INT, updated_at INT);
              CREATE INDEX IF NOT EXISTS project_maps_project ON project_maps (project_id);",
         );
+        // map (구조도) · security (보안 점검). 예전 줄은 비어 있어 구조도로 본다
+        let _ = db.conn().execute("ALTER TABLE project_maps ADD COLUMN kind TEXT", []);
         Self { db, runner, lock: Mutex::new(()) }
     }
 
@@ -550,7 +702,7 @@ impl Maps {
         let row = rows_json(
             &self.db.conn(),
             "SELECT id, run_id, model, folder, data, created_at FROM project_maps
-             WHERE project_id = ?1 AND state = 'done' AND id < ?2 ORDER BY id DESC LIMIT 1",
+             WHERE project_id = ?1 AND state = 'done' AND id < ?2 AND coalesce(kind, 'map') = 'map' ORDER BY id DESC LIMIT 1",
             params![project, before.unwrap_or(i64::MAX)],
         )
         .pop()?;
@@ -560,25 +712,43 @@ impl Maps {
 
     /// 그리기 시작 → {id, run_id}. 코드 폴더가 없거나 이미 그리는 중이면 오류
     pub fn draw(&self, project: i64, model: Option<&str>) -> Result<Value, String> {
+        self.start(project, model, "map")
+    }
+
+    /// 보안 점검 시작 → {id, run_id}
+    pub fn check(&self, project: i64, model: Option<&str>) -> Result<Value, String> {
+        self.start(project, model, "security")
+    }
+
+    fn start(&self, project: i64, model: Option<&str>, kind: &str) -> Result<Value, String> {
         let _g = self.guard();
         let history = self.db.project_history(project).ok_or("프로젝트를 찾지 못했어요")?;
         let folder = history["project"]["folder"].as_str().unwrap_or("").to_string();
         if folder.is_empty() || !Path::new(&folder).is_dir() {
             return Err("코드 폴더를 먼저 정해 주세요".into());
         }
-        let busy = rows_json(&self.db.conn(), "SELECT run_id FROM project_maps WHERE project_id = ?1 AND state = 'running'", params![project]);
+        let busy = rows_json(
+            &self.db.conn(),
+            "SELECT run_id FROM project_maps WHERE project_id = ?1 AND state = 'running' AND coalesce(kind, 'map') = ?2",
+            params![project, kind],
+        );
         if busy.iter().any(|r| r["run_id"].as_i64().and_then(|id| self.db.get(id)).is_some_and(|run| run.status == "running")) {
-            return Err("이미 그리는 중이에요".into());
+            return Err(if kind == "security" { "이미 점검하는 중이에요" } else { "이미 그리는 중이에요" }.into());
         }
         let model = model.filter(|m| MODELS.contains(m)).unwrap_or("sonnet").to_string();
         let prev = self.latest(project, None).map(|(_, m)| m);
         let name = history["project"]["name"].as_str().unwrap_or("").to_string();
+        let (job_id, job_name, job_prompt) = if kind == "security" {
+            (format!("sec-{project}"), format!("보안 점검: {name}"), security_prompt(&history, prev.as_ref()))
+        } else {
+            (format!("map-{project}"), format!("구조도 그리기: {name}"), prompt(&history, prev.as_ref()))
+        };
         let job = Job {
-            id: format!("map-{project}"),
+            id: job_id,
             file: String::new(),
-            name: cut(&format!("구조도 그리기: {name}"), 80),
+            name: cut(&job_name, 80),
             folder: folder.clone(),
-            prompt: prompt(&history, prev.as_ref()),
+            prompt: job_prompt,
             check: None,
             tools: TOOLS.iter().map(|s| s.to_string()).collect(),
             deny: DENY.iter().map(|s| s.to_string()).collect(),
@@ -593,8 +763,8 @@ impl Maps {
         let run_id = self.runner.start_with(job, Launch::default())?;
         let c = self.db.conn();
         c.execute(
-            "INSERT INTO project_maps (project_id, run_id, state, model, folder, created_at, updated_at) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?5)",
-            params![project, run_id, model, folder, now()],
+            "INSERT INTO project_maps (project_id, run_id, state, model, folder, created_at, updated_at, kind) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?5, ?6)",
+            params![project, run_id, model, folder, now(), kind],
         )
         .map_err(|e| e.to_string())?;
         Ok(json!({ "id": c.last_insert_rowid(), "run_id": run_id }))
@@ -602,7 +772,7 @@ impl Maps {
 
     /// 실행이 끝나면 답을 읽어 그림으로 남기거나 실패로 적는다
     fn settle(&self, run_id: i64) {
-        let Some(row) = rows_json(&self.db.conn(), "SELECT id, project_id, folder FROM project_maps WHERE run_id = ?1 AND state = 'running'", params![run_id]).pop() else {
+        let Some(row) = rows_json(&self.db.conn(), "SELECT id, project_id, folder, coalesce(kind, 'map') AS kind FROM project_maps WHERE run_id = ?1 AND state = 'running'", params![run_id]).pop() else {
             return;
         };
         let Some(run) = self.db.get(run_id) else { return };
@@ -616,15 +786,22 @@ impl Maps {
                 "stopped" => "멈췄어요".to_string(),
                 _ => format!("실행이 실패했어요: {}", run.error.clone().unwrap_or_default()),
             })
+        } else if row["kind"] == "security" {
+            let comps: HashSet<String> = self.latest(project, None).map(|(_, m)| m.dev.layers.iter().flat_map(|l| l.components.iter().map(|c| c.id.clone())).collect()).unwrap_or_default();
+            extract(run.result.as_deref().unwrap_or(""))
+                .and_then(|v| normalize_security(&v, &comps, Path::new(row["folder"].as_str().unwrap_or(""))))
+                .map(|sec| serde_json::to_string(&sec).unwrap_or_default())
         } else {
             let valid: HashSet<i64> = rows_json(&self.db.conn(), "SELECT id FROM session_tasks WHERE project_id = ?1", params![project])
                 .iter()
                 .filter_map(|r| r["id"].as_i64())
                 .collect();
-            extract(run.result.as_deref().unwrap_or("")).and_then(|v| normalize(&v, &valid, Path::new(row["folder"].as_str().unwrap_or(""))))
+            extract(run.result.as_deref().unwrap_or(""))
+                .and_then(|v| normalize(&v, &valid, Path::new(row["folder"].as_str().unwrap_or(""))))
+                .map(|m| serde_json::to_string(&m).unwrap_or_default())
         };
         let (state, data, error) = match outcome {
-            Ok(m) => ("done", serde_json::to_string(&m).ok(), None),
+            Ok(d) => ("done", Some(d), None),
             Err(e) => ("failed", None, Some(cut(&e, 400))),
         };
         let _ = self.db.conn().execute(
@@ -679,6 +856,84 @@ impl Maps {
         }
     }
 
+    /// 마지막 보안 점검(있으면)과 도는 중·실패: {check: {id, run_id, model, created_at, summary, checked, findings} | null, running, failed}
+    fn security_view(&self, project: i64) -> Value {
+        let done = rows_json(
+            &self.db.conn(),
+            "SELECT id, run_id, model, data, created_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'done' ORDER BY id DESC LIMIT 1",
+            params![project],
+        )
+        .pop();
+        let check = done.as_ref().and_then(|r| {
+            let sec: Security = serde_json::from_str(r["data"].as_str().unwrap_or("")).ok()?;
+            let mut v = serde_json::to_value(&sec).ok()?;
+            for k in ["id", "run_id", "model", "created_at"] {
+                v[k] = r[k].clone();
+            }
+            Some(v)
+        });
+        let running = rows_json(
+            &self.db.conn(),
+            "SELECT id, run_id, model, created_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'running' ORDER BY id DESC LIMIT 1",
+            params![project],
+        )
+        .pop();
+        let running = running.filter(|r| r["run_id"].as_i64().and_then(|id| self.db.get(id)).is_some_and(|run| run.status == "running"));
+        let failed = rows_json(
+            &self.db.conn(),
+            "SELECT id, run_id, error, updated_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'failed' AND id > ?2 ORDER BY id DESC LIMIT 1",
+            params![project, done.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0)],
+        )
+        .pop();
+        json!({ "check": check, "running": running, "failed": failed })
+    }
+
+    /// 보안 점검에서 찾은 문제 하나를 그 프로젝트의 남은 일로 남긴다 → 작업 번호. 이미 남겼으면 그 번호.
+    /// 작업은 점검한 대화(세션)에 붙여, 나중에 맡기면 그 대화를 이어 고친다
+    pub fn finding_task(&self, project: i64, check: i64, finding: &str) -> Result<i64, String> {
+        let _g = self.guard();
+        let row = rows_json(
+            &self.db.conn(),
+            "SELECT id, run_id, model, data, created_at FROM project_maps WHERE id = ?1 AND project_id = ?2 AND kind = 'security' AND state = 'done'",
+            params![check, project],
+        )
+        .pop()
+        .ok_or("그 보안 점검을 찾지 못했어요")?;
+        let mut sec: Security = serde_json::from_str(row["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+        let f = sec.findings.iter_mut().find(|f| f.id == finding).ok_or("그 문제를 찾지 못했어요")?;
+        if let Some(t) = f.task {
+            return Ok(t);
+        }
+        let sid = row["run_id"].as_i64().and_then(|id| self.db.get(id)).and_then(|r| r.session_id).ok_or("점검한 대화를 찾지 못했어요")?;
+        let sev = match f.severity.as_str() {
+            "high" => "높음",
+            "low" => "낮음",
+            _ => "보통",
+        };
+        let date = crate::records::iso_utc(row["created_at"].as_i64().unwrap_or(0));
+        let comp = self.latest(project, None).and_then(|(_, m)| m.dev.layers.iter().flat_map(|l| l.components.iter()).find(|c| c.id == f.comp).map(|c| c.name.clone()));
+        let text = cut(&format!("보안 문제를 고친다: {}", f.title), 120);
+        let id = self.db.add_task(&sid, &text, "app", Some(&json!("개발")), Some(&json!([cut(&f.why, 100), cut(&f.fix, 100)])), Some(project))?;
+        let brief = format!(
+            "## 왜\n보안 점검({}, {})에서 찾은 문제 — 위험도 {sev}{}\n{}\n\n## 할 일\n1. {}\n2. 고친 뒤 구조도의 [다시 점검]으로 이 문제가 나오지 않는지 확인한다\n\n## 완료 조건\n- [ ] 다시 점검에서 \"{}\" 이 나오지 않는다\n\n## 지금 상태\n시작 안 함\n\n## 참고\n- 근거: {}\n{}",
+            &date[..10.min(date.len())],
+            row["model"].as_str().unwrap_or(""),
+            if f.category.is_empty() { String::new() } else { format!(" · {}", f.category) },
+            f.why,
+            f.fix,
+            f.title,
+            if f.files.is_empty() { "(파일 없음)".to_string() } else { f.files.join(", ") },
+            comp.map(|c| format!("- 구성요소: {c}\n")).unwrap_or_default(),
+        );
+        self.db.web_task(&json!({ "id": id, "brief": brief }), &|_| false)?;
+        f.task = Some(id);
+        let _ = self.db.conn().execute(
+            "UPDATE project_maps SET data = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&sec).unwrap_or_default(), now(), check],
+        );
+        Ok(id)
+    }
+
     /// 화면에 보낼 것: 프로젝트 폴더, 마지막 그림과 상자마다 상태, 새로 생긴 것·빠진 것, 도는 중·실패, 그 뒤로 바뀐 작업 수.
     /// `cols` 는 작업 번호 → Tasks 칸(todo·doing·review·stopped·done) (열린 세션이 하는 일까지 반영한 지금 상태)
     pub fn view(&self, project: i64, cols: &HashMap<i64, String>) -> Result<Value, String> {
@@ -689,20 +944,21 @@ impl Maps {
         // 연결을 놓은 뒤 실행 상태를 본다 (DB 연결은 하나라 같은 문장 안에서 두 번 잡으면 멈춘다)
         let running = rows_json(
             &self.db.conn(),
-            "SELECT id, run_id, model, created_at FROM project_maps WHERE project_id = ?1 AND state = 'running' ORDER BY id DESC LIMIT 1",
+            "SELECT id, run_id, model, created_at FROM project_maps WHERE project_id = ?1 AND state = 'running' AND coalesce(kind, 'map') = 'map' ORDER BY id DESC LIMIT 1",
             params![project],
         )
         .pop();
         let running = running.filter(|r| r["run_id"].as_i64().and_then(|id| self.db.get(id)).is_some_and(|run| run.status == "running"));
         let failed = rows_json(
             &self.db.conn(),
-            "SELECT id, run_id, error, updated_at FROM project_maps WHERE project_id = ?1 AND state = 'failed' AND id > ?2 ORDER BY id DESC LIMIT 1",
+            "SELECT id, run_id, error, updated_at FROM project_maps WHERE project_id = ?1 AND state = 'failed' AND id > ?2 AND coalesce(kind, 'map') = 'map' ORDER BY id DESC LIMIT 1",
             params![project, latest.as_ref().and_then(|(r, _)| r["id"].as_i64()).unwrap_or(0)],
         )
         .pop();
         let mut out = json!({
             "project": { "id": project, "name": p["name"], "folder": explicit, "effective": effective },
             "running": running, "failed": failed, "map": null, "models": MODELS,
+            "security": self.security_view(project),
         });
         let Some((row, map)) = latest else { return Ok(out) };
         // 연결된 작업의 지금 상태
@@ -869,6 +1125,87 @@ if [ "$n" = "0" ]; then f='{\"id\":\"f-sort\",\"name\":\"마감일 정렬\",\"ta
 r='{\"plan\":{\"summary\":\"할 일 앱\",\"groups\":[{\"id\":\"g-todo\",\"name\":\"할 일\",\"features\":['"$f"']}]},\"dev\":{\"layers\":[{\"id\":\"l-ui\",\"name\":\"화면\",\"components\":[{\"id\":\"c-ui\",\"name\":\"목록 화면\",\"tasks\":[TASK]}]}]}}'
 printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","total_cost_usd":0}\n' "$r"
 "#;
+
+    #[test]
+    fn reads_security_answer() {
+        let root = std::env::temp_dir().join(format!("fleet-maps-sec-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/hook.js"), "x").unwrap();
+        let comps: HashSet<String> = ["c-api".to_string()].into();
+        let raw = json!({ "summary": "높음 1", "checked": ["비밀 값", ""], "findings": [
+            { "id": "s-low", "title": "로그 수준", "severity": "info", "files": ["src/hook.js"] },
+            { "id": "s-hook", "title": "웹훅 서명 없음", "severity": "Critical", "category": "인증·권한", "comp": "c-api",
+              "files": ["src/hook.js:12", "nope.js:3", "/etc/passwd:1"], "why": "가짜 요청", "fix": "서명 검사" },
+            { "id": "s-mid", "title": "CORS 넓음", "severity": "뭐지", "comp": "c-없음" },
+            { "title": "" } ] });
+        let sec = normalize_security(&raw, &comps, &root).unwrap();
+        assert_eq!(sec.checked, vec!["비밀 값".to_string()]);
+        assert_eq!(sec.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["s-hook", "s-mid", "s-low"], "위험한 것부터");
+        let hook = &sec.findings[0];
+        assert_eq!((hook.severity.as_str(), hook.comp.as_str()), ("high", "c-api"));
+        assert_eq!(hook.files, vec!["src/hook.js:12".to_string()], "줄 번호는 남기고 없는·밖의 파일은 뺀다");
+        assert_eq!((sec.findings[1].severity.as_str(), sec.findings[1].comp.as_str()), ("medium", ""), "모르는 위험도는 보통, 없는 구성요소는 지움");
+        assert_eq!(sec.findings[2].severity, "low");
+        assert!(normalize_security(&json!({ "summary": "문제 없음", "findings": [] }), &comps, &root).unwrap().findings.is_empty(), "문제가 없어도 된다");
+        assert!(normalize_security(&json!({ "plan": {} }), &comps, &root).is_err());
+        let m = Map { dev: Dev { layers: vec![Layer { id: "l".into(), name: "서버".into(), components: vec![Comp { id: "c-api".into(), name: "API".into(), ..Default::default() }], ..Default::default() }], ..Default::default() }, ..Default::default() };
+        let p = security_prompt(&json!({ "project": { "name": "가게" } }), Some(&m));
+        for want in ["프로젝트 \"가게\"", "\"c-api\"", "근거(파일:줄)", "비밀 값"] {
+            assert!(p.contains(want), "{want} 없음");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 가짜 claude (보안 점검): 세션 id 와 함께 보안 점검 JSON 을 낸다
+    const SEC_FAKE: &str = r#"#!/bin/sh
+p=$(cat)
+echo '{"type":"system","subtype":"init","session_id":"22222222-3333-4444-5555-666666666666","model":"fake"}'
+r='{\"summary\":\"높음 1\",\"checked\":[\"인증·권한\"],\"findings\":[{\"id\":\"s-open\",\"title\":\"주소에 권한 검사 없음\",\"severity\":\"high\",\"category\":\"인증·권한\",\"files\":[\"app.js:3\"],\"why\":\"누구나 지움\",\"fix\":\"권한을 본다\"}]}'
+printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","total_cost_usd":0}\n' "$r"
+"#;
+
+    #[tokio::test]
+    async fn checks_security_and_leaves_tasks() {
+        let dir = std::env::temp_dir().join(format!("fleet-maps-secrun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("app.js"), "x").unwrap();
+        let work = work.canonicalize().unwrap();
+        let db = Arc::new(Db::open(&dir.join("fleet.db")).unwrap());
+        db.save_project(&json!({ "name": "가게", "done_when": "연다", "folder": work.to_string_lossy() })).unwrap();
+        let pid: i64 = db.conn().query_row("SELECT max(id) FROM projects", [], |r| r.get(0)).unwrap();
+        let fake = dir.join("fake-claude");
+        std::fs::write(&fake, SEC_FAKE).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let runner = Arc::new(Runner::with_claude(db.clone(), dir.clone(), fake.to_string_lossy().into_owned()));
+        let maps = Arc::new(Maps::new(db.clone(), runner));
+        tokio::spawn(maps.clone().listen());
+        maps.check(pid, None).unwrap();
+        until("보안 점검", || maps.view(pid, &HashMap::new()).unwrap()["security"]["check"].is_object()).await;
+        let v = maps.view(pid, &HashMap::new()).unwrap();
+        assert!(v["map"].is_null(), "보안 점검은 구조도로 보지 않는다");
+        let c = &v["security"]["check"];
+        assert_eq!((c["summary"].as_str(), c["findings"][0]["severity"].as_str()), (Some("높음 1"), Some("high")));
+        assert_eq!(c["findings"][0]["files"], json!(["app.js:3"]));
+        let check = c["id"].as_i64().unwrap();
+        let task = maps.finding_task(pid, check, "s-open").unwrap();
+        assert_eq!(maps.finding_task(pid, check, "s-open").unwrap(), task, "두 번 눌러도 한 번만");
+        assert_eq!(maps.view(pid, &HashMap::new()).unwrap()["security"]["check"]["findings"][0]["task"], task);
+        let (text, sid, brief, proj): (String, String, String, i64) = db
+            .conn()
+            .query_row("SELECT text, sid, brief, project_id FROM session_tasks WHERE id = ?1", params![task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        assert_eq!((text.as_str(), sid.as_str(), proj), ("보안 문제를 고친다: 주소에 권한 검사 없음", "22222222-3333-4444-5555-666666666666", pid));
+        for want in ["## 왜", "위험도 높음 · 인증·권한", "1. 권한을 본다", "근거: app.js:3"] {
+            assert!(brief.contains(want), "{want} 없음: {brief}");
+        }
+        assert!(maps.finding_task(pid, check, "s-없음").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     async fn until(what: &str, mut f: impl FnMut() -> bool) {
         for _ in 0..200 {
