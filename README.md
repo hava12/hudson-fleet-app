@@ -24,7 +24,7 @@ and chain agent jobs into workflows with approval steps.</p>
 - **Workflows.** Save `claude -p` jobs (prompt, folder, model, allowed tools) and chain them into a DAG: parallel steps, an approval gate, success/failure branches, schedules such as "weekdays 09:00", and workflows that start after another one.
 - **Project maps.** Set a project's code folder and draw two diagrams from its task records and code: a **feature map** (feature areas as colored blocks, each feature a tile whose look shows its live status, plus a **flowchart per feature**) and a **layered architecture diagram** (screens, server, core logic, storage, and how they connect). Click a box to open its flowchart, tasks, files and links in a side panel.
 - **Security check.** A separate run reads the project's code and lists security problems with evidence (`file:line`), severity, why it matters and how to fix it, marks the affected components, and turns any finding into a task with one click.
-- **Sessions.** Read any session's conversation, send it a message, or open it in the built-in terminal (Claude Code or Codex). A built-in terminal reads like a chat: the conversation is drawn as messages on top, and only the real terminal's input area stays below, so slash commands and permission prompts work as usual. Split the screen to watch several sessions side by side, and see the files each session created or changed.
+- **Sessions.** Read any session's conversation, send it a message, or open it in the built-in terminal (Claude Code or Codex). Split the screen to watch several sessions side by side, and see the files each session created or changed.
 
 | Tasks board | Workflow with an approval step |
 | --- | --- |
@@ -77,7 +77,7 @@ See the [full guide](docs/GUIDE.md) (Korean) for job and workflow file formats, 
 - **Workflows:** `claude -p` 로 도는 Job 을 저장하고 DAG 로 이어요. 동시에 돌리기, 내 승인 칸, 성공·실패 갈래, "평일 09:00" 같은 예약, 다른 워크플로우가 끝나면 이어서 시작하기가 돼요.
 - **프로젝트 구조도:** 프로젝트의 코드 폴더를 정하고 작업 기록과 코드로 **기능 지도**(기능 묶음은 색이 다른 영역, 기능은 지금 상태가 보이는 타일, 기능마다 **플로우차트**)와 **계층 구조도**(화면·서버·핵심 로직·저장소와 연결)를 그려요. 상자를 누르면 오른쪽 패널에 플로우차트·작업·파일·연결이 보여요.
 - **보안 점검:** 코드를 읽고 보안 문제를 근거(파일:줄)·위험도·왜·고치는 법과 함께 찾아, 해당 구성요소에 표시하고 한 번에 남은 일로 남겨요.
-- **Sessions:** 세션의 대화를 읽고, 말을 보내고, 앱 안 터미널(Claude Code·Codex)로 열어요. 앱 터미널은 대화처럼 읽혀요: 위에는 대화가 말풍선으로, 아래에는 진짜 터미널의 입력부만 남아 / 명령·허락 고르기가 그대로 돼요. 화면을 나눠 여러 세션을 같이 보고, 세션이 만들거나 고친 파일도 봐요.
+- **Sessions:** 세션의 대화를 읽고, 말을 보내고, 앱 안 터미널(Claude Code·Codex)로 열어요. 화면을 나눠 여러 세션을 같이 보고, 세션이 만들거나 고친 파일도 봐요.
 
 **설치:** Apple Silicon Mac(M1 이상), macOS 13 이상, Claude Code 가 설치되어 로그인돼 있어야 해요.
 [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest) 에서 zip 을 받아 풀고 `hudson-fleet.app` 을 응용 프로그램 폴더로 옮겨요.
