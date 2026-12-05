@@ -54,6 +54,7 @@ const FLOWEDIT_JS: &str = include_str!("../../ui/flowedit.js");
 const XTERM_JS: &str = include_str!("../../ui/vendor/xterm.js");
 const XTERM_CSS: &str = include_str!("../../ui/vendor/xterm.css");
 const XTERM_FIT_JS: &str = include_str!("../../ui/vendor/addon-fit.js");
+const XTERM_WEBGL_JS: &str = include_str!("../../ui/vendor/addon-webgl.js");
 
 /// 기존 hudson-fleet 대시보드가 8765 를 쓰므로 8770 을 기본으로 한다
 pub const DEFAULT_PORT: u16 = 8770;
@@ -382,6 +383,7 @@ impl Server {
             .route("/vendor/xterm.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_JS) }))
             .route("/vendor/xterm.css", get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], XTERM_CSS) }))
             .route("/vendor/addon-fit.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_FIT_JS) }))
+            .route("/vendor/addon-webgl.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], XTERM_WEBGL_JS) }))
             .route("/api/status", get(status))
             .route("/api/jobs", get(jobs))
             .route("/api/run", post(run))

@@ -584,6 +584,9 @@ body.tlight .stermnote { color: #b4471f; }
 .tlseg button:disabled { opacity: .4; cursor: default; }
 .tlseg button:focus-visible { outline: none; box-shadow: var(--ring); }
 .tlnum { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--ink); }
+/* 대화창 글꼴(편법): 풀어도 되는 줄(fleet.js freeLines)만 칸 맞춤 간격을 풀고 대화 보기와 같은 글꼴로 */
+.xterm-rows > div.hf-free { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif !important; letter-spacing: normal !important; }
+.xterm-rows > div.hf-free span { letter-spacing: normal !important; }
 /* 세션 화면 위쪽의 글자 고르기 (글꼴, 크기) */
 .tlctl { display: inline-flex; align-items: center; gap: 6px; }
 .tlctl .tlseg button { min-width: 26px; height: 24px; padding: 0 8px; font-size: 12.5px; }

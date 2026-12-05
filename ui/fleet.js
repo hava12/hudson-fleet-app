@@ -2549,8 +2549,7 @@ window.HFViews = (() => {
   const TERM_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, HFKo, monospace'
   // 대화창 글꼴(편법): xterm 은 칸을 맞추려고 글자마다 간격(letter-spacing)을 넣는데, 입력창 위의 줄만 이 간격을 풀고
   // 대화 보기와 같은 시스템 글꼴로 찍어 글이 자연스럽게 흐르게 한다. 칸 정렬(표·오른쪽 정렬·선 길이)은 깨질 수 있다.
-  // 입력창 줄과 그 아래, 입력창을 못 찾는 화면(메뉴·/config 등)은 칸을 그대로 둬 커서·고르기가 어긋나지 않게
-  const CHAT_FONT = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif'
+  // 입력창 줄과 그 아래, 입력창을 못 찾는 화면(메뉴·/config 등)은 칸을 그대로 둬 커서·고르기가 어긋나지 않게 (글꼴은 style.css 의 .hf-free)
   const FONTS = [['고정폭', 'mono'], ['대화창 글꼴', 'chat']]
   const LOOK = { size: 15, gap: 1.4, light: false, font: 'mono' }
   const GAPS = [['좁게', 1.15], ['보통', 1.4], ['넓게', 1.6]]
@@ -2572,12 +2571,6 @@ window.HFViews = (() => {
     const size = Math.min(22, Math.max(11, Number(v.size) || LOOK.size))
     const gap = GAPS.some(([, g]) => g === v.gap) ? v.gap : LOOK.gap
     return { size, gap, light: v.light === true, font: v.font === 'chat' ? 'chat' : 'mono' }
-  }
-  // 칸을 풀 줄들(0부터 센 줄 번호)의 CSS. sel 은 그 터미널을 가리키는 선택자
-  const freeCss = (sel, rows) => {
-    if (!rows.length) return ''
-    const r = `${sel} .xterm-rows > div:is(${rows.map((i) => `:nth-child(${i + 1})`).join(',')})`
-    return `${r} { font-family: ${CHAT_FONT} !important; letter-spacing: normal !important; }\n${r} span { letter-spacing: normal !important; }`
   }
   // 칸을 그대로 둘 줄: 선·상자·블록 글자(표, 로고, 구분선), 입력창 위의 고르기 목록("/명령  설명", "+ 파일"), 줄 번호가 붙은 코드
   const KEEP_GRID = /[\u2500-\u259F]|^\s{2,}(\/[\w:.-]|\+ \S)|^\s*\d+\s{1,2}[+-]?\s/
@@ -2649,11 +2642,9 @@ window.HFViews = (() => {
   }
   document.body.classList.toggle('tlight', termLook().light)
 
-  let termN = 0
   function mkTerm(id, { focus = false } = {}) {
     const { h } = HF
-    const tag = `tf${++termN}`
-    const inner = h('div', { class: `stermx ${tag}` })
+    const inner = h('div', { class: 'stermx' })
     const note = h('p', { class: 'stermnote', hidden: true })
     const box = h('div', { class: 'sterm' }, inner, note)
     if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
@@ -2664,25 +2655,40 @@ window.HFViews = (() => {
     // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
     const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
     terms.add(me)
-    // 대화창 글꼴: 입력창 위의 줄만 칸을 푼다. 화면이 바뀔 때마다(0.1초에 한 번까지) 입력창 자리를 다시 찾는다
-    const freeStyle = document.createElement('style')
-    document.head.append(freeStyle)
-    let freeT = null
-    let freeSig = null
-    const free = () => {
-      freeT = null
-      const rows = termLook().font === 'chat' && !me.gone ? freeLines(T) : []
-      const sig = rows.join(',')
-      if (sig === freeSig) return
-      freeSig = sig
-      freeStyle.textContent = freeCss(`.${tag}`, rows)
+    // 그리는 방식: 고정폭은 GPU(WebGL) 로 그려 가볍게 (Ghostty·VS Code 터미널처럼). 대화창 글꼴은 줄마다 CSS 를 써야 해서
+    // 글자를 웹 페이지 요소로 그리는 방식(DOM)으로. WebGL 이 없거나 그래픽이 끊기면(context loss) DOM 으로 돌아간다
+    me.gl = null
+    const gpu = (on) => {
+      if (!on || !window.WebglAddon) {
+        if (me.gl) { try { me.gl.dispose() } catch { /* 이미 */ } me.gl = null }
+        return
+      }
+      if (me.gl) return
+      try {
+        const gl = new window.WebglAddon.WebglAddon()
+        gl.onContextLoss(() => { try { gl.dispose() } catch { /* 이미 */ } if (me.gl === gl) me.gl = null })
+        T.loadAddon(gl)
+        me.gl = gl
+      } catch { me.gl = null }
     }
-    T.onRender(() => { if (!freeT) freeT = setTimeout(free, 100) })
+    // 대화창 글꼴: 입력창 위의 줄 중 풀어도 되는 줄에 hf-free 를 붙인다. xterm 이 줄을 그린 바로 그때(같은 화면 갱신 안에서) 고르므로
+    // 스크롤로 줄이 밀려도 엉뚱한 줄에 글꼴이 씌워지지 않는다
+    let freeOn = false
+    const free = () => {
+      const els = inner.querySelector('.xterm-rows')?.children
+      if (!els) return
+      if (termLook().font !== 'chat' || me.gl || me.gone) {
+        if (freeOn) { for (const el of els) el.classList.remove('hf-free'); freeOn = false }
+        return
+      }
+      const rows = new Set(freeLines(T))
+      for (let i = 0; i < els.length; i++) els[i].classList.toggle('hf-free', rows.has(i))
+      freeOn = true
+    }
+    T.onRender(free)
     // 글자 모양 바꾸기: 칸 크기가 바뀌므로 다시 맞춰 가상 터미널 크기도 바꾼다 (프로그램이 다시 그림)
-    me.restyle = (l) => { Object.assign(T.options, lookOpts(l)); refit(); freeSig = null; free() }
+    me.restyle = (l) => { gpu(l.font === 'mono'); Object.assign(T.options, lookOpts(l)); refit(); free() }
     me.dispose = () => {
-      clearTimeout(freeT)
-      freeStyle.remove()
       terms.delete(me)
       me.gone = true
       me.dead = true
@@ -2739,6 +2745,7 @@ window.HFViews = (() => {
     fontsReady.then(() => requestAnimationFrame(() => {
       if (me.gone) return
       T.open(inner)
+      gpu(termLook().font === 'mono')
       refit()
       // 같은 터미널을 여러 창에서 볼 때: 누른(초점이 간) 창의 크기로 맞춘다
       T.textarea?.addEventListener('focus', () => { refit(); send({ t: 'r', c: T.cols, r: T.rows }) })
@@ -3613,15 +3620,13 @@ window.HFViews = (() => {
     if (!HF.changed('settings-term', JSON.stringify(l)) && box.childElementCount) return
     const seg = (name, items, on, pick) => h('div', { class: 'tlseg', role: 'group', 'aria-label': name }, items.map(([label, v]) => h('button', { type: 'button', class: on(v) ? 'on' : null, 'aria-pressed': String(on(v)), onclick: () => pick(v) }, label)))
     const prev = h('div', { class: 'tprev', 'aria-hidden': 'true' })
-    // 미리보기에는 입력창이 없으니 대화창 글꼴이면 모든 줄을 푼다
-    let prevStyle = document.getElementById('tprev-free')
-    if (!prevStyle) { prevStyle = document.createElement('style'); prevStyle.id = 'tprev-free'; document.head.append(prevStyle) }
-    prevStyle.textContent = l.font === 'chat' ? freeCss('.tprev', [0, 1, 2, 3, 4, 5]) : ''
     try { lookPrev?.dispose() } catch { /* 이미 */ }
     lookPrev = null
     if (window.Terminal) {
       const T = new window.Terminal({ ...lookOpts(l), cols: 72, rows: 6, cursorBlink: false, disableStdin: true, scrollback: 0 })
       lookPrev = T
+      // 미리보기에는 입력창이 없으니 대화창 글꼴이면 모든 줄을 푼다
+      if (l.font === 'chat') T.onRender(() => { for (const el of prev.querySelector('.xterm-rows')?.children || []) el.classList.add('hf-free') })
       fontsReady.then(() => requestAnimationFrame(() => { if (lookPrev !== T) return; T.open(prev); T.write(lookSample(l.light)) }))
     }
     HF.fill(box,

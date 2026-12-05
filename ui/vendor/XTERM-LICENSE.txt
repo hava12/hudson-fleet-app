@@ -1,4 +1,4 @@
-xterm.js 6.0.0 (@xterm/xterm) · addon-fit 0.11.0 (@xterm/addon-fit), npm 에서 받아 그대로 넣음 (sourceMappingURL 줄만 뺌). MIT 라이선스:
+xterm.js 6.0.0 (@xterm/xterm) · addon-fit 0.11.0 (@xterm/addon-fit) · addon-webgl 0.19.0 (@xterm/addon-webgl), npm 에서 받아 그대로 넣음 (sourceMappingURL 줄만 뺌). MIT 라이선스:
 
 Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
