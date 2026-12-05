@@ -2543,15 +2543,15 @@ window.HFViews = (() => {
     tv.dispose()
     tv = null
   }
-  // ── 터미널 글자 모양: 대화 보기처럼 읽기 편하게 ──
-  // 고정폭 터미널은 한글 한 글자에 영문 두 칸을 주는데 Mac 한글 글꼴은 그보다 좁아 "말 풍 선"처럼 띄어 보인다.
-  // 그래서 한글만 크게 찍는 글꼴(HFKo, style.css 의 size-adjust)을 영문 글꼴 뒤에 둔다. 크기·줄 간격·바탕은 설정 화면에서 고르고 이 창에 기억 (localStorage)
-  const TERM_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, HFKo, monospace'
-  // 대화창 글꼴(편법): xterm 은 칸을 맞추려고 글자마다 간격(letter-spacing)을 넣는데, 입력창 위의 줄만 이 간격을 풀고
-  // 대화 보기와 같은 시스템 글꼴로 찍어 글이 자연스럽게 흐르게 한다. 칸 정렬(표·오른쪽 정렬·선 길이)은 깨질 수 있다.
-  // 입력창 줄과 그 아래, 입력창을 못 찾는 화면(메뉴·/config 등)은 칸을 그대로 둬 커서·고르기가 어긋나지 않게 (글꼴은 style.css 의 .hf-free)
-  const FONTS = [['고정폭', 'mono'], ['대화창 글꼴', 'chat']]
-  const LOOK = { size: 15, gap: 1.4, light: false, font: 'mono' }
+  // ── 터미널 글자 모양: 글꼴·크기·줄 간격·바탕을 마음대로 (설정 → 터미널 글자, 세션 화면 위쪽) ──
+  // 고정폭 터미널은 한글 한 글자에 영문 두 칸을 주는데 한글 글꼴은 보통 그보다 좁아 "말 풍 선"처럼 띄어 보인다.
+  // 그래서 고른 한글 글꼴을 크게(size-adjust, 기본 120%) 찍는 글꼴을 그때그때 만들어 영문 글꼴 뒤에 둔다 (faceCss).
+  // 대화창처럼(편법): xterm 은 칸을 맞추려고 글자마다 간격(letter-spacing)을 넣는데, 입력창 위의 줄만 이 간격을 풀고
+  // 고른 글꼴로 찍어 글이 자연스럽게 흐르게 한다 (style.css 의 .hf-free). 입력창 줄과 그 아래, 입력창을 못 찾는 화면(메뉴·/config 등),
+  // 선·블록 글자 줄은 칸을 그대로 둬 커서·고르기가 어긋나지 않게. 고른 값은 이 창에 기억 (localStorage hfterm)
+  const MODES = [['칸 맞춤', 'mono'], ['대화창처럼', 'chat']]
+  const KO_DEFAULT = { family: 'Apple SD Gothic Neo', ps: 'AppleSDGothicNeo-Regular', bold: 'AppleSDGothicNeo-Bold' }
+  const LOOK = { size: 15, gap: 1.4, light: false, font: 'mono', en: null, ko: null, koPct: 120, flow: null }
   const GAPS = [['좁게', 1.15], ['보통', 1.4], ['넓게', 1.6]]
   const DARK = { background: '#141517', foreground: '#eceef1', cursor: '#eceef1', selectionBackground: '#3a3f47' }
   // 밝은 바탕: 대화 보기처럼 흰 바탕에 진한 글자. Claude Code 가 어두운 바탕 색으로 그린 글자도 읽히게 대비를 4.5 이상으로 맞춘다
@@ -2561,20 +2561,96 @@ window.HFViews = (() => {
     brightBlack: '#5f646b', brightRed: '#d9362f', brightGreen: '#23903f', brightYellow: '#9a7000', brightBlue: '#2c6bff', brightMagenta: '#ad3fc1', brightCyan: '#0e8f9b', brightWhite: '#3c4043',
   }
   const terms = new Set() // 지금 붙어 있는 터미널 화면 (글자 모양을 바꾸면 모두에 적용)
-  // 한글 글꼴을 먼저 불러 둔다: xterm 은 글자 폭을 처음 잴 때 기억해 두고 글꼴이 늦게 와도 다시 재지 않아, 늦으면 한글이 띄어 보인다
-  const fontsReady = (document.fonts?.load
-    ? Promise.all(['400', '700'].map((w) => document.fonts.load(`${w} 15px HFKo`, '가')))
-    : Promise.resolve()).catch(() => { /* 못 불러도 터미널은 연다 */ })
+  const fontObj = (v) => (v && typeof v.family === 'string' && v.family.trim() ? { family: v.family.trim(), ps: typeof v.ps === 'string' ? v.ps : null, bold: typeof v.bold === 'string' ? v.bold : null } : null)
   function termLook() {
     let v = {}
     try { v = JSON.parse(localStorage.getItem('hfterm') || '{}') || {} } catch { /* 기본값 */ }
     const size = Math.min(22, Math.max(11, Number(v.size) || LOOK.size))
     const gap = GAPS.some(([, g]) => g === v.gap) ? v.gap : LOOK.gap
-    return { size, gap, light: v.light === true, font: v.font === 'chat' ? 'chat' : 'mono' }
+    const koPct = Math.min(150, Math.max(80, Math.round((Number(v.koPct) || LOOK.koPct) / 5) * 5))
+    return { size, gap, light: v.light === true, font: v.font === 'chat' ? 'chat' : 'mono', en: fontObj(v.en), ko: fontObj(v.ko), koPct, flow: fontObj(v.flow) }
   }
+  // CSS 글꼴 이름: 따옴표로 감싸고 안의 따옴표·역슬래시는 막는다
+  const q = (name) => `"${String(name).replace(/["\\]/g, '\\$&')}"`
+  const SYS = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif'
+  const enCss = (l) => (l.en ? `${q(l.en.family)}, ui-monospace, Menlo` : 'ui-monospace, "SF Mono", SFMono-Regular, Menlo')
+  // 한글 맞춤 글꼴: 고른 한글 글꼴·크기마다 이름이 달라야 xterm 이 글자 폭을 다시 잰다
+  const faceName = (l) => { const k = l.ko || KO_DEFAULT; let x = 0; for (const c of `${k.family}|${k.ps}|${k.bold}|${l.koPct}`) x = (x * 31 + c.charCodeAt(0)) >>> 0; return `HFKo-${x.toString(36)}` }
+  function faceCss(l) {
+    const k = l.ko || KO_DEFAULT
+    const range = 'unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7AF, U+D7B0-D7FF;'
+    const src = (ps) => [ps ? `local(${q(ps)})` : null, `local(${q(k.family)})`].filter(Boolean).join(', ')
+    return `@font-face { font-family: ${q(faceName(l))}; src: ${src(k.ps)}; font-weight: 400; size-adjust: ${l.koPct}%; ${range} }\n`
+      + `@font-face { font-family: ${q(faceName(l))}; src: ${src(k.bold || k.ps)}; font-weight: 700; size-adjust: ${l.koPct}%; ${range} }`
+  }
+  const termFont = (l) => `${enCss(l)}, ${q(faceName(l))}, monospace`
+  // 대화창처럼 흐르는 줄의 글꼴: 고른 글꼴, 한글은 고른 한글 글꼴 (크기를 키우지 않은 것), 없으면 대화 보기와 같은 시스템 글꼴
+  const flowCss = (l) => [l.flow ? q(l.flow.family) : null, l.ko ? q(l.ko.family) : null, SYS].filter(Boolean).join(', ')
+  // 글꼴 정의를 바꾸고 고른 글꼴을 먼저 불러 둔다: xterm 은 글자 폭을 처음 잴 때 기억해 두고 글꼴이 늦게 와도 다시 재지 않는다
+  let faceReady = Promise.resolve()
+  function applyFace(l) {
+    let el = document.getElementById('hf-term-face')
+    if (!el) { el = document.createElement('style'); el.id = 'hf-term-face'; document.head.append(el) }
+    el.textContent = faceCss(l)
+    document.body.style.setProperty('--hf-flow', flowCss(l))
+    document.body.classList.toggle('tlight', l.light)
+    const want = [`400 15px ${q(faceName(l))}`, `700 15px ${q(faceName(l))}`].map((f) => [f, '가'])
+    if (l.en) want.push([`15px ${q(l.en.family)}`, 'W'])
+    if (l.flow) want.push([`15px ${q(l.flow.family)}`, 'Wa가'])
+    faceReady = document.fonts?.load ? Promise.all(want.map(([f, t]) => document.fonts.load(f, t))).then(() => {}, () => {}) : Promise.resolve()
+    return faceReady
+  }
+  applyFace(termLook())
+  const lookOpts = (l) => ({ fontFamily: termFont(l), fontSize: l.size, lineHeight: l.gap, theme: l.light ? LIGHT : DARK, minimumContrastRatio: l.light ? 4.5 : 1 })
+  function setLook(next) {
+    const l = { ...termLook(), ...next }
+    try { localStorage.setItem('hfterm', JSON.stringify(l)) } catch { /* 이번 창에만 */ }
+    applyFace(l).then(() => {
+      for (const t of terms) t.restyle(l)
+      for (const c of ctls) { if (c.el.isConnected) c.sync(); else ctls.delete(c) }
+      renderTermLook()
+    })
+  }
+
+  // 이 Mac 에 깔린 글꼴 (서버가 NSFontManager 로 읽음): [{ family, ps, bold, mono, ko }]
+  let fontList = null
+  let fontReq = null
+  let fontNote = ''
+  function loadFonts(fresh) {
+    if (fontList && !fresh) return Promise.resolve(fontList)
+    if (fontReq) return fontReq
+    fontReq = HF.api(`/api/fonts${fresh ? '?fresh=1' : ''}`, null, { timeout: 30000 })
+      .then((r) => { fontList = r.fonts || []; fontNote = r.note || ''; return fontList })
+      .catch((e) => { fontNote = e.message; return fontList || [] })
+      .finally(() => { fontReq = null })
+    return fontReq
+  }
+  // 글꼴 고르기 칸. kind: en(영문, 고정폭 먼저) · ko(한글이 든 글꼴만) · flow(대화창처럼 흐르는 글)
+  const FONT_DEFAULT = { en: 'SF Mono (기본)', ko: 'Apple SD Gothic Neo (기본)', flow: '시스템 글꼴 (대화 보기와 같음)' }
+  function fontSelect(kind, cur, onpick, attrs = {}) {
+    const { h } = HF
+    const list = fontList || []
+    const opt = (f) => h('option', { value: f.family, selected: cur?.family === f.family || null }, f.family)
+    const groups = kind === 'ko'
+      ? [['한글 글꼴', list.filter((f) => f.ko && f.family !== KO_DEFAULT.family)]]
+      : kind === 'en'
+        ? [['고정폭 글꼴', list.filter((f) => f.mono)], ['그 밖의 글꼴 (칸에 맞춰 글자 사이가 벌어질 수 있어요)', list.filter((f) => !f.mono)]]
+        : [['한글이 든 글꼴', list.filter((f) => f.ko)], ['그 밖의 글꼴', list.filter((f) => !f.ko)]]
+    // 목록을 아직 못 받았거나 목록에 없는 글꼴을 골라 둔 경우에도 지금 값은 보이게
+    const known = list.some((f) => f.family === cur?.family)
+    return h('select', { ...attrs, onchange: (e) => {
+      const fam = e.target.value
+      const f = list.find((x) => x.family === fam)
+      onpick(fam ? { family: fam, ps: f?.ps || null, bold: f?.bold || null } : null)
+    } },
+      h('option', { value: '', selected: !cur || null }, FONT_DEFAULT[kind]),
+      cur && !known ? h('option', { value: cur.family, selected: true }, cur.family) : null,
+      groups.filter(([, fs]) => fs.length).map(([label, fs]) => h('optgroup', { label }, fs.map(opt))))
+  }
+
   // 칸을 그대로 둘 줄: 선·상자·블록 글자(표, 로고, 구분선), 입력창 위의 고르기 목록("/명령  설명", "+ 파일"), 줄 번호가 붙은 코드
   const KEEP_GRID = /[\u2500-\u259F]|^\s{2,}(\/[\w:.-]|\+ \S)|^\s*\d+\s{1,2}[+-]?\s/
-  // 대화창 글꼴로 풀 줄: 입력창 위의 줄 중 칸을 그대로 둘 줄을 뺀 것. 입력창을 못 찾으면 없음
+  // 대화창처럼 풀 줄: 입력창 위의 줄 중 칸을 그대로 둘 줄을 뺀 것. 입력창을 못 찾으면 없음
   function freeLines(T) {
     let top = inputTop(T)
     if (top == null) return []
@@ -2609,38 +2685,32 @@ window.HFViews = (() => {
     if (last == null) return null
     return prev != null && last - prev <= 20 ? prev : last
   }
-  // 세션 화면 위쪽의 글자 고르기 (글꼴, 크기). 설정 화면의 카드와 같은 값을 바꾼다
+  // 세션 화면 위쪽의 글자 고르기: 지금 보이는 글꼴(칸 맞춤이면 영문 글꼴, 대화창처럼이면 흐르는 글 글꼴), 줄 맞춤, 크기
   const ctls = new Set()
   function lookCtl() {
     const { h } = HF
-    const fontBtns = FONTS.map(([label, v]) => h('button', { type: 'button', title: v === 'chat' ? '입력창 위의 글을 대화 보기와 같은 글꼴로 (칸 정렬이 깨질 수 있어요)' : '칸을 맞춘 고정폭 글꼴', onclick: () => setLook({ font: v }) }, label))
+    const fontBox = h('span', { class: 'tlfont' })
+    const modeBtns = MODES.map(([label, v]) => h('button', { type: 'button', title: v === 'chat' ? '입력창 위의 글을 대화창처럼 자연스럽게 흐르게 (칸 정렬이 깨질 수 있어요)' : '터미널처럼 칸을 맞춰 찍어요', onclick: () => setLook({ font: v }) }, label))
     const minus = h('button', { type: 'button', 'aria-label': '터미널 글자 작게', onclick: () => setLook({ size: termLook().size - 1 }) }, '−')
     const plus = h('button', { type: 'button', 'aria-label': '터미널 글자 크게', onclick: () => setLook({ size: termLook().size + 1 }) }, '+')
     const num = h('span', { class: 'tlnum' })
-    const el = h('div', { class: 'tlctl', role: 'group', 'aria-label': '터미널 글자' },
-      h('div', { class: 'tlseg', role: 'group', 'aria-label': '터미널 글꼴' }, fontBtns),
+    const el = h('div', { class: 'tlctl', role: 'group', 'aria-label': '터미널 글자' }, fontBox,
+      h('div', { class: 'tlseg', role: 'group', 'aria-label': '줄 맞춤' }, modeBtns),
       h('div', { class: 'tlseg', role: 'group', 'aria-label': '터미널 글자 크기' }, minus, num, plus))
     const sync = () => {
       const l = termLook()
-      FONTS.forEach(([, v], i) => { fontBtns[i].classList.toggle('on', l.font === v); fontBtns[i].setAttribute('aria-pressed', String(l.font === v)) })
+      const kind = l.font === 'chat' ? 'flow' : 'en'
+      fontBox.replaceChildren(fontSelect(kind, l[kind], (f) => setLook({ [kind]: f }), { class: 'tlsel', 'aria-label': kind === 'flow' ? '대화창처럼 흐르는 글의 글꼴' : '터미널 영문 글꼴', title: kind === 'flow' ? '대화창처럼 흐르는 글의 글꼴' : '터미널 영문 글꼴 (한글 글꼴은 설정 → 터미널 글자)' }))
+      MODES.forEach(([, v], i) => { modeBtns[i].classList.toggle('on', l.font === v); modeBtns[i].setAttribute('aria-pressed', String(l.font === v)) })
       num.textContent = `${l.size}`
       minus.disabled = l.size <= 11
       plus.disabled = l.size >= 22
     }
     sync()
     ctls.add({ el, sync })
+    if (!fontList) loadFonts().then(() => { if (el.isConnected) sync() })
     return el
   }
-  const lookOpts = (l) => ({ fontFamily: TERM_FONT, fontSize: l.size, lineHeight: l.gap, theme: l.light ? LIGHT : DARK, minimumContrastRatio: l.light ? 4.5 : 1 })
-  function setLook(next) {
-    const l = { ...termLook(), ...next }
-    try { localStorage.setItem('hfterm', JSON.stringify(l)) } catch { /* 이번 창에만 */ }
-    document.body.classList.toggle('tlight', l.light)
-    for (const t of terms) t.restyle(l)
-    for (const c of ctls) { if (c.el.isConnected) c.sync(); else ctls.delete(c) }
-    renderTermLook()
-  }
-  document.body.classList.toggle('tlight', termLook().light)
 
   function mkTerm(id, { focus = false } = {}) {
     const { h } = HF
@@ -2742,7 +2812,7 @@ window.HFViews = (() => {
         me.timer = setTimeout(connect, 1500)
       }
     }
-    fontsReady.then(() => requestAnimationFrame(() => {
+    faceReady.then(() => requestAnimationFrame(() => {
       if (me.gone) return
       T.open(inner)
       gpu(termLook().font === 'mono')
@@ -3605,10 +3675,10 @@ window.HFViews = (() => {
           h('li', {}, '연결 끊기: claude mcp remove --scope user hudson-fleet. 쌓인 기록은 지우지 않아요.'))))
   }
 
-  // 설정 → 터미널 글자: 크기·줄 간격·바탕과 미리보기 (앱 터미널 화면에 바로 적용)
+  // 설정 → 터미널 글자: 크기·글꼴(영문·한글·대화창처럼)·줄 맞춤·줄 간격·바탕과 미리보기 (앱 터미널 화면에 바로 적용)
   // 내 말 줄은 Claude Code 처럼 바탕에 맞는 띠 (어둡게: 진한 회색, 밝게: 옅은 회색)
-  const lookSample = (light) => `\x1b[48;5;${light ? 254 : 237}m❯ 터미널 글자를 대화처럼 읽기 편하게 바꿔 줘 \x1b[0m\r\n\r\n`
-    + '⏺ 한글과 English 가 섞인 글도 붙어서 읽혀요. 크기·글꼴을 바꾸면 여기에 바로 보여요.\r\n'
+  const lookSample = (light) => `\x1b[48;5;${light ? 254 : 237}m❯ 글꼴을 마음껏 바꾸게 해 줘 \x1b[0m\r\n\r\n`
+    + '⏺ 한글과 English 가 섞인 글도 읽기 편하게 보여요.\r\n'
     + '  \x1b[2m⎿  Read ui/fleet.js (12 lines)\x1b[0m\r\n\r\n'
     + '\x1b[38;5;173m✻ 다듬는 중…\x1b[0m \x1b[2m(3s · esc to interrupt)\x1b[0m'
   let lookPrev = null
@@ -3617,7 +3687,8 @@ window.HFViews = (() => {
     const box = document.getElementById('settings-term')
     if (!box) return
     const l = termLook()
-    if (!HF.changed('settings-term', JSON.stringify(l)) && box.childElementCount) return
+    if (!fontList && !fontReq) loadFonts().then(() => renderTermLook())
+    if (!HF.changed('settings-term', JSON.stringify([l, fontList?.length || 0, fontNote])) && box.childElementCount) return
     const seg = (name, items, on, pick) => h('div', { class: 'tlseg', role: 'group', 'aria-label': name }, items.map(([label, v]) => h('button', { type: 'button', class: on(v) ? 'on' : null, 'aria-pressed': String(on(v)), onclick: () => pick(v) }, label)))
     const prev = h('div', { class: 'tprev', 'aria-hidden': 'true' })
     try { lookPrev?.dispose() } catch { /* 이미 */ }
@@ -3625,25 +3696,36 @@ window.HFViews = (() => {
     if (window.Terminal) {
       const T = new window.Terminal({ ...lookOpts(l), cols: 72, rows: 6, cursorBlink: false, disableStdin: true, scrollback: 0 })
       lookPrev = T
-      // 미리보기에는 입력창이 없으니 대화창 글꼴이면 모든 줄을 푼다
+      // 미리보기에는 입력창이 없으니 대화창처럼이면 모든 줄을 푼다
       if (l.font === 'chat') T.onRender(() => { for (const el of prev.querySelector('.xterm-rows')?.children || []) el.classList.add('hf-free') })
-      fontsReady.then(() => requestAnimationFrame(() => { if (lookPrev !== T) return; T.open(prev); T.write(lookSample(l.light)) }))
+      faceReady.then(() => requestAnimationFrame(() => { if (lookPrev !== T) return; T.open(prev); T.write(lookSample(l.light)) }))
     }
     HF.fill(box,
       h('h2', { id: 'settings-term-title' }, '터미널 글자'),
-      h('p', { class: 'sub' }, '앱 터미널(Claude Code·Codex) 화면의 글자예요. 한글은 두 칸에 맞춰 찍어 글자마다 띄어 보이지 않게 했어요. 바꾸면 열린 터미널에 바로 적용되고 이 창에 기억해요.'),
+      h('p', { class: 'sub' }, '앱 터미널(Claude Code·Codex) 화면의 글자예요. 이 Mac 에 깔린 글꼴에서 골라요. 바꾸면 열린 터미널에 바로 적용되고 이 창에 기억해요.'),
       h('dl', { class: 'meta' },
         h('div', {}, h('dt', {}, '글자 크기'), h('dd', {}, h('div', { class: 'tlseg', role: 'group', 'aria-label': '글자 크기' },
           h('button', { type: 'button', 'aria-label': '글자 작게', disabled: l.size <= 11, onclick: () => setLook({ size: l.size - 1 }) }, '−'),
           h('span', { class: 'tlnum' }, `${l.size}px`),
           h('button', { type: 'button', 'aria-label': '글자 크게', disabled: l.size >= 22, onclick: () => setLook({ size: l.size + 1 }) }, '+')))),
-        h('div', {}, h('dt', {}, '글꼴'), h('dd', {}, seg('글꼴', FONTS, (v) => l.font === v, (v) => setLook({ font: v })))),
+        h('div', {}, h('dt', {}, h('label', { for: 'tl-en' }, '영문 글꼴')), h('dd', {}, fontSelect('en', l.en, (f) => setLook({ en: f }), { id: 'tl-en', class: 'tlsel' }))),
+        h('div', {}, h('dt', {}, h('label', { for: 'tl-ko' }, '한글 글꼴')), h('dd', {}, fontSelect('ko', l.ko, (f) => setLook({ ko: f }), { id: 'tl-ko', class: 'tlsel' }))),
+        h('div', {}, h('dt', {}, '한글 크기'), h('dd', {}, h('div', { class: 'tlseg', role: 'group', 'aria-label': '한글 크기', title: '한글이 띄어 보이면 키우고, 겹치면 줄여요 (칸 맞춤일 때)' },
+          h('button', { type: 'button', 'aria-label': '한글 작게', disabled: l.koPct <= 80, onclick: () => setLook({ koPct: l.koPct - 5 }) }, '−'),
+          h('span', { class: 'tlnum' }, `${l.koPct}%`),
+          h('button', { type: 'button', 'aria-label': '한글 크게', disabled: l.koPct >= 150, onclick: () => setLook({ koPct: l.koPct + 5 }) }, '+')))),
+        h('div', {}, h('dt', {}, '줄 맞춤'), h('dd', {}, seg('줄 맞춤', MODES, (v) => l.font === v, (v) => setLook({ font: v })))),
+        l.font === 'chat' ? h('div', {}, h('dt', {}, h('label', { for: 'tl-flow' }, '흐르는 글 글꼴')), h('dd', {}, fontSelect('flow', l.flow, (f) => setLook({ flow: f }), { id: 'tl-flow', class: 'tlsel' }))) : null,
         h('div', {}, h('dt', {}, '줄 간격'), h('dd', {}, seg('줄 간격', GAPS, (g) => l.gap === g, (g) => setLook({ gap: g })))),
         h('div', {}, h('dt', {}, '바탕'), h('dd', {}, seg('바탕', [['어둡게', false], ['밝게', true]], (v) => l.light === v, (v) => setLook({ light: v }))))),
       prev,
-      l.font === 'chat' ? h('p', { class: 'sub' }, '대화창 글꼴은 편법이라 입력창 위의 글만 바꿔요. 표·오른쪽 정렬·선 길이 같은 칸 정렬이 깨질 수 있고, 그 줄을 마우스로 고르면 고른 자리가 조금 어긋나요.') : null,
+      h('p', { class: 'sub' }, '칸 맞춤에서 한글이 띄어 보이면 한글 크기를 키우고, 겹치면 줄여요. 고정폭이 아닌 영문 글꼴은 칸에 맞추느라 글자 사이가 벌어질 수 있어요.'),
+      l.font === 'chat' ? h('p', { class: 'sub' }, '대화창처럼은 편법이라 입력창 위의 글만 바꿔요. 표·오른쪽 정렬·선 길이 같은 칸 정렬이 깨질 수 있고, 그 줄을 마우스로 고르면 고른 자리가 조금 어긋나요. 이때는 GPU 대신 웹 페이지 방식으로 그려 조금 무거워요.') : null,
+      fontNote ? h('p', { class: 'sub' }, fontNote) : null,
       l.light ? h('p', { class: 'sub' }, 'Claude Code·Codex 는 터미널을 열 때 바탕색을 보고 색을 정해요. 밝게로 바꾼 뒤 새로 연 터미널부터 색이 바탕에 맞아요 (Claude Code 테마가 auto 일 때).') : null,
-      h('div', { class: 'acts' }, h('button', { class: 'btn ghost', type: 'button', disabled: l.size === LOOK.size && l.gap === LOOK.gap && l.light === LOOK.light && l.font === LOOK.font, onclick: () => setLook({ ...LOOK }) }, '처음대로')))
+      h('div', { class: 'acts' },
+        h('button', { class: 'btn ghost', type: 'button', disabled: JSON.stringify(l) === JSON.stringify(LOOK), onclick: () => setLook({ ...LOOK }) }, '처음대로'),
+        h('button', { class: 'btn quiet', type: 'button', title: '새로 깐 글꼴이 목록에 없으면', onclick: () => loadFonts(true).then(() => { HF.changed('settings-term', null); renderTermLook() }) }, '글꼴 목록 새로 읽기')))
   }
 
   function renderDirs() {

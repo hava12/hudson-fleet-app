@@ -455,6 +455,7 @@ impl Server {
             .route("/api/project-map", get(project_map).post(project_map_draw))
             .route("/api/project-map/task", post(project_map_task))
             .route("/api/usage", get(usage))
+            .route("/api/fonts", get(fonts))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/hook", get(hook_status).post(hook_change))
             .route("/api/assign", post(assign))
@@ -3241,6 +3242,59 @@ struct UsageQuery {
 }
 
 /// 남은 사용량: Claude Code(`/usage`, 모델을 부르지 않음)와 Codex(app-server). 3분 동안 기억하고, fresh=1 이면 다시 읽는다
+/// 글꼴 목록을 읽는 JXA (macOS 의 NSFontManager). 글꼴마다 이름·보통/굵은 글꼴의 PostScript 이름·고정폭인지·한글이 있는지
+const FONTS_JXA: &str = r#"
+ObjC.import('AppKit')
+const fm = $.NSFontManager.sharedFontManager
+const out = []
+for (const famObj of ObjC.unwrap(fm.availableFontFamilies)) {
+  const fam = ObjC.unwrap(famObj)
+  if (!fam || fam.startsWith('.')) continue
+  const faces = ObjC.unwrap(fm.availableMembersOfFontFamily(fam)).map((m) => { const a = ObjC.unwrap(m); return { ps: ObjC.unwrap(a[0]), weight: ObjC.unwrap(a[2]), traits: ObjC.unwrap(a[3]) } })
+  if (!faces.length) continue
+  const up = faces.filter((f) => !(f.traits & 1))
+  const pool = up.length ? up : faces
+  const reg = pool.reduce((b, f) => Math.abs(f.weight - 5) < Math.abs(b.weight - 5) ? f : b)
+  const bold = pool.filter((f) => f.weight >= 8).sort((a, b) => Math.abs(a.weight - 9) - Math.abs(b.weight - 9))[0]
+  const font = $.NSFont.fontWithNameSize(reg.ps, 12)
+  if (!font || font.isNil()) continue
+  out.push({ family: fam, ps: reg.ps, bold: bold ? bold.ps : null, mono: !!font.isFixedPitch, ko: !!font.coveredCharacterSet.characterIsMember(0xAC00) })
+}
+JSON.stringify(out)
+"#;
+
+/// 이 Mac 에 깔린 글꼴 (설정 → 터미널 글자에서 고름). 한 번 읽으면 앱이 켜져 있는 동안 기억한다 (새로 깐 글꼴은 ?fresh=1)
+async fn fonts(axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    static CACHE: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+    if q.get("fresh").map(String::as_str) != Some("1") {
+        if let Some(v) = CACHE.lock().unwrap().clone() {
+            return Json(v);
+        }
+    }
+    let v = blocking(read_fonts).await;
+    if v["fonts"].as_array().is_some_and(|a| !a.is_empty()) {
+        *CACHE.lock().unwrap() = Some(v.clone());
+    }
+    Json(v)
+}
+
+fn read_fonts() -> Value {
+    if !cfg!(target_os = "macos") {
+        return json!({ "fonts": [], "note": "글꼴 목록은 Mac 에서만 읽어요. 글꼴 이름을 직접 적어 주세요" });
+    }
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.args(["-l", "JavaScript", "-e", FONTS_JXA]);
+    match fleet_core::output_within(&mut cmd, std::time::Duration::from_secs(20)) {
+        Ok(Some(o)) if o.status.success() => match serde_json::from_slice::<Value>(&o.stdout) {
+            Ok(list) if list.is_array() => json!({ "fonts": list }),
+            _ => json!({ "fonts": [], "note": "글꼴 목록을 읽지 못했어요" }),
+        },
+        Ok(Some(o)) => json!({ "fonts": [], "note": format!("글꼴 목록을 읽지 못했어요: {}", fleet_core::records::cut(String::from_utf8_lossy(&o.stderr).trim(), 160)) }),
+        Ok(None) => json!({ "fonts": [], "note": "글꼴 목록을 읽는 데 너무 오래 걸렸어요" }),
+        Err(e) => json!({ "fonts": [], "note": format!("글꼴 목록을 읽지 못했어요: {e}") }),
+    }
+}
+
 async fn usage(State(st): S, axum::extract::Query(q): axum::extract::Query<UsageQuery>) -> Json<Value> {
     const KEEP: std::time::Duration = std::time::Duration::from_secs(180);
     blocking(move || {

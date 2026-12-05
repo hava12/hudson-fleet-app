@@ -566,10 +566,7 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .ctxmenu { position: fixed; z-index: 50; min-width: 200px; padding: 6px; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 24px rgba(17, 18, 20, .16); display: flex; flex-direction: column; }
 .ctxmenu button { min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: none; font: inherit; font-size: 14px; text-align: left; cursor: pointer; color: var(--ink); }
 .ctxmenu button:hover, .ctxmenu button:focus-visible { background: var(--soft); outline: none; }
-/* 터미널 한글: 고정폭 터미널은 한글 한 글자에 영문 두 칸을 주는데 Mac 한글 글꼴은 그보다 좁아 글자마다 띄어 보인다.
-   한글만 120% 로 찍어 두 칸을 채운다 (터미널 글꼴 목록에서 영문 글꼴 뒤에 둠, fleet.js TERM_FONT) */
-@font-face { font-family: HFKo; src: local("AppleSDGothicNeo-Regular"), local("Apple SD Gothic Neo"); font-weight: 400; size-adjust: 120%; unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7AF, U+D7B0-D7FF; }
-@font-face { font-family: HFKo; src: local("AppleSDGothicNeo-Bold"), local("Apple SD Gothic Neo Bold"); font-weight: 700; size-adjust: 120%; unicode-range: U+1100-11FF, U+3130-318F, U+A960-A97F, U+AC00-D7AF, U+D7B0-D7FF; }
+/* 터미널 한글 맞춤 글꼴(@font-face, size-adjust)은 고른 한글 글꼴·크기에 맞춰 fleet.js 가 만든다 (faceCss) */
 .sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 10px 10px 8px 18px; }
 .stermx { flex: 1; min-height: 0; }
 .stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }
@@ -585,9 +582,13 @@ body.tlight .stermnote { color: #b4471f; }
 .tlseg button:focus-visible { outline: none; box-shadow: var(--ring); }
 .tlnum { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; color: var(--ink); }
 /* 대화창 글꼴(편법): 풀어도 되는 줄(fleet.js freeLines)만 칸 맞춤 간격을 풀고 대화 보기와 같은 글꼴로 */
-.xterm-rows > div.hf-free { font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif !important; letter-spacing: normal !important; }
+.xterm-rows > div.hf-free { font-family: var(--hf-flow, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif) !important; letter-spacing: normal !important; }
 .xterm-rows > div.hf-free span { letter-spacing: normal !important; }
-/* 세션 화면 위쪽의 글자 고르기 (글꼴, 크기) */
+/* 글꼴 고르기 칸 (설정 카드, 세션 화면 위쪽) */
+.tlsel { max-width: 260px; min-height: 30px; border-radius: 8px; border: 1px solid #c9cdd2; background: #fff; font: inherit; font-size: 13.5px; padding: 0 8px; color: var(--ink); }
+.tlctl .tlsel { max-width: 170px; min-height: 26px; font-size: 12.5px; padding: 0 6px; }
+.tlsel:focus-visible { outline: none; box-shadow: var(--ring); }
+/* 세션 화면 위쪽의 글자 고르기 (글꼴, 줄 맞춤, 크기) */
 .tlctl { display: inline-flex; align-items: center; gap: 6px; }
 .tlctl .tlseg button { min-width: 26px; height: 24px; padding: 0 8px; font-size: 12.5px; }
 .tlctl .tlnum { min-width: 22px; font-size: 12.5px; }
