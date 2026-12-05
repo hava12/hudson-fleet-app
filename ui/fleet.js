@@ -2123,6 +2123,7 @@ window.HFViews = (() => {
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
+        termId && view === 'term' ? lookCtl() : null,
         termId ? h('div', { class: 'svseg', role: 'group', 'aria-label': '보기' },
           ['term', 'chat'].map((v) => h('button', { class: `svb${view === v ? ' on' : ''}`, type: 'button', 'aria-pressed': String(view === v), onclick: () => { sst.view[sst.sid] = v; sst.sig = ''; renderChat() } }, v === 'term' ? '터미널' : '대화'))) : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
@@ -2546,7 +2547,12 @@ window.HFViews = (() => {
   // 고정폭 터미널은 한글 한 글자에 영문 두 칸을 주는데 Mac 한글 글꼴은 그보다 좁아 "말 풍 선"처럼 띄어 보인다.
   // 그래서 한글만 크게 찍는 글꼴(HFKo, style.css 의 size-adjust)을 영문 글꼴 뒤에 둔다. 크기·줄 간격·바탕은 설정 화면에서 고르고 이 창에 기억 (localStorage)
   const TERM_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, HFKo, monospace'
-  const LOOK = { size: 15, gap: 1.4, light: false }
+  // 대화창 글꼴(편법): xterm 은 칸을 맞추려고 글자마다 간격(letter-spacing)을 넣는데, 입력창 위의 줄만 이 간격을 풀고
+  // 대화 보기와 같은 시스템 글꼴로 찍어 글이 자연스럽게 흐르게 한다. 칸 정렬(표·오른쪽 정렬·선 길이)은 깨질 수 있다.
+  // 입력창 줄과 그 아래, 입력창을 못 찾는 화면(메뉴·/config 등)은 칸을 그대로 둬 커서·고르기가 어긋나지 않게
+  const CHAT_FONT = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif'
+  const FONTS = [['고정폭', 'mono'], ['대화창 글꼴', 'chat']]
+  const LOOK = { size: 15, gap: 1.4, light: false, font: 'mono' }
   const GAPS = [['좁게', 1.15], ['보통', 1.4], ['넓게', 1.6]]
   const DARK = { background: '#141517', foreground: '#eceef1', cursor: '#eceef1', selectionBackground: '#3a3f47' }
   // 밝은 바탕: 대화 보기처럼 흰 바탕에 진한 글자. Claude Code 가 어두운 바탕 색으로 그린 글자도 읽히게 대비를 4.5 이상으로 맞춘다
@@ -2565,7 +2571,72 @@ window.HFViews = (() => {
     try { v = JSON.parse(localStorage.getItem('hfterm') || '{}') || {} } catch { /* 기본값 */ }
     const size = Math.min(22, Math.max(11, Number(v.size) || LOOK.size))
     const gap = GAPS.some(([, g]) => g === v.gap) ? v.gap : LOOK.gap
-    return { size, gap, light: v.light === true }
+    return { size, gap, light: v.light === true, font: v.font === 'chat' ? 'chat' : 'mono' }
+  }
+  // 칸을 풀 줄들(0부터 센 줄 번호)의 CSS. sel 은 그 터미널을 가리키는 선택자
+  const freeCss = (sel, rows) => {
+    if (!rows.length) return ''
+    const r = `${sel} .xterm-rows > div:is(${rows.map((i) => `:nth-child(${i + 1})`).join(',')})`
+    return `${r} { font-family: ${CHAT_FONT} !important; letter-spacing: normal !important; }\n${r} span { letter-spacing: normal !important; }`
+  }
+  // 칸을 그대로 둘 줄: 선·상자·블록 글자(표, 로고, 구분선), 입력창 위의 고르기 목록("/명령  설명", "+ 파일"), 줄 번호가 붙은 코드
+  const KEEP_GRID = /[\u2500-\u259F]|^\s{2,}(\/[\w:.-]|\+ \S)|^\s*\d+\s{1,2}[+-]?\s/
+  // 대화창 글꼴로 풀 줄: 입력창 위의 줄 중 칸을 그대로 둘 줄을 뺀 것. 입력창을 못 찾으면 없음
+  function freeLines(T) {
+    let top = inputTop(T)
+    if (top == null) return []
+    const b = T.buffer.active
+    const line = (i) => b.getLine(b.viewportY + i)?.translateToString(true) || ''
+    // 입력창 바로 위의 고르기 목록: 아래에서부터 "/명령"·"+ 파일" 줄(고른 줄 ❯ 포함)과 그 사이 깊게 들여 쓴 설명 줄
+    let k = top
+    for (let i = top - 1; i >= 0 && i >= top - 16; i--) {
+      const l = line(i)
+      if (/^\s*[❯›]?\s*(\/[\w:.-]|\+ \S)/.test(l)) k = i
+      else if (k < top && /^\s{6,}\S/.test(l)) continue
+      else break
+    }
+    top = k
+    const out = []
+    for (let i = 0; i < top; i++) {
+      const l = line(i)
+      if (l.trim() && !KEEP_GRID.test(l)) out.push(i)
+    }
+    return out
+  }
+  // 입력창이 시작하는 줄 (아래쪽의 마지막 두 선 중 위, 메뉴 창의 윗선 ▔ 도 선으로 친다). 못 찾으면 null
+  function inputTop(T) {
+    const b = T.buffer.active
+    const rules = []
+    for (let i = Math.floor(T.rows * 0.4); i < T.rows; i++) {
+      const l = b.getLine(b.viewportY + i)?.translateToString(true) || ''
+      if (/^\s?[─━▔]/.test(l) && (l.match(/[─━▔]/g)?.length || 0) >= Math.min(40, T.cols / 2)) rules.push(i)
+    }
+    const last = rules[rules.length - 1]
+    const prev = rules[rules.length - 2]
+    if (last == null) return null
+    return prev != null && last - prev <= 20 ? prev : last
+  }
+  // 세션 화면 위쪽의 글자 고르기 (글꼴, 크기). 설정 화면의 카드와 같은 값을 바꾼다
+  const ctls = new Set()
+  function lookCtl() {
+    const { h } = HF
+    const fontBtns = FONTS.map(([label, v]) => h('button', { type: 'button', title: v === 'chat' ? '입력창 위의 글을 대화 보기와 같은 글꼴로 (칸 정렬이 깨질 수 있어요)' : '칸을 맞춘 고정폭 글꼴', onclick: () => setLook({ font: v }) }, label))
+    const minus = h('button', { type: 'button', 'aria-label': '터미널 글자 작게', onclick: () => setLook({ size: termLook().size - 1 }) }, '−')
+    const plus = h('button', { type: 'button', 'aria-label': '터미널 글자 크게', onclick: () => setLook({ size: termLook().size + 1 }) }, '+')
+    const num = h('span', { class: 'tlnum' })
+    const el = h('div', { class: 'tlctl', role: 'group', 'aria-label': '터미널 글자' },
+      h('div', { class: 'tlseg', role: 'group', 'aria-label': '터미널 글꼴' }, fontBtns),
+      h('div', { class: 'tlseg', role: 'group', 'aria-label': '터미널 글자 크기' }, minus, num, plus))
+    const sync = () => {
+      const l = termLook()
+      FONTS.forEach(([, v], i) => { fontBtns[i].classList.toggle('on', l.font === v); fontBtns[i].setAttribute('aria-pressed', String(l.font === v)) })
+      num.textContent = `${l.size}`
+      minus.disabled = l.size <= 11
+      plus.disabled = l.size >= 22
+    }
+    sync()
+    ctls.add({ el, sync })
+    return el
   }
   const lookOpts = (l) => ({ fontFamily: TERM_FONT, fontSize: l.size, lineHeight: l.gap, theme: l.light ? LIGHT : DARK, minimumContrastRatio: l.light ? 4.5 : 1 })
   function setLook(next) {
@@ -2573,13 +2644,16 @@ window.HFViews = (() => {
     try { localStorage.setItem('hfterm', JSON.stringify(l)) } catch { /* 이번 창에만 */ }
     document.body.classList.toggle('tlight', l.light)
     for (const t of terms) t.restyle(l)
+    for (const c of ctls) { if (c.el.isConnected) c.sync(); else ctls.delete(c) }
     renderTermLook()
   }
   document.body.classList.toggle('tlight', termLook().light)
 
+  let termN = 0
   function mkTerm(id, { focus = false } = {}) {
     const { h } = HF
-    const inner = h('div', { class: 'stermx' })
+    const tag = `tf${++termN}`
+    const inner = h('div', { class: `stermx ${tag}` })
     const note = h('p', { class: 'stermnote', hidden: true })
     const box = h('div', { class: 'sterm' }, inner, note)
     if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
@@ -2590,9 +2664,25 @@ window.HFViews = (() => {
     // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
     const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
     terms.add(me)
+    // 대화창 글꼴: 입력창 위의 줄만 칸을 푼다. 화면이 바뀔 때마다(0.1초에 한 번까지) 입력창 자리를 다시 찾는다
+    const freeStyle = document.createElement('style')
+    document.head.append(freeStyle)
+    let freeT = null
+    let freeSig = null
+    const free = () => {
+      freeT = null
+      const rows = termLook().font === 'chat' && !me.gone ? freeLines(T) : []
+      const sig = rows.join(',')
+      if (sig === freeSig) return
+      freeSig = sig
+      freeStyle.textContent = freeCss(`.${tag}`, rows)
+    }
+    T.onRender(() => { if (!freeT) freeT = setTimeout(free, 100) })
     // 글자 모양 바꾸기: 칸 크기가 바뀌므로 다시 맞춰 가상 터미널 크기도 바꾼다 (프로그램이 다시 그림)
-    me.restyle = (l) => { Object.assign(T.options, lookOpts(l)); refit() }
+    me.restyle = (l) => { Object.assign(T.options, lookOpts(l)); refit(); freeSig = null; free() }
     me.dispose = () => {
+      clearTimeout(freeT)
+      freeStyle.remove()
       terms.delete(me)
       me.gone = true
       me.dead = true
@@ -3511,7 +3601,7 @@ window.HFViews = (() => {
   // 설정 → 터미널 글자: 크기·줄 간격·바탕과 미리보기 (앱 터미널 화면에 바로 적용)
   // 내 말 줄은 Claude Code 처럼 바탕에 맞는 띠 (어둡게: 진한 회색, 밝게: 옅은 회색)
   const lookSample = (light) => `\x1b[48;5;${light ? 254 : 237}m❯ 터미널 글자를 대화처럼 읽기 편하게 바꿔 줘 \x1b[0m\r\n\r\n`
-    + '⏺ 한글은 두 칸에 맞춰 찍어서 붙어 읽혀요. English stays monospace.\r\n'
+    + '⏺ 한글과 English 가 섞인 글도 붙어서 읽혀요. 크기·글꼴을 바꾸면 여기에 바로 보여요.\r\n'
     + '  \x1b[2m⎿  Read ui/fleet.js (12 lines)\x1b[0m\r\n\r\n'
     + '\x1b[38;5;173m✻ 다듬는 중…\x1b[0m \x1b[2m(3s · esc to interrupt)\x1b[0m'
   let lookPrev = null
@@ -3523,6 +3613,10 @@ window.HFViews = (() => {
     if (!HF.changed('settings-term', JSON.stringify(l)) && box.childElementCount) return
     const seg = (name, items, on, pick) => h('div', { class: 'tlseg', role: 'group', 'aria-label': name }, items.map(([label, v]) => h('button', { type: 'button', class: on(v) ? 'on' : null, 'aria-pressed': String(on(v)), onclick: () => pick(v) }, label)))
     const prev = h('div', { class: 'tprev', 'aria-hidden': 'true' })
+    // 미리보기에는 입력창이 없으니 대화창 글꼴이면 모든 줄을 푼다
+    let prevStyle = document.getElementById('tprev-free')
+    if (!prevStyle) { prevStyle = document.createElement('style'); prevStyle.id = 'tprev-free'; document.head.append(prevStyle) }
+    prevStyle.textContent = l.font === 'chat' ? freeCss('.tprev', [0, 1, 2, 3, 4, 5]) : ''
     try { lookPrev?.dispose() } catch { /* 이미 */ }
     lookPrev = null
     if (window.Terminal) {
@@ -3538,11 +3632,13 @@ window.HFViews = (() => {
           h('button', { type: 'button', 'aria-label': '글자 작게', disabled: l.size <= 11, onclick: () => setLook({ size: l.size - 1 }) }, '−'),
           h('span', { class: 'tlnum' }, `${l.size}px`),
           h('button', { type: 'button', 'aria-label': '글자 크게', disabled: l.size >= 22, onclick: () => setLook({ size: l.size + 1 }) }, '+')))),
+        h('div', {}, h('dt', {}, '글꼴'), h('dd', {}, seg('글꼴', FONTS, (v) => l.font === v, (v) => setLook({ font: v })))),
         h('div', {}, h('dt', {}, '줄 간격'), h('dd', {}, seg('줄 간격', GAPS, (g) => l.gap === g, (g) => setLook({ gap: g })))),
         h('div', {}, h('dt', {}, '바탕'), h('dd', {}, seg('바탕', [['어둡게', false], ['밝게', true]], (v) => l.light === v, (v) => setLook({ light: v }))))),
       prev,
+      l.font === 'chat' ? h('p', { class: 'sub' }, '대화창 글꼴은 편법이라 입력창 위의 글만 바꿔요. 표·오른쪽 정렬·선 길이 같은 칸 정렬이 깨질 수 있고, 그 줄을 마우스로 고르면 고른 자리가 조금 어긋나요.') : null,
       l.light ? h('p', { class: 'sub' }, 'Claude Code·Codex 는 터미널을 열 때 바탕색을 보고 색을 정해요. 밝게로 바꾼 뒤 새로 연 터미널부터 색이 바탕에 맞아요 (Claude Code 테마가 auto 일 때).') : null,
-      h('div', { class: 'acts' }, h('button', { class: 'btn ghost', type: 'button', disabled: l.size === LOOK.size && l.gap === LOOK.gap && l.light === LOOK.light, onclick: () => setLook({ ...LOOK }) }, '처음대로')))
+      h('div', { class: 'acts' }, h('button', { class: 'btn ghost', type: 'button', disabled: l.size === LOOK.size && l.gap === LOOK.gap && l.light === LOOK.light && l.font === LOOK.font, onclick: () => setLook({ ...LOOK }) }, '처음대로')))
   }
 
   function renderDirs() {
