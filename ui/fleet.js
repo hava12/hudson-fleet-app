@@ -2535,22 +2535,94 @@ window.HFViews = (() => {
     tv.dispose()
     tv = null
   }
+  // ── 터미널 글자 모양: 대화 보기처럼 읽기 편하게 ──
+  // 고정폭 터미널은 한글 한 글자에 영문 두 칸을 주는데 Mac 한글 글꼴은 그보다 좁아 "말 풍 선"처럼 띄어 보인다.
+  // 그래서 한글만 크게 찍는 글꼴(HFKo, style.css 의 size-adjust)을 영문 글꼴 뒤에 둔다. 크기·줄 간격·바탕은 이 창에 기억 (localStorage)
+  const TERM_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, HFKo, monospace'
+  const LOOK = { size: 15, gap: 1.4, light: false }
+  const GAPS = [['좁게', 1.15], ['보통', 1.4], ['넓게', 1.6]]
+  const DARK = { background: '#141517', foreground: '#eceef1', cursor: '#eceef1', selectionBackground: '#3a3f47' }
+  // 밝은 바탕: 대화 보기처럼 흰 바탕에 진한 글자. Claude Code 가 어두운 바탕 색으로 그린 글자도 읽히게 대비를 4.5 이상으로 맞춘다
+  const LIGHT = {
+    background: '#ffffff', foreground: '#1d1f23', cursor: '#1d1f23', cursorAccent: '#ffffff', selectionBackground: '#cfdcf5',
+    black: '#1d1f23', red: '#c4302b', green: '#1e7f3c', yellow: '#8a6400', blue: '#1f5eff', magenta: '#9c27b0', cyan: '#0b7f8a', white: '#6b7078',
+    brightBlack: '#5f646b', brightRed: '#d9362f', brightGreen: '#23903f', brightYellow: '#9a7000', brightBlue: '#2c6bff', brightMagenta: '#ad3fc1', brightCyan: '#0e8f9b', brightWhite: '#3c4043',
+  }
+  const terms = new Set() // 지금 붙어 있는 터미널 화면 (글자 모양을 바꾸면 모두에 적용)
+  function termLook() {
+    let v = {}
+    try { v = JSON.parse(localStorage.getItem('hfterm') || '{}') || {} } catch { /* 기본값 */ }
+    const size = Math.min(22, Math.max(11, Number(v.size) || LOOK.size))
+    const gap = GAPS.some(([, g]) => g === v.gap) ? v.gap : LOOK.gap
+    return { size, gap, light: v.light === true }
+  }
+  const lookOpts = (l) => ({ fontFamily: TERM_FONT, fontSize: l.size, lineHeight: l.gap, theme: l.light ? LIGHT : DARK, minimumContrastRatio: l.light ? 4.5 : 1 })
+  function setLook(next) {
+    const l = { ...termLook(), ...next }
+    try { localStorage.setItem('hfterm', JSON.stringify(l)) } catch { /* 이번 창에만 */ }
+    document.body.classList.toggle('tlight', l.light)
+    for (const t of terms) t.restyle(l)
+  }
+  document.body.classList.toggle('tlight', termLook().light)
+
+  // [가] 를 누르면 뜨는 작은 창: 글자 크기, 줄 간격, 바탕
+  let lookBox = null
+  function lookMenu(btn) {
+    const { h } = HF
+    if (lookBox) { lookBox.remove(); lookBox = null; return }
+    const box = h('div', { class: 'tlook', role: 'dialog', 'aria-label': '터미널 글자 모양' })
+    const draw = () => {
+      const l = termLook()
+      const seg = (items, on, pick) => h('div', { class: 'tlseg' }, items.map(([label, v]) => h('button', { type: 'button', class: on(v) ? 'on' : null, 'aria-pressed': String(on(v)), onclick: () => { pick(v); draw() } }, label)))
+      box.replaceChildren(...[
+        h('div', { class: 'tlrow' }, h('span', {}, '글자 크기'),
+          h('div', { class: 'tlseg' },
+            h('button', { type: 'button', 'aria-label': '글자 작게', onclick: () => { setLook({ size: l.size - 1 }); draw() } }, '−'),
+            h('span', { class: 'tlnum' }, `${l.size}`),
+            h('button', { type: 'button', 'aria-label': '글자 크게', onclick: () => { setLook({ size: l.size + 1 }); draw() } }, '+'))),
+        h('div', { class: 'tlrow' }, h('span', {}, '줄 간격'), seg(GAPS, (g) => l.gap === g, (g) => setLook({ gap: g }))),
+        h('div', { class: 'tlrow' }, h('span', {}, '바탕'), seg([['어둡게', false], ['밝게', true]], (v) => l.light === v, (v) => setLook({ light: v }))),
+        l.light ? h('p', { class: 'tlnote' }, 'Claude Code·Codex 의 색은 터미널을 새로 열 때 바탕에 맞춰져요.') : null,
+        h('button', { class: 'tlreset', type: 'button', onclick: () => { setLook({ ...LOOK }); draw() } }, '처음대로'),
+      ].filter(Boolean)) // DOM 에 null 을 넣으면 "null" 글자가 된다
+    }
+    draw()
+    document.body.append(box)
+    const r = btn.getBoundingClientRect()
+    box.style.right = `${Math.max(8, innerWidth - r.right)}px`
+    // 버튼 위쪽에 둘 자리가 없으면 아래로
+    const below = r.top < box.offsetHeight + 16
+    box.style.top = `${below ? r.bottom + 6 : r.top - box.offsetHeight - 6}px`
+    lookBox = box
+    const off = (e) => {
+      if (e.type === 'keydown' ? e.key !== 'Escape' : box.contains(e.target) || btn.contains(e.target)) return
+      box.remove()
+      lookBox = null
+      document.removeEventListener('pointerdown', off, true)
+      document.removeEventListener('keydown', off, true)
+    }
+    document.addEventListener('pointerdown', off, true)
+    document.addEventListener('keydown', off, true)
+  }
+  const lookBtn = () => HF.h('button', { class: 'sduo-btn', type: 'button', title: '터미널 글자 크기·줄 간격·바탕', 'aria-label': '터미널 글자 모양', onclick: (e) => lookMenu(e.currentTarget) }, '가')
+
   function mkTerm(id, { focus = false } = {}) {
     const { h } = HF
     const inner = h('div', { class: 'stermx' })
     const note = h('p', { class: 'stermnote', hidden: true })
     const box = h('div', { class: 'sterm' }, inner, note)
     if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
-    const T = new window.Terminal({
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13, lineHeight: 1.15, cursorBlink: true, scrollback: 5000, macOptionIsMeta: true,
-      theme: { background: '#141517', foreground: '#e9eaec', cursor: '#e9eaec', selectionBackground: '#3a3f47' },
-    })
+    const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, macOptionIsMeta: true })
     const fit = new window.FitAddon.FitAddon()
     T.loadAddon(fit)
     // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
     // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
     const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
+    terms.add(me)
+    // 글자 모양 바꾸기: 칸 크기가 바뀌므로 다시 맞춰 가상 터미널 크기도 바꾼다 (프로그램이 다시 그림)
+    me.restyle = (l) => { Object.assign(T.options, lookOpts(l)); refit() }
     me.dispose = () => {
+      terms.delete(me)
       me.gone = true
       me.dead = true
       clearTimeout(me.timer)
@@ -2680,13 +2752,15 @@ window.HFViews = (() => {
     }
     const edge = h('div', { class: 'sduo-edge' },
       h('span', { class: 'sduo-label' }, '터미널'), h('span', { class: 'sduo-hint' }, '여기에 바로 입력해요 · / 명령·허락 고르기도 여기서'),
-      h('button', { class: 'sduo-btn', type: 'button', title: '대화 기록을 걷고 터미널만 크게 봐요', onclick: () => setFull(true) }, '⤢ 터미널 크게'))
+      h('span', { class: 'sduo-acts' }, lookBtn(),
+        h('button', { class: 'sduo-btn', type: 'button', title: '대화 기록을 걷고 터미널만 크게 봐요', onclick: () => setFull(true) }, '⤢ 터미널 크게')))
     // 대화 판을 누르면(글을 고르지 않았으면) 터미널에 초점을 돌려줘 바로 이어 칠 수 있게
     const top = h('div', { class: 'sduo-top', onmouseup: (e) => {
       if (String(getSelection() || '') || e.target.closest('a, button, summary, input, textarea, select, .tools ol')) return
       term.focus()
     } }, el.msgs, edge)
-    const back = h('button', { class: 'sduo-btn sduo-back', type: 'button', hidden: !full, title: '대화 기록과 터미널 입력부를 같이 봐요', onclick: () => setFull(false) }, '⤡ 대화와 같이 보기')
+    const back = h('span', { class: 'sduo-back', hidden: !full }, lookBtn(),
+      h('button', { class: 'sduo-btn', type: 'button', title: '대화 기록과 터미널 입력부를 같이 봐요', onclick: () => setFull(false) }, '⤡ 대화와 같이 보기'))
     me.box = h('div', { class: `sduo${full ? ' full' : ''}` }, term.box, top, back)
     // 판 높이 = 터미널 화면 위 끝부터 입력부가 시작하는 줄까지. 판이 너무 낮아지면(큰 메뉴) 판을 걷는다
     const set = (px) => {
