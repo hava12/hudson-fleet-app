@@ -22,7 +22,8 @@ and chain agent jobs into workflows with approval steps.</p>
 - **Tasks board.** Sessions record their own tasks through a small MCP server (`task_start` / `task_update`). Tasks land in columns (todo, in progress, review, stopped, done). Finished code tasks carry a short flow diagram, so you can see what changed without reading the code.
 - **Hand off a task.** Pick a leftover task and let an agent do it. When it is allowed to edit, it works in a separate **git worktree copy** of the project, so your folder and other sessions are untouched. You review the diff, then **approve** to bring the changes back, **send it back** with a comment, or **keep it as a branch**.
 - **Workflows.** Save `claude -p` jobs (prompt, folder, model, allowed tools) and chain them into a DAG: parallel steps, an approval gate, success/failure branches, schedules such as "weekdays 09:00", and workflows that start after another one.
-- **Project maps.** Set a project's code folder and draw two diagrams from its task records and code: a **feature map** (what the project does, grouped, with each feature's status taken live from its tasks) and a **layered architecture diagram** (screens, server, core logic, storage, and how they connect). Click a box to see its tasks, files, and the features or components it is linked to.
+- **Project maps.** Set a project's code folder and draw two diagrams from its task records and code: a **feature map** (feature areas as colored blocks, each feature a tile whose look shows its live status, plus a **flowchart per feature**) and a **layered architecture diagram** (screens, server, core logic, storage, and how they connect). Click a box to open its flowchart, tasks, files and links in a side panel.
+- **Security check.** A separate run reads the project's code and lists security problems with evidence (`file:line`), severity, why it matters and how to fix it, marks the affected components, and turns any finding into a task with one click.
 - **Sessions.** Read any session's conversation, send it a message, or open it in the built-in terminal (Claude Code or Codex). Split the screen to watch several sessions side by side, and see the files each session created or changed.
 
 | Tasks board | Workflow with an approval step |
@@ -74,7 +75,8 @@ See the [full guide](docs/GUIDE.md) (Korean) for job and workflow file formats, 
 - **Tasks:** 세션이 작업 기록 도구(MCP)로 남긴 일을 칸반으로 봐요. 코드를 바꾼 일에는 무엇이 어떻게 바뀌었는지 흐름도가 붙어요.
 - **남은 일 맡기기:** 남은 일을 에이전트에게 맡겨요. 고치기 권한이면 프로젝트 **복사본(git worktree)** 에서 일해서 원래 폴더와 다른 세션의 작업이 섞이지 않아요. 바뀐 내용을 보고 **승인(원래 폴더에 넣기)**, **돌려보내기**, **브랜치로 남기기** 중에 골라요.
 - **Workflows:** `claude -p` 로 도는 Job 을 저장하고 DAG 로 이어요. 동시에 돌리기, 내 승인 칸, 성공·실패 갈래, "평일 09:00" 같은 예약, 다른 워크플로우가 끝나면 이어서 시작하기가 돼요.
-- **프로젝트 구조도:** 프로젝트의 코드 폴더를 정하고 작업 기록과 코드로 **기능 지도**(무엇을 만드나, 기능마다 작업의 지금 상태)와 **계층 구조도**(화면·서버·핵심 로직·저장소와 연결)를 그려요. 상자를 누르면 작업·파일·연결된 기능이나 구성요소가 보여요.
+- **프로젝트 구조도:** 프로젝트의 코드 폴더를 정하고 작업 기록과 코드로 **기능 지도**(기능 묶음은 색이 다른 영역, 기능은 지금 상태가 보이는 타일, 기능마다 **플로우차트**)와 **계층 구조도**(화면·서버·핵심 로직·저장소와 연결)를 그려요. 상자를 누르면 오른쪽 패널에 플로우차트·작업·파일·연결이 보여요.
+- **보안 점검:** 코드를 읽고 보안 문제를 근거(파일:줄)·위험도·왜·고치는 법과 함께 찾아, 해당 구성요소에 표시하고 한 번에 남은 일로 남겨요.
 - **Sessions:** 세션의 대화를 읽고, 말을 보내고, 앱 안 터미널(Claude Code·Codex)로 열어요. 화면을 나눠 여러 세션을 같이 보고, 세션이 만들거나 고친 파일도 봐요.
 
 **설치:** Apple Silicon Mac(M1 이상), macOS 13 이상, Claude Code 가 설치되어 로그인돼 있어야 해요.
