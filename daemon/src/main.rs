@@ -65,6 +65,8 @@ async fn main() -> ExitCode {
         }
         Cmd::Serve { port, jobs_dir, data_dir } => (port, jobs_dir, data_dir),
     };
+    // 이 서버를 띄운 Claude Code 세션의 표시를 지운다 (앱과 같게)
+    hudson_fleet::forget_session_env();
     let cfg = Config { port, jobs_dir: expand(&jobs_dir), data_dir: expand(&data_dir) };
     let url = cfg.url();
     match hudson_fleet::bind(cfg, hudson_fleet::osascript_hooks()).await {

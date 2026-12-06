@@ -31,7 +31,8 @@ use tokio::{
 };
 
 /// 이 서버를 띄운 Claude Code 세션의 표시. Job 세션에 물려주면 Job 세션이 그 세션의 일부로 여겨지므로 뺀다.
-/// (서버를 Claude Code 터미널에서 켰을 때만 있다. launchd 로 켜면 원래 없다.)
+/// (서버를 Claude Code 터미널에서 켰거나, Claude Code 세션이 설치 스크립트로 앱을 다시 켰을 때 있다. launchd·Finder 로 켜면 원래 없다.)
+/// 남아 있으면 그 세션의 자식 세션으로 여겨져 Claude Code 의 열린 세션 목록(~/.claude/sessions, claude agents)에 오르지 않는다
 pub const SESSION_VARS: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_PID",
@@ -46,6 +47,8 @@ pub const SESSION_VARS: &[&str] = &[
     "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_CHILD_NOTES_DIR",
     "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_LAUNCHED_BY_SESSION_IDS",
+    "CLAUDE_PROJECT_DIR",
 ];
 
 /// 확인 명령에 주는 시간

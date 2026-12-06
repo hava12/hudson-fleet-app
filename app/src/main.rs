@@ -116,6 +116,8 @@ fn main() {
             _ => 1,
         });
     }
+    // 이 앱을 다시 켠 Claude Code 세션의 표시를 지운다 (남으면 앱이 띄우는 터미널의 Claude Code 가 그 세션의 자식으로 여겨짐)
+    hudson_fleet::forget_session_env();
     // Finder·Dock 에서 열어도 claude·npm 같은 명령을 찾도록 로그인 셸의 PATH 를 쓴다
     hudson_fleet::adopt_login_path();
     let cfg = Config::from_env();

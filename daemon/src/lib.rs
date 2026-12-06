@@ -127,6 +127,17 @@ struct AppState {
 
 type S = State<Arc<AppState>>;
 
+/// 이 앱을 띄운 Claude Code 세션의 표시(SESSION_VARS)를 이 프로세스에서 지운다.
+/// Claude Code 세션이 설치 스크립트로 앱을 다시 켜면 앱이 그 세션의 환경을 물려받는데, 그대로 두면 앱이 띄우는 프로그램
+/// (open 으로 연 터미널의 Claude Code 등)이 그 세션의 자식 세션으로 여겨져 열린 세션 목록에 오르지 않는다.
+/// 앱·서버로 켤 때만, 다른 스레드가 생기기 전에 한 번 부른다 (mcp·hook 은 그 세션을 찾는 데 이 값을 쓰므로 부르지 않는다)
+pub fn forget_session_env() {
+    for v in fleet_core::runner::SESSION_VARS {
+        // SAFETY: 앱이 막 켜져 이 환경을 읽는 다른 스레드가 아직 없을 때 부른다
+        unsafe { std::env::remove_var(v) };
+    }
+}
+
 /// Finder·Dock 에서 연 앱은 PATH 가 짧아 claude·npm 같은 명령을 못 찾는다 (Homebrew 폴더가 빠짐).
 /// 로그인 셸이 쓰는 PATH 와 자주 쓰는 폴더를 앞에 붙인다. 앱이 켜질 때 다른 스레드가 생기기 전에 한 번 부른다.
 pub fn adopt_login_path() {
@@ -2308,6 +2319,15 @@ fn to_terminal(st: &AppState, id: &str, app: &str) -> Result<Value, String> {
     Ok(json!({ "app": name, "sid": sid }))
 }
 
+/// 밖의 터미널을 띄울 명령: 이 앱을 띄운 Claude Code 세션의 표시를 빼고 (open 은 자기 환경을 띄운 앱에 넘긴다)
+fn clean_cmd(program: &str) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    for v in fleet_core::runner::SESSION_VARS {
+        c.env_remove(v);
+    }
+    c
+}
+
 /// 밖의 터미널 앱에서 folder 로 가서 cmd 를 돌린다 → 연 앱 이름.
 /// 여는 프로그램은 macOS 의 open (시험에서는 HUDSON_FLEET_OPEN 으로 바꿔 창을 띄우지 않고 받은 인자만 본다)
 fn open_in_terminal(app: &str, folder: &str, cmd: &[String], data_dir: &std::path::Path, tag: &str) -> Result<String, String> {
@@ -2315,7 +2335,7 @@ fn open_in_terminal(app: &str, folder: &str, cmd: &[String], data_dir: &std::pat
     if app == "ghostty" {
         let g = ghostty_app().ok_or("Ghostty 가 깔려 있지 않아요")?;
         // macOS 의 Ghostty 는 명령으로 새 창을 열 수 없어 새 Ghostty 를 하나 띄운다 (open -na … --args)
-        let st = std::process::Command::new(&open)
+        let st = clean_cmd(&open)
             .arg("-na")
             .arg(&g)
             .arg("--args")
@@ -2346,7 +2366,7 @@ fn open_in_terminal(app: &str, folder: &str, cmd: &[String], data_dir: &std::pat
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
     }
-    let st = std::process::Command::new(&open).arg(&file).status().map_err(|e| format!("터미널을 띄우지 못했어요: {e}"))?;
+    let st = clean_cmd(&open).arg(&file).status().map_err(|e| format!("터미널을 띄우지 못했어요: {e}"))?;
     if st.success() { Ok("기본 터미널".into()) } else { Err("터미널을 띄우지 못했어요".into()) }
 }
 
