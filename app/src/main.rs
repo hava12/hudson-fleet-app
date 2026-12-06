@@ -203,7 +203,7 @@ fn main() {
         RunEvent::Exit => {
             if let Some(owned) = app.try_state::<Owned>() {
                 if let Some((runner, terms)) = &owned.0 {
-                    // 앱 터미널 안의 Claude Code·Codex 를 끝낸다 (Codex 는 SIGHUP 을 무시해 그냥 두면 뒤에 남는다). 다시 켤 때 이어 연다
+                    // 앱 터미널은 터미널 지기가 들고 있어 그대로 둔다 (연결만 놓음, 다시 켜면 다시 붙음). 지기 없이 직접 든 것만 끝낸다
                     terms.end_all();
                     runner.kill_all();
                 }

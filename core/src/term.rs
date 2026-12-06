@@ -17,6 +17,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
+    net::Shutdown,
     os::unix::net::UnixStream,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -162,9 +163,21 @@ pub struct TermStart<'a> {
     pub agent: &'a str,
 }
 
-/// 살아 있는 터미널의 이어 열 세션들(과 지기 목록)을 파일에 적는다 (임시 파일에 쓰고 바꿔 끼워 반쯤 쓴 파일이 남지 않게)
+/// 기록 파일 쓰기는 한 번에 하나만 (여러 줄기가 같은 임시 파일에 쓰면 섞이고, 늦게 찍은 목록이 새 목록을 덮는다)
+static SAVING: Mutex<()> = Mutex::new(());
+
+/// 임시 파일에 쓰고 바꿔 끼운다 (반쯤 쓴 파일이 남지 않게)
+fn write_replace(path: &Path, text: &str) {
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// 살아 있는 터미널의 이어 열 세션들(과 지기 목록)을 파일에 적는다
 fn save_keeps(map: &Map, pending: &Pending, file: &Option<PathBuf>, live: &Option<PathBuf>) {
-    save_live(map, live);
+    let _g = lock(&SAVING);
+    write_live(map, live);
     let Some(file) = file else { return };
     let mut list: Vec<(u64, Keep)> = lock(map).values().filter_map(|t| Some((t.seq, lock(&t.keep).clone()?))).collect();
     list.sort_by_key(|(at, _)| *at);
@@ -175,16 +188,18 @@ fn save_keeps(map: &Map, pending: &Pending, file: &Option<PathBuf>, live: &Optio
             list.push(k.clone());
         }
     }
-    let tmp = file.with_extension("json.tmp");
-    if let Ok(text) = serde_json::to_string_pretty(&list)
-        && std::fs::write(&tmp, text).is_ok()
-    {
-        let _ = std::fs::rename(&tmp, file);
+    if let Ok(text) = serde_json::to_string_pretty(&list) {
+        write_replace(file, &text);
     }
 }
 
-/// 살아 있는 지기 목록을 적는다 (다시 켜진 서버가 다시 붙을 것)
+/// 살아 있는 지기 목록만 적는다 (다시 켜진 서버가 다시 붙을 것)
 fn save_live(map: &Map, live: &Option<PathBuf>) {
+    let _g = lock(&SAVING);
+    write_live(map, live);
+}
+
+fn write_live(map: &Map, live: &Option<PathBuf>) {
     if let Some(live) = live {
         let mut list: Vec<LiveEntry> = lock(map)
             .values()
@@ -194,11 +209,8 @@ fn save_live(map: &Map, live: &Option<PathBuf>) {
             })
             .collect();
         list.sort_by_key(|e| e.seq);
-        let tmp = live.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(&list)
-            && std::fs::write(&tmp, text).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, live);
+        if let Ok(text) = serde_json::to_string_pretty(&list) {
+            write_replace(live, &text);
         }
     }
 }
@@ -247,9 +259,13 @@ pub(crate) fn spawn_in_pty(folder: &str, program: &str, args: &[String], cols: u
     if std::env::var_os("LANG").is_none() {
         cmd.env("LANG", "en_US.UTF-8");
     }
-    // SAFETY: fork 뒤 exec 전에 새 세션을 만들고 이 터미널을 제어 터미널로 삼는다 (async-signal-safe 호출만)
+    // SAFETY: fork 뒤 exec 전에 새 세션을 만들고 이 터미널을 제어 터미널로 삼는다 (async-signal-safe 호출만).
+    // 무시하던 신호는 exec 뒤에도 무시로 남으니 기본으로 되돌린다 (터미널 지기는 SIGHUP·SIGINT 를 무시한다: 그대로 물려주면 Ctrl-C·[터미널 닫기]가 안 먹는다)
     unsafe {
         cmd.pre_exec(|| {
+            for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGPIPE, libc::SIGTERM] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -426,9 +442,16 @@ impl Terms {
             });
         }
         let mut child = cmd.spawn().map_err(|e| format!("터미널 지기를 띄우지 못했어요: {e}"))?;
-        let (sock_r, hello) = match connect_holder(&sock, Duration::from_secs(5)) {
+        let (sock_r, hello) = match connect_holder(&sock, Duration::from_secs(5), true) {
             Ok(x) => x,
             Err(e) => {
+                // 지기가 이미 프로그램을 띄웠을 수 있다: SIGTERM 이면 지기가 프로그램까지 끝낸다 (Codex 가 터미널 없이 남지 않게). 5초 안에 안 끝나면 끈다
+                // SAFETY: 방금 띄운 지기 하나에
+                unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < Duration::from_secs(5) && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 let why = std::fs::read_to_string(term_hold::exit_file(&sock)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["error"].as_str().map(String::from));
@@ -450,11 +473,14 @@ impl Terms {
         Ok(id)
     }
 
-    /// 앱이 다시 켜졌을 때: 지난번 서버가 든 터미널 지기들에 다시 붙는다 → 다시 붙은 터미널 id.
-    /// 그새 끝난 것은 지우고, 스스로 끝낸 것(/exit 등)은 다시 켤 때 이어 열 기록에서도 뺀다
-    pub fn adopt_all(&self) -> Vec<String> {
-        let Some(h) = self.holders.clone() else { return Vec::new() };
-        let list: Vec<LiveEntry> = std::fs::read_to_string(&h.live_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    /// 앱이 다시 켜졌을 때: 지난번 서버가 든 터미널 지기들에 다시 붙는다 → (다시 붙은 터미널 id, 서버가 꺼진 사이 스스로 끝낸 세션 id).
+    /// 지기가 죽었으면(Mac 을 다시 켬 등) 건너뛴다: 이어 열 기록대로 다시 열린다. 살아 있는데 끝내 답하지 않으면(멈춤) 지기와 그 프로그램을 끝내고 다시 열게 둔다.
+    /// 이어 열 기록 파일은 건드리지 않는다: 부르는 쪽이 먼저 `hold` 로 붙들어 두고 끝난 세션은 `release` 한다
+    pub fn adopt_all(&self) -> (Vec<String>, Vec<String>) {
+        let Some(h) = self.holders.clone() else { return (Vec::new(), Vec::new()) };
+        // 한 줄씩 읽는다: 한 줄이 깨지거나 모양이 달라도 나머지 지기는 다시 붙게
+        let raw: Vec<serde_json::Value> = std::fs::read_to_string(&h.live_file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let list: Vec<LiveEntry> = raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
         let mut adopted = Vec::new();
         let mut done_sids = Vec::new();
         for e in list {
@@ -462,8 +488,9 @@ impl Terms {
             if lock(&self.map).contains_key(&id) {
                 continue;
             }
-            match connect_holder(&e.sock, Duration::from_secs(3)) {
-                Ok((sock_r, hello)) => {
+            let got = connect_holder(&e.sock, Duration::ZERO, false).ok().or_else(|| reattach(&e.sock, e.info.pid, &self.ending));
+            match got {
+                Some((sock_r, hello)) => {
                     let Ok(writer) = sock_r.try_clone() else { continue };
                     let mut info = e.info.clone();
                     info.pid = hello["pid"].as_i64().unwrap_or(info.pid as i64) as i32;
@@ -487,9 +514,9 @@ impl Terms {
                     std::thread::spawn(move || held_loop(t, sock_r, map, pending, file, live, ending));
                     adopted.push(id);
                 }
-                Err(_) => {
+                None => {
                     // 서버가 꺼진 사이에 끝났다: 스스로 끝냈으면(코드가 있고 129 가 아님) 다시 열지 않는다
-                    let code = std::fs::read_to_string(term_hold::exit_file(&e.sock)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["code"].as_i64());
+                    let code = read_exit_code(&e.sock);
                     if let (Some(c), Some(k)) = (code, e.keep.as_ref())
                         && c != 129
                     {
@@ -500,17 +527,8 @@ impl Terms {
                 }
             }
         }
-        if !done_sids.is_empty()
-            && let Some(f) = &self.keep_file
-        {
-            let kept: Vec<Keep> = self.kept().into_iter().filter(|k| !done_sids.contains(&k.sid)).collect();
-            if let Ok(text) = serde_json::to_string_pretty(&kept) {
-                let _ = std::fs::write(f, text);
-            }
-        }
-        // 지기 목록만 새로 적는다. 이어 열 기록은 그대로 둔다: 지기까지 끝나 버린 것(Mac 을 다시 켬 등)은 뒤의 다시 열기가 연다
         save_live(&self.map, &self.live_file());
-        adopted
+        (adopted, done_sids)
     }
 
     /// 화면에 붙는다: 지금까지의 출력과, 앞으로 올 출력을 받을 통로
@@ -530,7 +548,7 @@ impl Terms {
         }
         let r = match &mut *lock(&t.io) {
             Io::Local { writer, .. } => writer.write_all(data).and_then(|_| writer.flush()),
-            Io::Held { sock } => term_hold::write_frame(sock, term_hold::INPUT, data),
+            Io::Held { sock } => held_write(sock, term_hold::INPUT, data),
         };
         r.map_err(|e| format!("터미널에 쓰지 못했어요: {e}"))
     }
@@ -544,7 +562,14 @@ impl Terms {
                 libc::kill(-pid, sig);
             },
             Io::Held { sock } => {
-                let _ = term_hold::write_frame(sock, term_hold::SIGNAL, serde_json::json!({ "sig": sig }).to_string().as_bytes());
+                if held_write(sock, term_hold::SIGNAL, serde_json::json!({ "sig": sig }).to_string().as_bytes()).is_err()
+                    && sig != libc::SIGWINCH
+                    && t.sock.as_deref().and_then(holder_pid).is_some()
+                {
+                    // 지기에 닿지 않는다: 지기가 살아 있으면(그 프로그램 pid 가 아직 그 프로그램) 직접 보낸다. [터미널 닫기]가 먹게
+                    // SAFETY: 이 터미널의 프로세스 묶음에 신호
+                    unsafe { libc::kill(-pid, sig) };
+                }
             }
         }
     }
@@ -577,7 +602,7 @@ impl Terms {
             }
             Io::Held { sock } => {
                 let msg = serde_json::json!({ "c": ws.ws_col, "r": ws.ws_row }).to_string();
-                term_hold::write_frame(sock, term_hold::SIZE, msg.as_bytes()).map_err(|e| format!("터미널 크기를 바꾸지 못했어요: {e}"))?;
+                held_write(sock, term_hold::SIZE, msg.as_bytes()).map_err(|e| format!("터미널 크기를 바꾸지 못했어요: {e}"))?;
             }
         }
         lock(&t.screen).set_size(nz(ws.ws_row), nz(ws.ws_col));
@@ -759,21 +784,48 @@ fn finish(t: &Term, code: Option<i32>, map: &Map, pending: &Pending, file: &Opti
     let _ = t.tx.send(Out::Exit(code));
 }
 
-/// 터미널 지기에 붙는다 → (소켓, 처음 인사). 지기가 막 떴으면 소켓이 생길 때까지 기다린다
-fn connect_holder(sock: &Path, wait: Duration) -> Result<(UnixStream, serde_json::Value), String> {
+/// 지기 소켓에 틀 하나를 쓴다. 실패하면(3초 넘게 받지 않음 등) 연결을 닫는다: 반쪽만 간 틀 뒤에 또 쓰면 지기가 틀을 잘못 읽는다.
+/// 닫으면 읽는 줄기(`held_loop`)가 끊김을 보고 다시 붙는다
+fn held_write(sock: &mut UnixStream, kind: u8, data: &[u8]) -> std::io::Result<()> {
+    let r = term_hold::write_frame(sock, kind, data);
+    if r.is_err() {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    r
+}
+
+/// 지기가 남긴 끝난 코드
+fn read_exit_code(sock: &Path) -> Option<i32> {
+    std::fs::read_to_string(term_hold::exit_file(sock)).ok().and_then(|x| serde_json::from_str::<serde_json::Value>(&x).ok()).and_then(|v| v["code"].as_i64()).map(|c| c as i32)
+}
+
+/// 이 소켓의 지기가 아직 도는지 → 지기 pid (명령 줄의 `term-hold <소켓 폴더>/<터미널 id>.spec.json` 으로 찾는다: pid 를 다시 쓴 다른 프로세스와 헷갈리지 않게)
+fn holder_pid(sock: &Path) -> Option<i32> {
+    let spec = sock.with_extension("spec.json");
+    let spec = spec.to_str()?;
+    let out = Command::new("/bin/ps").args(["-axww", "-o", "pid=,command="]).stderr(Stdio::null()).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let (pid, cmd) = l.trim_start().split_once(' ')?;
+        (cmd.contains(" term-hold ") && cmd.trim_end().ends_with(spec)).then(|| pid.trim().parse().ok())?
+    })
+}
+
+/// 터미널 지기에 붙는다 → (소켓, 처음 인사).
+/// retry: 지기를 막 띄웠으면 소켓이 생길 때까지 wait 동안 다시 해 본다. 아니면(다시 켜진 서버) 소켓이 없거나 받지 않으면 바로 실패
+fn connect_holder(sock: &Path, wait: Duration, retry: bool) -> Result<(UnixStream, serde_json::Value), String> {
     let t0 = std::time::Instant::now();
     let mut s = loop {
         match UnixStream::connect(sock) {
             Ok(s) => break s,
             Err(e) => {
-                if t0.elapsed() > wait || term_hold::exit_file(sock).exists() {
+                if !retry || t0.elapsed() > wait || term_hold::exit_file(sock).exists() {
                     return Err(format!("터미널 지기에 붙지 못했어요: {e}"));
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(if retry { 5 } else { 3 })));
     let (kind, hello) = term_hold::read_frame(&mut s).map_err(|e| format!("터미널 지기가 답하지 않았어요: {e}"))?;
     if kind != term_hold::HELLO {
         return Err("터미널 지기의 답이 이상해요".into());
@@ -783,9 +835,41 @@ fn connect_holder(sock: &Path, wait: Duration) -> Result<(UnixStream, serde_json
     Ok((s, serde_json::from_slice(&hello).unwrap_or_default()))
 }
 
+/// 끊긴(또는 답이 늦은) 지기에 다시 붙는다. 지기가 죽었으면 None.
+/// 살아 있는데 몇 번 해도 답하지 않으면 멈춘 지기다: 그대로 두면 어디서도 닿지 않는 채로 남으니 그 프로그램과 지기를 끝내고 None
+/// (그 세션은 이어 열 기록대로 다시 열린다. 프로그램에 먼저 보낸다: 지기가 살아 있는 동안은 그 pid 가 그 프로그램이다)
+fn reattach(sock: &Path, prog_pid: i32, ending: &std::sync::atomic::AtomicBool) -> Option<(UnixStream, serde_json::Value)> {
+    for _ in 0..3 {
+        if ending.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        holder_pid(sock)?;
+        if let Ok(x) = connect_holder(sock, Duration::ZERO, false) {
+            return Some(x);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if ending.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    if let Some(h) = holder_pid(sock) {
+        // SAFETY: 이 터미널의 프로세스 묶음(SIGHUP 을 무시하는 Codex 까지)과, 답하지 않는 그 지기 하나에
+        unsafe {
+            if prog_pid > 0 {
+                libc::kill(-prog_pid, libc::SIGTERM);
+            }
+            libc::kill(h, libc::SIGKILL);
+        }
+        eprintln!("답하지 않는 터미널 지기를 끝냄: pid {h}");
+    }
+    None
+}
+
 /// 터미널 지기에서 오는 것을 읽는다: 지난 출력·출력은 직접 든 것과 같게, 끝나면 끝난 코드.
+/// 연결이 끊기면 지기가 살아 있는지 보고 다시 붙는다 (지난 출력부터 다시 받아 화면을 새로 그림).
 /// 앱이 꺼지는 중에 끊긴 것은 끝난 것으로 치지 않는다 (지기는 이어 돌고 다음 서버가 다시 붙는다)
 fn held_loop(t: Arc<Term>, mut sock: UnixStream, map: Map, pending: Pending, file: Option<PathBuf>, live: Option<PathBuf>, ending: Arc<std::sync::atomic::AtomicBool>) {
+    let path = t.sock.clone().unwrap_or_default();
     let code = loop {
         match term_hold::read_frame(&mut sock) {
             Ok((term_hold::REPLAY, d)) | Ok((term_hold::DATA, d)) => push_output(&t, &d),
@@ -795,13 +879,42 @@ fn held_loop(t: Arc<Term>, mut sock: UnixStream, map: Map, pending: Pending, fil
                 if ending.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                // 끝을 알리기 전에 끊겼으면 지기가 남긴 끝난 코드로 (지기가 죽었으면 없음: 다음에 켤 때 이어 연다)
-                break t.sock.as_ref().and_then(|s| std::fs::read_to_string(term_hold::exit_file(s)).ok()).and_then(|x| serde_json::from_str::<serde_json::Value>(&x).ok()).and_then(|v| v["code"].as_i64()).map(|c| c as i32);
+                let pid = lock(&t.info).pid;
+                match reattach(&path, pid, &ending) {
+                    Some((s, _)) => {
+                        let Ok(w) = s.try_clone() else { break None };
+                        *lock(&t.io) = Io::Held { sock: w };
+                        // 지난 출력을 처음부터 다시 받는다: 붙어 있는 화면은 지우고 다시 그린다
+                        {
+                            let mut b = lock(&t.buf);
+                            b.clear();
+                            let (rows, cols) = {
+                                let i = lock(&t.info);
+                                (i.rows, i.cols)
+                            };
+                            *lock(&t.screen) = vt100::Parser::new(nz(rows), nz(cols), 0);
+                            let _ = t.tx.send(Out::Data(Arc::new(b"\x1bc".to_vec())));
+                        }
+                        sock = s;
+                        continue;
+                    }
+                    None => {
+                        if ending.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        // 지기가 끝났다: 끝을 알리기 전에 끊겼으면 지기가 남긴 끝난 코드로 (지기가 죽었으면 없음: 다음에 켤 때 이어 연다)
+                        break read_exit_code(&path);
+                    }
+                }
             }
         }
     };
-    if let Some(s) = &t.sock {
-        let _ = std::fs::remove_file(term_hold::exit_file(s));
+    if !path.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(term_hold::exit_file(&path));
+        // 지기가 죽어 스스로 지우지 못한 소켓도 (아직 돌면 그대로 둔다)
+        if holder_pid(&path).is_none() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     finish(&t, code, &map, &pending, &file, &live, &ending);
 }

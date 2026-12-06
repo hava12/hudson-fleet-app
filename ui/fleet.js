@@ -4071,6 +4071,8 @@ window.HFViews = (() => {
       if (e.key === 'ArrowDown') { e.preventDefault(); setActive(active + 1) }
       else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(active - 1) }
       else if (e.key === 'Enter') { e.preventDefault(); if (rows[active]) go(rows[active].href) }
+      // 찾기 칸(type=search)은 글자가 있으면 첫 Esc 가 칸만 비운다: 한 번에 닫는다
+      else if (e.key === 'Escape') { e.preventDefault(); fdlg.close() }
     })
     draw()
     fdlg.showModal()

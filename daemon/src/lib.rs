@@ -314,7 +314,7 @@ impl Server {
         &self.state.data_dir
     }
 
-    /// 앱 터미널들 (앱이 꺼질 때 안의 프로그램을 끝내려고: `Terms::end_all`)
+    /// 앱 터미널들 (앱이 꺼질 때 `Terms::end_all`: 지기가 든 것은 연결만 놓고, 직접 든 것은 끝낸다)
     pub fn terms(&self) -> Arc<Terms> {
         self.state.terms.clone()
     }
@@ -509,7 +509,7 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             } => Ok(()),
         };
-        // 앱 터미널 안의 프로그램도 끝낸다 (Codex 처럼 SIGHUP 을 무시해 뒤에 남는 것까지). 다시 켤 때 이어 연다
+        // 앱 터미널: 지기가 든 것은 연결만 놓는다 (다시 켜면 다시 붙음). 직접 든 것은 끝낸다 (Codex 처럼 SIGHUP 을 무시하는 것까지)
         let _ = tokio::task::spawn_blocking(move || terms.end_all()).await;
         runner.kill_all();
         result.map_err(|e| format!("서버가 멈췄습니다: {e}"))
@@ -1366,20 +1366,21 @@ fn holder_dir(data: &std::path::Path) -> PathBuf {
 }
 
 fn restore_terms(st: &AppState) {
+    // 다 다룰 때까지 붙들어 둔다: 지기에 다시 붙거나 첫 터미널을 여는 사이에 파일을 새로 써도(사람이 터미널을 열거나 닫음 등) 나머지가 지워지지 않게.
+    // 폴더가 아직 안 보이거나(외장·iCloud 가 늦게 붙음) codex 를 못 찾은 기록은 다음에 다시 열도록 남긴다
+    let kept = st.terms.kept();
+    st.terms.hold(kept.clone());
     // 먼저 지난번 서버가 든 터미널 지기들에 다시 붙는다 (그 세션들은 아래에서 다시 열지 않는다)
-    let adopted = st.terms.adopt_all();
+    let (adopted, done) = st.terms.adopt_all();
     if !adopted.is_empty() {
         eprintln!("터미널 지기에 다시 붙음: {}개", adopted.len());
     }
-    let kept = st.terms.kept();
-    if kept.is_empty() {
-        return;
+    // 앱이 꺼진 사이 스스로 끝낸 것(/exit 등)은 다시 열지 않는다
+    for sid in &done {
+        st.terms.release(sid);
     }
-    // 다 다룰 때까지 붙들어 둔다: 첫 터미널을 열며 파일을 새로 써도 나머지가 지워지지 않게.
-    // 폴더가 아직 안 보이거나(외장·iCloud 가 늦게 붙음) codex 를 못 찾은 기록은 다음에 다시 열도록 남긴다
-    st.terms.hold(kept.clone());
     let agents = live_agents(&st.live);
-    for k in kept {
+    for k in kept.into_iter().filter(|k| !done.contains(&k.sid)) {
         if !std::path::Path::new(&k.folder).is_dir() {
             continue;
         }
