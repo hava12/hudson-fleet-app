@@ -20,6 +20,26 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 
+#[cfg(target_os = "macos")]
+mod native_term;
+
+/// 앱 안 네이티브 터미널 (이 앱이 띄운 서버의 앱 터미널을 Ghostty 엔진으로 그림). 다른 서버를 빌려 쓰면 None
+#[cfg(target_os = "macos")]
+struct Native(Option<Arc<native_term::NativeTerms>>);
+
+/// 화면이 부르는 네이티브 터미널 명령 (async 가 아니라 메인 스레드에서 돈다)
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn native_term(window: tauri::WebviewWindow, state: tauri::State<'_, Native>, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    if std::env::var_os("HF_NATIVE_DEBUG").is_some() {
+        eprintln!("[native_term] {} {}", window.label(), args);
+    }
+    match &state.0 {
+        Some(n) => n.op(&window, &args),
+        None => Err("이 창에서는 네이티브 터미널을 쓸 수 없어요".into()),
+    }
+}
+
 /// 앱이 직접 돌리는 서버의 실행기. 다른 서버를 빌려 쓰면 None.
 /// 이 앱이 띄운 서버의 실행기와 앱 터미널 (앱이 꺼질 때 끝내려고)
 struct Owned(Option<(Arc<Runner>, Arc<Terms>)>);
@@ -128,8 +148,10 @@ fn main() {
     let cfg = Config::from_env();
     let url = cfg.url();
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder.invoke_handler(tauri::generate_handler![native_term]);
+    let app = builder
         .setup(move |app| {
             let started = tauri::async_runtime::block_on(hudson_fleet::bind(cfg.clone(), hooks(app.handle())));
             // 앱 비밀 값: 이 앱이 켠 서버면 그 값, 이미 켜져 있던 서버면 기록 폴더의 secret 파일
@@ -150,12 +172,18 @@ fn main() {
                 Ok(Start::AlreadyRunning) => None,
                 Err(e) => return Err(e.into()),
             };
+            #[cfg(target_os = "macos")]
+            app.manage(Native(runner.as_ref().map(|(_, terms)| Arc::new(native_term::NativeTerms::new(terms.clone(), app.handle().clone())))));
             app.manage(Owned(runner));
 
             // 첫 화면 주소에 ?k= 로 비밀 값을 붙인다: 서버가 쿠키로 바꿔 주고 주소에서 뺀다
             let mut base: Url = url.parse()?;
             if let Some(k) = &secret {
                 base.query_pairs_mut().append_pair("k", k);
+            }
+            // 시험용: 처음 열 화면 (예: #session-<id>)
+            if let Ok(start) = std::env::var("HUDSON_FLEET_APP_START") {
+                base.set_fragment(Some(start.trim_start_matches('#')));
             }
             let handle = app.handle().clone();
             let page = base.clone();
@@ -165,6 +193,12 @@ fn main() {
                 .min_inner_size(720.0, 520.0)
                 .on_new_window(move |u, _features| open_from_page(&handle, u, &page))
                 .build()?;
+            // 시험용: 처음 열 화면을 정해 띄웠으면 앞으로 가져온다 (뒤에 열린 창은 macOS 가 그리지 않는다)
+            if std::env::var_os("HUDSON_FLEET_APP_START").is_some()
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.set_focus();
+            }
 
             let open = MenuItem::with_id(app, "open", "창 열기", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "hudson-fleet 끝내기", true, None::<&str>)?;
@@ -185,6 +219,13 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 창이 없어지면 그 창의 네이티브 터미널을 뗀다
+            #[cfg(target_os = "macos")]
+            if let WindowEvent::Destroyed = event
+                && let Some(n) = window.try_state::<Native>().and_then(|s| s.0.clone())
+            {
+                n.window_closed(window.label());
+            }
             // 큰 창을 닫으면 숨기기만 한다. Job 은 계속 돈다. 세션 창(새 창)은 그대로 닫는다
             if let WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"

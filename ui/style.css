@@ -1345,3 +1345,6 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .scardbox { display: flex; flex-direction: column; }
 .scardbox .scard { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-width: 1px; }
 .scardbox .mcard { border-top-left-radius: 0; border-top-right-radius: 0; border: 2px solid var(--orange); border-top: 0; }
+
+/* 네이티브 터미널 자리 (그 위에 앱이 Ghostty 엔진의 뷰를 겹쳐 그린다) */
+.sterm.snative { padding: 0; }

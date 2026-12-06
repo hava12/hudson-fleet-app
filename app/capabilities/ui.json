@@ -1,0 +1,17 @@
+{
+  "identifier": "ui",
+  "description": "앱 화면(이 앱의 로컬 서버 페이지)이 네이티브 터미널 명령을 부른다",
+  "windows": [
+    "*"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "allow-native-term"
+  ]
+}

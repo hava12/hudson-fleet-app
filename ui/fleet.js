@@ -2827,7 +2827,98 @@ window.HFViews = (() => {
     return { gpu, free }
   }
 
-  function mkTerm(id, { focus = false } = {}) {
+  // ── 앱 안 네이티브 터미널 (Mac 앱): Ghostty 엔진의 터미널 뷰를 이 자리에 겹쳐 띄운다 ──
+  // 앱(Tauri)이 있으면 xterm 대신 자리만 두고 그 위치·크기를 앱에 알린다. 그리기·키·크기는 앱이 맡고 서버로 바로 보낸다 (웹소켓 없음).
+  // 네이티브 뷰는 웹 화면 위에 그려지므로, 대화창·메뉴가 열리면 이 창의 네이티브 터미널을 잠깐 숨긴다.
+  // 앱이 없거나(브라우저) 네이티브로 못 띄우면 웹 터미널(xterm)로
+  const tauriInvoke = window.__TAURI__?.core?.invoke
+  // 설정에서 웹으로 바꿨으면 네이티브를 쓰지 않는다 (이 창에 기억)
+  const nativeWanted = () => { try { return localStorage.getItem('hfdraw') !== 'web' } catch { return true } }
+  let NATIVE = tauriInvoke ? null : false
+  const nativeOp = (args) => tauriInvoke('native_term', { args })
+  if (tauriInvoke) nativeOp({ op: 'ok' }).then(() => { NATIVE = true }, () => { NATIVE = false })
+  const nativeConfig = (l) => {
+    const t = l.light ? LIGHT : DARK
+    // 고른 글꼴이 없으면 시스템 고정폭 글꼴(이름으로는 안 깔린 SF Mono) → SF Mono → Menlo 순서로 찾고, 한글은 그 뒤에서
+    const picked = l.font === 'mono' ? l.en?.family : l.flow?.family
+    const fonts = [...(picked ? [picked] : ['.AppleSystemUIFontMonospaced', 'SF Mono']), 'Menlo', (l.ko || KO_DEFAULT).family]
+    return JSON.stringify({ fonts, size: l.size, light: l.light, bg: t.background, fg: t.foreground, cellHeight: Math.round((l.gap - 1.15) * 60) })
+  }
+  let nativeHidden = false
+  const syncOverlay = () => {
+    if (!NATIVE) return
+    const open = !!document.querySelector('dialog[open], .ctxmenu')
+    if (open === nativeHidden) return
+    nativeHidden = open
+    nativeOp({ op: open ? 'hide' : 'show' }).catch(() => {})
+  }
+  if (tauriInvoke) new MutationObserver(syncOverlay).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['open'] })
+
+  function mkNativeTerm(id, { focus = false } = {}) {
+    const { h } = HF
+    const box = h('div', { class: 'sterm snative' })
+    const me = { id, box, gone: false, attached: false, last: '', web: null, timer: null, ro: null }
+    terms.add(me)
+    // 웹 화면에서의 자리 (안 보이면 화면 밖으로: 다시 만들지 않고 치워 둔다)
+    const rectOf = () => {
+      const r = box.getBoundingClientRect()
+      const shown = box.isConnected && box.offsetParent !== null && r.width > 2 && r.height > 2
+      return shown ? { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } : { x: -20000, y: -20000, w: 10, h: 10 }
+    }
+    const place = () => {
+      if (me.gone || !me.attached) return
+      const r = rectOf()
+      const k = `${r.x},${r.y},${r.w},${r.h}`
+      if (k === me.last) return
+      me.last = k
+      nativeOp({ op: 'rect', id, ...r }).catch(() => {})
+    }
+    // 네이티브로 못 띄우면 웹 터미널로 바꿔 끼운다
+    const fallback = () => {
+      NATIVE = false
+      const web = mkTerm(id, { focus, web: true })
+      box.className = web.box.className
+      box.replaceChildren(...web.box.childNodes)
+      web.box = box
+      me.web = web
+    }
+    me.restyle = (l) => (me.web ? me.web.restyle?.(l) : nativeOp({ op: 'config', config: nativeConfig(l) }).catch(() => {}))
+    me.focus = () => (me.web ? me.web.focus() : nativeOp({ op: 'focus', id }).catch(() => {}))
+    me.dispose = () => {
+      terms.delete(me)
+      me.gone = true
+      clearInterval(me.timer)
+      try { me.ro?.disconnect() } catch { /* 이미 */ }
+      window.removeEventListener('resize', place)
+      if (me.web) { me.web.dispose(); return }
+      if (me.attached) nativeOp({ op: 'detach', id }).catch(() => {})
+    }
+    requestAnimationFrame(async () => {
+      if (me.gone) return
+      try {
+        await nativeOp({ op: 'attach', id, config: nativeConfig(termLook()), ...rectOf() })
+      } catch {
+        if (!me.gone) fallback()
+        return
+      }
+      NATIVE = true
+      if (me.gone) { nativeOp({ op: 'detach', id }).catch(() => {}); return }
+      me.attached = true
+      me.last = ''
+      place()
+      me.ro = new ResizeObserver(place)
+      me.ro.observe(box)
+      window.addEventListener('resize', place)
+      // 크기는 그대로인데 자리만 바뀌는 것(옆 칸 열고 닫기 등)은 크기 관찰로 못 잡아 자주 본다
+      me.timer = setInterval(place, 250)
+      syncOverlay()
+      if (focus) me.focus()
+    })
+    return me
+  }
+
+  function mkTerm(id, { focus = false, web = false } = {}) {
+    if (!web && NATIVE !== false && nativeWanted()) return mkNativeTerm(id, { focus })
     const { h } = HF
     const inner = h('div', { class: 'stermx' })
     const note = h('p', { class: 'stermnote', hidden: true })
@@ -3815,6 +3906,11 @@ window.HFViews = (() => {
       h('h2', { id: 'settings-term-title' }, '터미널 글자'),
       h('p', { class: 'sub' }, '앱 터미널(Claude Code·Codex) 화면의 글자예요. 이 Mac 에 깔린 글꼴에서 골라요. 바꾸면 열린 터미널에 바로 적용되고 이 창에 기억해요.'),
       h('dl', { class: 'meta' },
+        // Mac 앱에서만: 그리는 방식. 바꾸면 화면을 새로 연다 (터미널 안의 프로그램은 그대로)
+        tauriInvoke ? h('div', {}, h('dt', {}, '그리는 방식'), h('dd', {}, seg('그리는 방식', [['네이티브 (Ghostty)', 'native'], ['웹', 'web']], (v) => (nativeWanted() ? 'native' : 'web') === v, (v) => {
+          try { localStorage.setItem('hfdraw', v) } catch { /* 이 창만 */ }
+          location.reload()
+        }))) : null,
         h('div', {}, h('dt', {}, '글자 크기'), h('dd', {}, h('div', { class: 'tlseg', role: 'group', 'aria-label': '글자 크기' },
           h('button', { type: 'button', 'aria-label': '글자 작게', disabled: l.size <= 11, onclick: () => setLook({ size: l.size - 1 }) }, '−'),
           h('span', { class: 'tlnum' }, `${l.size}px`),
@@ -3828,6 +3924,7 @@ window.HFViews = (() => {
         h('div', {}, h('dt', {}, '줄 간격'), h('dd', {}, seg('줄 간격', GAPS, (g) => l.gap === g, (g) => setLook({ gap: g })))),
         h('div', {}, h('dt', {}, '바탕'), h('dd', {}, seg('바탕', [['어둡게', false], ['밝게', true]], (v) => l.light === v, (v) => setLook({ light: v }))))),
       prev,
+      tauriInvoke && nativeWanted() ? h('p', { class: 'sub' }, '네이티브: Ghostty 엔진이 터미널을 앱에서 바로 그려 큰 출력이 웹보다 몇 배 빨라요. 한글은 한글 글꼴로 저절로 두 칸에 맞춰요 (한글 크기·대화창처럼은 웹에서만). 미리보기는 웹 방식이에요. 이상하면 웹으로 바꿔요.') : null,
       h('p', { class: 'sub' }, '고정폭 글꼴은 터미널처럼 칸을 맞춰 찍어요 (한글이 띄어 보이면 한글 크기를 키우고, 겹치면 줄여요).'),
       l.font === 'chat' ? h('p', { class: 'sub' }, '일반 글꼴은 편법으로 입력창 위의 글만 대화창처럼 흐르게 해요. 표·오른쪽 정렬·선 길이 같은 칸 정렬이 깨질 수 있고, 그 줄을 마우스로 고르면 고른 자리가 조금 어긋나요. 이때는 GPU 대신 웹 페이지 방식으로 그려 조금 무거워요.') : null,
       fontNote ? h('p', { class: 'sub' }, fontNote) : null,

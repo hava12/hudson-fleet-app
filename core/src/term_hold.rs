@@ -256,7 +256,8 @@ pub fn hold(spec: &HoldSpec) -> i32 {
                     Ok(k) => {
                         last_data = Instant::now();
                         ring.extend_from_slice(&chunk[..k]);
-                        if ring.len() > crate::term::KEEP {
+                        // 두 배까지 쌓았다가 한 번에 자른다 (조각마다 512KB 를 당기면 큰 출력에서 느려진다)
+                        if ring.len() > 2 * crate::term::KEEP {
                             let cut = ring.len() - crate::term::KEEP;
                             ring.drain(..cut);
                         }
@@ -285,7 +286,7 @@ pub fn hold(spec: &HoldSpec) -> i32 {
                 let mut c = Client::new(stream);
                 let hello = json!({ "v": 1, "pid": pid, "holder": me, "cols": cols, "rows": rows }).to_string();
                 c.queue(HELLO, hello.as_bytes());
-                c.queue(REPLAY, &ring);
+                c.queue(REPLAY, &ring[ring.len().saturating_sub(crate::term::KEEP)..]);
                 c.queue(LIVE, &[]);
                 clients.push(c);
             }

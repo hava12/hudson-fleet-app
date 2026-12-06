@@ -42,7 +42,7 @@ pub mod mcp_link;
 
 pub use fleet_core::engine::{ApprovalHook, CountHook, Hooks};
 pub use fleet_core::runner::Runner;
-pub use fleet_core::term::Terms;
+pub use fleet_core::term::{Out, Terms};
 
 // 화면 파일은 실행 파일 안에 넣는다. 다른 서버에는 이 파일 하나만 복사하면 된다.
 const INDEX: &str = include_str!("../../ui/index.html");
@@ -1191,12 +1191,54 @@ fn live_agents(live: &Live) -> Vec<Value> {
         .collect()
 }
 
-/// 이 세션을 돌리는 앱 안 터미널 (살아 있는 것). 세션 목록의 pid 로 찾고, 아직 목록에 없으면 띄울 때 정한 세션 id 로
+/// 이 세션을 돌리는 앱 안 터미널 (살아 있는 것). 세션 목록의 pid 로 찾고, 아직 목록에 없으면 띄울 때 정한 세션 id 로.
+/// 앱의 셸 터미널 안에서 사람이 실행한 Claude 는 그 셸 터미널 (부모를 따라 올라가 찾는다)
 fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo> {
     match agent.and_then(|a| a["pid"].as_i64()) {
-        Some(pid) => terms.by_pid(pid),
+        Some(pid) => terms.by_pid(pid).or_else(|| shell_term_of(terms, pid)),
         None => terms.by_sid(sid).filter(|t| t.alive),
     }
+}
+
+/// 프로세스 부모 지도 (pid → 부모 pid). ps 를 한 번 돌려 2초 동안 다시 쓴다 (세션 목록·현황이 자주 부른다)
+type ParentMap = Arc<HashMap<i64, i64>>;
+
+fn parent_map() -> ParentMap {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, ParentMap)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, m)) = c.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(2)
+    {
+        return m.clone();
+    }
+    let out = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid="]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let m: HashMap<i64, i64> = out
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect();
+    let m = Arc::new(m);
+    *c = Some((std::time::Instant::now(), m.clone()));
+    m
+}
+
+/// 이 프로세스가 앱의 셸 터미널 안에서 돌면 그 터미널 (부모를 몇 단계 따라 올라간다)
+fn shell_term_of(terms: &Terms, pid: i64) -> Option<TermInfo> {
+    let map = parent_map();
+    let mut p = pid;
+    for _ in 0..8 {
+        let pp = *map.get(&p)?;
+        if pp <= 1 {
+            return None;
+        }
+        if let Some(t) = terms.by_pid(pp).filter(|t| t.agent == "shell") {
+            return Some(t);
+        }
+        p = pp;
+    }
+    None
 }
 
 /// 지금 터미널 화면 아래쪽에 고르기 메뉴 안내 줄(보기 질문·허락·폴더 믿기)이 떠 있는지
@@ -1816,8 +1858,8 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
             if let Some(t) = term.as_ref().filter(|t| t.agent == "codex") {
                 return codex_activity(&st, t, &q.sid, q.max.unwrap_or(40).clamp(1, 300));
             }
-            // 셸 터미널: 대화 기록 없이 터미널만
-            if let Some(t) = term.as_ref().filter(|t| t.agent == "shell") {
+            // 셸 터미널: 대화 기록 없이 터미널만 (셸 안에서 실행한 Claude 는 아래에서 Claude 대화와 그 터미널로)
+            if let Some(t) = term.as_ref().filter(|t| t.agent == "shell" && t.sid.as_deref() == Some(q.sid.as_str())) {
                 return json!({
                     "sid": q.sid, "live": true, "status": "idle", "group": "idle", "term": t.id, "agent": "shell",
                     "bg_id": null, "app": TERM_APP, "kind": "interactive", "cwd": t.folder, "folder": t.folder,
@@ -1842,8 +1884,8 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
                 "group": group,
                 // 앱 안 터미널에서 도는 세션이면 그 터미널 id (화면이 터미널을 붙인다)
                 "term": term.as_ref().map(|t| t.id.clone()),
-                // claude · codex (테두리 색)
-                "agent": term.as_ref().map(|t| t.agent.clone()).unwrap_or_else(|| "claude".into()),
+                // claude · codex (테두리 색). 셸 터미널 안의 Claude 는 claude
+                "agent": term.as_ref().map(|t| if t.agent == "shell" { "claude".to_string() } else { t.agent.clone() }).unwrap_or_else(|| "claude".into()),
                 "bg_id": agent.as_ref().filter(|s| s["kind"] == "background").and_then(|s| s["id"].as_str()),
                 // 이 세션이 돌고 있는 앱 (Ghostty, iTerm2 등). "Ghostty에 열린 세션" 처럼 보여 준다
                 "app": if term.is_some() { Some(TERM_APP.to_string()) } else { agent.as_ref().and_then(|s| s["pid"].as_i64()).and_then(|pid| st.live.host_app(pid)) },
@@ -1886,17 +1928,30 @@ async fn sessions_list(State(st): S) -> Json<Value> {
             let agents = live_agents(&st.live);
             // 앱 안 터미널에서 도는 세션 (Claude Code 가 아직 세션 목록에 올리기 전이어도)
             for t in st.terms.list().into_iter().filter(|t| t.alive) {
-                let a = agents.iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
+                let direct = agents.iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
+                // 셸 터미널 안에서 사람이 실행한 Claude: 셸 줄 대신 그 Claude 를 이 터미널 세션으로 (둘로 보이지 않게)
+                let nested = if t.agent == "shell" && direct.is_none() {
+                    agents.iter().find(|a| a["pid"].as_i64().and_then(|p| shell_term_of(&st.terms, p)).is_some_and(|x| x.id == t.id))
+                } else {
+                    None
+                };
+                let a = direct.or(nested);
                 let Some(sid) = a.and_then(|a| a["sessionId"].as_str()).map(String::from).or(t.sid.clone()) else { continue };
-                // /clear 등으로 터미널 안의 세션이 바뀌었으면 따라간다 (다시 켤 때도 바뀐 세션을 연다)
-                if t.sid.as_deref() != Some(sid.as_str()) {
+                // /clear 등으로 터미널 안의 세션이 바뀌었으면 따라간다 (다시 켤 때도 바뀐 세션을 연다). 셸 안의 Claude 는 셸의 세션을 그대로 둔다
+                if nested.is_none() && t.sid.as_deref() != Some(sid.as_str()) {
                     st.terms.set_sid(&t.id, &sid);
                 }
+                if nested.is_some()
+                    && let Some(own) = &t.sid
+                {
+                    seen.insert(own.clone());
+                }
+                let shell_row = t.agent == "shell" && nested.is_none();
                 if !seen.insert(sid.clone()) {
                     continue;
                 }
                 let status = a.and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
-                let title = if t.agent == "shell" {
+                let title = if shell_row {
                     shell_title(&st, &sid, &t)
                 } else if t.agent == "codex" {
                     codex_title(&st, &sid, &t)
@@ -1905,9 +1960,9 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     if title.is_empty() { a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string() } else { title }
                 };
                 // 셸은 일하는 중·묻는 중을 알 수 없어 늘 쉬는 중으로
-                let group = if t.agent == "shell" { "idle" } else { screen_group(&st, &t, fleet_core::live::group(&status)) };
+                let group = if shell_row { "idle" } else { screen_group(&st, &t, fleet_core::live::group(&status)) };
                 // 어떤 모델인지 (칸 위 띠에 보인다): Claude Code 는 대화 기록의 마지막 답, Codex 는 그 대화의 설정
-                let (model, model_name, effort) = if t.agent == "shell" {
+                let (model, model_name, effort) = if shell_row {
                     (Value::Null, Value::Null, Value::Null)
                 } else if t.agent == "codex" {
                     let info = t.thread.as_deref().and_then(|th| st.codex.cached(th)).unwrap_or(Value::Null);
@@ -1919,7 +1974,7 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                 };
                 out.push(json!({
                     "sid": sid, "title": title, "name": a.map(|a| a["name"].clone()), "cwd": t.folder, "live": true,
-                    "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true, "agent": t.agent,
+                    "group": group, "kind": "interactive", "app": TERM_APP, "term": t.id, "last": null, "closable": true, "agent": if nested.is_some() { "claude".to_string() } else { t.agent.clone() },
                     "model": model, "model_name": model_name, "effort": effort,
                 }));
             }

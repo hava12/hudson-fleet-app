@@ -107,11 +107,40 @@ struct Term {
     keep: Mutex<Option<Keep>>,
     /// 연 순서 (다시 열 때도 이 순서로)
     seq: u64,
-    /// 지금 화면 (출력을 해석해 둔 것). 화면에 무엇이 떠 있는지(고르기 메뉴 등) 서버가 알 때 쓴다
-    screen: Mutex<vt100::Parser>,
+    /// 지금 화면 (출력을 해석해 둔 것). 화면에 무엇이 떠 있는지(고르기 메뉴 등) 서버가 알 때 쓴다.
+    /// 출력이 올 때마다 해석하지 않고 쌓아 두었다가 화면을 볼 때 몰아서 한다 (큰 출력이 화면으로 가는 길을 막지 않게)
+    screen: Mutex<Screen>,
 }
 
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 서버가 들고 있는 화면 해석기와 아직 해석하지 않은 출력
+struct Screen {
+    parser: vt100::Parser,
+    pending: Vec<u8>,
+}
+
+impl Screen {
+    fn new(rows: u16, cols: u16) -> Self {
+        Self { parser: vt100::Parser::new(nz(rows), nz(cols), 0), pending: Vec::new() }
+    }
+
+    /// 쌓인 출력을 해석한다. 너무 많이 쌓였으면(4MB 넘게, 화면을 한동안 안 봄) 앞은 버리고 끝 512KB 만 새 해석기로
+    /// (전체 화면 프로그램은 자주 통째로 다시 그려서 끝부분만으로도 지금 화면이 맞는다)
+    fn catch_up(&mut self) -> &vt100::Screen {
+        if self.pending.len() > 4 * KEEP {
+            let (rows, cols) = self.parser.screen().size();
+            self.parser = vt100::Parser::new(rows, cols, 0);
+            let cut = self.pending.len() - KEEP;
+            self.pending.drain(..cut);
+        }
+        if !self.pending.is_empty() {
+            let p = std::mem::take(&mut self.pending);
+            self.parser.process(&p);
+        }
+        self.parser.screen()
+    }
+}
 
 type Map = Arc<Mutex<HashMap<String, Arc<Term>>>>;
 
@@ -413,7 +442,7 @@ impl Terms {
             sock,
             keep: Mutex::new(o.keep.clone()),
             seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            screen: Mutex::new(vt100::Parser::new(nz(rows), nz(cols), 0)),
+            screen: Mutex::new(Screen::new(rows, cols)),
         });
         lock(&self.map).insert(id.to_string(), t.clone());
         self.save();
@@ -501,7 +530,7 @@ impl Terms {
                     let (tx, _) = broadcast::channel(1024);
                     let t = Arc::new(Term {
                         io: Mutex::new(Io::Held { sock: writer }),
-                        screen: Mutex::new(vt100::Parser::new(nz(info.rows), nz(info.cols), 0)),
+                        screen: Mutex::new(Screen::new(info.rows, info.cols)),
                         info: Mutex::new(info),
                         buf: Mutex::default(),
                         tx,
@@ -537,7 +566,7 @@ impl Terms {
         let buf = lock(&t.buf);
         let rx = t.tx.subscribe();
         let info = lock(&t.info).clone();
-        Some((buf.clone(), rx, info))
+        Some((buf[buf.len().saturating_sub(KEEP)..].to_vec(), rx, info))
     }
 
     /// 키 입력을 그대로 쓴다
@@ -605,7 +634,12 @@ impl Terms {
                 held_write(sock, term_hold::SIZE, msg.as_bytes()).map_err(|e| format!("터미널 크기를 바꾸지 못했어요: {e}"))?;
             }
         }
-        lock(&t.screen).set_size(nz(ws.ws_row), nz(ws.ws_col));
+        {
+            // 크기를 바꾸기 전까지 온 출력은 그 전 크기로 해석한다
+            let mut sc = lock(&t.screen);
+            sc.catch_up();
+            sc.parser.set_size(nz(ws.ws_row), nz(ws.ws_col));
+        }
         let mut i = lock(&t.info);
         let changed = (i.cols, i.rows) != (ws.ws_col, ws.ws_row);
         i.cols = ws.ws_col;
@@ -620,11 +654,11 @@ impl Terms {
     /// 지금 화면에 보이는 글자 (서버가 들고 있는 터미널 해석기 vt100 의 화면, 줄마다)
     /// 그 안의 프로그램이 화살표 키를 애플리케이션 모드(ESC O A)로 받는지 (DECCKM)
     pub fn app_cursor(&self, id: &str) -> bool {
-        self.get(id).map(|t| lock(&t.screen).screen().application_cursor()).unwrap_or(false)
+        self.get(id).map(|t| lock(&t.screen).catch_up().application_cursor()).unwrap_or(false)
     }
 
     pub fn screen_text(&self, id: &str) -> String {
-        self.get(id).map(|t| lock(&t.screen).screen().contents()).unwrap_or_default()
+        self.get(id).map(|t| lock(&t.screen).catch_up().contents()).unwrap_or_default()
     }
 
     /// 그 안의 프로그램에게 화면을 다시 그리게 한다 (붙은 뒤 지난 출력이 어긋나 보일 때)
@@ -764,8 +798,9 @@ fn read_loop(t: Arc<Term>, mut r: File, map: Map, pending: Pending, file: Option
 fn push_output(t: &Term, data: &[u8]) {
     let mut buf = lock(&t.buf);
     buf.extend_from_slice(data);
-    lock(&t.screen).process(data);
-    if buf.len() > KEEP {
+    lock(&t.screen).pending.extend_from_slice(data);
+    // 두 배까지 쌓았다가 한 번에 자른다 (조각마다 512KB 를 당기면 큰 출력에서 느려진다). 붙을 때는 끝 512KB 만 준다
+    if buf.len() > 2 * KEEP {
         let cut = buf.len() - KEEP;
         buf.drain(..cut);
     }
@@ -897,7 +932,7 @@ fn held_loop(t: Arc<Term>, mut sock: UnixStream, map: Map, pending: Pending, fil
                                 let i = lock(&t.info);
                                 (i.rows, i.cols)
                             };
-                            *lock(&t.screen) = vt100::Parser::new(nz(rows), nz(cols), 0);
+                            *lock(&t.screen) = Screen::new(rows, cols);
                             let _ = t.tx.send(Out::Data(Arc::new(b"\x1bc".to_vec())));
                         }
                         sock = s;

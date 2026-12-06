@@ -55,6 +55,8 @@ cargo install tauri-cli --version "^2" --locked
 cd app && cargo tauri build      # → target/release/bundle/macos/hudson-fleet.app
 ```
 
+The Mac app also needs Swift 6.2 or later (Xcode or the Command Line Tools: `xcode-select --install`). The native terminal view (`native/HFTerminal`, Ghostty's engine via [libghostty-spm](https://github.com/Lakr233/libghostty-spm)) is built with `swift build` during the app build; the first build downloads the package and its prebuilt library (about 80 MB).
+
 Server only (Linux or development): `cargo run -p hudson-fleet -- serve`, then open http://127.0.0.1:8770.
 
 ## How it works

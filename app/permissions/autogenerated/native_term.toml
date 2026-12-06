@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-native-term"
+description = "Enables the native_term command without any pre-configured scope."
+commands.allow = ["native_term"]
+
+[[permission]]
+identifier = "deny-native-term"
+description = "Denies the native_term command without any pre-configured scope."
+commands.deny = ["native_term"]

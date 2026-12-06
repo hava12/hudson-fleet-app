@@ -1714,9 +1714,11 @@ name = "hudson-fleet-app"
 version = "0.4.0"
 dependencies = [
  "hudson-fleet",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
+ "tokio",
 ]
 
 [[package]]
