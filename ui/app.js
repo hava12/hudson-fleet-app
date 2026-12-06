@@ -558,7 +558,55 @@
     ].flat().filter((k) => k != null && k !== false))
     return box
   }
-  const openMenus = new Set()
+
+  // 답 창: 나를 기다리는 일의 줄을 누르면 사이드바 오른쪽(본문 위)에 뜬다. 숫자로 고르고 Esc·바깥 누르기로 닫는다
+  let pop = null
+  function closeAnswer() {
+    if (!pop) return
+    try { pop.dlg.close() } catch { /* 이미 */ }
+    pop.dlg.remove()
+    document.removeEventListener('mousedown', pop.outside, true)
+    pop = null
+  }
+  function placeAnswer() {
+    if (!pop) return
+    const side = document.querySelector('.side')
+    const left = side && getComputedStyle(side).display !== 'none' ? side.getBoundingClientRect().right + 12 : 16
+    const row = document.querySelector(`#waiting [data-ask="${CSS.escape(pop.sid)}"]`)
+    const top = row ? row.getBoundingClientRect().top : 80
+    const h = pop.dlg.offsetHeight || 360
+    pop.dlg.style.left = `${Math.round(left)}px`
+    pop.dlg.style.top = `${Math.round(Math.max(12, Math.min(top - 8, window.innerHeight - h - 12)))}px`
+  }
+  function openAnswer(x) {
+    if (pop?.sid === x.sid) { pop.dlg.querySelector('.mcard')?.focus(); return }
+    closeAnswer()
+    const dlg = h('dialog', { class: 'mpop', 'aria-label': `${menuTitle(x.menu, x.agent)}: ${x.title || ''}` })
+    document.body.append(dlg)
+    const outside = (e) => { if (pop && !dlg.contains(e.target) && !e.target.closest?.('[data-ask]')) closeAnswer() }
+    pop = { sid: x.sid, sig: null, dlg, outside }
+    dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); closeAnswer() } })
+    document.addEventListener('mousedown', outside, true)
+    fillAnswer(x)
+    // 대화창처럼 열지 않는다 (뒤 화면도 누를 수 있게). [open] 이라 네이티브 터미널은 열린 동안 숨는다
+    dlg.show()
+    placeAnswer()
+    dlg.querySelector('.mcard')?.focus()
+  }
+  function fillAnswer(x) {
+    if (!pop) return
+    pop.sig = x.menu.sig
+    const card = menuCard(x, {
+      onDone: (r) => {
+        changed('waiting', null)
+        // 다음 질문이 떴으면 이 창에서 이어서, 아니면 닫는다
+        setTimeout(async () => { await refreshWaiting(true); if (pop && !r?.next) closeAnswer() }, 150)
+      },
+    })
+    pop.dlg.replaceChildren(card, h('p', { class: 'mpopfoot' }, `${x.menu.options.map((o) => o.n).slice(0, 3).join('·')} 고르기 · Esc 닫기`))
+    placeAnswer()
+  }
+  window.addEventListener('resize', () => placeAnswer())
 
   // force: 방금 답한 뒤처럼 카드에 초점이 있어도 새로 그린다
   async function refreshWaiting(force = false) {
@@ -577,28 +625,25 @@
     const badge = $('waiting-count')
     badge.hidden = n === 0
     badge.textContent = String(n)
+    if (pop) {
+      const cur = sessions.find((y) => y.sid === pop.sid && y.menu)
+      if (!cur) closeAnswer()
+      else if (cur.menu.sig !== pop.sig && !pop.dlg.querySelector('.mcard.busy') && !pop.dlg.contains(document.activeElement?.closest?.('input'))) fillAnswer(cur)
+    }
     const wbox = $('waiting')
     if (!force && handsOn(wbox)) return
-    if (!changed('waiting', [sessions.map((x) => [x.sid, x.group, x.title, x.menu?.sig, x.menu?.selected, x.app, openMenus.has(x.sid)]), reviews.map((a) => [a.id, a.text, a.questions]), failures.map((f) => [f.id, f.status, f.trigger_label, f.flow_name]), list.map((w) => [w.flow_run_id, w.flow_name, w.message])])) return
+    if (!changed('waiting', [sessions.map((x) => [x.sid, x.group, x.title, x.menu?.sig, x.menu?.selected, x.app, pop?.sid === x.sid]), reviews.map((a) => [a.id, a.text, a.questions]), failures.map((f) => [f.id, f.status, f.trigger_label, f.flow_name]), list.map((w) => [w.flow_run_id, w.flow_name, w.message])])) return
     wbox.replaceChildren(...(n
       ? [
           ...sessions.map((x, i) => {
             if (x.menu) {
-              // 첫 메뉴는 펼치고, 나머지는 [답하기 ▾] 로 펼친다
-              const first = sessions.findIndex((y) => y.menu) === i
-              if (first || openMenus.has(x.sid)) {
-                return menuCard(x, {
-                  onDone: (r, focus) => {
-                    openMenus.delete(x.sid)
-                    changed('waiting', null)
-                    setTimeout(async () => { await refreshWaiting(true); if (focus) $('waiting').querySelector('.mcard')?.focus() }, 150)
-                  },
-                })
-              }
-              return h('div', { class: 'wait' },
+              // 짧은 줄만 두고, 누르면 사이드바 오른쪽에 답 창을 띄운다
+              const on = pop?.sid === x.sid
+              return h('div', { class: `wait wask${on ? ' on' : ''}`, 'data-ask': x.sid, role: 'button', tabindex: '0', 'aria-label': `${menuTitle(x.menu, x.agent)}: ${x.title || ''} 에 답하기`,
+                onclick: () => openAnswer(x), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openAnswer(x) } } },
                 h('span', { class: 'wdot', 'aria-hidden': 'true' }),
-                h('a', { class: 'wgrow', href: `#session-${x.sid}` }, h('b', {}, menuTitle(x.menu, x.agent)), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40))),
-                h('button', { class: 'mtoggle', type: 'button', 'aria-label': `${x.title || ''} 에 답하기`, onclick: () => { openMenus.add(x.sid); changed('waiting', null); refreshWaiting() } }, '답하기 ▾'))
+                h('span', { class: 'wgrow' }, h('b', {}, menuTitle(x.menu, x.agent)), h('span', { class: 'wsub' }, `${cut(x.title || x.sid.slice(0, 8), 30)} · ${x.agent === 'codex' ? 'GPT' : 'Claude'}`)),
+                h('span', { class: 'mtoggle' }, on ? '답하는 중' : '답하기'))
             }
             return h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
               h('span', { class: 'wdot', 'aria-hidden': 'true' }),

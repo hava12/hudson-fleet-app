@@ -1348,3 +1348,18 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 
 /* 네이티브 터미널 자리 (그 위에 앱이 Ghostty 엔진의 뷰를 겹쳐 그린다) */
 .sterm.snative { padding: 0; }
+
+/* 답 창 (나를 기다리는 일 오른쪽) */
+.mpop { position: fixed; z-index: 60; margin: 0; width: min(440px, calc(100vw - 32px)); max-height: min(80vh, 720px); overflow: auto; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: #fff; box-shadow: 0 18px 48px rgba(17, 18, 20, .22); }
+.mpop .mcard { border: 0; border-radius: 14px; padding: 16px; gap: 10px; font-size: 14.5px; }
+.mpop .mhead b { font-size: 16px; }
+.mpop .mopt { min-height: 44px; padding: 10px 12px; border: 1px solid var(--line); background: #fff; font-size: 14.5px; }
+.mpop .mopt:first-child { background: var(--ink); border-color: var(--ink); color: #fff; font-weight: 600; }
+.mpop .mopt:first-child .mkey { background: #2a2c30; border-color: #2a2c30; color: #e9eaec; }
+.mpop .mopt:hover, .mpop .mopt:focus-visible { border-color: var(--orange); }
+.mpopfoot { margin: 0; padding: 8px 16px 12px; border-top: 1px solid var(--line2); font-size: 12px; color: var(--ink3); }
+.wait.wask { cursor: pointer; align-items: center; }
+.wait.wask.on { border-color: var(--orange); }
+.wait.wask .mtoggle { pointer-events: none; }
+.mpop .mfoot > span { display: none; }
+.mpop .mfoot { justify-content: flex-end; }
