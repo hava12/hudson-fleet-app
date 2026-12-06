@@ -1363,3 +1363,22 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .wait.wask .mtoggle { pointer-events: none; }
 .mpop .mfoot > span { display: none; }
 .mpop .mfoot { justify-content: flex-end; }
+
+/* 설정 → 다른 컴퓨터 */
+.rpart { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-top: 1px solid var(--line2); }
+.rpart h3 { margin: 0; font-size: 15px; }
+.rok { color: #1e7f3c; } .rno { color: #b3261e; }
+.rlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.rlist li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line2); border-radius: 10px; }
+.rlist li.off { color: var(--ink3); }
+.rlist code, .rmykey code { font-size: 12px; color: var(--ink2); overflow-wrap: anywhere; }
+.rlist .racts { margin-left: auto; display: flex; gap: 6px; }
+.rdot { width: 8px; height: 8px; border-radius: 4px; background: #a3a8af; }
+.rdot.on { background: #1e7f3c; }
+.rerr { flex-basis: 100%; font-size: 12.5px; color: #b3261e; }
+.rform { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+.rin { padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; font-size: 13.5px; min-width: 0; }
+.rin.wide { flex: 1; min-width: 220px; }
+.rkey { flex: 1; min-width: 260px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; font: 12.5px/18px ui-monospace, "SF Mono", Menlo, monospace; resize: vertical; }
+.rmykey { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background: #f4f5f7; border-radius: 10px; }
+.rmykey code { flex: 1; min-width: 0; }

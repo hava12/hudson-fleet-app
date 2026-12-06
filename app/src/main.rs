@@ -34,6 +34,10 @@ fn native_term(window: tauri::WebviewWindow, state: tauri::State<'_, Native>, ar
     if std::env::var_os("HF_NATIVE_DEBUG").is_some() {
         eprintln!("[native_term] {} {}", window.label(), args);
     }
+    // 다른 컴퓨터의 화면 창(r-<포트>)은 그 컴퓨터의 터미널이라 이 앱의 터미널을 붙이면 안 된다 → 화면이 웹으로 그린다
+    if window.label().starts_with("r-") {
+        return Err("다른 컴퓨터의 창은 터미널을 웹으로 그려요".into());
+    }
     match &state.0 {
         Some(n) => n.op(&window, &args),
         None => Err("이 창에서는 네이티브 터미널을 쓸 수 없어요".into()),
@@ -57,6 +61,22 @@ fn show(app: &AppHandle) {
 fn open_from_page(app: &AppHandle, url: Url, base: &Url) -> NewWindowResponse<tauri::Wry> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mine = url.scheme() == base.scheme() && url.host_str() == base.host_str() && url.port_or_known_default() == base.port_or_known_default();
+    // 다른 컴퓨터의 화면 (설정 → 다른 컴퓨터 → [열기]: 이 Mac 의 127.0.0.1 다른 포트로 연 SSH 터널)도 앱 창으로. 그 창 주소에는 그 컴퓨터의 비밀 값이 붙어 온다
+    let tunnel = !mine && url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.query_pairs().any(|(n, _)| n == "k");
+    if tunnel {
+        let label = format!("r-{}", url.port().unwrap_or(0));
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.navigate(url);
+            let _ = w.show();
+            let _ = w.set_focus();
+            return NewWindowResponse::Deny;
+        }
+        let built = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url)).title("hudson-fleet · 다른 컴퓨터").inner_size(1280.0, 860.0).min_inner_size(720.0, 520.0).build();
+        if let Err(e) = built {
+            eprintln!("다른 컴퓨터 창을 열지 못했습니다: {e}");
+        }
+        return NewWindowResponse::Deny;
+    }
     if !mine {
         if matches!(url.scheme(), "http" | "https") {
             let _ = std::process::Command::new("open").arg(url.as_str()).spawn();

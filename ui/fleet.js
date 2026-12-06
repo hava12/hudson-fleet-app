@@ -3986,6 +3986,70 @@ window.HFViews = (() => {
   }
 
 
+  // 설정 → 다른 컴퓨터: 이 Mac 을 밖에서 보게 허락하기, 다른 컴퓨터에 붙기 (SSH)
+  let remoteBusy = null
+  async function renderRemote(force = false) {
+    const { h } = HF
+    const box = document.getElementById('settings-remote')
+    if (!box) return
+    let v
+    try { v = await HF.api('/api/remote') } catch { return }
+    if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', JSON.stringify([v, remoteBusy]))) && box.childElementCount) return
+    HF.changed('settings-remote', JSON.stringify([v, remoteBusy]))
+    const op = async (args, busyKey) => {
+      remoteBusy = busyKey || args.op
+      renderRemote(true)
+      try { return await HF.api('/api/remote/op', args, { timeout: 60000 }) } catch (e) { HF.toast(e.message); return null } finally { remoteBusy = null; renderRemote(true) }
+    }
+    const copy = async (text) => { try { await navigator.clipboard.writeText(text); HF.toast('복사했어요') } catch { HF.toast('복사하지 못했어요. 글을 골라 복사해 주세요') } }
+    // 이 Mac 을 밖에서 보기
+    const allowName = h('input', { type: 'text', class: 'rin', placeholder: '이름 (예: 노트북)', 'aria-label': '허락할 컴퓨터 이름' })
+    const allowKey = h('textarea', { class: 'rkey', rows: 2, placeholder: 'ssh-ed25519 AAAA… hudson-fleet-app@… (다른 컴퓨터 앱의 설정 → 다른 컴퓨터 → 이 앱의 키)', 'aria-label': '허락할 키' })
+    const me = h('div', { class: 'rpart' },
+      h('h3', {}, '이 Mac 을 밖에서 보기'),
+      h('p', { class: 'sub' }, v.remote_login ? h('span', { class: 'rok' }, '● 원격 로그인 켜짐') : h('span', { class: 'rno' }, '● 원격 로그인 꺼짐 — 시스템 설정 → 일반 → 공유 → 원격 로그인을 켜야 밖에서 붙을 수 있어요'),
+        v.remote_login ? ` · 붙을 주소: ${v.user}@(이 Mac 의 주소)` : null),
+      v.allowed.length
+        ? h('ul', { class: 'rlist' }, v.allowed.map((a) => h('li', {}, h('b', {}, a.name), h('code', {}, `${a.kind} …${a.tail}`),
+            h('button', { class: 'btn quiet sm', type: 'button', disabled: !!remoteBusy, onclick: async () => { if (await HF.ask({ title: `${a.name} 의 허락을 거둘까요?`, body: '그 컴퓨터는 이제 이 Mac 에 붙지 못해요.', ok: '거두기', danger: true })) op({ op: 'disallow', key: a.key }) } }, '거두기'))))
+        : h('p', { class: 'sub' }, '아직 허락한 컴퓨터가 없어요.'),
+      h('div', { class: 'rform' }, allowName, allowKey,
+        h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+          if (!allowKey.value.trim()) { allowKey.focus(); return }
+          if (await op({ op: 'allow', key: allowKey.value.trim(), name: allowName.value.trim() || '컴퓨터' })) { allowKey.value = ''; allowName.value = '' }
+        } }, '허락')),
+      h('p', { class: 'sub' }, '허락한 키로는 셸이 열리지 않고, 이 앱(127.0.0.1:' + v.app_port + ')으로 가는 터널과 앱 비밀 값 읽기만 돼요 (~/.ssh/authorized_keys 에 제한 줄로 더함).'))
+    // 다른 컴퓨터에 붙기
+    const peerName = h('input', { type: 'text', class: 'rin', placeholder: '이름 (예: Mac Studio)', 'aria-label': '컴퓨터 이름' })
+    const peerTarget = h('input', { type: 'text', class: 'rin wide', placeholder: 'user@주소 (예: dongyeop@studio.tailnet.ts.net, 포트는 :2222)', 'aria-label': 'SSH 주소', spellcheck: 'false' })
+    const peers = h('div', { class: 'rpart' },
+      h('h3', {}, '다른 컴퓨터에 붙기'),
+      v.key
+        ? h('div', { class: 'rmykey' }, h('span', { class: 'sub' }, '이 앱의 키 — 붙을 컴퓨터의 앱에서 허락해요'), h('code', {}, v.key), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => copy(v.key) }, '복사'))
+        : h('button', { class: 'btn ghost sm', type: 'button', disabled: !!remoteBusy, onclick: () => op({ op: 'key' }) }, '이 앱의 키 만들기'),
+      v.peers.length
+        ? h('ul', { class: 'rlist' }, v.peers.map((p) => h('li', { class: p.connected ? 'on' : 'off' },
+            h('span', { class: `rdot${p.connected ? ' on' : ''}`, 'aria-label': p.connected ? '연결됨' : '끊김' }),
+            h('b', {}, p.name), h('code', {}, `${p.target}${p.ssh_port ? `:${p.ssh_port}` : ''}`),
+            remoteBusy === `connect-${p.id}` ? h('span', { class: 'sub' }, '붙는 중…') : null,
+            p.error && !p.connected ? h('span', { class: 'rerr' }, p.error) : null,
+            h('span', { class: 'racts' },
+              h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+                const r = await op({ op: 'connect', id: p.id }, `connect-${p.id}`)
+                if (r?.url) window.open(r.url, '_blank')
+              } }, p.connected ? '창 열기' : '열기'),
+              p.connected ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => op({ op: 'disconnect', id: p.id }) }, '끊기') : null,
+              h('button', { class: 'btn quiet sm', type: 'button', disabled: !!remoteBusy, onclick: async () => { if (await HF.ask({ title: `${p.name} 을 목록에서 뺄까요?`, body: '붙어 있으면 끊어요. 그 컴퓨터의 허락은 그 컴퓨터에서 거둬요.', ok: '빼기', danger: true })) op({ op: 'remove', id: p.id }) } }, '빼기')))))
+        : h('p', { class: 'sub' }, '아직 더한 컴퓨터가 없어요.'),
+      h('div', { class: 'rform' }, peerName, peerTarget,
+        h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+          if (!peerTarget.value.trim()) { peerTarget.focus(); return }
+          if (await op({ op: 'add', name: peerName.value.trim(), target: peerTarget.value.trim() })) { peerName.value = ''; peerTarget.value = '' }
+        } }, '더하기')),
+      h('p', { class: 'sub' }, '[열기] 하면 SSH 터널로 그 컴퓨터의 hudson-fleet 화면을 새 창에 열어요 (세션·터미널·작업 그대로). 그 컴퓨터에 원격 로그인과 hudson-fleet 앱이 있어야 하고, 이 앱의 키를 거기서 허락해야 해요. 그 컴퓨터의 터미널은 웹 방식으로 그려요.'))
+    HF.fill(box, h('h2', { id: 'settings-remote-title' }, '다른 컴퓨터'), me, peers)
+  }
+
   // 설정 → 터미널로 옮기기: [터미널로 옮기기] 로 열 밖의 터미널 앱 (이 창에 기억)
   function renderOutTerm() {
     const { h } = HF
@@ -4123,6 +4187,7 @@ window.HFViews = (() => {
       renderSettings()
       renderTermLook()
       renderOutTerm()
+      renderRemote()
       if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
       renderDirs()
       if (!keepBusy) await loadKeep()

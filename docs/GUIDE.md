@@ -384,9 +384,9 @@ job = "summarize"
 
 ## API
 
-모두 127.0.0.1 에서만 열립니다. 다른 주소 이름(Host)으로 온 요청과, 다른 사이트에서 온 POST(Origin)는 막습니다.
+모두 127.0.0.1 에서만 열립니다. 주소 이름(Host)이 127.0.0.1·localhost 가 아닌 요청(DNS 리바인딩)은 막고, POST·웹소켓은 요청한 페이지(Origin)가 브라우저가 연 그 주소(Host)와 같아야 받습니다. 포트는 가리지 않아 다른 컴퓨터가 SSH 터널(그쪽의 빈 포트)로 열어도 되고, 같은 127.0.0.1 의 다른 포트 페이지(다른 로컬 서버)에서 온 요청은 다른 곳으로 보고 막습니다 (쿠키는 포트를 가리지 않으므로 이 검사가 막음).
 
-**앱 비밀 값:** 앱 서버는 켤 때마다 비밀 값을 새로 만들어 기록 폴더의 `secret`(나만 읽기 0600)에 둡니다. `/api/` 아래(웹소켓 포함, `/api/status` 만 빼고)는 이 값이 있어야 받습니다: 앱 화면은 Mac 앱이 첫 주소에 `?k=<값>` 을 붙여 열면 서버가 쿠키(`hf_key`, HttpOnly·SameSite=Strict)로 바꿔 주고 주소에서 뺍니다. MCP·[도우미 알림] 훅·설치 스크립트는 그 파일을 읽어 `X-HF-Key` 머리글로 보냅니다. `hudson-fleet serve` 는 브라우저로 열 주소(`?k=` 포함)를 찍어 줍니다. 이 Mac 의 다른 사용자 계정, 웹 페이지, 그 파일을 못 읽는 프로그램은 앱 API 를 부르지 못합니다.
+**앱 비밀 값:** 앱 서버는 켤 때마다 비밀 값을 새로 만들어 기록 폴더의 `secret`(나만 읽기 0600)에 둡니다. `/api/` 아래(웹소켓 포함, `/api/status` 만 빼고)는 이 값이 있어야 받습니다: 앱 화면은 Mac 앱이 첫 주소에 `?k=<값>` 을 붙여 열면 서버가 쿠키(`hf_key_<비밀 값의 짧은 해시>`, HttpOnly·SameSite=Strict — 쿠키는 포트를 가리지 않아 다른 컴퓨터 화면을 같은 127.0.0.1 에서 함께 열어도 서로 덮지 않게 서버마다 이름이 다름)로 바꿔 주고 주소에서 뺍니다. MCP·[도우미 알림] 훅·설치 스크립트는 그 파일을 읽어 `X-HF-Key` 머리글로 보냅니다. `hudson-fleet serve` 는 브라우저로 열 주소(`?k=` 포함)를 찍어 줍니다. 이 Mac 의 다른 사용자 계정, 웹 페이지, 그 파일을 못 읽는 프로그램은 앱 API 를 부르지 못합니다.
 **기록 폴더 권한:** 앱이 켜질 때 `~/.hudson-fleet-app` 을 700(나만 들어감), 바로 아래 파일을 600, 아래 폴더를 700 으로 맞춥니다 (작업 기록·지시문·대화가 다른 사용자 계정에 보이지 않게).
 
 | 주소 | 하는 일 |
@@ -436,6 +436,8 @@ job = "summarize"
 | `POST /api/helper/ask` `{owner, message, role?}` · `GET /api/helper/request?id=&wait=` · `POST /api/helper/cancel` `{id}` · `GET /api/helper/image?id=&i=` | 부탁 받기 → `{id}` · 부탁 상태 `{status: queued·starting·sent·working·waiting·done·failed·cancelled, answer, images, error, …}` (`wait` 초만큼 끝나기를 기다렸다가 답함, 많아야 600) · 취소(보낸 뒤면 도우미에 Esc) · 그 부탁의 그림 |
 | `GET /api/presets` · `POST /api/preset/save` `{preset: {id?, name, agent, model?, effort?, mode?, tools?, deny?, sandbox?, approval?}}` · `POST /api/preset/delete` `{id}` | 세션 프리셋 목록 · 검사 뒤 저장 → `{id}` (id 가 없으면 새로) · 지우기. `POST /api/term/start` 는 `mode`·`tools`·`deny`(Claude Code), `sandbox`·`approval`(Codex) 도 받음 |
 | `GET /api/agents` | 새 세션 창에서 고를 에이전트 `[{id, name, ok, path, install?, models: [{id, name, desc?, efforts?, default_effort?}], efforts}]` (Codex 는 PATH 에 있을 때 ok). `POST /api/term/start` 에 `agent: "codex"` 를 주면 Codex 를 띄움 |
+| `GET /api/remote` | 다른 컴퓨터: `{remote_login, user, app_port, key, allowed: [{name, kind, tail, key}], peers: [{id, name, target, ssh_port, app_port, connected, error}]}` |
+| `POST /api/remote/op` `{op, …}` | `key`(앱 키 만들기) · `allow {key, name}` · `disallow {key}` · `add {name, target, app_port?}` · `remove {id}` · `connect {id}` → `{url, local}` · `disconnect {id}` |
 | `POST /api/session/answer` `{sid, sig, pick, text?}` | 바로 답하기: 앱 터미널에 뜬 메뉴에서 `pick` 번 보기를 고른다 (`sig` 는 `/api/waiting`·`/api/live` 의 `menu.sig`, 다르면 고르지 않음). `text`: 직접 적기 글이나 거절 뒤 시킬 말 → `{ok, picked, next}` (`next`: 이어서 뜬 메뉴) |
 | `POST /api/session/move` `{sid}` | 밖의 터미널·뒤에서 도는 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열기 → `{id, sid, from}`. 세션 목록의 `movable` 이 옮길 수 있는지 |
 | `GET /api/term/ws?id=` (웹소켓) | 터미널 화면 붙이기. 서버→화면: 바이너리 = 출력, 글 `{"t":"replay"}`…`{"t":"live"}`(지난 출력 다시 틀기)·`{"t":"exit","code"}`·`{"t":"gone"}`. 화면→서버: `{"t":"i","d":키}`·`{"t":"r","c":열,"r":줄}`. 같은 출처(Origin)만 받음 |
@@ -454,6 +456,17 @@ job = "summarize"
 | `GET /api/mcp` | Claude Code MCP 연결 상태: `connected` · `elsewhere`(다른 실행 파일을 가리킴) · `none` · `no_claude` |
 | `POST /api/mcp` `{action: "connect" \| "disconnect"}` | MCP 등록·해제 (`claude mcp add` / `remove`) |
 | `GET /api/hook` · `POST /api/hook` `{action: "on" \| "off"}` | [도우미 알림] 훅 상태 `{state: on · elsewhere · off, command, current?, file}` · Claude Code 사용자 설정의 `hooks.UserPromptSubmit` 에 `(이 앱) hook prompt` 를 넣거나 뺌 |
+
+
+## 다른 컴퓨터 (SSH)
+
+**설정 → 다른 컴퓨터** 에서 다른 Mac 의 hudson-fleet 화면을 SSH 터널로 이 앱의 새 창에 엽니다 (세션·터미널·작업 그대로, 터미널은 웹 방식으로 그림). 두 컴퓨터 모두 hudson-fleet 앱이 있어야 하고, 붙는 상대(예: Mac Studio)는 **원격 로그인**(시스템 설정 → 일반 → 공유 → 원격 로그인, macOS 내장 SSH 서버)이 켜져 있어야 합니다. 닿는 길은 같은 Wi-Fi(`user@<맥 이름>.local`), 공유기 포트, VPN 무엇이든 SSH 로 닿으면 됩니다.
+
+- **허락 (상대 컴퓨터에서 한 번):** 붙을 쪽 앱에서 [이 앱의 키 만들기] → 키 복사 → 상대 앱의 **이 Mac 을 밖에서 보기** 에 붙여 [허락]. `~/.ssh/authorized_keys` 에 제한된 한 줄을 더합니다: `command="cat '<기록 폴더>/secret'",restrict,port-forwarding,permitopen="127.0.0.1:<앱 포트>" <키> hudson-fleet-app:<이름>`. 그 키로는 무엇을 실행해도 앱 비밀 값만 찍히고(셸·파일 복사·에이전트 전달 막힘), 터널은 앱 포트로만 열립니다. [거두기] 하면 그 줄을 지웁니다 (이 앱이 더한 줄만 다룸).
+- **붙기:** **다른 컴퓨터에 붙기** 에 이름과 `user@주소`(포트는 `:2222`) 를 더하고 [열기]. 앱 전용 키(`기록 폴더/remote/id_ed25519`)로 ① 상대의 비밀 값을 받고(상대 앱을 다시 켜면 바뀌므로 매번) ② `ssh -N -L 127.0.0.1:<빈 포트>:127.0.0.1:<상대 앱 포트>` 터널을 연 뒤 ③ `http://127.0.0.1:<빈 포트>/?k=<비밀 값>` 을 앱 창(`r-<포트>`)으로 엽니다. ssh 는 이 앱 키만(`IdentitiesOnly`, 시스템 ssh-agent 안 씀 `IdentityAgent=none`), 묻지 않고(`BatchMode`), 처음 본 호스트 키는 `기록 폴더/remote/known_hosts` 에 기억하고 바뀌면 붙지 않습니다. 터널이 끊기면 목록의 점이 회색이 되고 [열기]로 다시 잇습니다. 앱이 꺼지면 터널도 닫습니다.
+- **다른 컴퓨터 창:** 앱은 127.0.0.1 의 다른 포트이면서 `?k=` 가 붙은 주소를 다른 컴퓨터 창으로 열고, 그 창에서는 네이티브 터미널을 붙이지 않습니다 (이 앱의 터미널이 아니므로).
+- **휴대폰·원격 로그인 없이:** 휴대폰 브라우저는 SSH 를 못 열고, 원격 로그인을 켜지 않으려면 밖의 중계 서버(VPS)에 Mac 이 역방향 SSH 를 열어 두고 리버스 프록시(Caddy)로 받는 방식이 필요합니다 (아직 없음, 남은 일).
+- 시험: 시스템 원격 로그인 대신 사용자 권한 임시 SSH 서버(`/usr/sbin/sshd -D -f <설정>`, 127.0.0.1:2222, 격리 집 폴더의 authorized_keys)로 한 Mac 에서 허락하는 쪽·붙는 쪽 서버 둘을 띄워 확인했습니다.
 
 ## 폴더
 

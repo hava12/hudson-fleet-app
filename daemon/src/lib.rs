@@ -37,6 +37,7 @@ use tokio::{
 
 mod helper;
 pub mod hook;
+mod remote;
 pub mod mcp;
 pub mod mcp_link;
 
@@ -116,6 +117,8 @@ struct AppState {
     presets: fleet_core::preset::Presets,
     /// 도우미: 세션에 연결한 다른 에이전트 세션과 그 부탁 (helpers.json + 메모리)
     helpers: helper::Helpers,
+    /// 다른 컴퓨터 잇기 (SSH 허락·붙기·터널)
+    remote: remote::Remote,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -251,6 +254,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     });
     let presets = fleet_core::preset::Presets::new(&cfg.data_dir);
     let helpers = helper::Helpers::new(&cfg.data_dir);
+    let remote = remote::Remote::new(&cfg.data_dir, cfg.port);
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -270,6 +274,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         codex: Default::default(),
         presets,
         helpers,
+        remote,
         watcher,
         on_session,
         mcp_link,
@@ -459,6 +464,8 @@ impl Server {
             .route("/api/pick-folder", post(pick_folder))
             .route("/api/session/move", post(session_move))
             .route("/api/session/answer", post(session_answer))
+            .route("/api/remote", get(remote_view))
+            .route("/api/remote/op", post(remote_op))
             .route("/api/session/to-terminal", post(session_to_terminal))
             .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
@@ -531,24 +538,45 @@ pub async fn shutdown_signal() {
 }
 
 /// 다른 웹사이트가 이 서버로 실행 요청을 보내는 것(CSRF)과, 다른 주소 이름으로 들어오는 것(DNS rebinding)을 막는다.
-async fn guard(State(st): S, req: Request, next: Next) -> Response {
-    let mine = |h: &str, scheme: &str| {
-        h == format!("{scheme}127.0.0.1:{}", st.port) || h == format!("{scheme}localhost:{}", st.port)
+/// Host 머리글이 이 컴퓨터 주소(127.0.0.1·localhost, 포트는 아무거나)인지
+fn local_host(h: &str) -> bool {
+    let name = match h.rsplit_once(':') {
+        Some((n, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => n,
+        _ => h,
     };
-    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-    if !mine(host, "") {
+    name == "127.0.0.1" || name == "localhost"
+}
+
+/// 이 서버의 쿠키 이름: hf_key_<비밀 값의 짧은 해시>. 쿠키는 포트를 가리지 않아,
+/// 같은 127.0.0.1 에서 다른 컴퓨터의 화면(터널)을 함께 열면 이름이 같을 때 서로 덮어쓴다
+fn cookie_name(secret: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in secret.as_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    format!("{}_{:08x}", fleet_core::secret::COOKIE, h & 0xffff_ffff)
+}
+
+async fn guard(State(st): S, req: Request, next: Next) -> Response {
+    // 주소(Host)는 127.0.0.1·localhost 만 받는다 (다른 이름으로 들어오는 DNS 리바인딩 막기). 포트는 가리지 않는다:
+    // 다른 컴퓨터가 SSH 터널로 들어오면 Host 가 그 컴퓨터 쪽 터널 포트다 (설정 → 다른 컴퓨터)
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    if !local_host(&host) {
         return err(StatusCode::FORBIDDEN, "허용하지 않은 주소입니다");
     }
+    // 다른 사이트에서 온 요청 막기: 요청한 페이지(Origin)가 브라우저가 연 이 주소(Host)와 같아야 한다.
+    // 같은 127.0.0.1 의 다른 포트 페이지도 다른 곳이다 (쿠키는 포트를 가리지 않으므로 이 검사가 막는다)
+    let same = |origin: &str| origin.strip_prefix("http://") == Some(host.as_str());
     // 웹소켓(앱 안 터미널)은 다른 사이트도 열 수 있어 GET 이라도 이 앱 화면에서 온 것만 받는다
     if req.headers().contains_key(header::UPGRADE) {
         let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
-        if !mine(origin, "http://") {
+        if !same(origin) {
             return err(StatusCode::FORBIDDEN, "이 앱 화면에서 연 터미널만 받습니다");
         }
     }
     if req.method() != Method::GET {
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if !mine(origin, "http://") {
+            if !same(origin) {
                 return err(StatusCode::FORBIDDEN, "다른 사이트에서 온 요청은 받지 않습니다");
             }
         }
@@ -564,7 +592,7 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
             }
             // 화면은 그대로 주면서 쿠키도 준다 (화면이 주소에서 k 를 빼고 그 창에 기억해 요청마다 붙인다)
             let _ = rest;
-            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", fleet_core::secret::COOKIE, st.secret);
+            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(&st.secret), st.secret);
             let mut res = next.run(req).await;
             if let Ok(v) = header::HeaderValue::from_str(&cookie) {
                 res.headers_mut().insert(header::SET_COOKIE, v);
@@ -579,7 +607,8 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
         let by_header = req.headers().get(fleet_core::secret::HEADER).and_then(|v| v.to_str().ok()).map(String::from).or(by_query);
         let by_cookie = req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| {
             let (k, v) = c.trim().split_once('=')?;
-            (k == fleet_core::secret::COOKIE).then(|| v.to_string())
+            // 이름이 hf_key 로 시작하는 것 중 이 서버의 값 (다른 서버의 쿠키도 같이 올 수 있다)
+            (k.starts_with(fleet_core::secret::COOKIE) && fleet_core::secret::same(v, &st.secret)).then(|| v.to_string())
         });
         if !by_header.or(by_cookie).is_some_and(|k| fleet_core::secret::same(&k, &st.secret)) {
             return err(StatusCode::UNAUTHORIZED, "앱 비밀 값이 없거나 맞지 않아요. 앱에서 창을 다시 열거나, 기록 폴더의 secret 을 X-HF-Key 머리글로 보내 주세요");
@@ -2374,6 +2403,34 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+/// 다른 컴퓨터: 이 컴퓨터의 허락 상태와 다른 컴퓨터 목록·연결 상태
+async fn remote_view(State(st): S) -> Json<Value> {
+    Json(blocking(move || st.remote.view()).await)
+}
+
+/// 다른 컴퓨터 명령 {op: key·allow·disallow·add·remove·connect·disconnect, …}
+async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
+    reply(
+        blocking(move || {
+            let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
+            match b["op"].as_str().unwrap_or("") {
+                "key" => st.remote.my_key().map(|k| json!({ "key": k })),
+                "allow" => st.remote.allow(&s("key"), &s("name")).map(|_| json!({ "ok": true })),
+                "disallow" => st.remote.disallow(&s("key")).map(|_| json!({ "ok": true })),
+                "add" => st.remote.add_peer(&s("name"), &s("target"), b["app_port"].as_u64().map(|p| p as u16)).map(|p| json!(p)),
+                "remove" => st.remote.remove_peer(&s("id")).map(|_| json!({ "ok": true })),
+                "connect" => st.remote.connect(&s("id")),
+                "disconnect" => {
+                    st.remote.disconnect(&s("id"));
+                    Ok(json!({ "ok": true }))
+                }
+                o => Err(format!("모르는 명령: {o}")),
+            }
+        })
+        .await,
+    )
+}
+
 #[derive(Deserialize)]
 struct AnswerBody {
     sid: String,
