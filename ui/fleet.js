@@ -2115,7 +2115,7 @@ window.HFViews = (() => {
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!d) { termDetach(); if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
+    if (!d) { termDetach(); logDetach(); box.classList.remove('chatterm'); if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
     // 앱 안 터미널에서 도는 세션은 늘 터미널 화면 그대로, 나머지는 대화(말풍선)와 입력창
@@ -2155,12 +2155,25 @@ window.HFViews = (() => {
     // 앱 터미널 세션은 터미널, 나머지는 대화·입력창
     box.setAttribute('aria-live', termId ? 'off' : 'polite')
     if (termId) {
+      logDetach()
+      box.classList.remove('chatterm')
       const tb = termView(termId)
       if (!box.contains(tb) || box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, tb)
       renderHelpers(el.help, d)
       return
     }
     termDetach()
+    // 밖의 터미널 세션: 대화 기록을 터미널 화면에 Claude Code 처럼 (입력창은 아래 그대로, 말은 메시지로)
+    const lo = outside(d)
+    box.classList.toggle('chatterm', lo)
+    if (lo) {
+      const lt = logView(sst.sid)
+      if (!box.contains(lt.box) || !box.contains(el.form) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, lt.box, el.asks, el.form)
+      renderHelpers(el.help, d)
+      renderChatBody(sst, d, lt)
+      return
+    }
+    logDetach()
     if (!box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, el.msgs, el.asks, el.form)
     renderHelpers(el.help, d)
     renderChatBody(sst, d)
@@ -2398,7 +2411,7 @@ window.HFViews = (() => {
 
 
   // 대화 칸의 말 목록·묻는 것·입력창 (한 칸 보기와 여러 칸의 대화 모드가 같이 쓴다)
-  function renderChatBody(c, d) {
+  function renderChatBody(c, d, lt = null) {
     const { h } = HF
     const el = c.el
     const app = d.kind === 'app'
@@ -2410,7 +2423,8 @@ window.HFViews = (() => {
     })
     sst.pending[c.sid] = pend
     const sig = JSON.stringify([d.events, pend, app])
-    if (sig !== c.sig && !HF.selecting(el.msgs)) {
+    if (lt) lt.render(d, pend)
+    else if (sig !== c.sig && !HF.selecting(el.msgs)) {
       c.sig = sig
       const stick = c.stick
       const msgs = el.msgs
@@ -2733,21 +2747,11 @@ window.HFViews = (() => {
     return el
   }
 
-  function mkTerm(id, { focus = false } = {}) {
-    const { h } = HF
-    const inner = h('div', { class: 'stermx' })
-    const note = h('p', { class: 'stermnote', hidden: true })
-    const box = h('div', { class: 'sterm' }, inner, note)
-    if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
-    const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, macOptionIsMeta: true })
-    const fit = new window.FitAddon.FitAddon()
-    T.loadAddon(fit)
-    // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
-    // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
-    const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
-    terms.add(me)
-    // 그리는 방식: 고정폭은 GPU(WebGL) 로 그려 가볍게 (Ghostty·VS Code 터미널처럼). 대화창 글꼴은 줄마다 CSS 를 써야 해서
-    // 글자를 웹 페이지 요소로 그리는 방식(DOM)으로. WebGL 이 없거나 그래픽이 끊기면(context loss) DOM 으로 돌아간다
+  // 그리는 방식과 대화창처럼 풀 줄 (앱 터미널과 밖의 터미널 세션의 대화 화면이 같이 쓴다).
+  // 고정폭은 GPU(WebGL) 로 그려 가볍게 (Ghostty·VS Code 터미널처럼). 일반 글꼴(대화창처럼)은 줄마다 CSS 를 써야 해서
+  // 글자를 웹 페이지 요소로 그리는 방식(DOM)으로. WebGL 이 없거나 그래픽이 끊기면(context loss) DOM 으로 돌아간다.
+  // 풀 줄(rowsToFree)에는 hf-free 를 붙인다: xterm 이 줄을 그린 바로 그때(같은 화면 갱신 안에서) 고르므로 스크롤로 줄이 밀려도 엉뚱한 줄에 씌워지지 않는다
+  function renderKit(me, T, inner, rowsToFree) {
     me.gl = null
     const gpu = (on) => {
       if (!on || !window.WebglAddon) {
@@ -2762,8 +2766,6 @@ window.HFViews = (() => {
         me.gl = gl
       } catch { me.gl = null }
     }
-    // 대화창 글꼴: 입력창 위의 줄 중 풀어도 되는 줄에 hf-free 를 붙인다. xterm 이 줄을 그린 바로 그때(같은 화면 갱신 안에서) 고르므로
-    // 스크롤로 줄이 밀려도 엉뚱한 줄에 글꼴이 씌워지지 않는다
     let freeOn = false
     const free = () => {
       const els = inner.querySelector('.xterm-rows')?.children
@@ -2772,11 +2774,28 @@ window.HFViews = (() => {
         if (freeOn) { for (const el of els) el.classList.remove('hf-free'); freeOn = false }
         return
       }
-      const rows = new Set(freeLines(T))
+      const rows = new Set(rowsToFree(T))
       for (let i = 0; i < els.length; i++) els[i].classList.toggle('hf-free', rows.has(i))
       freeOn = true
     }
     T.onRender(free)
+    return { gpu, free }
+  }
+
+  function mkTerm(id, { focus = false } = {}) {
+    const { h } = HF
+    const inner = h('div', { class: 'stermx' })
+    const note = h('p', { class: 'stermnote', hidden: true })
+    const box = h('div', { class: 'sterm' }, inner, note)
+    if (!window.Terminal || !window.FitAddon) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
+    const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, macOptionIsMeta: true })
+    const fit = new window.FitAddon.FitAddon()
+    T.loadAddon(fit)
+    // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
+    // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
+    const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
+    terms.add(me)
+    const { gpu, free } = renderKit(me, T, inner, freeLines)
     // 글자 모양 바꾸기: 칸 크기가 바뀌므로 다시 맞춰 가상 터미널 크기도 바꾼다 (프로그램이 다시 그림)
     me.restyle = (l) => { gpu(l.font === 'mono'); Object.assign(T.options, lookOpts(l)); refit(); free() }
     me.dispose = () => {
@@ -2846,6 +2865,195 @@ window.HFViews = (() => {
       if (focus) T.focus()
     }))
     return me
+  }
+
+  // ── 밖의 터미널 세션의 대화: 앱 터미널과 같은 터미널 화면(xterm)에 Claude Code 화면처럼 그린다 ──
+  // 그 터미널 화면 자체는 밖의 앱(Ghostty·Terminal)이 들고 있어 그대로 옮겨 올 수 없으니, 대화 기록을 Claude Code 처럼 다시 그린다:
+  // ❯ 내 말(띠) · ⏺ 답(굵게·코드 색) · ⏺ 도구(인자) ⎿ 결과(앞 3줄). 글꼴·크기·색은 설정 → 터미널 글자를 따른다. 말은 아래 입력창으로(메시지)
+  const CSI = '\x1b['
+  // 글자 폭: 한글·한자·전각·이모지는 두 칸
+  const wideCp = (cp) => (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe30 && cp <= 0xfe4f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6)
+    || (cp >= 0x1f300 && cp <= 0x1faff) || (cp >= 0x20000 && cp <= 0x3fffd)
+  const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g
+  const visWidth = (t) => { let w = 0; for (const ch of t.replace(ANSI, '')) w += wideCp(ch.codePointAt(0)) ? 2 : 1; return w }
+  // 보이는 폭 n 칸까지 (넘으면 … 로)
+  function cutW(t, n) {
+    let w = 0
+    let out = ''
+    for (const ch of String(t)) {
+      const cw = wideCp(ch.codePointAt(0)) ? 2 : 1
+      if (w + cw > n - 1) return `${out}…`
+      out += ch
+      w += cw
+    }
+    return out
+  }
+  // ANSI 가 섞인 한 줄을 width 칸에 맞춰 나눈다 (되도록 빈칸에서). 이어지는 줄은 indent 칸 들여 쓴다
+  function wrapAnsi(line, width, indent) {
+    width = Math.max(indent + 10, width)
+    const out = []
+    let cur = ''
+    let w = 0
+    let cut = -1
+    for (const t of line.match(/\x1b\[[0-9;]*[A-Za-z]|[\s\S]/gu) || []) {
+      if (t.charCodeAt(0) === 27) { cur += t; continue }
+      const cw = wideCp(t.codePointAt(0)) ? 2 : 1
+      if (w + cw > width) {
+        if (cut > 0) {
+          const rest = cur.slice(cut + 1)
+          out.push(cur.slice(0, cut))
+          cur = ' '.repeat(indent) + rest
+          w = indent + visWidth(rest)
+        } else {
+          out.push(cur)
+          cur = ' '.repeat(indent)
+          w = indent
+        }
+        cut = -1
+      }
+      if (t === ' ' && w > indent) cut = cur.length
+      cur += t
+      w += cw
+    }
+    out.push(cur)
+    return out
+  }
+  // 마크다운 한 줄 안: `코드` 색, **굵게**, *기울임*, [글](주소)
+  function mdInline(t, light) {
+    const code = `${CSI}38;5;${light ? 25 : 117}m`
+    return t
+      .replace(/`([^`]+)`/g, (_, c) => `${code}${c}${CSI}39m`)
+      .replace(/\*\*([^*]+)\*\*/g, `${CSI}1m$1${CSI}22m`)
+      .replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?!\w)/g, `$1${CSI}3m$2${CSI}23m`)
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, `${CSI}4m$1${CSI}24m ${CSI}2m($2)${CSI}22m`)
+  }
+  // 마크다운 글 → 줄들 (제목은 굵게, 코드 묶음은 다른 색, 인용은 │, 구분선은 ─)
+  function mdBlock(text, light) {
+    const out = []
+    let fence = false
+    for (const raw of String(text).replace(/\r/g, '').split('\n')) {
+      if (/^\s*```/.test(raw)) { fence = !fence; continue }
+      if (fence) { out.push(`${CSI}38;5;${light ? 238 : 250}m${raw}${CSI}39m`); continue }
+      let m
+      if ((m = /^(#{1,6})\s+(.*)$/.exec(raw))) out.push(`${CSI}1m${mdInline(m[2], light)}${CSI}22m`)
+      else if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(raw)) out.push(`${CSI}2m${'─'.repeat(40)}${CSI}22m`)
+      else if (/^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(raw)) out.push(`${CSI}2m${raw.replace(/[-:]/g, '─')}${CSI}22m`)
+      else if ((m = /^\s*>\s?(.*)$/.exec(raw))) out.push(`${CSI}2m│${CSI}22m ${mdInline(m[1], light)}`)
+      else out.push(mdInline(raw, light))
+    }
+    return out
+  }
+  // 대화 기록 → 터미널 글 (줄은 \r\n). cols 칸에 맞춰 나눈다
+  function logText(d, pend, cols, light) {
+    const L = []
+    const band = `${CSI}48;5;${light ? 254 : 237}m`
+    const dim = (t) => `${CSI}2m${t}${CSI}22m`
+    const push = (lines) => { if (L.length) L.push(''); L.push(...lines) }
+    const wrapAll = (lines, first, rest) => lines.flatMap((l, i) => wrapAnsi((i === 0 ? first : rest) + l, cols - 1, visWidth(rest)))
+    // 내 말: 줄 끝까지 띠 (\x1b[K 로 그 줄 나머지를 띠 색으로)
+    const mine = (text, note) => wrapAll(String(text).replace(/\r/g, '').split('\n'), '❯ ', '  ')
+      .map((l, i, a) => `${band}${l}${i === a.length - 1 && note ? ` ${dim(note)}` : ''}${CSI}K${CSI}0m`)
+    const ev = d.events || []
+    for (let i = 0; i < ev.length; i++) {
+      const e = ev[i]
+      const text = String(e.text ?? '')
+      if (e.kind === 'user' || e.kind === 'app' || e.kind === 'command') push(mine(text))
+      else if (e.kind === 'text' || e.kind === 'result') push(wrapAll(mdBlock(text, light), '⏺ ', '  '))
+      else if (e.kind === 'tool') {
+        const sp = text.indexOf(' ')
+        let name = sp < 0 ? text : text.slice(0, sp)
+        const arg = sp < 0 ? '' : text.slice(sp + 1).replace(/\s+/g, ' ').trim()
+        const mcp = /^mcp__(.+?)__(.+)$/.exec(name)
+        if (mcp) name = `${mcp[1]} · ${mcp[2]}`
+        const lines = [`⏺ ${CSI}1m${name}${CSI}22m${arg ? `(${cutW(arg, Math.max(16, cols - visWidth(name) - 6))})` : ''}`]
+        // 바로 뒤에 오는 그 도구의 결과: 앞 3줄과 남은 줄 수
+        const r = ev[i + 1]?.kind === 'tool_result' ? ev[++i] : null
+        if (r) {
+          const rl = String(r.text ?? '').replace(/\r/g, '').replace(/\t/g, '  ').split('\n')
+          while (rl.length && !rl[rl.length - 1].trim()) rl.pop()
+          const shown = rl.slice(0, 3).map((l, k) => `${k ? '     ' : '  ⎿  '}${cutW(l, cols - 6)}`)
+          if (!rl.length) shown.push('  ⎿  (결과 없음)')
+          if (rl.length > 3) shown.push(`     … +${rl.length - 3} lines`)
+          lines.push(...shown.map((l) => (r.ok === false ? `${CSI}31m${l}${CSI}39m` : dim(l))))
+        }
+        push(lines)
+      } else if (e.kind === 'tool_result') push([dim(`  ⎿  ${cutW(text.replace(/\s+/g, ' '), cols - 6)}`)])
+      else if (e.kind === 'cmdout') push(wrapAll(mdBlock(text, light), '  ⎿  ', '     ').map(dim))
+      else if (e.kind === 'peer') push(wrapAll(text.split('\n'), `${CSI}33m✉${CSI}39m `, '  '))
+      else push(wrapAll(text.split('\n'), '', '').map(dim))
+    }
+    for (const p of pend || []) push(mine(p.text, p.state === 'failed' ? `(${p.error || '못 보냄'})` : p.state === 'sending' ? '(보내는 중…)' : '(보냄)'))
+    if (!L.length) L.push(dim(d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.'))
+    return L.join('\r\n')
+  }
+  // 대화창처럼(일반 글꼴)이면 칸을 맞춰야 하는 줄(선·블록 글자·줄 번호 코드)만 빼고 다 푼다
+  function logFreeLines(T) {
+    const b = T.buffer.active
+    const out = []
+    for (let i = 0; i < T.rows; i++) {
+      const l = b.getLine(b.viewportY + i)?.translateToString(true) || ''
+      if (l.trim() && !KEEP_GRID.test(l)) out.push(i)
+    }
+    return out
+  }
+  function mkLogTerm() {
+    const { h } = HF
+    const inner = h('div', { class: 'stermx' })
+    const box = h('div', { class: 'sterm slog' }, inner)
+    if (!window.Terminal || !window.FitAddon) return { box, render() {}, dispose() {}, focus() {} }
+    const T = new window.Terminal({ ...lookOpts(termLook()), disableStdin: true, cursorBlink: false, scrollback: 20000 })
+    const fit = new window.FitAddon.FitAddon()
+    T.loadAddon(fit)
+    const me = { box, T, gone: false, last: null, text: null, ro: null }
+    terms.add(me)
+    const { gpu, free } = renderKit(me, T, inner, logFreeLines)
+    const refit = () => { try { if (inner.clientWidth > 0 && inner.clientHeight > 0) fit.fit() } catch { /* 숨겨진 동안 */ } }
+    // 글이 바뀔 때만 다시 쓴다. 맨 아래를 보고 있었으면 계속 맨 아래, 아니면 읽던 자리(아래에서부터 같은 줄 수)
+    const draw = () => {
+      if (!me.last || !T.cols || me.gone || !T.element) return
+      const text = logText(me.last.d, me.last.pend, T.cols, termLook().light)
+      if (text === me.text) return
+      me.text = text
+      const b = T.buffer.active
+      const fromBottom = b.baseY - b.viewportY
+      T.reset()
+      T.write(`${CSI}?25l${text}`, () => { if (fromBottom <= 1) T.scrollToBottom(); else T.scrollToLine(Math.max(0, T.buffer.active.baseY - fromBottom)) })
+    }
+    me.render = (d, pend) => { me.last = { d, pend }; draw() }
+    T.onResize(() => { me.text = null; draw() })
+    me.restyle = (l) => { gpu(l.font === 'mono'); Object.assign(T.options, lookOpts(l)); refit(); me.text = null; draw(); free() }
+    me.focus = () => {}
+    me.dispose = () => {
+      terms.delete(me)
+      me.gone = true
+      try { me.ro?.disconnect() } catch { /* 이미 */ }
+      try { T.dispose() } catch { /* 이미 */ }
+    }
+    faceReady.then(() => requestAnimationFrame(() => {
+      if (me.gone) return
+      T.open(inner)
+      gpu(termLook().font === 'mono')
+      refit()
+      me.ro = new ResizeObserver(refit)
+      me.ro.observe(inner)
+      draw()
+    }))
+    return me
+  }
+  // 한 칸 보기의 대화 기록 터미널 (세션을 바꾸면 새로)
+  let ltv = null
+  function logView(sid) {
+    if (ltv?.sid === sid) return ltv
+    logDetach()
+    ltv = mkLogTerm()
+    ltv.sid = sid
+    return ltv
+  }
+  function logDetach() {
+    if (!ltv) return
+    ltv.dispose()
+    ltv = null
   }
 
   // ── 터미널 키 입력: Mac 에서 기대하는 키와 Mac 앱 창의 한글 입력 ──
@@ -3025,6 +3233,7 @@ window.HFViews = (() => {
     lay.zoom = -1
     if (multi()) {
       termDetach()
+      logDetach()
       // 칸 채우기: 전에 두었던 세션과 지금 보던 세션, 남는 칸은 앱 터미널에서 도는 다른 세션으로
       const n = layInfo().names.length
       let panes = lay.panes.filter(Boolean)
@@ -3051,7 +3260,7 @@ window.HFViews = (() => {
   }
 
   function disposePanes() {
-    for (const p of lay.els) p.term?.dispose()
+    for (const p of lay.els) { p.term?.dispose(); p.lt?.dispose() }
     lay.els = []
     lay.splits = []
     lay.built = ''
@@ -3189,9 +3398,12 @@ window.HFViews = (() => {
         h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
     }
     // 본문: 앱 터미널 화면, 대화(말풍선+입력창), 또는 안내
-    const sig = JSON.stringify([sid, mode, termId, !!x])
+    const lo = mode === 'chat' && outside(x)
+    const sig = JSON.stringify([sid, mode, termId, !!x, lo])
     if (sig === p.sig) { if (mode === 'chat') renderPaneChat(p); return }
     p.sig = sig
+    p.body.classList.toggle('chatterm', lo)
+    if (!lo) { p.lt?.dispose(); p.lt = null }
     if (mode === 'term') {
       p.chat = null
       p.body.classList.remove('pchat')
@@ -3205,7 +3417,11 @@ window.HFViews = (() => {
       if (!p.chat || p.chat.sid !== sid) p.chat = paneChat(p, i, sid)
       const el = chatShell(p.chat)
       p.body.classList.add('pchat')
-      p.body.replaceChildren(el.msgs, el.asks, el.form)
+      if (lo) {
+        if (!p.lt) p.lt = mkLogTerm()
+        p.lt.text = null
+        p.body.replaceChildren(p.lt.box, el.asks, el.form)
+      } else p.body.replaceChildren(el.msgs, el.asks, el.form)
       el.ta.value = sst.drafts[sid] || ''
       renderPaneChat(p)
       return
@@ -3232,7 +3448,7 @@ window.HFViews = (() => {
     if (!c.data) { if (!c.el.msgs.childElementCount) c.el.msgs.replaceChildren(HF.h('p', { class: 'sempty' }, '불러오는 중…')); return }
     const d = c.data
     const termId = d.term || null
-    renderChatBody(c, d)
+    renderChatBody(c, d, p.lt || null)
     // 여러 칸에서는 끝난 세션의 모델·effort 고르기를 접어 둔다 (한 칸 보기에서)
     c.el.opts.hidden = true
   }

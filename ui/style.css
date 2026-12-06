@@ -568,6 +568,19 @@ pre.upstream { margin: 6px 0 0; padding: 10px 12px; border-radius: 10px; backgro
 .sterm { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #141517; border-radius: 0 0 16px 16px; padding: 10px 10px 8px 18px; }
 .stermx { flex: 1; min-height: 0; }
 .stermnote { margin: 8px 4px 2px; color: #f3c9b3; font-size: 13.5px; }
+/* 밖의 터미널 세션의 대화 화면: 터미널과 같은 바탕, 입력창도 같은 색 */
+.slog { border-radius: 0; }
+.pbody.chatterm { background: #141517; }
+.chatterm .scomp { background: #141517; border-top: 1px solid #2b2d33; border-radius: 0 0 16px 16px; }
+.pbody.chatterm .scomp { border-radius: 0; }
+.chatterm .scomp textarea { background: #1d1f23; color: #eceef1; border-color: #3a3d44; font-family: ui-monospace, "SF Mono", Menlo, "Apple SD Gothic Neo", monospace; }
+.chatterm .scomp textarea::placeholder { color: #8f949b; }
+.chatterm .scomp .btn { background: #eceef1; color: #141517; border-color: #eceef1; }
+.chatterm .shint, .chatterm .sopt span { color: #8f949b; }
+body.tlight .pbody.chatterm, body.tlight .chatterm .scomp { background: #fff; border-top-color: var(--line2); }
+body.tlight .chatterm .scomp textarea { background: #fff; color: var(--ink); border-color: #8d9299; }
+body.tlight .chatterm .scomp .btn { background: var(--ink); color: #fff; border-color: var(--ink); }
+body.tlight .chatterm .shint, body.tlight .chatterm .sopt span { color: var(--ink3); }
 /* 밝은 바탕 (설정 → 터미널 글자): 대화 보기처럼 흰 터미널 */
 body.tlight .sterm { background: #fff; }
 body.tlight .stermnote { color: #b4471f; }
