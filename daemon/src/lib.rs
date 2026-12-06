@@ -1353,6 +1353,22 @@ fn restore_terms(st: &AppState) {
         if !std::path::Path::new(&k.folder).is_dir() {
             continue;
         }
+        if k.agent == "shell" {
+            // 셸 터미널: 같은 폴더에서 새 셸로
+            if st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
+                st.terms.release(&k.sid);
+                continue;
+            }
+            let r = st.terms.start(TermStart { folder: &k.folder, program: &login_shell(), args: &["-l".to_string()], title: "터미널", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "shell" });
+            match r {
+                Ok(id) => {
+                    st.terms.release(&k.sid);
+                    eprintln!("앱 터미널 다시 엶 (셸): {} → {id}", k.folder)
+                }
+                Err(e) => eprintln!("셸을 다시 열지 못함 {}: {e}", k.folder),
+            }
+            continue;
+        }
         if k.agent == "codex" {
             // Codex: 적어 둔 Codex 대화로 (Codex 대화 기록은 Codex 가 들고 있다)
             let Some(codex) = which("codex") else { continue };
@@ -1740,6 +1756,14 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
             if let Some(t) = term.as_ref().filter(|t| t.agent == "codex") {
                 return codex_activity(&st, t, &q.sid, q.max.unwrap_or(40).clamp(1, 300));
             }
+            // 셸 터미널: 대화 기록 없이 터미널만
+            if let Some(t) = term.as_ref().filter(|t| t.agent == "shell") {
+                return json!({
+                    "sid": q.sid, "live": true, "status": "idle", "group": "idle", "term": t.id, "agent": "shell",
+                    "bg_id": null, "app": TERM_APP, "kind": "interactive", "cwd": t.folder, "folder": t.folder,
+                    "title": shell_title(&st, &q.sid, t), "model": null, "effort": null, "events": [],
+                });
+            }
             let status = agent
                 .as_ref()
                 .and_then(|s| s["status"].as_str().filter(|x| !x.is_empty()).or_else(|| s["state"].as_str()))
@@ -1812,15 +1836,20 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     continue;
                 }
                 let status = a.and_then(|a| a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str())).unwrap_or("").to_string();
-                let title = if t.agent == "codex" {
+                let title = if t.agent == "shell" {
+                    shell_title(&st, &sid, &t)
+                } else if t.agent == "codex" {
                     codex_title(&st, &sid, &t)
                 } else {
                     let title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
                     if title.is_empty() { a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string() } else { title }
                 };
-                let group = screen_group(&st, &t, fleet_core::live::group(&status));
+                // 셸은 일하는 중·묻는 중을 알 수 없어 늘 쉬는 중으로
+                let group = if t.agent == "shell" { "idle" } else { screen_group(&st, &t, fleet_core::live::group(&status)) };
                 // 어떤 모델인지 (칸 위 띠에 보인다): Claude Code 는 대화 기록의 마지막 답, Codex 는 그 대화의 설정
-                let (model, model_name, effort) = if t.agent == "codex" {
+                let (model, model_name, effort) = if t.agent == "shell" {
+                    (Value::Null, Value::Null, Value::Null)
+                } else if t.agent == "codex" {
                     let info = t.thread.as_deref().and_then(|th| st.codex.cached(th)).unwrap_or(Value::Null);
                     let name = info["model"].as_str().and_then(|m| codex_models().into_iter().find(|x| x["id"] == m)).map(|x| x["name"].clone());
                     (info["model"].clone(), name.unwrap_or(Value::Null), info["reasoningEffort"].clone())
@@ -2114,9 +2143,51 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 앱 터미널에서 claude 띄우기: 새 세션은 --session-id <새 번호>, 이어 열기는 --resume <세션 id>, 첫 마디는 인자로
+/// 로그인 셸 ($SHELL, 없으면 zsh)
+fn login_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| std::path::Path::new(s).is_file()).unwrap_or_else(|| "/bin/zsh".into())
+}
+
+/// 셸 터미널의 제목: 사람이 붙인 이름, 없으면 "터미널 · 폴더"
+fn shell_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
+    st.db.my_title(sid).filter(|x| !x.trim().is_empty()).unwrap_or_else(|| {
+        format!("터미널 · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(""))
+    })
+}
+
+/// 앱 터미널에서 셸만 연다 (Claude Code·Codex 없이). 세션 번호는 이 앱이 붙인다 (목록·화면에서 찾으려고).
+/// 앱을 다시 켜면 같은 폴더에서 새 셸로 다시 연다 (그 안에서 돌던 것은 이어지지 않음)
+fn open_shell(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    let f = b.folder.as_deref().map(str::trim).unwrap_or("");
+    if f.is_empty() {
+        return Err("폴더를 골라 주세요".into());
+    }
+    let p = expand(f);
+    if !p.is_dir() {
+        return Err(format!("폴더가 없어요: {f}"));
+    }
+    let folder = p.to_string_lossy().into_owned();
+    let sid = fleet_core::host::new_sid();
+    let id = st.terms.start(TermStart {
+        folder: &folder,
+        program: &login_shell(),
+        args: &["-l".to_string()],
+        title: "터미널",
+        sid: Some(&sid),
+        cols: b.cols.unwrap_or(100),
+        rows: b.rows.unwrap_or(30),
+        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra: Vec::new(), agent: "shell".into(), thread: None }),
+        agent: "shell",
+    })?;
+    Ok(json!({ "id": id, "sid": sid }))
+}
+
 fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     if b.agent.as_deref() == Some("codex") {
         return open_codex(st, b);
+    }
+    if b.agent.as_deref() == Some("shell") {
+        return open_shell(st, b);
     }
     {
         {
@@ -2269,7 +2340,10 @@ fn to_terminal(st: &AppState, id: &str, app: &str) -> Result<Value, String> {
     let extra = keep.as_ref().map(|k| k.extra.clone()).unwrap_or_default();
     let folder = info.folder.clone();
     // 밖의 터미널에서 이어 열 명령 (PATH 가 달라도 되게 실행 파일은 절대 경로로)
-    let (cmd, sid) = if info.agent == "codex" {
+    let (cmd, sid) = if info.agent == "shell" {
+        // 셸 터미널: 같은 폴더에서 셸만
+        (vec![login_shell(), "-l".to_string()], info.sid.clone().unwrap_or_default())
+    } else if info.agent == "codex" {
         let codex = which("codex").ok_or("Codex 를 찾지 못했어요")?;
         let mut cmd = vec![codex];
         // Codex 대화 id 가 있으면 그 대화로, 아직 한 마디도 안 했으면 새 대화로
@@ -2305,7 +2379,7 @@ fn to_terminal(st: &AppState, id: &str, app: &str) -> Result<Value, String> {
     if st.terms.info(id).is_some_and(|t| t.alive) {
         return Err("앱 터미널이 닫히지 않았어요. 잠시 뒤 다시 해 주세요".into());
     }
-    if info.agent != "codex" {
+    if info.agent == "claude" {
         // Claude Code 세션 목록에서 빠질 때까지 (길어야 5초)
         for _ in 0..10 {
             st.live.refresh();
@@ -3256,6 +3330,11 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
             let title = b.title.split_whitespace().collect::<Vec<_>>().join(" ");
             if title.is_empty() {
                 return Err("새 이름을 적어 주세요".into());
+            }
+            // 셸 터미널: 셸에 글을 치면 명령이 되므로 이 앱의 이름으로만
+            if t.agent == "shell" {
+                st.db.set_title(&b.sid, &title)?;
+                return Ok(json!({ "title": title, "via": "app" }));
             }
             type_into(&st, &t, &format!("/rename {title}"))?;
             return Ok(json!({ "title": title, "via": "term" }));

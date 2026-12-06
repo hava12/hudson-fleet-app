@@ -1164,12 +1164,14 @@ window.HFViews = (() => {
   // ── 세션에 요청: 고른 세션이 이어서 한다 (claude --bg --resume) ──
   // 이름 바꾸기: Claude Code 의 세션 이름 하나를 앱·터미널 제목·/resume 목록이 같이 쓴다.
   // 끝난 세션은 앱에서 바꾸고, 열린 세션은 밖에서 바꿀 수 없어 그 창에서 /rename 하도록 안내한다 (바꾸면 앱에도 바로 보임)
-  async function renameSession(sid, cur, live, after) {
+  async function renameSession(sid, cur, live, after, shell = false) {
     if (live) {
       await HF.ask({ title: '열린 세션의 이름 바꾸기', body: `열린 세션은 밖에서 이름을 바꿀 수 없어요.\n그 세션 창(Ghostty 등)에서 아래처럼 치면 터미널 제목과 이 앱의 이름이 함께 바뀌어요.\n\n/rename 새 이름\n\n지금 이름: ${cur || '없음'}`, ok: '확인' })
       return
     }
-    const r = await HF.ask({ title: '세션 이름 바꾸기', body: 'Claude Code 의 세션 이름을 바꿔요 (/rename 과 같아요). 다음에 이 세션을 열면 터미널 제목과 /resume 목록에도 이 이름이 보여요.', ok: '바꾸기', fields: [{ label: '이름', value: cur }] })
+    const r = await HF.ask(shell
+      ? { title: '터미널 이름 바꾸기', body: '이 앱에서 보이는 이름만 바꿔요 (셸에는 아무것도 치지 않아요).', ok: '바꾸기', fields: [{ label: '이름', value: cur }] }
+      : { title: '세션 이름 바꾸기', body: 'Claude Code 의 세션 이름을 바꿔요 (/rename 과 같아요). 다음에 이 세션을 열면 터미널 제목과 /resume 목록에도 이 이름이 보여요.', ok: '바꾸기', fields: [{ label: '이름', value: cur }] })
     if (!r) return
     try { const q = await HF.api('/api/title', { sid, title: r[0] }); HF.toast(`이름을 "${q.title}" 로 바꿨어요`); after?.() } catch (e) { HF.toast(e.message) }
   }
@@ -1619,6 +1621,7 @@ window.HFViews = (() => {
   // 왼쪽 세션 목록의 LLM 표시: "Claude Opus 5.5" / "Codex GPT-5.5"
   // 세션 목록의 에이전트 표시: Claude · GPT 만 (모델 이름은 마우스를 올리면)
   const agentTag = (x) => {
+    if (x?.agent === 'shell') return HF.h('span', { class: 'stag ag-shell', title: '셸만 연 앱 터미널 (Claude Code 없이)' }, '터미널')
     const codex = x?.agent === 'codex'
     return HF.h('span', { class: `stag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` }, codex ? 'GPT' : 'Claude')
   }
@@ -1925,10 +1928,12 @@ window.HFViews = (() => {
     let presets = await loadPresets()
     let pick = store.get('spreset', '')
     if (!presets.some(ok)) {
-      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요.', '만들고 계속')
-      if (!id) return
-      presets = await loadPresets()
-      pick = id
+      // 프리셋이 없으면 먼저 만들게 한다. 안 만들면(취소) 프리셋이 필요 없는 "터미널만" 으로 창을 연다
+      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요. (터미널만 열려면 취소)', '만들고 계속')
+      if (id) {
+        presets = await loadPresets()
+        pick = id
+      } else pick = '__shell__'
     }
     const home = st.graph?.home || folders.map((f) => f.match(/^\/Users\/[^/]+/)?.[0]).find(Boolean)
     let dlg = $('newsess-dlg')
@@ -1938,6 +1943,8 @@ window.HFViews = (() => {
       // 프리셋 편집 창이 위에 떠 있을 때 Esc 는 그 창만 닫는다
       dlg.addEventListener('cancel', (e) => { if ($('ask')?.open) e.preventDefault() })
     }
+    // "터미널만": 프리셋 대신 고르면 Claude Code·Codex 없이 로그인 셸만 연다
+    const SHELL = '__shell__'
     const sel = h('select', { id: 'nsp-preset', 'aria-describedby': 'nsp-sum', onchange: () => { pick = sel.value; drawSum() } })
     const sum = h('small', { class: 'ask-note', id: 'nsp-sum' })
     const editBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
@@ -1949,17 +1956,21 @@ window.HFViews = (() => {
     const textIn = h('textarea', { id: 'nsp-text', rows: 3, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' })
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
     const startBtn = h('button', { class: 'btn', type: 'submit' }, '시작')
+    const textField = h('label', { class: 'ask-field', for: 'nsp-text' }, h('span', {}, '첫 마디 (선택)'), textIn)
     const drawSum = () => {
+      const shell = pick === SHELL
       const p = presets.find((x) => x.id === pick)
-      sum.textContent = p ? presetLine(p, o) : ''
+      sum.textContent = shell ? '로그인 셸(zsh)만 열어요. 그 안에서 claude 나 codex 를 치면 그때부터 세션이에요.' : p ? presetLine(p, o) : ''
       editBtn.disabled = !p
-      startBtn.disabled = !p || !ok(p)
+      startBtn.disabled = !shell && (!p || !ok(p))
+      textField.hidden = shell
     }
     const drawSel = () => {
-      if (!presets.some((p) => p.id === pick && ok(p))) pick = presets.find(ok)?.id || ''
+      if (pick !== SHELL && !presets.some((p) => p.id === pick && ok(p))) pick = presets.find(ok)?.id || ''
       const opt = (p) => h('option', { value: p.id, selected: p.id === pick || null, disabled: !ok(p) || null }, ok(p) ? p.name : `${p.name} (${o.ag[p.agent]?.name || p.agent} 설치 안 됨)`)
       const groups = agents.filter((a) => presets.some((p) => p.agent === a.id))
-      sel.replaceChildren(...(groups.length > 1 ? groups.map((a) => h('optgroup', { label: a.name }, presets.filter((p) => p.agent === a.id).map(opt))) : presets.map(opt)))
+      sel.replaceChildren(...(groups.length > 1 ? groups.map((a) => h('optgroup', { label: a.name }, presets.filter((p) => p.agent === a.id).map(opt))) : presets.map(opt)),
+        h('optgroup', { label: '터미널' }, h('option', { value: SHELL, selected: pick === SHELL || null }, '터미널만 (Claude Code 없이)')))
       drawSum()
     }
     const reload = async (select) => { presets = await loadPresets(); if (select) pick = select; drawSel() }
@@ -1972,6 +1983,17 @@ window.HFViews = (() => {
       const p = presets.find((x) => x.id === pick)
       const folder = folderIn.value.trim()
       const fail = (m) => { err.textContent = m; err.hidden = false }
+      if (pick === SHELL) {
+        if (!folder) { folderIn.focus(); return fail('폴더를 골라 주세요') }
+        startBtn.disabled = true
+        try {
+          const q = await HF.api('/api/term/start', { agent: 'shell', folder })
+          store.set('spreset', SHELL)
+          dlg.close()
+          HF.go(`#session-${q.sid}`)
+        } catch (e2) { fail(e2.message); startBtn.disabled = false }
+        return
+      }
       if (!p) return fail('프리셋을 골라 주세요')
       if (!folder) { folderIn.focus(); return fail('폴더를 골라 주세요') }
       const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
@@ -1988,7 +2010,7 @@ window.HFViews = (() => {
       h('label', { class: 'ask-field', for: 'nsp-preset' }, h('span', {}, '프리셋'), h('div', { class: 'ask-row nsp-prow' }, sel, editBtn, newBtn), sum),
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
         h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) })))),
-      h('label', { class: 'ask-field', for: 'nsp-text' }, h('span', {}, '첫 마디 (선택)'), textIn),
+      textField,
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
     dlg.replaceChildren(form)
@@ -2129,12 +2151,12 @@ window.HFViews = (() => {
     if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, d.agent, x.waiting_on, x.serving, fileCounts[sst.sid]])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
-        h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
+        d.agent === 'shell' ? h('span', { class: 'agchip ag-shell' }, '터미널') : h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
         gpill2(d.live ? (d.group === 'work' && x.waiting_on ? 'inner' : d.group) : 'closed'),
         d.live ? innerText(x).map((t) => h('span', { class: 'sub' }, t)) : null,
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
-        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }) }, '이름 바꾸기'),
-        filesBtn(sst.sid, 'btn quiet sm hfiles'),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }, d.agent === 'shell') }, '이름 바꾸기'),
+        d.agent === 'shell' ? null : filesBtn(sst.sid, 'btn quiet sm hfiles'),
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
@@ -2146,7 +2168,7 @@ window.HFViews = (() => {
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId ? lookCtl() : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
-          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
+          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
@@ -2194,7 +2216,7 @@ window.HFViews = (() => {
     const asks = (hp.asks || []).filter((a) => askActive(a) || (!dismissed.has(a.id) && nowS - (a.done || a.created) < 900)).slice(0, 4)
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
     // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
-    const canOwn = d.kind !== 'auto' && (d.live || links.length)
+    const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && (d.live || links.length)
     const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
     // 걸린 시간은 글자만 바꾼다 (통째로 다시 그리면 크게 본 그림이 작아진다)
     const times = () => { for (const t of box.querySelectorAll('[data-from]')) t.textContent = mmss((Number(t.dataset.to) || Date.now() / 1000) - Number(t.dataset.from)) }
