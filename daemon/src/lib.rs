@@ -1674,6 +1674,7 @@ mod outterm_tests {
         assert!(body.starts_with("#!/bin/zsh -l\n"));
         assert!(body.contains("cd -- '/tmp/my '\\''dir'\\''' || exit 1"), "{body}");
         assert!(body.contains("exec '/bin/claude' '--resume' 's-1'"), "{body}");
+        assert!(body.contains("\nunset CLAUDECODE CLAUDE_PID ") && body.contains(" CLAUDE_CODE_CHILD_SESSION "), "{body}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2360,7 +2361,10 @@ fn open_in_terminal(app: &str, folder: &str, cmd: &[String], data_dir: &std::pat
     let name: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
     let file = dir.join(format!("{}.command", if name.is_empty() { "session".to_string() } else { name }));
     let line = cmd.iter().map(|w| sh_word(w)).collect::<Vec<_>>().join(" ");
-    let body = format!("#!/bin/zsh -l\n# hudson-fleet [터미널로 옮기기]\ncd -- {} || exit 1\nclear\nexec {line}\n", sh_word(folder));
+    // 터미널 앱이 Claude Code 세션의 환경을 가진 채 켜져 있었으면 새 창도 그 환경을 물려받으므로 파일에서 한 번 더 지운다
+    // (남으면 이어 연 Claude Code 가 자식 세션으로 여겨져 열린 세션 목록에 오르지 않음)
+    let unset = fleet_core::runner::SESSION_VARS.join(" ");
+    let body = format!("#!/bin/zsh -l\n# hudson-fleet [터미널로 옮기기]\nunset {unset}\ncd -- {} || exit 1\nclear\nexec {line}\n", sh_word(folder));
     std::fs::write(&file, body).map_err(|e| format!("파일을 만들지 못했어요: {e}"))?;
     {
         use std::os::unix::fs::PermissionsExt;
