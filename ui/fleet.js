@@ -1617,12 +1617,14 @@ window.HFViews = (() => {
     x?.live && x.serving ? `부탁 처리 중 (${short(x.serving.owner || '', 20)})` : null,
   ].filter(Boolean)
   // 왼쪽 세션 목록의 LLM 표시: "Claude Opus 5.5" / "Codex GPT-5.5"
+  // 세션 목록의 에이전트 표시: Claude · GPT 만 (모델 이름은 마우스를 올리면)
   const agentTag = (x) => {
     const codex = x?.agent === 'codex'
-    const model = x?.model ? x.model_name || modelName(x.model) : ''
-    return HF.h('span', { class: `stag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` },
-      codex ? 'Codex' : 'Claude', model ? HF.h('span', { class: 'stag-m' }, model) : null)
+    return HF.h('span', { class: `stag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` }, codex ? 'GPT' : 'Claude')
   }
+  // 앱 밖의 터미널(Ghostty·Terminal 등)에서 열린 세션: 목록에 따로 표시 (앱 터미널·앱 세션·뒤에서 도는 세션은 아님)
+  const outside = (x) => !!(x?.live && !x.term && x.kind !== 'app' && x.kind !== 'background' && x.app && x.app !== '앱 터미널')
+  const whereTag = (x) => (outside(x) ? HF.h('span', { class: 'swhere', title: `앱 밖의 ${x.app}에서 열린 세션이에요. 앱에서는 대화로 보고, 말은 메시지로 보내요` }, `↗ ${x.app}`) : null)
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
 
@@ -1646,8 +1648,8 @@ window.HFViews = (() => {
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
-      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.live
-        ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
+      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.live ? whereTag(x) : null, x.live
+        ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : outside(x) ? null : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
     const live0 = list.filter((x) => x.live)
