@@ -101,6 +101,11 @@ fn hooks(app: &AppHandle) -> Hooks {
 }
 
 fn main() {
+    // 앱 서버가 `term-hold <spec>` 으로 띄우면 창 없이 터미널 지기로만 돈다 (앱 터미널 하나를 앱과 따로 든다)
+    if std::env::args().nth(1).as_deref() == Some("term-hold") {
+        let spec = std::env::args().nth(2).unwrap_or_default();
+        std::process::exit(hudson_fleet::term_hold_main(&spec));
+    }
     // Claude Code 훅이 `hook prompt` 로 부르면 창 없이 그 세션의 도우미만 알리고 끝난다
     if std::env::args().nth(1).as_deref() == Some("hook") {
         let which = std::env::args().nth(2).unwrap_or_default();

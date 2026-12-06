@@ -131,6 +131,11 @@ type S = State<Arc<AppState>>;
 /// Claude Code 세션이 설치 스크립트로 앱을 다시 켜면 앱이 그 세션의 환경을 물려받는데, 그대로 두면 앱이 띄우는 프로그램
 /// (open 으로 연 터미널의 Claude Code 등)이 그 세션의 자식 세션으로 여겨져 열린 세션 목록에 오르지 않는다.
 /// 앱·서버로 켤 때만, 다른 스레드가 생기기 전에 한 번 부른다 (mcp·hook 은 그 세션을 찾는 데 이 값을 쓰므로 부르지 않는다)
+/// 터미널 지기 (`<앱> term-hold <spec>`): Mac 앱 실행 파일이 부른다
+pub fn term_hold_main(spec: &str) -> i32 {
+    fleet_core::term_hold::run(spec)
+}
+
 pub fn forget_session_env() {
     for v in fleet_core::runner::SESSION_VARS {
         // SAFETY: 앱이 막 켜져 이 환경을 읽는 다른 스레드가 아직 없을 때 부른다
@@ -238,8 +243,12 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
-    // 앱 터미널: 다시 켤 때 이어 열 세션을 기록 폴더의 terms.json 에 적어 둔다
-    let terms = Arc::new(Terms::with_keep_file(cfg.data_dir.join("terms.json")));
+    // 앱 터미널: 터미널마다 따로 도는 터미널 지기가 든다 (앱을 다시 켜거나 새로 깔아도 이어 돈다).
+    // 다시 켤 때 이어 열 세션은 기록 폴더의 terms.json, 살아 있는 지기 목록은 live-terms.json
+    let terms = Arc::new(match std::env::current_exe() {
+        Ok(exe) => Terms::with_holders(cfg.data_dir.join("terms.json"), fleet_core::term::Holders { exe, sock_dir: holder_dir(&cfg.data_dir), live_file: cfg.data_dir.join("live-terms.json") }),
+        Err(_) => Terms::with_keep_file(cfg.data_dir.join("terms.json")),
+    });
     let presets = fleet_core::preset::Presets::new(&cfg.data_dir);
     let helpers = helper::Helpers::new(&cfg.data_dir);
     let state = Arc::new(AppState {
@@ -586,6 +595,8 @@ async fn status(State(st): S) -> Json<Value> {
     let s = st.clock.status();
     Json(json!({
         "version": s.version,
+        // 앱 터미널을 터미널 지기가 드는지 (설치할 때 앱 터미널 세션이 끊기지 않으니 기다리지 않아도 됨)
+        "term_holders": st.terms.held(),
         "started_at": s.started_at,
         "uptime_secs": s.uptime_secs,
         "jobs_dir": st.jobs_dir,
@@ -1341,7 +1352,25 @@ fn codex_activity(st: &AppState, t: &TermInfo, sid: &str, max: usize) -> Value {
 
 /// 앱이 켜질 때: terms.json 에 남은 세션(앱이 꺼져서 끝난 앱 터미널 세션)을 `claude --resume` 으로 다시 연다.
 /// 대화 기록이 없거나 이미 다른 곳에서 열린 세션은 건너뛴다
+/// 터미널 지기의 소켓 폴더: 기록 폴더의 terms/ (소켓 경로가 너무 길면(맥은 104바이트까지) 나만 쓰는 임시 폴더에 기록 폴더마다 하나)
+fn holder_dir(data: &std::path::Path) -> PathBuf {
+    let d = data.join("terms");
+    if d.join("t0000000000000000.sock").as_os_str().len() < 100 {
+        return d;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data.as_os_str().as_encoded_bytes() {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    std::env::temp_dir().join(format!("hf-{:x}", h & 0xffff_ffff))
+}
+
 fn restore_terms(st: &AppState) {
+    // 먼저 지난번 서버가 든 터미널 지기들에 다시 붙는다 (그 세션들은 아래에서 다시 열지 않는다)
+    let adopted = st.terms.adopt_all();
+    if !adopted.is_empty() {
+        eprintln!("터미널 지기에 다시 붙음: {}개", adopted.len());
+    }
     let kept = st.terms.kept();
     if kept.is_empty() {
         return;

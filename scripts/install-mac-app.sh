@@ -72,14 +72,16 @@ def get(path):
     with urllib.request.urlopen(req, timeout=5) as r:
         return json.load(r)
 try:
-    sessions, runs = get("/api/sessions"), get("/api/runs")
+    sessions, runs, status = get("/api/sessions"), get("/api/runs"), get("/api/status")
 except urllib.error.URLError as e:
     print("" if isinstance(e.reason, ConnectionRefusedError) else f"앱 상태를 읽지 못함 ({e.reason})")
     sys.exit()
 except Exception as e:
     print(f"앱 상태를 읽지 못함 ({type(e).__name__}: {e})")
     sys.exit()
-busy = [(x.get("title") or x["sid"][:8]) for x in sessions if (x.get("term") or x.get("kind") == "app") and x.get("group") in ("work", "wait")]
+# 앱 터미널을 터미널 지기가 드는 판이면 앱을 다시 켜도 앱 터미널 세션이 이어지므로 기다리지 않는다 (앱 세션·Job 실행만)
+held = bool(status.get("term_holders"))
+busy = [(x.get("title") or x["sid"][:8]) for x in sessions if ((x.get("term") and not held) or x.get("kind") == "app") and x.get("group") in ("work", "wait")]
 busy += [f"Job 실행 #{r.get('id')} {r.get('job_name') or r.get('job_id') or ''}".strip() for r in runs.get("runs", []) if r.get("status") == "running"]
 print(" ".join(busy))
 PY
@@ -181,7 +183,7 @@ codex_pids=$(printf '%s' "${terms:-[]}" | python3 -c 'import json,sys
 try: l = json.load(sys.stdin)
 except Exception: l = []
 if not isinstance(l, list): l = []
-print(" ".join(str(t["pid"]) for t in l if t.get("alive") and t.get("agent") == "codex" and t.get("pid")))' || true)
+print(" ".join(str(t["pid"]) for t in l if t.get("alive") and t.get("agent") == "codex" and t.get("pid") and not t.get("held")))' || true)
 if [ -n "$codex_pids" ]; then
   # 그 사이 번호가 다른 프로그램에 다시 쓰였을 수 있어 아직 codex 인 것만
   alive=""
