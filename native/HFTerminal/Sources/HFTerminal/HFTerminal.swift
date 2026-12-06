@@ -28,6 +28,30 @@ final class HFTerminalView: AppTerminalView {
     }
 }
 
+/// 터미널 안 링크: ⌘ 를 누른 채 올리면 손가락 커서, ⌘+클릭하면 기본 브라우저로 연다.
+/// Ghostty 자체 열기는 macOS 에서 화면 속 링크를 모두 거절하므로 앱이 직접 연다. http·https·mailto 만 (파일·앱 실행 주소는 열지 않음)
+@MainActor final class HFLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate {
+    func terminalShouldHandleOpenURL(_ url: String, kind: TerminalOpenURLKind) -> Bool {
+        let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 주소가 www. 로 시작하고 방식이 없으면 https 로
+        let fixed = raw.lowercased().hasPrefix("www.") ? "https://" + raw : raw
+        if let u = URL(string: fixed), let scheme = u.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) {
+            NSWorkspace.shared.open(u)
+        }
+        // 그 밖의 것도 처리한 것으로 (Ghostty 가 대신 열지 않게)
+        return true
+    }
+
+    func terminalDidChangeMouseShape(_ shape: TerminalMouseShape) {
+        switch shape {
+        case .pointer: NSCursor.pointingHand.set()
+        case .text: NSCursor.iBeam.set()
+        case .notAllowed: NSCursor.operationNotAllowed.set()
+        default: NSCursor.arrow.set()
+        }
+    }
+}
+
 /// 창 안의 웹뷰에 키보드 초점을 준다 (네이티브 터미널을 숨기거나 웹 화면이 단축키를 받을 때)
 @MainActor func focusWeb(_ window: NSWindow?) {
     guard let window, let root = window.contentView else { return }
@@ -44,6 +68,8 @@ final class HFTerm {
     let session: InMemoryTerminalSession
     let view: HFTerminalView
     let controller: TerminalController
+    /// 뷰의 delegate 는 약하게 잡으므로 여기서 붙들어 둔다
+    let links: HFLinks
     weak var window: NSWindow?
 
     @MainActor init(window: NSWindow, ctx: UnsafeMutableRawPointer?, write: HFWrite, resize: HFResize, hotkey: HFHotkey, config: TerminalConfiguration) {
@@ -60,6 +86,7 @@ final class HFTerm {
             suppressesPixelOnlyResizes: true
         )
         self.window = window
+        links = HFLinks()
         view = HFTerminalView(frame: .zero)
         controller = TerminalController(configuration: config)
         view.controller = controller
@@ -67,6 +94,7 @@ final class HFTerm {
             focusWeb(window)
             combo.withCString { hotkey(UnsafeMutableRawPointer(bitPattern: ctxBits), $0) }
         }
+        view.delegate = links
         view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
         // 창 크기가 바뀌면 웹 화면이 자리를 알려 주기 전에도 같이 늘어난다 (네 가장자리 간격 고정). 웹 화면의 자리 알림이 보정한다
         view.autoresizingMask = [.width, .height]

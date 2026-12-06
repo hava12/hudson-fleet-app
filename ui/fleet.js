@@ -2917,6 +2917,55 @@ window.HFViews = (() => {
     return me
   }
 
+  // 터미널 안 주소: ⌘(또는 Ctrl)+클릭하면 기본 브라우저로 연다. 줄이 접혀 이어진 긴 주소도 한 주소로 본다.
+  // 앱에서는 바깥 주소 창 열기가 기본 브라우저로 간다. http·https 만
+  const LINK_RE = /\b(?:https?:\/\/|www\.)[^\s"'<>`{}|\\^─-╿　-〿＀-￯]+/g
+  function openLink(e, uri) {
+    if (!(e?.metaKey || e?.ctrlKey)) return
+    let u
+    try { u = new URL(/^www\./i.test(uri) ? `https://${uri}` : uri) } catch { return }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return
+    window.open(u.href, '_blank', 'noopener')
+  }
+  function linkify(T) {
+    // OSC 8 링크 (프로그램이 글자에 주소를 단 것)
+    T.options.linkHandler = { activate: (e, uri) => openLink(e, uri), allowNonHttpProtocols: false }
+    T.registerLinkProvider({
+      provideLinks(y, done) {
+        const buf = T.buffer.active
+        // 접혀 이어진 줄을 한 줄로: 위로는 이 줄이 이어진 줄인 동안, 아래로는 다음 줄이 이어진 줄인 동안
+        let top = y - 1
+        while (top > 0 && buf.getLine(top)?.isWrapped) top--
+        let bot = y - 1
+        while (buf.getLine(bot + 1)?.isWrapped) bot++
+        if (bot - top > 20) return done(undefined)
+        let text = ''
+        const at = [] // 글자(UTF-16 한 단위)마다 [줄, 칸] (넓은 글자의 뒤 칸은 건너뜀)
+        for (let r = top; r <= bot; r++) {
+          const line = buf.getLine(r)
+          if (!line) break
+          for (let x = 0; x < line.length; x++) {
+            const c = line.getCell(x)
+            if (!c || c.getWidth() === 0) continue
+            const ch = c.getChars() || ' '
+            for (let k = 0; k < ch.length; k++) at.push([r, x])
+            text += ch
+          }
+        }
+        const links = []
+        for (const m of text.matchAll(LINK_RE)) {
+          let url = m[0].replace(/[.,;:!?]+$/, '')
+          if (url.endsWith(')') && !url.includes('(')) url = url.slice(0, -1)
+          if (url.length < 8) continue
+          const a = at[m.index], b = at[m.index + url.length - 1]
+          if (!a || !b || b[0] < y - 1 || a[0] > y - 1) continue
+          links.push({ text: url, range: { start: { x: a[1] + 1, y: a[0] + 1 }, end: { x: b[1] + 1, y: b[0] + 1 } }, decorations: { underline: true, pointerCursor: true }, activate: (e) => openLink(e, url) })
+        }
+        done(links.length ? links : undefined)
+      },
+    })
+  }
+
   function mkTerm(id, { focus = false, web = false } = {}) {
     if (!web && NATIVE !== false && nativeWanted()) return mkNativeTerm(id, { focus })
     const { h } = HF
@@ -2927,6 +2976,7 @@ window.HFViews = (() => {
     const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, macOptionIsMeta: true })
     const fit = new window.FitAddon.FitAddon()
     T.loadAddon(fit)
+    linkify(T)
     // muted: 지난 출력을 다시 트는 동안. 그 안의 터미널 질문(기기 정보, 커서 위치 등)에 xterm 이 또 답하면
     // 프로그램이 Esc 키 등으로 받아 버리므로, 그동안 나오는 답은 보내지 않는다
     const me = { id, box, T, fit, ws: null, ro: null, dead: false, gone: false, timer: null, muted: false }
@@ -3141,6 +3191,7 @@ window.HFViews = (() => {
     const T = new window.Terminal({ ...lookOpts(termLook()), disableStdin: true, cursorBlink: false, scrollback: 20000 })
     const fit = new window.FitAddon.FitAddon()
     T.loadAddon(fit)
+    linkify(T)
     const me = { box, T, gone: false, last: null, text: null, ro: null }
     terms.add(me)
     const { gpu, free } = renderKit(me, T, inner, logFreeLines)
@@ -3933,6 +3984,7 @@ window.HFViews = (() => {
         h('button', { class: 'btn ghost', type: 'button', disabled: JSON.stringify(l) === JSON.stringify(LOOK), onclick: () => setLook({ ...LOOK }) }, '처음대로'),
         h('button', { class: 'btn quiet', type: 'button', title: '새로 깐 글꼴이 목록에 없으면', onclick: () => loadFonts(true).then(() => { HF.changed('settings-term', null); renderTermLook() }) }, '글꼴 목록 새로 읽기')))
   }
+
 
   // 설정 → 터미널로 옮기기: [터미널로 옮기기] 로 열 밖의 터미널 앱 (이 창에 기억)
   function renderOutTerm() {
