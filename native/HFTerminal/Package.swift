@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "HFTerminal", type: .static, targets: ["HFTerminal"]),
         .executable(name: "hfterm-bench", targets: ["hfterm-bench"]),
+        .executable(name: "hfterm-fontcheck", targets: ["hfterm-fontcheck"]),
     ],
     dependencies: [
         .package(url: "https://github.com/Lakr233/libghostty-spm.git", from: "2.2.0"),
@@ -16,6 +17,8 @@ let package = Package(
     targets: [
         .target(name: "HFTerminal", dependencies: [.product(name: "GhosttyTerminal", package: "libghostty-spm")]),
         .executableTarget(name: "hfterm-bench", dependencies: [.product(name: "GhosttyTerminal", package: "libghostty-spm")]),
+        // 글꼴을 바꾸면 떠 있는 터미널에 바로 적용되는지 (칸 너비로)
+        .executableTarget(name: "hfterm-fontcheck", dependencies: [.product(name: "GhosttyTerminal", package: "libghostty-spm")]),
     ],
     swiftLanguageModes: [.v5]
 )

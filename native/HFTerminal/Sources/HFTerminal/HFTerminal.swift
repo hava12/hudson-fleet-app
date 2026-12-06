@@ -132,6 +132,9 @@ func makeConfig(_ json: UnsafePointer<CChar>?) -> TerminalConfiguration {
         fg = v["fg"] as? String
     }
     return TerminalConfiguration { b in
+        // font-family 는 덮어쓰지 않고 쌓이는 목록이고, 설정을 바꾸면 처음 설정 뒤에 덧붙는다:
+        // 먼저 비워야 새 글꼴이 바로 적용된다 (안 비우면 처음 글꼴이 계속 맨 앞)
+        if !fonts.isEmpty { b.withCustom("font-family", "") }
         for (i, f) in fonts.enumerated() {
             if i == 0 { b.withFontFamily(f) } else { b.withCustom("font-family", f) }
         }
