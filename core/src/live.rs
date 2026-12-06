@@ -29,6 +29,25 @@ pub fn group(status: &str) -> &'static str {
     }
 }
 
+/// 찾은 글의 앞뒤 (맞은 자리 앞 40자·뒤 80자쯤, 줄바꿈은 빈칸으로). pos·len 은 소문자로 바꾼 글의 바이트 자리
+fn snippet(body: &str, pos: usize, len: usize) -> String {
+    let low = body.to_lowercase();
+    // 소문자로 바꾸면 길이가 달라지는 글자가 있을 수 있어, 글자 수로 자리를 옮긴다
+    let at = low[..pos.min(low.len())].chars().count();
+    let n = low[pos.min(low.len())..(pos + len).min(low.len())].chars().count();
+    let chars: Vec<char> = body.chars().collect();
+    let a = at.saturating_sub(40);
+    let b = (at + n + 80).min(chars.len());
+    let mut s: String = chars[a..b].iter().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if a > 0 {
+        s.insert(0, '…');
+    }
+    if b < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
 /// 서브에이전트 기록 파일이 이만큼(초) 늘지 않으면 끝난 것으로 본다
 const SUBAGENT_QUIET_SECS: u64 = 180;
 
@@ -324,6 +343,87 @@ impl Live {
             }
         }
         out
+    }
+
+    /// 대화 내용 찾기 (⌘K): 모든 세션의 대화 기록에서 내 말과 답의 글을 찾는다 (생각·도구 결과는 빼고, 대소문자 가리지 않음).
+    /// 최근에 쓴 기록부터, 세션마다 마지막 맞은 줄 3개까지. budget 이 지나면 거기까지만 (truncated)
+    /// → (결과 [{sid, at, role, snippet}], 끝까지 훑었는지)
+    pub fn search_text(&self, q: &str, limit: usize, budget: Duration) -> (Vec<Value>, bool) {
+        let q = q.trim();
+        if q.chars().count() < 2 {
+            return (Vec::new(), true);
+        }
+        let needle = q.to_lowercase();
+        let t0 = Instant::now();
+        // 세션 기록 파일들 (서브에이전트 기록은 빼고), 최근에 쓴 것부터
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(Self::projects_dir()) {
+            for proj in rd.flatten() {
+                let Ok(inner) = std::fs::read_dir(proj.path()) else { continue };
+                for f in inner.flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|e| e == "jsonl") {
+                        let m = f.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                        files.push((m, p));
+                    }
+                }
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = Vec::new();
+        let mut complete = true;
+        for (_, p) in files {
+            if out.len() >= limit {
+                complete = false;
+                break;
+            }
+            if t0.elapsed() > budget {
+                complete = false;
+                break;
+            }
+            let Some(sid) = p.file_stem().and_then(|s| s.to_str()).filter(|s| crate::records::valid_sid(s)).map(String::from) else { continue };
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            // 영문만 소문자로 (한글 등은 그대로라 바이트 자리가 같다): 맞은 자리의 줄을 원래 글에서 읽는다
+            let low = text.to_ascii_lowercase();
+            let ascii_needle = needle.is_ascii();
+            let mut hits: Vec<Value> = Vec::new();
+            let mut from = 0;
+            let mut last_line = usize::MAX;
+            while let Some(i) = if ascii_needle { low[from..].find(&needle) } else { text[from..].find(q) }.map(|i| i + from) {
+                let start = text[..i].rfind('\n').map(|x| x + 1).unwrap_or(0);
+                let end = text[i..].find('\n').map(|x| x + i).unwrap_or(text.len());
+                from = end.max(i + 1);
+                if start == last_line {
+                    continue;
+                }
+                last_line = start;
+                let Ok(v) = serde_json::from_str::<Value>(&text[start..end]) else { continue };
+                let role = match v["type"].as_str() {
+                    Some("user") => "user",
+                    Some("assistant") => "assistant",
+                    _ => continue,
+                };
+                if v["isMeta"] == true || v["isSidechain"] == true {
+                    continue;
+                }
+                let body = match &v["message"]["content"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(parts) => parts.iter().filter(|x| x["type"] == "text").filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+                    _ => continue,
+                };
+                // 앱이 붙인 안내·명령 꼬리표(<command-name> 등)는 빼고 사람의 글만
+                if body.trim_start().starts_with('<') {
+                    continue;
+                }
+                let Some(pos) = body.to_lowercase().find(&needle) else { continue };
+                hits.push(json!({ "sid": sid, "at": v["timestamp"], "role": role, "snippet": snippet(&body, pos, needle.len()) }));
+            }
+            // 세션마다 마지막(가장 최근) 3개
+            let n = hits.len();
+            out.extend(hits.into_iter().skip(n.saturating_sub(3)).rev());
+        }
+        out.truncate(limit);
+        (out, complete)
     }
 
     /// 대화 기록 파일 (~/.claude/projects/*/<sid>.jsonl)
@@ -863,6 +963,19 @@ fn prompt_text(rec: &Value) -> Option<String> {
     };
     let t = t.trim().to_string();
     (!t.is_empty() && !t.starts_with('<')).then_some(t)
+}
+
+#[cfg(test)]
+mod search_tests {
+    #[test]
+    fn makes_snippets_around_the_match() {
+        let body = format!("{}배포 순서를 정하자{}", "가".repeat(60), "나".repeat(100));
+        let pos = body.to_lowercase().find("배포").unwrap();
+        let s = super::snippet(&body, pos, "배포".len());
+        assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
+        assert!(s.contains("배포 순서를 정하자"), "{s}");
+        assert_eq!(super::snippet("Deploy the APP now", 11, 3), "Deploy the APP now");
+    }
 }
 
 #[cfg(test)]

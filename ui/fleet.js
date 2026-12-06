@@ -1634,7 +1634,7 @@ window.HFViews = (() => {
   function renderSessList() {
     const { h } = HF
     if (!sst.qInput) {
-      sst.qInput = h('input', { id: 'sess-q', type: 'search', 'aria-label': '세션 찾기', placeholder: '제목·폴더로 찾기', value: sst.q,
+      sst.qInput = h('input', { id: 'sess-q', type: 'search', 'aria-label': '세션 찾기', placeholder: '제목·폴더로 찾기 (⌘K 대화 내용까지)', value: sst.q,
         oninput: (e) => { sst.q = e.target.value; store.set('sessq', sst.q); renderSessList() } })
       // 맨 위: 목록 숨기기 아이콘(앱 메뉴의 숨기기와 같은 모양) + 새 세션
       $('sess-filter').replaceChildren(
@@ -3967,5 +3967,125 @@ window.HFViews = (() => {
     },
   }
 
-  return { live, para, tasks, sessions, settings, mcpDot, menu: showMenu }
+  // ── ⌘K 찾기: 세션 이름·폴더로 바로 가고, 끝난 세션까지 대화 내용으로 찾는다 ──
+  // 어디서든 ⌘K (터미널 안에서도: Mac 터미널 프로그램은 ⌘ 키를 받지 않는다). Ctrl+K 는 셸의 줄 지우기라 쓰지 않는다
+  const FIND_PAGES = [['현황', '#live'], ['Tasks', '#tasks'], ['Sessions', '#sessions'], ['Workflows', '#flows'], ['Projects', '#para'], ['설정', '#settings']]
+  const pad2f = (n) => String(n).padStart(2, '0')
+  const whenIso = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? '' : `${d.getMonth() + 1}/${d.getDate()} ${pad2f(d.getHours())}:${pad2f(d.getMinutes())}` }
+  // 찾은 낱말을 <mark> 로 (글은 글자로만 넣는다)
+  function marked(text, q) {
+    const out = []
+    const low = text.toLowerCase()
+    const n = q.toLowerCase()
+    let i = 0
+    while (n && i < text.length) {
+      const j = low.indexOf(n, i)
+      if (j < 0) break
+      if (j > i) out.push(text.slice(i, j))
+      out.push(HF.h('mark', {}, text.slice(j, j + n.length)))
+      i = j + n.length
+    }
+    out.push(text.slice(i))
+    return out
+  }
+  let fdlg = null
+  function openFinder() {
+    const { h } = HF
+    if (fdlg?.open) { fdlg.querySelector('input').select(); return }
+    if (!fdlg) {
+      fdlg = h('dialog', { class: 'kfind', 'aria-label': '찾기' })
+      document.body.append(fdlg)
+    }
+    const input = h('input', { type: 'search', class: 'kq', placeholder: '세션 이름·폴더, 대화 내용 (두 글자부터)', 'aria-label': '세션·대화 찾기', autocomplete: 'off', spellcheck: 'false' })
+    const listEl = h('div', { class: 'klist', role: 'listbox', 'aria-label': '찾은 것' })
+    fdlg.replaceChildren(input, listEl, h('div', { class: 'kfoot' }, '↑↓ 고르기 · Enter 열기 · Esc 닫기 · 끝난 세션까지 대화 내용으로 찾아요'))
+    let rows = []
+    let active = 0
+    let seq = 0
+    let found = null
+    let timer = null
+    const go = (href) => { fdlg.close(); HF.go(href) }
+    const setActive = (i) => {
+      active = Math.max(0, Math.min(i, rows.length - 1))
+      rows.forEach((r, k) => { r.el.classList.toggle('on', k === active); r.el.setAttribute('aria-selected', String(k === active)) })
+      rows[active]?.el.scrollIntoView({ block: 'nearest' })
+    }
+    const draw = () => {
+      const q = input.value.trim()
+      const words = q.toLowerCase().split(/\s+/).filter(Boolean)
+      const sess = (sst.list || []).filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''}`.toLowerCase().includes(w)))
+      const pages = FIND_PAGES.filter(([n]) => !q || n.toLowerCase().includes(q.toLowerCase()))
+      rows = []
+      const out = []
+      const row = (el, href) => {
+        const i = rows.length
+        rows.push({ el, href })
+        el.addEventListener('mousemove', () => { if (active !== i) setActive(i) })
+        el.addEventListener('click', () => go(href))
+        return el
+      }
+      const group = (label, items) => { if (items.length) out.push(h('div', { class: 'kgroup' }, label), ...items) }
+      group('세션', sess.slice(0, 8).map((x) => row(h('div', { class: 'krow', role: 'option' },
+        h('div', { class: 'khead' },
+          h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
+          h('span', { class: 'kt' }, ...marked(short(x.title || x.name || x.sid.slice(0, 8), 70), words[0] || '')),
+          x.live ? agentTag(x) : h('span', { class: 'kday' }, day(x.last) || '끝남')),
+        x.cwd ? h('div', { class: 'ksub' }, tilde(x.cwd, st.graph?.home)) : null), `#session-${x.sid}`)))
+      // 이동: 찾는 글이 화면 이름과 맞으면 대화 내용보다 먼저 (예: "설정" + Enter 는 설정 화면으로)
+      const pageGroup = () => group('이동', pages.map(([n, href]) => row(h('div', { class: 'krow', role: 'option' }, h('div', { class: 'khead' }, h('span', { class: 'kt' }, n))), href)))
+      if (q) pageGroup()
+      if (q.length >= 2) {
+        const ready = found?.q === q
+        const hits = ready ? found.results : []
+        group(ready ? `대화 내용 ${hits.length}${found.complete ? '' : '+'}` : '대화 내용 찾는 중…', hits.map((r) => row(h('div', { class: 'krow', role: 'option' },
+          h('div', { class: 'khead' },
+            h('span', { class: `sdot g-${r.live ? 'idle' : 'closed'}`, 'aria-hidden': 'true' }),
+            h('span', { class: 'kt' }, short(r.title || r.sid.slice(0, 8), 60)),
+            h('span', { class: 'kday' }, `${r.role === 'user' ? '내 말' : '답'} · ${whenIso(r.at)}`)),
+          h('div', { class: 'ksnip' }, ...marked(r.snippet || '', q))), `#session-${r.sid}`)))
+        if (!ready) out.push(h('p', { class: 'knone' }, '찾는 중…'))
+        else if (!hits.length) out.push(h('p', { class: 'knone' }, '대화 내용에서 찾지 못했어요'))
+      }
+      if (!q) pageGroup()
+      listEl.replaceChildren(...out)
+      setActive(active)
+    }
+    input.addEventListener('input', () => {
+      active = 0
+      draw()
+      clearTimeout(timer)
+      const q = input.value.trim()
+      if (q.length < 2) return
+      timer = setTimeout(async () => {
+        const my = ++seq
+        try {
+          const r = await HF.api(`/api/search?q=${encodeURIComponent(q)}`, null, { timeout: 15000 })
+          if (my !== seq || !fdlg.open) return
+          found = { q, results: r.results || [], complete: r.complete !== false }
+          draw()
+        } catch { /* 다음 글자에 다시 */ }
+      }, 220)
+    })
+    input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return
+      if (e.key === 'ArrowDown') { e.preventDefault(); setActive(active + 1) }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); setActive(active - 1) }
+      else if (e.key === 'Enter') { e.preventDefault(); if (rows[active]) go(rows[active].href) }
+    })
+    draw()
+    fdlg.showModal()
+    input.focus()
+    // 세션 목록이 오래됐을 수 있어 새로 읽는다 (다른 화면에 있었으면 비어 있다)
+    HF.api('/api/sessions').then((list) => { sst.list = list; if (fdlg.open) draw() }).catch(() => {})
+  }
+  document.addEventListener('keydown', (e) => {
+    const k = e.key === 'k' || e.key === 'K'
+    if (k && !e.altKey && ((e.metaKey && !e.ctrlKey && !e.shiftKey) || (e.ctrlKey && e.shiftKey && !e.metaKey))) {
+      e.preventDefault()
+      e.stopPropagation()
+      openFinder()
+    }
+  }, true)
+
+  return { live, para, tasks, sessions, settings, mcpDot, menu: showMenu, find: openFinder }
 })()

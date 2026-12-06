@@ -469,6 +469,7 @@ impl Server {
             .route("/api/project-map/task", post(project_map_task))
             .route("/api/usage", get(usage))
             .route("/api/fonts", get(fonts))
+            .route("/api/search", get(search))
             .route("/api/mcp", get(mcp_status).post(mcp_change))
             .route("/api/hook", get(hook_status).post(hook_change))
             .route("/api/assign", post(assign))
@@ -3511,6 +3512,29 @@ struct UsageQuery {
 }
 
 /// 남은 사용량: Claude Code(`/usage`, 모델을 부르지 않음)와 Codex(app-server). 3분 동안 기억하고, fresh=1 이면 다시 읽는다
+/// ⌘K 대화 내용 찾기 → {results: [{sid, title, cwd, live, at, role, snippet}], complete}
+async fn search(State(st): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    let text = q.get("q").cloned().unwrap_or_default();
+    let v = blocking(move || {
+        let (mut hits, complete) = st.live.search_text(&text, 30, std::time::Duration::from_millis(2500));
+        let live: std::collections::HashSet<String> = live_agents(&st.live).iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect();
+        let mut info: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for h in hits.iter_mut() {
+            let sid = h["sid"].as_str().unwrap_or("").to_string();
+            let (title, cwd) = info
+                .entry(sid.clone())
+                .or_insert_with(|| (st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid)), st.live.cwd_of(&sid)))
+                .clone();
+            h["title"] = json!(title);
+            h["cwd"] = json!(cwd);
+            h["live"] = json!(live.contains(&sid) || st.terms.by_sid(&sid).is_some_and(|t| t.alive));
+        }
+        json!({ "results": hits, "complete": complete })
+    })
+    .await;
+    Json(v)
+}
+
 /// 글꼴 목록을 읽는 JXA (macOS 의 NSFontManager). 글꼴마다 이름·보통/굵은 글꼴의 PostScript 이름·고정폭인지·한글이 있는지
 const FONTS_JXA: &str = r#"
 ObjC.import('AppKit')
