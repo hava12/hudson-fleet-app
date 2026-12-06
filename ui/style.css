@@ -1307,3 +1307,41 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .kfind mark { background: #ffe58a; color: inherit; border-radius: 3px; padding: 0 1px; }
 .knone { margin: 4px 10px 8px; font-size: 13px; color: var(--ink3); }
 .kfoot { flex: none; border-top: 1px solid var(--line2); padding: 8px 14px; font-size: 12px; color: var(--ink3); }
+
+/* 바로 답하기 카드 (밝은 화면 기본, 사이드바에서는 어둡게) */
+.mcard { --mbg: #fff; --mline: var(--line); --mink: var(--ink); --mink2: var(--ink3); --mopt: #f4f5f7; --mopth: #eceef1; --mkey: #fff;
+  display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: var(--mbg); border: 1px solid var(--mline); color: var(--mink); font-size: 14px; line-height: 20px; outline: none; }
+.side .mcard { --mbg: #1f2024; --mline: var(--orange); --mink: var(--side-ink); --mink2: var(--side-ink2); --mopt: #2a2c31; --mopth: #33363c; --mkey: #141517; }
+.mcard:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.mcard.busy { opacity: .6; pointer-events: none; }
+.mhead { display: flex; align-items: flex-start; gap: 10px; }
+.mhead b { display: block; font-weight: 600; }
+.mcard .wsub { color: var(--mink2); }
+.mtabs { margin: 0; font-size: 12px; color: var(--mink2); }
+.mq { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.mdesc { margin: 0; font-size: 13px; color: var(--mink2); overflow-wrap: anywhere; }
+.mcode { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--mopt); font: 12.5px/18px ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }
+.mopts { display: flex; flex-direction: column; gap: 6px; }
+.mopt { display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px; border: 1px solid transparent; border-radius: 8px; background: var(--mopt); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.mopt:hover, .mopt:focus-visible { background: var(--mopth); border-color: var(--orange); outline: none; }
+.mopt.cur { border-color: var(--mline); }
+.mkey { flex: none; width: 20px; height: 20px; border-radius: 5px; display: inline-grid; place-items: center; background: var(--mkey); border: 1px solid var(--mline); font-size: 12px; line-height: 1; color: var(--mink2); }
+.moptl { min-width: 0; overflow-wrap: anywhere; }
+.moptl small { display: block; font-size: 12.5px; color: var(--mink2); }
+.mtext { display: flex; gap: 6px; }
+.mtext[hidden] { display: none; }
+.minput { flex: 1; min-width: 0; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--mline); background: var(--mbg); color: var(--mink); font: inherit; font-size: 13px; }
+.mlink { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--mink2); font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer; }
+.mstatus { margin: 0; font-size: 12.5px; color: var(--orange); }
+.mstatus:empty { display: none; }
+.mfoot { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--mink2); }
+.mfoot a { color: inherit; }
+.side .mfoot a { color: var(--side-ink); }
+.wait .wgrow { flex: 1; min-width: 0; color: inherit; text-decoration: none; }
+.mtoggle { flex: none; align-self: center; padding: 4px 8px; border-radius: 7px; border: 1px solid #34363c; background: #2a2c31; color: var(--side-ink); font: inherit; font-size: 12.5px; cursor: pointer; }
+.mtoggle:hover, .mtoggle:focus-visible { border-color: var(--orange); outline: none; }
+.wout { display: block; margin-top: 2px; }
+/* 현황 카드 아래에 이어 붙인 답하기 */
+.scardbox { display: flex; flex-direction: column; }
+.scardbox .scard { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom-width: 1px; }
+.scardbox .mcard { border-top-left-radius: 0; border-top-right-radius: 0; border: 2px solid var(--orange); border-top: 0; }

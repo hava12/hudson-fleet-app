@@ -22,6 +22,7 @@ pub mod flow;
 pub mod host;
 pub mod job;
 pub mod live;
+pub mod menu;
 pub mod maps;
 pub mod preset;
 pub mod records;

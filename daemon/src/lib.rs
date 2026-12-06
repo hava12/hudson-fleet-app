@@ -458,6 +458,7 @@ impl Server {
             .route("/api/term/ws", get(term_ws))
             .route("/api/pick-folder", post(pick_folder))
             .route("/api/session/move", post(session_move))
+            .route("/api/session/answer", post(session_answer))
             .route("/api/session/to-terminal", post(session_to_terminal))
             .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
@@ -1089,21 +1090,39 @@ async fn waiting(State(st): S) -> Json<Value> {
                 .filter_map(|a| {
                     let sid = a["sessionId"].as_str()?.to_string();
                     let status = a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str()).unwrap_or("").to_string();
-                    let group = fleet_core::live::group(&status);
+                    let pid = a["pid"].as_i64();
+                    let term = term_for(&st.terms, &sid, Some(&a));
+                    // 화면에 고르기 메뉴가 떠 있으면 답을 기다리는 것 (보기 질문 동안 Claude Code 는 일하는 중이라고 알린다)
+                    let menu = term.as_ref().and_then(|t| fleet_core::menu::parse(&st.terms.screen_text(&t.id)));
+                    let group = if menu.is_some() { "wait" } else { fleet_core::live::group(&status) };
                     if group == "work" {
                         return None;
                     }
-                    let pid = a["pid"].as_i64();
                     // 앱 터미널 세션: Claude Code 가 보기 질문·허락 메뉴를 띄워도 상태는 쉬는 중으로 남으므로, 터미널 화면 끝에 메뉴 안내가 있으면 답을 기다리는 것으로 본다
-                    let group = match term_for(&st.terms, &sid, Some(&a)) {
-                        Some(t) => screen_group(&st, &t, group),
-                        None => group,
+                    let group = match &term {
+                        Some(t) if menu.is_none() => screen_group(&st, t, group),
+                        _ => group,
                     };
                     let mut title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
                     if title.is_empty() {
                         title = a["name"].as_str().unwrap_or("").to_string();
                     }
-                    Some(json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)) }))
+                    let mut v = json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)) });
+                    if group == "wait" {
+                        match &term {
+                            // 바로 답하기: 앱 터미널 화면에 뜬 메뉴
+                            Some(_) => {
+                                if let Some(m) = &menu {
+                                    v["menu"] = json!(m);
+                                }
+                            }
+                            // 앱 밖 터미널(Ghostty 등)은 그 창에서 답한다
+                            None => {
+                                v["app"] = json!(pid.and_then(|p| st.live.host_app(p)));
+                            }
+                        }
+                    }
+                    Some(v)
                 })
                 // 앱 터미널의 Codex: 화면으로 칸을 정하고, 마지막으로 대화가 바뀐 때부터 기다린 것으로
                 .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").filter_map(|t| {
@@ -1113,7 +1132,13 @@ async fn waiting(State(st): S) -> Json<Value> {
                         return None;
                     }
                     let since = t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["updatedAt"].as_i64()).unwrap_or(t.started_at);
-                    Some(json!({ "sid": sid, "title": codex_title(&st, &sid, &t), "group": group, "since": since, "agent": "codex" }))
+                    let mut v = json!({ "sid": sid, "title": codex_title(&st, &sid, &t), "group": group, "since": since, "agent": "codex" });
+                    if group == "wait"
+                        && let Some(m) = fleet_core::menu::parse(&st.terms.screen_text(&t.id))
+                    {
+                        v["menu"] = json!(m);
+                    }
+                    Some(v)
                 }))
                 .collect::<Vec<Value>>()
         })
@@ -1176,6 +1201,10 @@ fn term_for(terms: &Terms, sid: &str, agent: Option<&Value>) -> Option<TermInfo>
 
 /// 지금 터미널 화면 아래쪽에 고르기 메뉴 안내 줄(보기 질문·허락·폴더 믿기)이 떠 있는지
 fn menu_on_screen(screen: &str) -> bool {
+    // 안내 줄이 없는 메뉴(질문 여럿의 답 확인 화면)도
+    if fleet_core::menu::parse(screen).is_some() {
+        return true;
+    }
     // 대화 글에 같은 말이 있을 수 있어 화면 아래쪽 몇 줄만 본다
     let bottom: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
     // Claude Code: "Enter to select · Esc to cancel", Codex: "Press enter to confirm or esc to cancel", Codex 폴더 믿기: "enter continue · esc back"
@@ -2290,6 +2319,95 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+#[derive(Deserialize)]
+struct AnswerBody {
+    sid: String,
+    /// 화면에서 본 메뉴 (`menu.sig`): 그새 메뉴가 바뀌었으면 고르지 않는다
+    sig: String,
+    /// 고른 보기 번호 (1부터)
+    pick: usize,
+    /// 직접 적기(Type something) 글, 또는 거절(No) 뒤에 다르게 시킬 말
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// 바로 답하기: 앱 터미널에 뜬 메뉴에서 보기를 고른다 → {ok, next: 이어서 뜬 메뉴(질문이 여럿이면)}
+async fn session_answer(State(st): S, Json(b): Json<AnswerBody>) -> Response {
+    reply(blocking(move || answer_menu(&st, &b)).await)
+}
+
+/// 화면의 메뉴가 보여 준 것과 같은지 보고, 화살표로 그 보기까지 옮긴 뒤(옮겨졌는지 확인) Enter.
+/// 숫자 키나 y 로 바로 고르지 않는다: 메뉴마다 뜻이 달라 엉뚱한 보기를 고를 수 있다 (폴더 믿기는 기본이 "No, exit")
+fn answer_menu(st: &AppState, b: &AnswerBody) -> Result<Value, String> {
+    use fleet_core::menu;
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let agents = live_agents(&st.live);
+    let a = agents.iter().find(|a| a["sessionId"] == b.sid.as_str());
+    let t = term_for(&st.terms, &b.sid, a).or_else(|| st.terms.by_sid(&b.sid).filter(|t| t.alive)).ok_or("앱 터미널에서 도는 세션이 아니에요. 그 세션의 터미널 창에서 답해 주세요")?;
+    let screen = |st: &AppState| menu::parse(&st.terms.screen_text(&t.id));
+    let m = screen(st).ok_or("지금은 묻고 있지 않아요 (이미 답했을 수 있어요)")?;
+    if m.sig != b.sig {
+        return Err("그새 질문이 바뀌었어요. 새 질문을 보고 다시 골라 주세요".into());
+    }
+    let idx = b.pick.checked_sub(1).filter(|i| *i < m.options.len()).ok_or("없는 보기예요")?;
+    let opt = m.options[idx].clone();
+    let text = b.text.as_deref().map(fleet_core::term::clean_text).map(|x| x.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|x| !x.is_empty());
+    if opt.kind == "type" && text.is_none() {
+        return Err("적을 말을 넣어 주세요".into());
+    }
+    let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let (up, down) = if st.terms.app_cursor(&t.id) { ("\x1bOA", "\x1bOB") } else { ("\x1b[A", "\x1b[B") };
+    let key = if idx > m.selected { down } else { up };
+    for _ in 0..idx.abs_diff(m.selected) {
+        st.terms.write(&t.id, key.as_bytes())?;
+        pause(30);
+    }
+    // 그 보기로 옮겨졌는지 (길어야 1.5초)
+    let t0 = std::time::Instant::now();
+    loop {
+        match screen(st) {
+            Some(now) if now.sig == m.sig && now.selected == idx => break,
+            Some(now) if now.sig != m.sig => return Err("보기를 옮기는 사이 질문이 바뀌었어요. 터미널에서 확인해 주세요".into()),
+            None => return Err("보기를 옮기는 사이 질문이 닫혔어요. 터미널에서 확인해 주세요".into()),
+            _ => {}
+        }
+        if t0.elapsed() > std::time::Duration::from_millis(1500) {
+            return Err("보기를 옮기지 못했어요. 터미널에서 답해 주세요".into());
+        }
+        pause(60);
+    }
+    if opt.kind == "type"
+        && let Some(x) = &text
+    {
+        st.terms.write(&t.id, x.as_bytes())?;
+        pause(120);
+    }
+    st.terms.write(&t.id, b"\r")?;
+    // 메뉴가 닫히거나 다음 질문으로 바뀔 때까지 (길어야 4초)
+    let t0 = std::time::Instant::now();
+    let next = loop {
+        pause(100);
+        match screen(st) {
+            None => break None,
+            Some(now) if now.sig != m.sig => break Some(now),
+            _ => {}
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(4) {
+            return Err("보냈지만 질문이 그대로예요. 터미널에서 확인해 주세요".into());
+        }
+    };
+    // 거절하고 다르게 시킬 말: 입력창으로 돌아온 뒤 넣는다
+    if opt.kind == "no"
+        && next.is_none()
+        && let Some(x) = &text
+    {
+        pause(400);
+        type_into(st, &t, x)?;
+    }
+    Ok(json!({ "ok": true, "picked": opt.label, "next": next }))
+}
+
 async fn session_move(State(st): S, Json(b): Json<SidQuery>) -> Response {
     reply(blocking(move || move_to_term(&st, &b.sid, None)).await)
 }
@@ -3080,7 +3198,13 @@ async fn live_graph(State(st): S) -> Json<Value> {
                     // 앱 터미널에서 도는 세션은 "앱 터미널"로, 메뉴가 떠 있으면 입력 대기로
                     if let Some(t) = term_for(&st.terms, &sid, a) {
                         n["app"] = json!(TERM_APP);
-                        if n["status"] == "idle" && menu_on_screen(&st.terms.screen_text(&t.id)) {
+                        let screen = st.terms.screen_text(&t.id);
+                        if n["status"] == "idle" && menu_on_screen(&screen) {
+                            n["status"] = json!("waiting");
+                        }
+                        // 바로 답하기: 화면에 뜬 메뉴 (현황 카드에서 고른다). 메뉴가 떠 있으면 일하는 중이라고 알려도 입력 대기
+                        if let Some(m) = fleet_core::menu::parse(&screen) {
+                            n["menu"] = json!(m);
                             n["status"] = json!("waiting");
                         }
                     }

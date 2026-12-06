@@ -618,6 +618,11 @@ impl Terms {
     }
 
     /// 지금 화면에 보이는 글자 (서버가 들고 있는 터미널 해석기 vt100 의 화면, 줄마다)
+    /// 그 안의 프로그램이 화살표 키를 애플리케이션 모드(ESC O A)로 받는지 (DECCKM)
+    pub fn app_cursor(&self, id: &str) -> bool {
+        self.get(id).map(|t| lock(&t.screen).screen().application_cursor()).unwrap_or(false)
+    }
+
     pub fn screen_text(&self, id: &str) -> String {
         self.get(id).map(|t| lock(&t.screen).screen().contents()).unwrap_or_default()
     }

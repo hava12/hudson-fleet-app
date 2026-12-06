@@ -443,7 +443,125 @@
     }
   }
 
-  async function refreshWaiting() {
+
+  // ── 바로 답하기: 앱 터미널에 뜬 메뉴(허락·보기 질문)를 카드로 보이고, 고르면 서버가 터미널에서 그 보기를 고른다 ──
+  const OPT_KO = [
+    [/^Yes, proceed\b/i, '예'],
+    [/^Yes$/i, '예'],
+    [/^Yes, and don[’']t ask again for:?\s*(.*)$/i, (m) => `예, 다음부터 묻지 않기${m[1] ? ` (${m[1]})` : ''}`],
+    [/^Yes, and don[’']t ask again this session/i, '예, 이 세션 동안 묻지 않기'],
+    [/^Yes, and switch to auto mode/i, '예, 그리고 자동 모드로 바꾸기'],
+    [/^Yes, and switch to accept edits|^Yes, allow all edits/i, '예, 이 세션 동안 파일 고치기는 묻지 않기'],
+    [/^Yes, I trust this folder/i, '예, 이 폴더를 믿어요'],
+    [/^No, and tell \w+ what to do differently/i, '아니요, 다르게 해 줘…'],
+    [/^No, exit$/i, '아니요, 끝내기'],
+    [/^No$/i, '아니요'],
+    [/^Type something/i, '직접 적기…'],
+    [/^Chat about this/i, '이 질문은 대화로 답하기'],
+    [/^Trust and continue/i, '믿고 계속'],
+    [/^Submit answers/i, '이대로 제출하기'],
+    [/^Cancel$/i, '취소'],
+    [/^Back$/i, '뒤로'],
+  ]
+  function optKo(label) {
+    const l = label.replace(/\s*\((?:y|a|n|esc|shift\+tab)\)\s*$/i, '')
+    for (const [re, ko] of OPT_KO) {
+      const m = l.match(re)
+      if (m) return typeof ko === 'function' ? ko(m) : ko
+    }
+    return l
+  }
+  const HEAD_KO = { 'bash command': '명령을 실행해도 될까요?', 'create file': '파일을 만들어도 될까요?', 'edit file': '파일을 고쳐도 될까요?', 'read file': '파일을 읽어도 될까요?', fetch: '웹 페이지를 열어도 될까요?', 'web fetch': '웹 페이지를 열어도 될까요?', 'web search': '웹을 찾아봐도 될까요?' }
+  function menuTitle(m, agent) {
+    const who = agent === 'codex' ? 'Codex' : 'Claude'
+    if (m.kind === 'question') return /^review your answers/i.test(m.question) ? '고른 답을 확인해 주세요' : `${who} 가 묻고 있어요`
+    if (m.kind === 'trust') return '이 폴더를 믿을지 묻고 있어요'
+    if (m.kind === 'permission') return HEAD_KO[(m.head || '').toLowerCase()] || (/run the following command/i.test(m.question) ? '명령을 실행해도 될까요?' : `${who} 가 허락을 기다려요`)
+    return `${who} 가 고르기를 기다려요`
+  }
+  // x: {sid, title, agent, menu}. onDone(결과): 보낸 뒤 (다시 그리기)
+  function menuCard(x, { onDone, head = true } = {}) {
+    const m = x.menu
+    const agentName = x.agent === 'codex' ? 'GPT' : 'Claude'
+    const status = h('p', { class: 'mstatus', role: 'status' })
+    const box = h('div', { class: `mcard k-${m.kind}`, tabindex: '0', 'aria-label': `${menuTitle(m, x.agent)}: ${x.title || ''}` })
+    let busy = false
+    const send = async (o, text) => {
+      if (busy) return
+      busy = true
+      box.classList.add('busy')
+      status.textContent = '보내는 중…'
+      try {
+        const r = await api('/api/session/answer', { sid: x.sid, sig: m.sig, pick: o.n, text: text || null })
+        status.textContent = r.next ? '보냈어요. 다음 질문이 떴어요' : '보냈어요'
+        // 키보드로 답했으면 새로 그린 카드로 초점을 옮긴다 (다음 질문도 숫자 키로)
+        const hadFocus = box.contains(document.activeElement)
+        if (hadFocus) document.activeElement.blur()
+        onDone?.(r, hadFocus)
+      } catch (e) {
+        status.textContent = e.message
+        busy = false
+        box.classList.remove('busy')
+        onDone?.(null)
+      }
+    }
+    // 글을 적는 칸 (직접 적기, 다르게 시키기)
+    const textRow = (o, label, placeholder) => {
+      const input = h('input', { type: 'text', class: 'minput', placeholder, 'aria-label': placeholder })
+      const go = () => { const v = input.value.trim(); if (o.kind === 'type' && !v) { input.focus(); return } send(o, v) }
+      input.addEventListener('keydown', (e) => { if (e.isComposing || e.keyCode === 229) return; if (e.key === 'Enter') { e.preventDefault(); go() } else if (e.key === 'Escape') { e.preventDefault(); row.hidden = true } })
+      const row = h('div', { class: 'mtext', hidden: true }, input, h('button', { class: 'btn sm', type: 'button', onclick: go }, label))
+      row.open = () => { row.hidden = false; input.focus() }
+      return row
+    }
+    const rows = []
+    const opts = m.options.map((o) => {
+      let tr = null
+      if (o.kind === 'type') {
+        tr = textRow(o, '보내기', '적어서 답하기')
+        rows.push(tr)
+      }
+      return h('button', { class: `mopt o-${o.kind}${o.n - 1 === m.selected ? ' cur' : ''}`, type: 'button', title: o.label, onclick: () => (tr ? tr.open() : send(o)) },
+        h('span', { class: 'mkey', 'aria-hidden': 'true' }, String(o.n)),
+        h('span', { class: 'moptl' }, optKo(o.label), o.desc ? h('small', {}, o.desc) : null))
+    })
+    // 허락을 거절하며 다르게 시킬 말
+    const no = m.kind === 'permission' ? m.options.find((o) => o.kind === 'no') : null
+    let other = null
+    if (no) {
+      const tr = textRow(no, '거절하고 보내기', 'Claude 에게 다르게 시킬 말')
+      rows.push(tr)
+      other = h('button', { class: 'mlink', type: 'button', onclick: () => tr.open() }, '거절하고 다르게 시키기…')
+    }
+    const tabs = (m.tabs || []).filter((t) => t !== 'Submit')
+    const review = /^review your answers/i.test(m.question || '')
+    const detail = (m.detail || []).filter((d) => !/requires approval$/i.test(d)).slice(0, review ? 12 : 3)
+    box.addEventListener('keydown', (e) => {
+      if (e.target.closest('input') || e.metaKey || e.ctrlKey || e.altKey) return
+      const k = Number(e.key)
+      const o = m.options.find((x2) => x2.n === k)
+      if (o) { e.preventDefault(); o.kind === 'type' ? rows.find(Boolean)?.open() : send(o) }
+    })
+    // Element.append 는 null 을 "null" 글자로 넣으니 걸러서 붙인다
+    box.append(...[
+      head ? h('div', { class: 'mhead' }, h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+        h('span', {}, h('b', {}, menuTitle(m, x.agent)), h('span', { class: 'wsub' }, `${cut(x.title || x.sid.slice(0, 8), 34)} · ${agentName}`))) : null,
+      tabs.length > 1 ? h('p', { class: 'mtabs' }, `질문 ${tabs.length}개 · ${tabs.join(' · ')}`) : null,
+      m.question && m.kind !== 'permission' && !review ? h('p', { class: 'mq' }, m.question) : null,
+      m.kind === 'permission' && m.code?.length ? h('pre', { class: 'mcode' }, m.code.slice(0, 6).join('\n') + (m.code.length > 6 ? '\n…' : '')) : null,
+      ...detail.map((d) => h('p', { class: 'mdesc' }, cut(d, 120))),
+      h('div', { class: 'mopts' }, ...opts),
+      ...rows,
+      other,
+      status,
+      h('div', { class: 'mfoot' }, h('span', {}, '숫자 키로도 골라요'), h('a', { href: `#session-${x.sid}` }, '터미널에서 보기 →')),
+    ].flat().filter((k) => k != null && k !== false))
+    return box
+  }
+  const openMenus = new Set()
+
+  // force: 방금 답한 뒤처럼 카드에 초점이 있어도 새로 그린다
+  async function refreshWaiting(force = false) {
     let data
     try { data = await api('/api/waiting') } catch { return }
     const list = data.waiting
@@ -460,13 +578,33 @@
     badge.hidden = n === 0
     badge.textContent = String(n)
     const wbox = $('waiting')
-    if (handsOn(wbox)) return
-    if (!changed('waiting', [sessions.map((x) => [x.sid, x.group, x.title]), reviews.map((a) => [a.id, a.text, a.questions]), failures.map((f) => [f.id, f.status, f.trigger_label, f.flow_name]), list.map((w) => [w.flow_run_id, w.flow_name, w.message])])) return
+    if (!force && handsOn(wbox)) return
+    if (!changed('waiting', [sessions.map((x) => [x.sid, x.group, x.title, x.menu?.sig, x.menu?.selected, x.app, openMenus.has(x.sid)]), reviews.map((a) => [a.id, a.text, a.questions]), failures.map((f) => [f.id, f.status, f.trigger_label, f.flow_name]), list.map((w) => [w.flow_run_id, w.flow_name, w.message])])) return
     wbox.replaceChildren(...(n
       ? [
-          ...sessions.map((x) => h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
-            h('span', { class: 'wdot', 'aria-hidden': 'true' }),
-            h('span', {}, h('b', {}, x.group === 'wait' ? '세션이 답을 기다려요' : '세션이 일을 마쳤어요'), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40))))),
+          ...sessions.map((x, i) => {
+            if (x.menu) {
+              // 첫 메뉴는 펼치고, 나머지는 [답하기 ▾] 로 펼친다
+              const first = sessions.findIndex((y) => y.menu) === i
+              if (first || openMenus.has(x.sid)) {
+                return menuCard(x, {
+                  onDone: (r, focus) => {
+                    openMenus.delete(x.sid)
+                    changed('waiting', null)
+                    setTimeout(async () => { await refreshWaiting(true); if (focus) $('waiting').querySelector('.mcard')?.focus() }, 150)
+                  },
+                })
+              }
+              return h('div', { class: 'wait' },
+                h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+                h('a', { class: 'wgrow', href: `#session-${x.sid}` }, h('b', {}, menuTitle(x.menu, x.agent)), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40))),
+                h('button', { class: 'mtoggle', type: 'button', 'aria-label': `${x.title || ''} 에 답하기`, onclick: () => { openMenus.add(x.sid); changed('waiting', null); refreshWaiting() } }, '답하기 ▾'))
+            }
+            return h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
+              h('span', { class: 'wdot', 'aria-hidden': 'true' }),
+              h('span', {}, h('b', {}, x.group === 'wait' ? '세션이 답을 기다려요' : '세션이 일을 마쳤어요'), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40)),
+                x.group === 'wait' && x.app ? h('span', { class: 'wsub wout' }, `↗ ${x.app} · 앱 밖 터미널이라 그 창에서 답해요`) : null))
+          }),
           ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
             h('span', {}, h('b', {}, (() => { try { return JSON.parse(a.questions || '[]').length } catch { return 0 } })() ? '맡긴 일이 답을 기다려요' : '맡긴 일 확인'), h('span', { class: 'wsub' }, cut(a.text, 40))))),
@@ -1096,7 +1234,7 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null, menuCard, menuTitle }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()

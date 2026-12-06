@@ -318,6 +318,22 @@ window.HFViews = (() => {
     const app = n.kind === 'background' ? '뒤에서 도는 세션' : n.app || '?'
     const model = n.model ? `${modelName(n.model)}${n.effort ? ` ${n.effort}` : ''}` : ''
     const title = n.title || n.label || n.sessionId.slice(0, 8)
+    const btn = cardButton(n, g, t, ctx, pct, app, model, title, agents)
+    if (!n.menu) return btn
+    // 바로 답하기: 카드 아래에 이어 붙인다 (카드는 버튼이라 그 안에 버튼을 넣지 않는다)
+    const onDone = (r, focus) => {
+      HF.changed('live', null)
+      setTimeout(async () => {
+        st.forceLive = true
+        await live.tick()
+        if (focus) document.querySelector(`.scardbox[data-sid="${n.sessionId}"] .mcard`)?.focus()
+      }, 150)
+    }
+    return h('div', { class: 'scardbox', 'data-sid': n.sessionId }, btn, HF.menuCard({ sid: n.sessionId, title, agent: n.agent, menu: n.menu }, { head: false, onDone }))
+  }
+
+  function cardButton(n, g, t, ctx, pct, app, model, title, agents) {
+    const { h } = HF
     return h('button', { type: 'button', class: `scard ag-${n.agent || 'claude'} g-${g}${st.panel === n.sessionId ? ' sel' : ''}`, onclick: () => openPanel(n.sessionId), oncontextmenu: (e) => cardMenu(e, n) },
       h('div', { class: 'shead' }, gpill(g), agents ? h('span', { class: 'sagents' }, `서브에이전트 ${agents}`) : null),
       h('div', {},
@@ -483,7 +499,9 @@ window.HFViews = (() => {
       let g
       try { g = await HF.api('/api/live') } catch { return }
       st.graph = g
-      if (HF.changed('live', [g, st.panel])) renderLive()
+      const force = st.forceLive
+      st.forceLive = false
+      if ((force || !HF.handsOn($('live-cards'))) && HF.changed('live', [g, st.panel])) renderLive()
       await Promise.all([refreshTodo(), refreshPanel(), refreshAssign(assignId || null)])
     },
   }
