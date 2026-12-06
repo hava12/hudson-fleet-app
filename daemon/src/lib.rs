@@ -1902,6 +1902,13 @@ async fn sessions_list(State(st): S) -> Json<Value> {
             let links = st.helpers.links();
             for x in out.iter_mut() {
                 let sid = x["sid"].as_str().unwrap_or("").to_string();
+                // 지금 도는 서브에이전트 (열린 Claude Code 세션만)
+                if x["live"] == true && x["agent"] != "codex" && x["agent"] != "shell" {
+                    let subs = st.live.running_subagents(&sid);
+                    if !subs.is_empty() {
+                        x["subagents"] = json!(subs);
+                    }
+                }
                 if let Some(l) = links.iter().find(|l| l.sid.as_deref() == Some(sid.as_str())) {
                     x["helper_of"] = json!({ "sid": l.owner, "role": l.role });
                 }

@@ -29,6 +29,18 @@ pub fn group(status: &str) -> &'static str {
     }
 }
 
+/// 서브에이전트 기록 파일이 이만큼(초) 늘지 않으면 끝난 것으로 본다
+const SUBAGENT_QUIET_SECS: u64 = 180;
+
+struct SubAgent {
+    id: String,
+    desc: String,
+    /// general-purpose · Explore 같은 종류
+    kind: String,
+    done: bool,
+    updated: std::time::SystemTime,
+}
+
 fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
 }
@@ -441,8 +453,21 @@ impl Live {
         Some((a, b.max(a)))
     }
 
-    /// 서브에이전트: (id, 설명, 끝났는지)
+    /// 서브에이전트: (id, 설명, 끝났는지).
+    /// Claude Code 는 끝났다는 표시를 따로 남기지 않아서, 기록 파일이 3분 넘게 늘지 않았으면 끝난 것으로 본다
+    /// (meta.json 에 finished 가 있으면 그것을 따른다)
     pub fn subagents(&self, sid: &str) -> Vec<(String, String, bool)> {
+        self.subagent_list(sid).into_iter().map(|a| (a.id, a.desc, a.done)).collect()
+    }
+
+    /// 지금 도는 서브에이전트 (세션 목록에 그 세션 아래로 보인다): [{id, desc, type}], 최근에 움직인 것부터
+    pub fn running_subagents(&self, sid: &str) -> Vec<Value> {
+        let mut v: Vec<SubAgent> = self.subagent_list(sid).into_iter().filter(|a| !a.done).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.updated));
+        v.into_iter().map(|a| json!({ "id": a.id, "desc": a.desc, "type": a.kind })).collect()
+    }
+
+    fn subagent_list(&self, sid: &str) -> Vec<SubAgent> {
         let Some(path) = self.transcript(sid) else { return Vec::new() };
         let dir = path.with_extension("").join("subagents");
         let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
@@ -455,14 +480,18 @@ impl Live {
             })
             .collect();
         files.sort();
+        let now = std::time::SystemTime::now();
         files
             .into_iter()
             .map(|p| {
                 let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").trim_start_matches("agent-").to_string();
                 let meta = read_json(&p.with_extension("meta.json")).unwrap_or(Value::Null);
                 let desc = meta["description"].as_str().unwrap_or("").to_string();
-                let done = meta["finished"].as_bool().unwrap_or(false) || meta["finished"].is_number();
-                (id, desc, done)
+                let kind = meta["agentType"].as_str().unwrap_or("").to_string();
+                let updated = std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                let quiet = now.duration_since(updated).map(|d| d.as_secs() > SUBAGENT_QUIET_SECS).unwrap_or(false);
+                let done = meta["finished"].as_bool().unwrap_or(false) || meta["finished"].is_number() || quiet;
+                SubAgent { id, desc, kind, done, updated }
             })
             .collect()
     }

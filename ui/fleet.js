@@ -1661,12 +1661,17 @@ window.HFViews = (() => {
     const nested = new Set(Object.values(kids).flat().map((x) => x.sid))
     const live = []
     for (const x of live0) { if (nested.has(x.sid)) continue; live.push(x); live.push(...(kids[x.sid] || [])) }
+    // 지금 도는 서브에이전트: 그 세션 바로 아래에 도우미처럼 └ 로 묶고 보라 테두리 (누르면 부모 세션으로)
+    const subRows = (x) => (x.subagents || []).map((a) => h('a', { class: 'sitem ssub', href: `#session-${x.sid}`, title: `${short(x.title || x.name || '', 40)} 의 서브에이전트${a.type ? ` (${a.type})` : ''}. 누르면 그 세션으로` },
+      h('span', { class: 'sdot g-sub', 'aria-hidden': 'true' }),
+      h('span', { class: 'sname' }, short(a.desc || a.type || '서브에이전트', 60)),
+      h('span', { class: 'smeta' }, h('span', { class: 'stag ag-sub' }, '서브에이전트'), [a.type, '도는 중'].filter(Boolean).join(' · '))))
     const closed = list.filter((x) => !x.live)
     // 최근 끝난 세션은 처음에 접어 둔다 (펼친 것은 기억). 찾는 중이면 펼쳐 보이고, 접혀 있어도 지금 고른 세션은 보인다
     const open = sst.closedOpen || words.length > 0
     const shown = open ? closed : closed.filter((x) => x.sid === sst.sid)
     HF.fill($('sess-list'),
-      live.length ? h('p', { class: 'slabel' }, `열린 세션 ${live.length}`) : null, live.map(item),
+      live.length ? h('p', { class: 'slabel' }, `열린 세션 ${live.length}`) : null, live.flatMap((x) => [item(x), ...subRows(x)]),
       closed.length ? h('button', { class: 'slabel stog', type: 'button', 'aria-expanded': String(open), disabled: words.length > 0 || null,
         title: open ? '최근 끝난 세션 접기' : '최근 끝난 세션 펼치기',
         onclick: () => { sst.closedOpen = !sst.closedOpen; store.set('sclosed', sst.closedOpen ? '1' : ''); renderSessList() } },
