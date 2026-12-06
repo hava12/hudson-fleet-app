@@ -441,6 +441,11 @@ impl Terms {
         self.get(id).map(|t| lock(&t.info).clone())
     }
 
+    /// 이 터미널을 다시 켤 때 이어 열 기록 (모델·effort·권한 인자, Codex 대화). 사람이 닫았으면 없음
+    pub fn keep_of(&self, id: &str) -> Option<Keep> {
+        self.get(id).and_then(|t| lock(&t.keep).clone())
+    }
+
     /// 터미널들 (살아 있는 것 먼저). 끝난 지 30분 넘은 것은 지운다
     pub fn list(&self) -> Vec<TermInfo> {
         let mut g = lock(&self.map);

@@ -1683,8 +1683,33 @@ window.HFViews = (() => {
     window.removeEventListener('resize', closeMenu)
     ctx = null
   }
+  // [터미널로 옮기기]: 앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(설정 → 터미널로 옮기기에서 고름)에서 이어 연다
+  let termApps = null
+  async function loadTermApps() {
+    if (!termApps) { try { termApps = (await HF.api('/api/terminal-apps')).apps || [] } catch { termApps = [] } }
+    return termApps
+  }
+  const outTermApp = () => { try { return localStorage.getItem('hfoutterm') || 'default' } catch { return 'default' } }
+  async function moveToTerminal(termId) {
+    const apps = await loadTermApps()
+    let app = outTermApp()
+    if (!apps.some((a) => a.id === app)) app = 'default'
+    const name = (apps.find((a) => a.id === app) || {}).name || '기본 터미널'
+    if (!(await HF.ask({ title: '밖의 터미널로 옮길까요?', body: `앱 터미널을 닫고 같은 세션을 ${name}에서 이어 열어요. 하던 일이 있으면 멈춰요.\n옮길 앱은 설정 → 터미널로 옮기기에서 바꿔요.`, ok: '옮기기' }))) return
+    HF.toast('옮기는 중… (몇 초)')
+    try {
+      const r = await HF.api('/api/session/to-terminal', { id: termId, app })
+      HF.toast(`${r.app}에서 이어 열었어요`)
+      HF.changed('sess-head', null)
+      HF.changed('sess-list', null)
+      if (multi()) gridTick(null)
+      else sessions.tick(sst.sid)
+    } catch (e) { HF.toast(e.message) }
+  }
+
   function sessMenu(e, x) {
     const items = []
+    if (x.live && x.term) items.push(['터미널로 옮기기', () => moveToTerminal(x.term)])
     if (x.live && x.movable) items.push(['앱 터미널로 옮기기', () => moveSession(x)])
     if (x.live && x.closable) items.push(['세션 닫기', () => closeSession(x)])
     if (!x.live && x.kind !== 'auto') items.push(['앱 터미널로 이어 열기', () => openClosedInTerm(x.sid)])
@@ -2122,6 +2147,7 @@ window.HFViews = (() => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
+        termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
     // 앱 터미널 세션은 터미널, 나머지는 대화·입력창
@@ -3548,6 +3574,26 @@ window.HFViews = (() => {
         h('button', { class: 'btn quiet', type: 'button', title: '새로 깐 글꼴이 목록에 없으면', onclick: () => loadFonts(true).then(() => { HF.changed('settings-term', null); renderTermLook() }) }, '글꼴 목록 새로 읽기')))
   }
 
+  // 설정 → 터미널로 옮기기: [터미널로 옮기기] 로 열 밖의 터미널 앱 (이 창에 기억)
+  function renderOutTerm() {
+    const { h } = HF
+    const box = document.getElementById('settings-out')
+    if (!box) return
+    if (!termApps) { loadTermApps().then(() => renderOutTerm()); return }
+    const cur = termApps.some((a) => a.id === outTermApp()) ? outTermApp() : 'default'
+    if (!HF.changed('settings-out', JSON.stringify([termApps, cur])) && box.childElementCount) return
+    HF.fill(box,
+      h('h2', { id: 'settings-out-title' }, '터미널로 옮기기'),
+      h('p', { class: 'sub' }, '앱 터미널 세션의 [터미널로 옮기기] 를 누르면 앱 터미널을 닫고 같은 세션을 이 앱에서 이어 열어요. 네이티브 터미널이라 더 가벼워요. 옮긴 세션도 앱의 세션 목록·대화·작업 기록에서 계속 보여요.'),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, h('label', { for: 'out-term' }, '열 앱')), h('dd', {},
+          h('select', { id: 'out-term', class: 'tlsel', onchange: (e) => { try { localStorage.setItem('hfoutterm', e.target.value) } catch { /* 이번만 */ } renderOutTerm() } },
+            termApps.map((a) => h('option', { value: a.id, selected: a.id === cur || null }, a.name)))))),
+      h('p', { class: 'sub' }, cur === 'ghostty'
+        ? 'Mac 의 Ghostty 는 명령으로 기존 창에 새 창을 열 수 없어, 옮길 때마다 Ghostty 를 하나씩 새로 띄워요.'
+        : '기본 터미널은 .command 파일을 여는 앱이에요 (보통 Terminal). Finder 에서 .command 파일의 [다음으로 열기]를 바꾸면 그 앱으로 열려요.'))
+  }
+
   function renderDirs() {
     const { h } = HF
     const box = document.getElementById('settings-dirs')
@@ -3664,6 +3710,7 @@ window.HFViews = (() => {
     async tick() {
       renderSettings()
       renderTermLook()
+      renderOutTerm()
       if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
       renderDirs()
       if (!keepBusy) await loadKeep()

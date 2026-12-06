@@ -304,6 +304,7 @@ job = "summarize"
   - 여러 칸 보기의 칸에는 부탁 카드가 아직 없습니다.
 - **[+ 새 세션]** 은 늘 앱 터미널로 엽니다. 폴더는 한 칸이고 최근 폴더가 후보로 뜨며, **[Finder에서 고르기]** 로 Mac 의 폴더 고르기 창을 띄울 수도 있습니다 (`POST /api/pick-folder`). 그 폴더에서 `claude --session-id <새 번호>` (모델·effort·첫 마디를 고르면 `--model`·`--effort`·첫 마디 인자)를 띄웁니다. 처음 여는 폴더는 Claude Code 가 폴더를 믿을지 묻습니다 (터미널에서 답함).
 - **앱 터미널 세션은 늘 터미널 화면 그대로** 보입니다 (예전의 [터미널]·[대화] 바꾸기는 없앰). 허락·질문도 터미널에서 답하고, 서버가 터미널마다 화면을 해석해(vt100) 둬서 메뉴가 떠 있으면 세션 목록·위쪽·나를 기다리는 일에 "입력 대기"로 보입니다. 대화(말풍선)는 밖의 터미널·끝난 세션·앱 세션에서 보입니다.
+- **[터미널로 옮기기]** (세션 위쪽, 세션 목록 우클릭): 앱 터미널을 닫고(다시 켤 때 이어 열지 않게, 끝날 때까지 기다림) 같은 세션을 밖의 터미널 앱에서 이어 엽니다 (`POST /api/session/to-terminal`). 네이티브 터미널이라 더 가볍고, 옮긴 세션도 세션 목록·대화·작업 기록에서 계속 보입니다. Claude Code 는 `claude --resume <세션> <앱 터미널의 모델·effort·권한 인자>` (`/clear` 뒤에는 그 프로세스의 지금 세션), Codex 는 `codex resume <대화 id> …` 로 엽니다. 열 앱은 **설정 → 터미널로 옮기기** 에서 고릅니다 (이 창에 기억): **기본 터미널** 은 `.command` 파일을 만들어(`기록 폴더/open/<세션>.command`, `#!/bin/zsh -l` 로 그 폴더에 가서 실행, 하루 지나면 지움) macOS 가 그 파일을 여는 앱(보통 Terminal, Finder 의 [다음으로 열기]로 바꿀 수 있음)으로 엽니다. **Ghostty** (깔려 있을 때)는 `open -na Ghostty.app --args --working-directory=<폴더> -e <명령>` 으로 Ghostty 를 하나 새로 띄웁니다 (Mac 의 Ghostty 는 명령으로 기존 창에 새 창을 열 수 없음). 실행 파일은 PATH 가 달라도 되게 절대 경로로 넘깁니다. 도우미(앱이 대신 입력)·다시 켤 때 이어 열기 같은 앱 터미널 전용 기능은 밖의 터미널 세션에는 없습니다.
 - [이름 바꾸기]는 그 터미널에 `/rename 새 이름` 을 대신 칩니다.
 - **[터미널 닫기]** 는 터미널 창을 닫을 때처럼 끝냅니다 (SIGHUP). 끝난 세션은 대화 위쪽의 **[터미널로 이어 열기]** 로 같은 번호를 다시 엽니다 (`claude --resume <세션 id>`).
 - 터미널은 서버가 들고 있어서 다른 세션을 보다가 돌아오거나 창을 새로 열어도 같은 터미널에 붙습니다 (끝의 512KB 를 다시 틀고, 다시 그리게 SIGWINCH). 다시 트는 동안 화면은 그 안의 터미널 질문에 답하지 않습니다 (답하면 Claude Code 가 Esc 키 등으로 받아 버림).
@@ -393,6 +394,8 @@ job = "summarize"
 | `GET /api/waiting` | 나를 기다리는 일: 승인을 기다리는 워크플로우 단계(`waiting`), 확인을 기다리는 맡긴 일(`reviews`), 예약·연계로 시작해 실패한 워크플로우(`failures`) |
 | `POST /api/schedule` `{key: "flow:<id>" \| "job:<id>", paused?, clear_missed?}` | 예약 켜기·끄기, 놓친 예약 표시 지우기 |
 | `GET /api/runs/{id}/artifacts` | 실행 하나의 결과물과 결과물마다 버전 목록 |
+| `POST /api/session/to-terminal` `{id, app}` | [터미널로 옮기기]: 앱 터미널(id)을 닫고 같은 세션을 밖의 터미널 앱(`default` 기본 터미널 · `ghostty`)에서 이어 엶 → `{app, sid}` |
+| `GET /api/terminal-apps` | 옮길 수 있는 터미널 앱 `{apps: [{id, name}]}` (Ghostty 는 깔려 있을 때만) |
 | `GET /api/fonts` (`?fresh=1`) | 이 Mac 에 깔린 글꼴 `{fonts: [{family, ps, bold, mono, ko}]}` (터미널 글자 고르기, macOS 만) |
 | `GET /api/settings` · `POST /api/settings` `{retention_days}` | 기록 보관 기간(0·7·30·90·180·365, 0 은 지우지 않음)·쌓인 양·마지막 정리. 바꾸면 바로 한 번 정리하고 `pruned` 로 알림 |
 | `GET /api/retention/preview?days=30` | 이 기간이면 지금 지워질 실행 수·양 (지우지 않음) |

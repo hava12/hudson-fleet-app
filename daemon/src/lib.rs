@@ -438,6 +438,8 @@ impl Server {
             .route("/api/term/ws", get(term_ws))
             .route("/api/pick-folder", post(pick_folder))
             .route("/api/session/move", post(session_move))
+            .route("/api/session/to-terminal", post(session_to_terminal))
+            .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
             .route("/api/sessions", get(sessions_list))
@@ -1644,6 +1646,28 @@ mod codex_tests {
 }
 
 #[cfg(test)]
+mod outterm_tests {
+    #[test]
+    fn quotes_shell_words_and_writes_command_file() {
+        assert_eq!(super::sh_word("a b"), "'a b'");
+        assert_eq!(super::sh_word("it's"), "'it'\\''s'");
+        // 시험용 open 으로: 창을 띄우지 않고 .command 파일만 만든다
+        let dir = std::env::temp_dir().join(format!("hf-outterm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: 이 시험만 쓰는 환경 변수 (다른 시험은 HUDSON_FLEET_OPEN 을 읽지 않는다)
+        unsafe { std::env::set_var("HUDSON_FLEET_OPEN", "/usr/bin/true") };
+        let cmd = vec!["/bin/claude".to_string(), "--resume".to_string(), "s-1".to_string()];
+        let name = super::open_in_terminal("default", "/tmp/my 'dir'", &cmd, &dir, "s-1").unwrap();
+        assert_eq!(name, "기본 터미널");
+        let body = std::fs::read_to_string(dir.join("open/s-1.command")).unwrap();
+        assert!(body.starts_with("#!/bin/zsh -l\n"));
+        assert!(body.contains("cd -- '/tmp/my '\\''dir'\\''' || exit 1"), "{body}");
+        assert!(body.contains("exec '/bin/claude' '--resume' 's-1'"), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod menu_tests {
     #[test]
     fn sees_a_menu_at_the_bottom_of_the_screen() {
@@ -2189,6 +2213,141 @@ fn move_to_term(st: &AppState, sid: &str, text: Option<String>) -> Result<Value,
     let r = open_term(st, &TermStartBody { resume: Some(sid.to_string()), text, ..Default::default() })?;
     st.live.refresh();
     Ok(json!({ "id": r["id"], "sid": r["sid"], "from": from }))
+}
+
+/// 밖의 터미널 앱: 기본 터미널(.command 파일을 여는 앱, 보통 macOS 의 Terminal)과 깔려 있으면 Ghostty
+fn ghostty_app() -> Option<PathBuf> {
+    [PathBuf::from("/Applications/Ghostty.app"), expand("~/Applications/Ghostty.app")].into_iter().find(|p| p.join("Contents/MacOS/ghostty").is_file())
+}
+
+/// [터미널로 옮기기] 에서 고를 수 있는 터미널 앱 → {apps: [{id, name}]}
+async fn terminal_apps() -> Json<Value> {
+    let mut apps = vec![json!({ "id": "default", "name": "기본 터미널 (보통 Terminal)" })];
+    if ghostty_app().is_some() {
+        apps.push(json!({ "id": "ghostty", "name": "Ghostty" }));
+    }
+    Json(json!({ "apps": apps }))
+}
+
+#[derive(Deserialize)]
+struct ToTerminalBody {
+    /// 옮길 앱 터미널 id
+    id: String,
+    /// default(기본 터미널) · ghostty
+    #[serde(default)]
+    app: Option<String>,
+}
+
+/// [터미널로 옮기기]: 앱 터미널에서 도는 세션을 닫고, 같은 세션을 밖의 터미널 앱에서 이어 연다 → {app, sid}
+async fn session_to_terminal(State(st): S, Json(b): Json<ToTerminalBody>) -> Response {
+    reply(blocking(move || to_terminal(&st, &b.id, b.app.as_deref().unwrap_or("default"))).await)
+}
+
+/// 셸 한 낱말로 (작은따옴표로 감싸고 안의 작은따옴표는 '\'' 로)
+fn sh_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn to_terminal(st: &AppState, id: &str, app: &str) -> Result<Value, String> {
+    if app == "ghostty" && ghostty_app().is_none() {
+        return Err("Ghostty 가 깔려 있지 않아요".into());
+    }
+    let info = st.terms.info(id).filter(|t| t.alive).ok_or("앱 터미널에서 도는 세션이 아니에요")?;
+    let keep = st.terms.keep_of(id);
+    let extra = keep.as_ref().map(|k| k.extra.clone()).unwrap_or_default();
+    let folder = info.folder.clone();
+    // 밖의 터미널에서 이어 열 명령 (PATH 가 달라도 되게 실행 파일은 절대 경로로)
+    let (cmd, sid) = if info.agent == "codex" {
+        let codex = which("codex").ok_or("Codex 를 찾지 못했어요")?;
+        let mut cmd = vec![codex];
+        // Codex 대화 id 가 있으면 그 대화로, 아직 한 마디도 안 했으면 새 대화로
+        if let Some(th) = info.thread.clone().or_else(|| keep.as_ref().and_then(|k| k.thread.clone())) {
+            cmd.extend(["resume".to_string(), th]);
+        }
+        cmd.extend(extra);
+        (cmd, info.sid.clone().unwrap_or_default())
+    } else {
+        // /clear 뒤에는 세션 번호가 바뀌므로 그 프로세스의 지금 세션으로
+        st.live.refresh();
+        let sid = live_agents(&st.live)
+            .into_iter()
+            .find(|a| a["pid"].as_i64() == Some(i64::from(info.pid)))
+            .and_then(|a| a["sessionId"].as_str().map(String::from))
+            .or_else(|| info.sid.clone())
+            .filter(|s| fleet_core::records::valid_sid(s))
+            .ok_or("이 터미널의 세션 번호를 찾지 못했어요")?;
+        let bin = st.runner.claude_bin();
+        let bin = if std::path::Path::new(bin).is_absolute() { bin.to_string() } else { which(bin).unwrap_or_else(|| bin.to_string()) };
+        let mut cmd = vec![bin, "--resume".to_string(), sid.clone()];
+        cmd.extend(extra);
+        (cmd, sid)
+    };
+    // 앱 터미널을 닫고(다시 켤 때 이어 열지 않게) 끝날 때까지 기다린다: 같은 세션을 두 곳에서 열지 않게
+    st.terms.close(id)?;
+    for _ in 0..80 {
+        if !st.terms.info(id).is_some_and(|t| t.alive) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if st.terms.info(id).is_some_and(|t| t.alive) {
+        return Err("앱 터미널이 닫히지 않았어요. 잠시 뒤 다시 해 주세요".into());
+    }
+    if info.agent != "codex" {
+        // Claude Code 세션 목록에서 빠질 때까지 (길어야 5초)
+        for _ in 0..10 {
+            st.live.refresh();
+            if !live_agents(&st.live).iter().any(|a| a["sessionId"] == sid.as_str()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    let name = open_in_terminal(app, &folder, &cmd, &st.data_dir, &sid)?;
+    st.live.refresh();
+    Ok(json!({ "app": name, "sid": sid }))
+}
+
+/// 밖의 터미널 앱에서 folder 로 가서 cmd 를 돌린다 → 연 앱 이름.
+/// 여는 프로그램은 macOS 의 open (시험에서는 HUDSON_FLEET_OPEN 으로 바꿔 창을 띄우지 않고 받은 인자만 본다)
+fn open_in_terminal(app: &str, folder: &str, cmd: &[String], data_dir: &std::path::Path, tag: &str) -> Result<String, String> {
+    let open = std::env::var("HUDSON_FLEET_OPEN").unwrap_or_else(|_| "/usr/bin/open".into());
+    if app == "ghostty" {
+        let g = ghostty_app().ok_or("Ghostty 가 깔려 있지 않아요")?;
+        // macOS 의 Ghostty 는 명령으로 새 창을 열 수 없어 새 Ghostty 를 하나 띄운다 (open -na … --args)
+        let st = std::process::Command::new(&open)
+            .arg("-na")
+            .arg(&g)
+            .arg("--args")
+            .arg(format!("--working-directory={folder}"))
+            .arg("-e")
+            .args(cmd)
+            .status()
+            .map_err(|e| format!("Ghostty 를 띄우지 못했어요: {e}"))?;
+        return if st.success() { Ok("Ghostty".into()) } else { Err("Ghostty 를 띄우지 못했어요".into()) };
+    }
+    // 기본 터미널: .command 파일을 만들어 연다 (그 파일을 여는 앱 = 보통 Terminal, Finder 에서 바꿀 수 있음)
+    let dir = data_dir.join("open");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("파일을 만들지 못했어요: {e}"))?;
+    // 지난 것은 지운다 (하루 넘은 것)
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 86400) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let name: String = tag.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
+    let file = dir.join(format!("{}.command", if name.is_empty() { "session".to_string() } else { name }));
+    let line = cmd.iter().map(|w| sh_word(w)).collect::<Vec<_>>().join(" ");
+    let body = format!("#!/bin/zsh -l\n# hudson-fleet [터미널로 옮기기]\ncd -- {} || exit 1\nclear\nexec {line}\n", sh_word(folder));
+    std::fs::write(&file, body).map_err(|e| format!("파일을 만들지 못했어요: {e}"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700));
+    }
+    let st = std::process::Command::new(&open).arg(&file).status().map_err(|e| format!("터미널을 띄우지 못했어요: {e}"))?;
+    if st.success() { Ok("기본 터미널".into()) } else { Err("터미널을 띄우지 못했어요".into()) }
 }
 
 #[derive(Deserialize)]
