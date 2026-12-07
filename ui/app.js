@@ -1283,7 +1283,8 @@
     if (!changed('ws', JSON.stringify([devicePeers.map((p) => [p.id, p.name]), device]))) return
     const pick = h('select', { id: 'ws-select', 'aria-label': '볼 기기', onchange: (e) => switchDevice(e.target.value || null) },
       h('option', { value: '' }, '이 Mac'), devicePeers.map((p) => h('option', { value: p.id, selected: p.id === device }, p.name)))
-    fill(box, h('label', { class: 'wslabel', for: 'ws-select' }, '기기'), pick)
+    fill(box, h('label', { class: 'wslabel', for: 'ws-select' }, '기기', h('span', { id: 'ws-dot', class: 'rdot', role: 'img', hidden: true })), pick)
+    wsDot()
   }
   async function renderDeviceBar() {
     const bar = $('ws-bar')
@@ -1293,15 +1294,26 @@
       await api(`/api/peer/${encodeURIComponent(device)}/status`, null, { local: true, timeout: 15000 })
       deviceState = ['on', '연결됨']
     } catch (e) { deviceState = ['off', `끊김 — ${e.message}`] }
+    wsDot()
     const name = devicePeers.find((p) => p.id === device)?.name || '다른 기기'
     if (!changed('ws-bar', JSON.stringify([name, deviceState]))) return
-    bar.hidden = false
+    // 보는 기기는 사이드바 기기 칸에 보이므로, 띠는 끊겼을 때만 (화면이 멈춘 이유와 돌아갈 길)
+    bar.hidden = deviceState[0] === 'on'
+    if (bar.hidden) { bar.replaceChildren(); return }
     fill(bar,
-      h('span', { class: `rdot${deviceState[0] === 'on' ? ' on' : ''}`, 'aria-hidden': 'true' }),
-      h('span', { class: 'wsbar-t' }, '지금 보는 기기: ', h('b', {}, name), ` · ${deviceState[1]}`),
+      h('span', { class: 'rdot warn', 'aria-hidden': 'true' }),
+      h('span', { class: 'wsbar-t' }, h('b', {}, name), ` 연결이 끊겼어요 — ${deviceState[1].replace(/^끊김 — /, '')}`),
       h('span', { class: 'grow' }),
-      h('button', { class: 'btn quiet sm', type: 'button', onclick: openDeviceWindow }, '그 Mac 창 열기'),
       h('button', { class: 'btn sm', type: 'button', onclick: () => switchDevice(null) }, '이 Mac 으로'))
+  }
+  // 사이드바 기기 칸의 연결 점: 이 Mac 이면 없음, 다른 기기면 연결됨(초록)·끊김(주황)
+  function wsDot() {
+    const dot = $('ws-dot')
+    if (!dot) return
+    dot.hidden = !device || !deviceState
+    dot.className = `rdot${deviceState?.[0] === 'on' ? ' on' : ' warn'}`
+    dot.title = deviceState?.[0] === 'on' ? '연결됨' : '연결 끊김'
+    dot.setAttribute('aria-label', dot.title)
   }
   // 나를 기다리는 일(이 Mac 것)을 누르면 이 Mac 으로 돌아가 그 세션을 연다
   $('waiting').addEventListener('click', (e) => {
