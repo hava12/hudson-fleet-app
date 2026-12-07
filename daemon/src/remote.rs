@@ -160,7 +160,20 @@ fn good_key(k: &str) -> bool {
 }
 
 fn pct_encode(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+    // 짝짓기 글은 사람이 보고 붙여 넣으므로 읽히게: 한글 등은 그대로, 빈칸은 +, & = % + 같은 것만 %XX
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '@' | ':' | '/') {
+            out.push(c);
+        } else if c.is_whitespace() {
+            out.push('+');
+        } else if !c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", c as u32));
+        }
+    }
+    out
 }
 
 fn pct_decode(s: &str) -> String {
@@ -234,6 +247,19 @@ fn clean_domain(s: &str) -> Result<Option<String>, String> {
         return Err("도메인은 studio.example.com 처럼 적어 주세요".into());
     }
     Ok(Some(d))
+}
+
+/// 중계 서버에 넣을 붙을 앱 줄: 중계 포트로만 터널(-L). 역방향(-R)은 막는다
+/// (그 Mac 이 끊긴 사이 중계 포트를 가로채 흉내 내지 못하게. 1번은 아무도 못 여는 포트)
+fn visitor_line(relay_port: u16, key: &str) -> String {
+    format!("restrict,port-forwarding,permitopen=\"127.0.0.1:{relay_port}\",permitlisten=\"127.0.0.1:1\",command=\"/bin/false\" {key}")
+}
+
+/// Bonjour 이름 (같은 네트워크에서 이 Mac 에 닿는 주소: 이름.local)
+fn local_host_name() -> String {
+    let o = Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output();
+    let n = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if n.is_empty() { String::new() } else { format!("{n}.local") }
 }
 
 /// 이 Mac 의 이름 (짝짓기 글에 넣는다)
@@ -522,8 +548,8 @@ impl Remote {
         json!({
             // 이 Mac: 중계 포트로만 내보내기(-R), 다른 곳으로 터널(-L)·셸 막기 (permitopen 1번: 아무것도 없는 포트라 -L 이 쓸모없음)
             "mac": pubkey.map(|k| format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:{rp}\",permitopen=\"127.0.0.1:1\",command=\"/bin/false\" {k} {MARK}{}", clean_name(&computer_name()))),
-            // 붙을 앱: 중계 포트로만 터널(-L). 역방향(-R)은 막는다 (그 Mac 이 끊긴 사이 중계 포트를 가로채 흉내 내지 못하게. 1번은 아무도 못 여는 포트)
-            "visitor": format!("restrict,port-forwarding,permitopen=\"127.0.0.1:{rp}\",permitlisten=\"127.0.0.1:1\",command=\"/bin/false\" <붙을 앱의 키>"),
+            // 붙을 앱 (노트북 앱은 자기 키를 채운 줄을 보여 준다)
+            "visitor": visitor_line(rp, "<붙을 앱의 키>"),
             "caddy": c.domain.as_ref().map(|d| format!("{d} {{\n\treverse_proxy 127.0.0.1:{rp}\n}}")),
             "sshd": "ClientAliveInterval 15\nClientAliveCountMax 3",
         })
@@ -544,6 +570,12 @@ impl Remote {
             Some(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
         });
         Ok(json!({ "text": text, "url": url, "qr": qr }))
+    }
+
+    /// 시스템 설정의 공유(원격 로그인) 창을 연다 (켜는 것은 사람이)
+    pub fn open_sharing() -> Result<(), String> {
+        Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Sharing-Settings.extension").status().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     // ── 붙는 쪽: 다른 컴퓨터 목록과 터널 ──
@@ -748,13 +780,16 @@ impl Remote {
             t.iter().map(|(k, tu)| (k.clone(), tu.local)).collect()
         };
         let errors = lock(&self.last_error).clone();
+        let mine = std::fs::read_to_string(self.key_path().with_extension("pub")).ok().and_then(|l| parse_key(&l)).map(|(k, b)| format!("{k} {b} {MARK}{}", clean_name(&computer_name())));
         let peers: Vec<Value> = self
             .peers()
             .into_iter()
             .map(|p| {
                 let local = tunnels.get(&p.id).copied();
+                // 중계를 거쳐 붙을 때 중계 서버에 넣을 이 앱의 줄 (키를 채워서)
+                let server_line = (p.via.as_deref() == Some("relay")).then(|| mine.as_deref().map(|k| visitor_line(p.app_port, k))).flatten();
                 json!({ "id": p.id, "name": p.name, "target": p.target, "ssh_port": p.ssh_port, "app_port": p.app_port, "via": p.via, "url": p.url,
-                        "connected": local.is_some_and(port_open), "local": local, "error": errors.get(&p.id) })
+                        "connected": local.is_some_and(port_open), "local": local, "error": errors.get(&p.id), "server_line": server_line })
             })
             .collect();
         let relay = lock(&self.relay).clone().map(|c| {
@@ -768,6 +803,7 @@ impl Remote {
             "allowed": self.allowed(),
             "app_port": self.port,
             "user": std::env::var("USER").unwrap_or_default(),
+            "host_name": local_host_name(),
             "peers": peers,
             "relay": relay,
             "now": now(),
@@ -940,7 +976,7 @@ fn relay_error(err: &str, relay_port: u16) -> Option<String> {
     Some(if e.contains("forwarding failed") || e.contains("remote port forwarding") {
         format!("중계 서버의 {relay_port} 포트를 열지 못했어요. 예전 연결이 아직 남아 있으면 잠시 뒤 저절로 다시 붙어요 (계속되면 다른 포트로)")
     } else if e.contains("permission denied") {
-        "중계 서버가 이 Mac 의 키를 받지 않았어요. 아래 '이 Mac 의 키' 줄을 중계 서버 계정의 ~/.ssh/authorized_keys 에 넣어 주세요".into()
+        "중계 서버가 이 Mac 의 키를 받지 않았어요. '서버에 줄 넣기' 단계의 ① 줄을 중계 서버 계정의 ~/.ssh/authorized_keys 에 넣어 주세요".into()
     } else if e.contains("connection refused") {
         "중계 서버의 SSH 에 닿지 않아요 (주소·포트를 확인해 주세요)".into()
     } else if e.contains("could not resolve") || e.contains("no route") || e.contains("timed out") || e.contains("network is unreachable") {
@@ -956,7 +992,7 @@ fn relay_error(err: &str, relay_port: u16) -> Option<String> {
 fn relay_visit_error(err: &str) -> Option<String> {
     let e = err.to_lowercase();
     if e.contains("permission denied") {
-        return Some("중계 서버가 이 앱의 키를 받지 않았어요. 이 앱의 키를 중계 서버의 ~/.ssh/authorized_keys 에 '붙을 앱' 줄로 넣어 주세요".into());
+        return Some("중계 서버가 이 앱의 키를 받지 않았어요. 이 앱의 줄([중계 서버 줄])을 중계 서버 계정의 ~/.ssh/authorized_keys 에 넣어 주세요".into());
     }
     if e.contains("connection refused") {
         return Some("중계 서버의 SSH 에 닿지 않아요 (짝짓기 글의 주소·포트를 확인해 주세요)".into());
@@ -1073,8 +1109,10 @@ mod tests {
 
     #[test]
     fn pct_round_trip() {
-        for s in ["Mac Studio", "동엽의 Mac", "a&b=c", "me@host:22"] {
+        for s in ["Mac Studio", "동엽의 Mac", "a&b=c", "me@host:22", "1+1%"] {
             assert_eq!(pct_decode(&pct_encode(s)), s);
         }
+        assert_eq!(pct_encode("동엽의\u{a0}Mac Studio"), "동엽의+Mac+Studio", "빈칸(줄바꿈 없는 빈칸 포함)은 +");
+        assert_eq!(pct_encode("me@host:2222"), "me@host:2222");
     }
 }

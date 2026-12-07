@@ -2444,6 +2444,7 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
                 "relay_clear" => st.remote.relay_clear().map(|_| json!({ "ok": true })),
                 "pairing" => st.remote.pairing(),
                 "visit_rotate" => st.remote.visit_rotate().map(|_| json!({ "ok": true })),
+                "open_sharing" => remote::Remote::open_sharing().map(|_| json!({ "ok": true })),
                 o => Err(format!("모르는 명령: {o}")),
             }
         })
