@@ -329,6 +329,7 @@ impl Server {
         let state = self.state;
         let runner = state.runner.clone();
         let terms = state.terms.clone();
+        let remote_end = state.clone();
         // 맡긴 일의 실행이 끝나면 확인 대기로 옮긴다
         tokio::spawn(state.assigner.clone().listen());
         // 구조도 실행이 끝나면 답을 읽어 그림으로 남긴다
@@ -520,6 +521,8 @@ impl Server {
         // 앱 터미널: 지기가 든 것은 연결만 놓는다 (다시 켜면 다시 붙음). 직접 든 것은 끝낸다 (Codex 처럼 SIGHUP 을 무시하는 것까지)
         let _ = tokio::task::spawn_blocking(move || terms.end_all()).await;
         runner.kill_all();
+        // 다른 컴퓨터 터널과 중계 연결을 닫는다 (켜 둔 중계는 다시 켜지면 이어 붙음)
+        let _ = tokio::task::spawn_blocking(move || remote_end.remote.close_all()).await;
         result.map_err(|e| format!("서버가 멈췄습니다: {e}"))
     }
 }
@@ -559,14 +562,16 @@ fn cookie_name(secret: &str) -> String {
 
 async fn guard(State(st): S, req: Request, next: Next) -> Response {
     // 주소(Host)는 127.0.0.1·localhost 만 받는다 (다른 이름으로 들어오는 DNS 리바인딩 막기). 포트는 가리지 않는다:
-    // 다른 컴퓨터가 SSH 터널로 들어오면 Host 가 그 컴퓨터 쪽 터널 포트다 (설정 → 다른 컴퓨터)
+    // 다른 컴퓨터가 SSH 터널로 들어오면 Host 가 그 컴퓨터 쪽 터널 포트다 (설정 → 다른 컴퓨터).
+    // 하나 더: 중계 서버의 Caddy 가 넘겨 준 요청은 Host 가 설정한 중계 도메인이다 (남이 가진 이름이 아니라 리바인딩이 아님)
     let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    if !local_host(&host) {
+    let via_relay = !local_host(&host);
+    if via_relay && !st.remote.relay_domain().is_some_and(|d| d.eq_ignore_ascii_case(&host)) {
         return err(StatusCode::FORBIDDEN, "허용하지 않은 주소입니다");
     }
     // 다른 사이트에서 온 요청 막기: 요청한 페이지(Origin)가 브라우저가 연 이 주소(Host)와 같아야 한다.
     // 같은 127.0.0.1 의 다른 포트 페이지도 다른 곳이다 (쿠키는 포트를 가리지 않으므로 이 검사가 막는다)
-    let same = |origin: &str| origin.strip_prefix("http://") == Some(host.as_str());
+    let same = |origin: &str| origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) == Some(host.as_str());
     // 웹소켓(앱 안 터미널)은 다른 사이트도 열 수 있어 GET 이라도 이 앱 화면에서 온 것만 받는다
     if req.headers().contains_key(header::UPGRADE) {
         let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -584,15 +589,23 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
     // 앱 비밀 값: 화면은 처음 주소의 ?k= 로 받아 쿠키로 갖고, MCP·훅·설치 스크립트는 secret 파일을 읽어 머리글로 보낸다
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    // 받는 값: 앱 비밀 값(켤 때마다 바뀜) 또는 원격용 값(중계로 들어오는 기기, 앱을 다시 켜도 같음)
+    let visit = st.remote.visit_key();
+    let good = |k: &str| fleet_core::secret::same(k, &st.secret) || visit.as_deref().is_some_and(|v| fleet_core::secret::same(k, v));
     if req.method() == Method::GET && !path.starts_with("/api/") {
         let (k, rest): (Vec<&str>, Vec<&str>) = query.split('&').filter(|p| !p.is_empty()).partition(|p| p.starts_with("k="));
         if let Some(k) = k.first().map(|p| &p[2..]) {
-            if !fleet_core::secret::same(k, &st.secret) {
+            if !good(k) {
                 return err(StatusCode::FORBIDDEN, "앱 비밀 값이 맞지 않아요. 앱에서 창을 다시 열어 주세요");
             }
             // 화면은 그대로 주면서 쿠키도 준다 (화면이 주소에서 k 를 빼고 그 창에 기억해 요청마다 붙인다)
             let _ = rest;
-            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(&st.secret), st.secret);
+            let cookie = if fleet_core::secret::same(k, &st.secret) {
+                format!("{}={}; Path=/; HttpOnly; SameSite=Strict", cookie_name(&st.secret), st.secret)
+            } else {
+                // 원격용 값은 앱을 다시 켜도 같으므로 30일 기억한다 (중계 도메인으로 오면 https 에서만 보냄)
+                format!("{}={k}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{}", cookie_name(k), if via_relay { "; Secure" } else { "" })
+            };
             let mut res = next.run(req).await;
             if let Ok(v) = header::HeaderValue::from_str(&cookie) {
                 res.headers_mut().insert(header::SET_COOKIE, v);
@@ -601,16 +614,17 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
             return res;
         }
     }
-    if path.starts_with("/api/") && path != "/api/status" {
+    // 중계 도메인으로 온 요청은 화면 파일·상태까지 모두 값이 있어야 받는다 (인터넷에 드러난 주소라서)
+    if via_relay || (path.starts_with("/api/") && path != "/api/status") {
         // 머리글(MCP·화면) · 쿠키(화면) · 주소의 k(화면의 웹소켓: 머리글을 못 붙인다)
         let by_query = query.split('&').find_map(|p| p.strip_prefix("k=")).map(String::from);
         let by_header = req.headers().get(fleet_core::secret::HEADER).and_then(|v| v.to_str().ok()).map(String::from).or(by_query);
         let by_cookie = req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';')).find_map(|c| {
             let (k, v) = c.trim().split_once('=')?;
             // 이름이 hf_key 로 시작하는 것 중 이 서버의 값 (다른 서버의 쿠키도 같이 올 수 있다)
-            (k.starts_with(fleet_core::secret::COOKIE) && fleet_core::secret::same(v, &st.secret)).then(|| v.to_string())
+            (k.starts_with(fleet_core::secret::COOKIE) && good(v)).then(|| v.to_string())
         });
-        if !by_header.or(by_cookie).is_some_and(|k| fleet_core::secret::same(&k, &st.secret)) {
+        if !by_header.or(by_cookie).is_some_and(|k| good(&k)) {
             return err(StatusCode::UNAUTHORIZED, "앱 비밀 값이 없거나 맞지 않아요. 앱에서 창을 다시 열거나, 기록 폴더의 secret 을 X-HF-Key 머리글로 보내 주세요");
         }
     }
@@ -2408,7 +2422,7 @@ async fn remote_view(State(st): S) -> Json<Value> {
     Json(blocking(move || st.remote.view()).await)
 }
 
-/// 다른 컴퓨터 명령 {op: key·allow·disallow·add·remove·connect·disconnect, …}
+/// 다른 컴퓨터 명령 {op: key·allow·disallow·add·remove·connect·disconnect · relay_save·relay_on·relay_off·relay_clear·pairing·visit_rotate, …}
 async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
     reply(
         blocking(move || {
@@ -2424,6 +2438,12 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
                     st.remote.disconnect(&s("id"));
                     Ok(json!({ "ok": true }))
                 }
+                "relay_save" => st.remote.relay_save(&s("target"), b["relay_port"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(0), &s("domain")).map(|c| json!(c)),
+                "relay_on" => st.remote.relay_set(true).map(|_| json!({ "ok": true })),
+                "relay_off" => st.remote.relay_set(false).map(|_| json!({ "ok": true })),
+                "relay_clear" => st.remote.relay_clear().map(|_| json!({ "ok": true })),
+                "pairing" => st.remote.pairing(),
+                "visit_rotate" => st.remote.visit_rotate().map(|_| json!({ "ok": true })),
                 o => Err(format!("모르는 명령: {o}")),
             }
         })

@@ -61,10 +61,12 @@ fn show(app: &AppHandle) {
 fn open_from_page(app: &AppHandle, url: Url, base: &Url) -> NewWindowResponse<tauri::Wry> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mine = url.scheme() == base.scheme() && url.host_str() == base.host_str() && url.port_or_known_default() == base.port_or_known_default();
-    // 다른 컴퓨터의 화면 (설정 → 다른 컴퓨터 → [열기]: 이 Mac 의 127.0.0.1 다른 포트로 연 SSH 터널)도 앱 창으로. 그 창 주소에는 그 컴퓨터의 비밀 값이 붙어 온다
-    let tunnel = !mine && url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.query_pairs().any(|(n, _)| n == "k");
-    if tunnel {
-        let label = format!("r-{}", url.port().unwrap_or(0));
+    // 다른 컴퓨터의 화면 (설정 → 다른 컴퓨터 → [열기]: 이 Mac 의 127.0.0.1 다른 포트로 연 SSH 터널, 또는 중계 서버의 https 주소)도 앱 창으로.
+    // 그 창 주소에는 그 컴퓨터의 값(k)과 다른 컴퓨터 창 표시(hfr)가 붙어 온다 (터미널 링크 같은 다른 주소는 브라우저로)
+    let has = |name: &str| url.query_pairs().any(|(n, _)| n == name);
+    let remote = !mine && has("k") && has("hfr") && ((url.scheme() == "http" && url.host_str() == Some("127.0.0.1")) || url.scheme() == "https");
+    if remote {
+        let label: String = format!("r-{}-{}", url.host_str().unwrap_or(""), url.port_or_known_default().unwrap_or(0)).chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect();
         if let Some(w) = app.get_webview_window(&label) {
             let _ = w.navigate(url);
             let _ = w.show();

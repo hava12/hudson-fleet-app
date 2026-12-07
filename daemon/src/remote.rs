@@ -5,35 +5,51 @@
 //!   그 키로는 셸이 열리지 않고(무엇을 실행하든 앱 비밀 값만 찍힘), 터널은 이 앱 포트로만 열린다.
 //! - **붙기 (다른 컴퓨터에)**: 이 앱 전용 키(`기록 폴더/remote/id_ed25519`)로 SSH 에 붙어 상대 앱의 비밀 값을 받고
 //!   (상대 앱을 다시 켜면 비밀 값이 바뀌어 붙을 때마다 새로), `ssh -N -L 127.0.0.1:<빈 포트>:127.0.0.1:<상대 앱 포트>` 터널을 연다.
-//!   화면은 `http://127.0.0.1:<빈 포트>/?k=<비밀 값>` 을 새 창으로 연다 (상대 앱 화면 그대로).
+//!   화면은 `http://127.0.0.1:<빈 포트>/?k=<비밀 값>&hfr=1` 을 새 창으로 연다 (상대 앱 화면 그대로).
+//! - **중계 서버 (안쪽 네트워크를 열 수 없을 때)**: 이 Mac 이 밖의 중계 서버로 `ssh -N -R 127.0.0.1:<중계 포트>:127.0.0.1:<앱 포트>`
+//!   연결을 늘 열어 두고 끊기면 다시 잇는다 (원격 로그인 필요 없음). 들어오는 쪽은 바뀌지 않는 원격용 값(`remote/visit_key`)으로 연다:
+//!   노트북 앱은 짝짓기 글(`hudson-fleet://relay?…`)로 중계 서버에 `-L` 터널, 휴대폰·브라우저는 중계 서버의 Caddy(https 도메인)로.
 //! - 처음 붙는 컴퓨터의 호스트 키는 받아 둔다 (`remote/known_hosts`, accept-new: 다음부터 바뀌면 붙지 않음).
+//! - 시스템 ssh-agent 는 쓰지 않는다 (`IdentityAgent=none`: 물어보기만 해도 에이전트가 깨어나 ~/.ssh/agent 를 만든다).
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 /// 허락한 줄에 붙이는 표시 (이 앱이 더한 줄만 보이고 지운다)
 const MARK: &str = "hudson-fleet-app:";
+/// 짝짓기 글의 머리
+const PAIR: &str = "hudson-fleet://relay?";
 
 /// 붙을 다른 컴퓨터
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
     pub id: String,
     pub name: String,
-    /// SSH 주소: user@host 또는 ~/.ssh/config 의 이름
+    /// SSH 주소: user@host 또는 ~/.ssh/config 의 이름 (중계면 중계 서버, 주소로 붙기면 비움)
     pub target: String,
     /// SSH 포트 (없으면 22 또는 ~/.ssh/config)
     #[serde(default)]
     pub ssh_port: Option<u16>,
-    /// 상대 앱 포트 (기본 8770)
+    /// 상대 앱 포트 (기본 8770). 중계면 중계 서버의 127.0.0.1 에서 열린 중계 포트
     #[serde(default = "default_app_port")]
     pub app_port: u16,
+    /// 붙는 길: 없으면 직접 SSH · "relay" 중계 서버를 거쳐 · "url" https 주소로
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// 중계·주소로 붙기의 원격용 값 (짝짓기 때 받음)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// 주소로 붙기: https://도메인
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 fn default_app_port() -> u16 {
@@ -45,6 +61,43 @@ struct Tunnel {
     local: u16,
 }
 
+/// 중계 서버 설정 (remote/relay.json)
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RelayConf {
+    /// 중계 서버 SSH 주소 user@host
+    pub target: String,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    /// 중계 서버의 127.0.0.1 에서 열 포트 (그 서버 안에서만 열림)
+    pub relay_port: u16,
+    /// 휴대폰·브라우저로 열 주소 (중계 서버의 Caddy 가 받는 도메인). 없으면 노트북 앱으로만
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// 켜 두기 (앱을 다시 켜도 이어 붙음)
+    #[serde(default)]
+    pub on: bool,
+}
+
+/// 중계 연결의 지금 상태
+struct RelayLive {
+    /// 지금 도는 연결의 세대 (끄거나 설정을 바꾸면 올려 옛 연결 스레드를 멈춘다)
+    generation: u64,
+    /// off · connecting · on · retry
+    state: &'static str,
+    /// 붙은 시각 (unix 초)
+    since: Option<u64>,
+    error: Option<String>,
+    /// 다시 붙을 시각 (unix 초)
+    retry_at: Option<u64>,
+    child: Option<Child>,
+}
+
+impl Default for RelayLive {
+    fn default() -> Self {
+        Self { generation: 0, state: "off", since: None, error: None, retry_at: None, child: None }
+    }
+}
+
 pub struct Remote {
     data: PathBuf,
     port: u16,
@@ -52,10 +105,19 @@ pub struct Remote {
     ssh_dir: PathBuf,
     tunnels: Mutex<HashMap<String, Tunnel>>,
     last_error: Mutex<HashMap<String, String>>,
+    /// 중계 설정 (요청마다 guard 가 도메인을 보므로 메모리에)
+    relay: Mutex<Option<RelayConf>>,
+    relay_live: Arc<Mutex<RelayLive>>,
+    /// 원격용 값 (중계로 들어오는 기기가 쓰는, 앱을 다시 켜도 바뀌지 않는 값)
+    visit: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 /// 공개 키 한 줄 → (종류, base64). 허락할 수 있는 키만
@@ -78,10 +140,154 @@ fn clean_name(s: &str) -> String {
     if n.is_empty() { "computer".into() } else { n }
 }
 
+/// SSH 주소 user@host[:포트] → (주소, 포트). ssh 옵션으로 읽힐 수 있는 것은 거절
+fn split_target(target: &str) -> Result<(String, Option<u16>), String> {
+    let t = target.trim();
+    if t.is_empty() || t.starts_with('-') || t.contains(char::is_whitespace) || t.contains(['\'', '"', '\\', '\n']) {
+        return Err("SSH 주소는 user@host 처럼 빈칸 없이 적어 주세요".into());
+    }
+    Ok(match t.rsplit_once(':') {
+        Some((h, p)) if !h.contains(']') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h.to_string(), Some(p.parse().map_err(|_| "SSH 포트가 너무 커요".to_string())?))
+        }
+        _ => (t.to_string(), None),
+    })
+}
+
+/// 원격용 값 모양 (64자 16진수)
+fn good_key(k: &str) -> bool {
+    k.len() >= 32 && k.len() <= 128 && k.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn pct_encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 짝짓기 글 hudson-fleet://relay?ssh=user@host[:22]&port=18770&k=…&name=…
+struct Pairing {
+    target: String,
+    ssh_port: Option<u16>,
+    relay_port: u16,
+    key: String,
+    name: String,
+}
+
+fn parse_pairing(s: &str) -> Result<Pairing, String> {
+    let q = s.trim().strip_prefix(PAIR).ok_or("짝짓기 글 모양이 아니에요")?;
+    let mut m: HashMap<&str, String> = HashMap::new();
+    for kv in q.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            m.insert(k, pct_decode(v));
+        }
+    }
+    let (target, ssh_port) = split_target(m.get("ssh").map(String::as_str).unwrap_or(""))?;
+    let relay_port: u16 = m.get("port").and_then(|p| p.parse().ok()).filter(|p| *p >= 1024).ok_or("짝짓기 글의 중계 포트가 맞지 않아요")?;
+    let key = m.get("k").cloned().filter(|k| good_key(k)).ok_or("짝짓기 글의 원격용 값이 맞지 않아요")?;
+    Ok(Pairing { target, ssh_port, relay_port, key, name: m.get("name").cloned().unwrap_or_default() })
+}
+
+/// https://도메인/?k=… (주소로 붙기) → (https://도메인, 값)
+fn parse_visit_url(s: &str) -> Result<(String, String), String> {
+    let s = s.trim();
+    let (scheme, rest) = s.split_once("://").ok_or("주소 모양이 아니에요")?;
+    let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let local = host.starts_with("127.0.0.1:") || host.starts_with("localhost:") || host == "localhost";
+    if !(scheme == "https" || (scheme == "http" && local)) {
+        return Err("https 주소만 열어요 (원격용 값이 그대로 보이지 않게)".into());
+    }
+    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')) {
+        return Err("주소의 이름이 맞지 않아요".into());
+    }
+    let query = tail.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let key = query.split('&').find_map(|kv| kv.strip_prefix("k=")).map(pct_decode).filter(|k| good_key(k)).ok_or("주소에 원격용 값(?k=…)이 없어요. 그 Mac 앱의 짝짓기 주소를 붙여 넣어 주세요")?;
+    Ok((format!("{scheme}://{host}"), key))
+}
+
+/// 도메인 다듬기: https:// 와 끝의 / 를 빼고 소문자로. 이름에 쓸 수 있는 글자만
+fn clean_domain(s: &str) -> Result<Option<String>, String> {
+    let d = s.trim().trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_ascii_lowercase();
+    if d.is_empty() {
+        return Ok(None);
+    }
+    let (name, port) = d.rsplit_once(':').map_or((d.as_str(), None), |(n, p)| (n, Some(p)));
+    let ok = name.contains('.') && name.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) && port.is_none_or(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if !ok {
+        return Err("도메인은 studio.example.com 처럼 적어 주세요".into());
+    }
+    Ok(Some(d))
+}
+
+/// 이 Mac 의 이름 (짝짓기 글에 넣는다)
+fn computer_name() -> String {
+    let o = Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output();
+    let n = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if !n.is_empty() {
+        return n;
+    }
+    Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+/// 16진수 원격용 값 (32 바이트)
+fn random_key() -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut raw)).map_err(|e| e.to_string())?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 0600 으로 바꿔 끼워 쓴다
+fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 impl Remote {
     pub fn new(data: &Path, port: u16) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        Self { data: data.to_path_buf(), port, ssh_dir: home.join(".ssh"), tunnels: Mutex::default(), last_error: Mutex::default() }
+        let r = Self {
+            data: data.to_path_buf(),
+            port,
+            ssh_dir: home.join(".ssh"),
+            tunnels: Mutex::default(),
+            last_error: Mutex::default(),
+            relay: Mutex::default(),
+            relay_live: Arc::default(),
+            visit: Mutex::default(),
+        };
+        *lock(&r.relay) = std::fs::read_to_string(r.relay_path()).ok().and_then(|t| serde_json::from_str(&t).ok());
+        *lock(&r.visit) = std::fs::read_to_string(r.visit_path()).ok().map(|s| s.trim().to_string()).filter(|k| good_key(k));
+        // 켜 두었던 중계는 앱이 켜지면 다시 잇는다
+        if let Some(c) = lock(&r.relay).clone().filter(|c| c.on) {
+            r.relay_start(&c);
+        }
+        r
     }
 
     fn dir(&self) -> PathBuf {
@@ -94,6 +300,14 @@ impl Remote {
 
     fn peers_path(&self) -> PathBuf {
         self.dir().join("peers.json")
+    }
+
+    fn relay_path(&self) -> PathBuf {
+        self.dir().join("relay.json")
+    }
+
+    fn visit_path(&self) -> PathBuf {
+        self.dir().join("visit_key")
     }
 
     // ── 붙는 쪽: 이 앱 전용 키 ──
@@ -184,6 +398,154 @@ impl Remote {
         std::fs::rename(&tmp, self.auth_path()).map_err(|e| e.to_string())
     }
 
+    // ── 중계 서버: 이 Mac 이 밖으로 연결을 열어 둔다 ──
+
+    /// 원격용 값 (중계로 들어오는 기기가 쓰는 값). guard 가 요청마다 본다
+    pub fn visit_key(&self) -> Option<String> {
+        lock(&self.visit).clone()
+    }
+
+    /// 중계 도메인 (guard 가 이 Host 로 온 요청을 받는다)
+    pub fn relay_domain(&self) -> Option<String> {
+        lock(&self.relay).as_ref().and_then(|c| c.domain.clone())
+    }
+
+    fn ensure_visit_key(&self) -> Result<String, String> {
+        if let Some(k) = self.visit_key() {
+            return Ok(k);
+        }
+        self.visit_rotate()
+    }
+
+    /// 원격용 값을 새로 만든다 (짝지은 기기는 모두 다시 짝지어야 함)
+    pub fn visit_rotate(&self) -> Result<String, String> {
+        let k = random_key()?;
+        write_private(&self.visit_path(), &k)?;
+        *lock(&self.visit) = Some(k.clone());
+        Ok(k)
+    }
+
+    /// 중계 설정을 저장한다 (켜져 있으면 새 설정으로 다시 잇는다)
+    pub fn relay_save(&self, target: &str, relay_port: u16, domain: &str) -> Result<RelayConf, String> {
+        let (target, ssh_port) = split_target(target)?;
+        if relay_port < 1024 {
+            return Err("중계 포트는 1024~65535 사이로 적어 주세요".into());
+        }
+        let domain = clean_domain(domain)?;
+        self.my_key()?;
+        self.ensure_visit_key()?;
+        let on = lock(&self.relay).as_ref().is_some_and(|c| c.on);
+        let conf = RelayConf { target, ssh_port, relay_port, domain, on };
+        write_private(&self.relay_path(), &serde_json::to_string_pretty(&conf).unwrap_or_default())?;
+        *lock(&self.relay) = Some(conf.clone());
+        if on {
+            self.relay_start(&conf);
+        }
+        Ok(conf)
+    }
+
+    /// 중계 연결 켜기·끄기 (켜 두면 앱을 다시 켜도 이어 붙음)
+    pub fn relay_set(&self, on: bool) -> Result<(), String> {
+        let mut conf = lock(&self.relay).clone().ok_or("중계 서버를 먼저 저장해 주세요")?;
+        conf.on = on;
+        write_private(&self.relay_path(), &serde_json::to_string_pretty(&conf).unwrap_or_default())?;
+        *lock(&self.relay) = Some(conf.clone());
+        if on {
+            self.relay_start(&conf);
+        } else {
+            self.relay_stop();
+        }
+        Ok(())
+    }
+
+    /// 중계를 그만 쓴다: 연결을 끊고 설정과 원격용 값을 지운다 (짝지은 기기는 더 못 들어옴)
+    pub fn relay_clear(&self) -> Result<(), String> {
+        self.relay_stop();
+        *lock(&self.relay) = None;
+        *lock(&self.visit) = None;
+        for p in [self.relay_path(), self.visit_path()] {
+            if p.exists() {
+                std::fs::remove_file(&p).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn relay_args(&self, c: &RelayConf) -> Vec<String> {
+        let mut a = self.ssh_base(c.ssh_port);
+        a.extend(
+            ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-R"]
+                .map(String::from),
+        );
+        a.push(format!("127.0.0.1:{}:127.0.0.1:{}", c.relay_port, self.port));
+        a.push(c.target.clone());
+        a
+    }
+
+    fn relay_start(&self, c: &RelayConf) {
+        let args = self.relay_args(c);
+        let relay_port = c.relay_port;
+        let generation = {
+            let mut l = lock(&self.relay_live);
+            l.generation += 1;
+            if let Some(mut ch) = l.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            l.state = "connecting";
+            l.since = None;
+            l.error = None;
+            l.retry_at = None;
+            l.generation
+        };
+        let live = self.relay_live.clone();
+        std::thread::spawn(move || relay_loop(live, generation, args, relay_port));
+    }
+
+    fn relay_stop(&self) {
+        let mut l = lock(&self.relay_live);
+        l.generation += 1;
+        if let Some(mut ch) = l.child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        l.state = "off";
+        l.since = None;
+        l.error = None;
+        l.retry_at = None;
+    }
+
+    /// 중계 서버에 넣을 줄들 (이 Mac 의 키 줄 · 붙을 앱 키 줄 · Caddy · sshd 설정)
+    fn relay_lines(&self, c: &RelayConf) -> Value {
+        let pubkey = std::fs::read_to_string(self.key_path().with_extension("pub")).ok().and_then(|l| parse_key(&l)).map(|(k, b)| format!("{k} {b}"));
+        let rp = c.relay_port;
+        json!({
+            // 이 Mac: 중계 포트로만 내보내기(-R), 다른 곳으로 터널(-L)·셸 막기 (permitopen 1번: 아무것도 없는 포트라 -L 이 쓸모없음)
+            "mac": pubkey.map(|k| format!("restrict,port-forwarding,permitlisten=\"127.0.0.1:{rp}\",permitopen=\"127.0.0.1:1\",command=\"/bin/false\" {k} {MARK}{}", clean_name(&computer_name()))),
+            // 붙을 앱: 중계 포트로만 터널(-L). 역방향(-R)은 막는다 (그 Mac 이 끊긴 사이 중계 포트를 가로채 흉내 내지 못하게. 1번은 아무도 못 여는 포트)
+            "visitor": format!("restrict,port-forwarding,permitopen=\"127.0.0.1:{rp}\",permitlisten=\"127.0.0.1:1\",command=\"/bin/false\" <붙을 앱의 키>"),
+            "caddy": c.domain.as_ref().map(|d| format!("{d} {{\n\treverse_proxy 127.0.0.1:{rp}\n}}")),
+            "sshd": "ClientAliveInterval 15\nClientAliveCountMax 3",
+        })
+    }
+
+    /// 짝짓기: 노트북 앱에 붙여 넣을 글, 휴대폰으로 열 주소와 그 QR (SVG)
+    pub fn pairing(&self) -> Result<Value, String> {
+        let c = lock(&self.relay).clone().ok_or("중계 서버를 먼저 저장해 주세요")?;
+        let k = self.ensure_visit_key()?;
+        let ssh = match c.ssh_port {
+            Some(p) => format!("{}:{p}", c.target),
+            None => c.target.clone(),
+        };
+        let text = format!("{PAIR}ssh={}&port={}&k={k}&name={}", pct_encode(&ssh), c.relay_port, pct_encode(&computer_name()));
+        let url = c.domain.as_ref().map(|d| format!("https://{d}/?k={k}&hfr=1"));
+        let qr = url.as_ref().and_then(|u| {
+            let code = qrcode::QrCode::with_error_correction_level(u.as_bytes(), qrcode::EcLevel::M).ok()?;
+            Some(code.render::<qrcode::render::svg::Color>().min_dimensions(220, 220).quiet_zone(true).build())
+        });
+        Ok(json!({ "text": text, "url": url, "qr": qr }))
+    }
+
     // ── 붙는 쪽: 다른 컴퓨터 목록과 터널 ──
 
     pub fn peers(&self) -> Vec<Peer> {
@@ -191,24 +553,30 @@ impl Remote {
     }
 
     fn save_peers(&self, list: &[Peer]) -> Result<(), String> {
-        std::fs::create_dir_all(self.dir()).map_err(|e| e.to_string())?;
-        std::fs::write(self.peers_path(), serde_json::to_string_pretty(list).unwrap_or_default()).map_err(|e| e.to_string())
+        // 원격용 값이 들어 있어 나만 읽기
+        write_private(&self.peers_path(), &serde_json::to_string_pretty(list).unwrap_or_default())
     }
 
-    /// 다른 컴퓨터를 더한다. target: user@host[:ssh 포트] 또는 ~/.ssh/config 의 이름
+    /// 다른 컴퓨터를 더한다. target: user@host[:ssh 포트] · ~/.ssh/config 의 이름 · 짝짓기 글 · https 짝짓기 주소
     pub fn add_peer(&self, name: &str, target: &str, app_port: Option<u16>) -> Result<Peer, String> {
+        // 같은 밀리초에 둘을 더해도 겹치지 않게
+        let taken: Vec<String> = self.peers().into_iter().map(|p| p.id).collect();
+        let base = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 0xffff_ffff;
+        let id = (0..).map(|n| format!("p{:x}", base + n)).find(|id| !taken.contains(id)).unwrap_or_default();
+        let named = |fallback: &str| if name.trim().is_empty() { fallback.chars().take(40).collect() } else { name.trim().chars().take(40).collect::<String>() };
         let t = target.trim();
-        if t.is_empty() || t.starts_with('-') || t.contains(char::is_whitespace) {
-            return Err("SSH 주소는 user@host 처럼 빈칸 없이 적어 주세요".into());
-        }
-        // user@host:2222 → 포트 따로
-        let (host, ssh_port) = match t.rsplit_once(':') {
-            Some((h, p)) if !h.contains(']') && p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h.to_string(), p.parse().ok()),
-            _ => (t.to_string(), None),
+        let peer = if t.starts_with(PAIR) {
+            let p = parse_pairing(t)?;
+            Peer { id, name: named(if p.name.is_empty() { &p.target } else { &p.name }), target: p.target, ssh_port: p.ssh_port, app_port: p.relay_port, via: Some("relay".into()), key: Some(p.key), url: None }
+        } else if t.contains("://") {
+            let (url, key) = parse_visit_url(t)?;
+            let host = url.split_once("://").map(|(_, h)| h.to_string()).unwrap_or_default();
+            Peer { id, name: named(&host), target: String::new(), ssh_port: None, app_port: 0, via: Some("url".into()), key: Some(key), url: Some(url) }
+        } else {
+            let (host, ssh_port) = split_target(t)?;
+            Peer { id, name: named(&host), target: host, ssh_port, app_port: app_port.unwrap_or(8770), via: None, key: None, url: None }
         };
         let mut list = self.peers();
-        let id = format!("p{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 0xffff_ffff);
-        let peer = Peer { id, name: if name.trim().is_empty() { host.clone() } else { name.trim().chars().take(40).collect() }, target: host, ssh_port, app_port: app_port.unwrap_or(8770) };
         list.push(peer.clone());
         self.save_peers(&list)?;
         Ok(peer)
@@ -220,14 +588,13 @@ impl Remote {
         self.save_peers(&list)
     }
 
-    /// ssh 공통 인자: 이 앱 키만, 묻지 않기, 처음 호스트 키는 받아 두기
-    fn ssh_args(&self, p: &Peer) -> Vec<String> {
-        let mut a = vec![
+    /// ssh 공통 인자: 이 앱 키만, 에이전트 안 씀, 묻지 않기, 처음 호스트 키는 받아 두기
+    fn ssh_base(&self, ssh_port: Option<u16>) -> Vec<String> {
+        let mut a: Vec<String> = vec![
             "-i".into(),
             self.key_path().to_string_lossy().into_owned(),
             "-o".into(),
             "IdentitiesOnly=yes".into(),
-            // 시스템 ssh-agent 를 쓰지 않는다 (물어보기만 해도 에이전트가 깨어나 ~/.ssh/agent 를 만든다)
             "-o".into(),
             "IdentityAgent=none".into(),
             "-o".into(),
@@ -239,7 +606,7 @@ impl Remote {
             "-o".into(),
             "ConnectTimeout=10".into(),
         ];
-        if let Some(port) = p.ssh_port {
+        if let Some(port) = ssh_port {
             a.extend(["-p".into(), port.to_string()]);
         }
         a
@@ -248,7 +615,7 @@ impl Remote {
     /// 상대 앱의 비밀 값 (허락한 줄의 강제 명령이 찍어 준다)
     fn fetch_secret(&self, p: &Peer) -> Result<String, String> {
         let mut c = Command::new("ssh");
-        c.args(self.ssh_args(p)).arg(&p.target).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.args(self.ssh_base(p.ssh_port)).arg(&p.target).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = c.spawn().map_err(|e| format!("ssh 를 실행하지 못했어요: {e}"))?;
         let o = wait_output(child, Duration::from_secs(25))?;
         let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -279,8 +646,14 @@ impl Remote {
     }
 
     fn connect_inner(&self, p: &Peer) -> Result<Value, String> {
+        let relay = p.via.as_deref() == Some("relay");
+        // 주소로 붙기: 터널 없이 그 주소를 연다
+        if p.via.as_deref() == Some("url") {
+            let (url, key) = (p.url.as_deref().ok_or("주소가 없어요")?, p.key.as_deref().ok_or("원격용 값이 없어요")?);
+            return Ok(json!({ "url": format!("{url}/?k={key}&hfr=1") }));
+        }
         self.my_key()?;
-        let secret = self.fetch_secret(p)?;
+        let secret = if relay { p.key.clone().ok_or("원격용 값이 없어요. 짝짓기 글을 다시 붙여 넣어 주세요")? } else { self.fetch_secret(p)? };
         // 살아 있는 터널이 있으면 그대로
         let alive = {
             let mut t = lock(&self.tunnels);
@@ -302,7 +675,7 @@ impl Remote {
             None => {
                 let local = free_port().ok_or("빈 포트를 찾지 못했어요")?;
                 let mut c = Command::new("ssh");
-                c.args(self.ssh_args(p))
+                c.args(self.ssh_base(p.ssh_port))
                     .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L"])
                     .arg(format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port))
                     .arg(&p.target)
@@ -319,10 +692,10 @@ impl Remote {
                     if let Ok(Some(_)) = child.try_wait() {
                         let mut err = String::new();
                         if let Some(mut e) = child.stderr.take() {
-                            use std::io::Read;
                             let _ = e.read_to_string(&mut err);
                         }
-                        return Err(ssh_error(err.trim()).unwrap_or_else(|| format!("터널을 열지 못했어요: {}", err.trim())));
+                        let nice = if relay { relay_visit_error(err.trim()) } else { ssh_error(err.trim()) };
+                        return Err(nice.unwrap_or_else(|| format!("터널을 열지 못했어요: {}", err.trim())));
                     }
                     if t0.elapsed() > Duration::from_secs(15) {
                         let _ = child.kill();
@@ -331,11 +704,21 @@ impl Remote {
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
+                // 터널 끝에 그 컴퓨터의 앱이 있는지 (터널은 열려도 앱이 꺼졌거나 중계가 끊겼을 수 있다)
+                if !reaches_app(local) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(if relay {
+                        "그 Mac 이 중계 서버에 붙어 있지 않아요 (그 Mac 앱의 설정 → 다른 컴퓨터 → 중계 연결을 확인해 주세요)".into()
+                    } else {
+                        "그 컴퓨터의 hudson-fleet 앱에 닿지 않아요 (앱이 켜져 있는지, 앱 포트를 확인해 주세요)".into()
+                    });
+                }
                 lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local });
                 local
             }
         };
-        Ok(json!({ "url": format!("http://127.0.0.1:{local}/?k={secret}"), "local": local }))
+        Ok(json!({ "url": format!("http://127.0.0.1:{local}/?k={secret}&hfr=1"), "local": local }))
     }
 
     pub fn disconnect(&self, id: &str) {
@@ -345,15 +728,16 @@ impl Remote {
         }
     }
 
-    /// 모든 터널을 닫는다 (앱이 꺼질 때)
+    /// 모든 터널과 중계 연결을 닫는다 (서버가 꺼질 때. 켜 둔 중계는 다음에 켜지면 다시 잇는다)
     pub fn close_all(&self) {
         for (_, mut t) in lock(&self.tunnels).drain() {
             let _ = t.child.kill();
             let _ = t.child.wait();
         }
+        self.relay_stop();
     }
 
-    /// 화면용: 이 컴퓨터의 허락 상태와 다른 컴퓨터 목록·연결 상태
+    /// 화면용: 이 컴퓨터의 허락·중계 상태와 다른 컴퓨터 목록·연결 상태
     pub fn view(&self) -> Value {
         let tunnels: HashMap<String, u16> = {
             let mut t = lock(&self.tunnels);
@@ -369,10 +753,15 @@ impl Remote {
             .into_iter()
             .map(|p| {
                 let local = tunnels.get(&p.id).copied();
-                json!({ "id": p.id, "name": p.name, "target": p.target, "ssh_port": p.ssh_port, "app_port": p.app_port,
+                json!({ "id": p.id, "name": p.name, "target": p.target, "ssh_port": p.ssh_port, "app_port": p.app_port, "via": p.via, "url": p.url,
                         "connected": local.is_some_and(port_open), "local": local, "error": errors.get(&p.id) })
             })
             .collect();
+        let relay = lock(&self.relay).clone().map(|c| {
+            let l = lock(&self.relay_live);
+            json!({ "target": c.target, "ssh_port": c.ssh_port, "relay_port": c.relay_port, "domain": c.domain, "on": c.on,
+                    "state": l.state, "since": l.since, "error": l.error, "retry_at": l.retry_at, "lines": self.relay_lines(&c) })
+        });
         json!({
             "key": self.key_path().with_extension("pub").exists().then(|| self.my_key().ok()).flatten(),
             "remote_login": Self::remote_login_on(),
@@ -380,6 +769,8 @@ impl Remote {
             "app_port": self.port,
             "user": std::env::var("USER").unwrap_or_default(),
             "peers": peers,
+            "relay": relay,
+            "now": now(),
         })
     }
 }
@@ -390,8 +781,116 @@ impl Drop for Remote {
     }
 }
 
+/// 중계 연결 스레드: 연결을 열어 두고, 끊기면 2초부터 60초까지 늘려 가며 다시 잇는다. 세대가 바뀌면 멈춘다
+fn relay_loop(live: Arc<Mutex<RelayLive>>, generation: u64, args: Vec<String>, relay_port: u16) {
+    let mut wait = 2u64;
+    loop {
+        {
+            let mut l = lock(&live);
+            if l.generation != generation {
+                return;
+            }
+            l.state = "connecting";
+            l.retry_at = None;
+        }
+        let t0 = Instant::now();
+        let errbuf: Arc<Mutex<String>> = Arc::default();
+        let spawned = Command::new("ssh").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+        match spawned {
+            Err(e) => *lock(&errbuf) = format!("ssh 를 실행하지 못했어요: {e}"),
+            Ok(mut child) => {
+                let reader = child.stderr.take().map(|mut e| {
+                    let eb = errbuf.clone();
+                    std::thread::spawn(move || {
+                        let mut s = String::new();
+                        let _ = e.read_to_string(&mut s);
+                        *lock(&eb) = s;
+                    })
+                });
+                {
+                    let mut l = lock(&live);
+                    if l.generation != generation {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    l.child = Some(child);
+                }
+                let mut up = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let mut l = lock(&live);
+                    if l.generation != generation {
+                        return;
+                    }
+                    let Some(c) = l.child.as_mut() else { return };
+                    match c.try_wait() {
+                        Ok(None) => {
+                            // 3초 넘게 살아 있으면 붙은 것 (포트를 못 열면 ExitOnForwardFailure 로 바로 끝난다)
+                            if !up && t0.elapsed() > Duration::from_secs(3) {
+                                up = true;
+                                l.state = "on";
+                                l.since = Some(now());
+                                l.error = None;
+                            }
+                        }
+                        _ => {
+                            l.child = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(r) = reader {
+                    let _ = r.join();
+                }
+            }
+        }
+        // 오래 붙어 있다 끊겼으면 처음부터 짧게 기다린다
+        if t0.elapsed() > Duration::from_secs(60) {
+            wait = 2;
+        }
+        let err = lock(&errbuf).trim().to_string();
+        let msg = relay_error(&err, relay_port).unwrap_or_else(|| match err.lines().last() {
+            Some(last) if !last.is_empty() => format!("중계 서버와 연결이 끊겼어요: {last}"),
+            _ => "중계 서버와 연결이 끊겼어요".into(),
+        });
+        {
+            let mut l = lock(&live);
+            if l.generation != generation {
+                return;
+            }
+            l.state = "retry";
+            l.since = None;
+            l.error = Some(msg);
+            l.retry_at = Some(now() + wait);
+        }
+        let until = Instant::now() + Duration::from_secs(wait);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(250));
+            if lock(&live).generation != generation {
+                return;
+            }
+        }
+        wait = (wait * 2).min(60);
+    }
+}
+
 fn port_open(port: u16) -> bool {
     TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_ok()
+}
+
+/// 터널 끝에 hudson-fleet 앱이 답하는지 (GET /api/status → 200)
+fn reaches_app(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)) else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+    if s.write_all(format!("GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    let n = s.read(&mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200")
 }
 
 fn free_port() -> Option<u16> {
@@ -433,6 +932,36 @@ fn ssh_error(err: &str) -> Option<String> {
             return None;
         },
     )
+}
+
+/// 중계 연결(이 Mac → 중계 서버) 오류 → 쉬운 말
+fn relay_error(err: &str, relay_port: u16) -> Option<String> {
+    let e = err.to_lowercase();
+    Some(if e.contains("forwarding failed") || e.contains("remote port forwarding") {
+        format!("중계 서버의 {relay_port} 포트를 열지 못했어요. 예전 연결이 아직 남아 있으면 잠시 뒤 저절로 다시 붙어요 (계속되면 다른 포트로)")
+    } else if e.contains("permission denied") {
+        "중계 서버가 이 Mac 의 키를 받지 않았어요. 아래 '이 Mac 의 키' 줄을 중계 서버 계정의 ~/.ssh/authorized_keys 에 넣어 주세요".into()
+    } else if e.contains("connection refused") {
+        "중계 서버의 SSH 에 닿지 않아요 (주소·포트를 확인해 주세요)".into()
+    } else if e.contains("could not resolve") || e.contains("no route") || e.contains("timed out") || e.contains("network is unreachable") {
+        "중계 서버에 닿지 않아요 (주소·이 Mac 의 인터넷을 확인해 주세요)".into()
+    } else if e.contains("host key verification failed") || e.contains("remote host identification has changed") {
+        "중계 서버의 호스트 키가 처음 붙었을 때와 달라요. 다른 서버일 수 있어 붙지 않았어요".into()
+    } else {
+        return None;
+    })
+}
+
+/// 중계를 거쳐 붙을 때(노트북 → 중계 서버) 오류 → 쉬운 말
+fn relay_visit_error(err: &str) -> Option<String> {
+    let e = err.to_lowercase();
+    if e.contains("permission denied") {
+        return Some("중계 서버가 이 앱의 키를 받지 않았어요. 이 앱의 키를 중계 서버의 ~/.ssh/authorized_keys 에 '붙을 앱' 줄로 넣어 주세요".into());
+    }
+    if e.contains("connection refused") {
+        return Some("중계 서버의 SSH 에 닿지 않아요 (짝짓기 글의 주소·포트를 확인해 주세요)".into());
+    }
+    ssh_error(err).map(|m| m.replace("그 컴퓨터", "중계 서버"))
 }
 
 #[cfg(test)]
@@ -485,12 +1014,67 @@ mod tests {
         assert!(k.starts_with("ssh-ed25519 "), "{k}");
         assert_eq!(r.my_key().unwrap(), k, "다시 부르면 같은 키");
         let p = r.add_peer("Studio", "me@studio.local:2222", None).unwrap();
-        assert_eq!((p.target.as_str(), p.ssh_port, p.app_port), ("me@studio.local", Some(2222), 8770));
+        assert_eq!((p.target.as_str(), p.ssh_port, p.app_port, p.via.as_deref()), ("me@studio.local", Some(2222), 8770, None));
         assert!(r.add_peer("", "-oProxyCommand=x", None).is_err());
         assert!(r.add_peer("", "a b", None).is_err());
         assert_eq!(r.peers().len(), 1);
         r.remove_peer(&p.id).unwrap();
         assert!(r.peers().is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn relay_settings_pairing_and_lines() {
+        let d = tmp("relay");
+        let r = Remote::new(&d, 8770);
+        assert!(r.relay_save("-oProxyCommand=x", 18770, "").is_err());
+        assert!(r.relay_save("me@relay.example.com", 80, "").is_err(), "1024 아래 포트는 안 됨");
+        assert!(r.relay_save("me@relay.example.com", 18770, "not a domain").is_err());
+        let c = r.relay_save("me@relay.example.com:2200", 18770, "https://Studio.Example.com/").unwrap();
+        assert_eq!((c.target.as_str(), c.ssh_port, c.domain.as_deref(), c.on), ("me@relay.example.com", Some(2200), Some("studio.example.com"), false));
+        assert_eq!(r.relay_domain().as_deref(), Some("studio.example.com"));
+        let k = r.visit_key().unwrap();
+        assert!(good_key(&k));
+        // 다시 켜도 같은 값·설정
+        drop(r);
+        let r = Remote::new(&d, 8770);
+        assert_eq!(r.visit_key().as_deref(), Some(k.as_str()));
+        assert_eq!(r.relay_domain().as_deref(), Some("studio.example.com"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(r.visit_path()).unwrap().permissions().mode() & 0o777, 0o600);
+        // 중계 서버에 넣을 줄
+        let lines = r.relay_lines(&lock(&r.relay).clone().unwrap());
+        let mac = lines["mac"].as_str().unwrap();
+        assert!(mac.starts_with("restrict,port-forwarding,permitlisten=\"127.0.0.1:18770\",permitopen=\"127.0.0.1:1\",command=\"/bin/false\" ssh-ed25519 "), "{mac}");
+        assert!(lines["visitor"].as_str().unwrap().contains("permitopen=\"127.0.0.1:18770\",permitlisten=\"127.0.0.1:1\""));
+        assert_eq!(lines["caddy"].as_str().unwrap(), "studio.example.com {\n\treverse_proxy 127.0.0.1:18770\n}");
+        // 짝짓기 글 → 노트북 쪽 다른 컴퓨터
+        let pair = r.pairing().unwrap();
+        let text = pair["text"].as_str().unwrap();
+        assert!(text.starts_with(PAIR), "{text}");
+        assert_eq!(pair["url"].as_str().unwrap(), format!("https://studio.example.com/?k={k}&hfr=1"));
+        assert!(pair["qr"].as_str().unwrap().contains("<svg"));
+        let b = Remote::new(&d.join("b"), 8770);
+        let p = b.add_peer("", text, None).unwrap();
+        assert_eq!((p.via.as_deref(), p.target.as_str(), p.ssh_port, p.app_port, p.key.as_deref()), (Some("relay"), "me@relay.example.com", Some(2200), 18770, Some(k.as_str())));
+        let u = b.add_peer("폰", pair["url"].as_str().unwrap(), None).unwrap();
+        assert_eq!((u.via.as_deref(), u.url.as_deref(), u.key.as_deref()), (Some("url"), Some("https://studio.example.com"), Some(k.as_str())));
+        assert_eq!(b.connect(&u.id).unwrap()["url"].as_str().unwrap(), format!("https://studio.example.com/?k={k}&hfr=1"));
+        assert!(b.add_peer("", "http://evil.example.com/?k=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None).is_err(), "http 는 이 컴퓨터 주소만");
+        assert!(b.add_peer("", "https://studio.example.com/", None).is_err(), "값이 없으면 안 됨");
+        assert_eq!(std::fs::metadata(b.peers_path()).unwrap().permissions().mode() & 0o777, 0o600, "원격용 값이 든 목록은 나만 읽기");
+        // 새 값으로 바꾸면 옛 값은 끝
+        let k2 = r.visit_rotate().unwrap();
+        assert_ne!(k, k2);
+        r.relay_clear().unwrap();
+        assert!(r.visit_key().is_none() && r.relay_domain().is_none() && !r.relay_path().exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pct_round_trip() {
+        for s in ["Mac Studio", "동엽의 Mac", "a&b=c", "me@host:22"] {
+            assert_eq!(pct_decode(&pct_encode(s)), s);
+        }
     }
 }

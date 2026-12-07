@@ -1382,3 +1382,23 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .rkey { flex: 1; min-width: 260px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; font: 12.5px/18px ui-monospace, "SF Mono", Menlo, monospace; resize: vertical; }
 .rmykey { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; background: #f4f5f7; border-radius: 10px; }
 .rmykey code { flex: 1; min-width: 0; }
+
+/* 설정 → 다른 컴퓨터 → 중계 서버 */
+.rrelay { border: 1px solid var(--line2); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.rrelay > summary { cursor: pointer; list-style-position: inside; }
+.rrelay[open] { gap: 10px; }
+.rrelay > *:not(summary) { margin-top: 8px; }
+.rstat { margin: 0; font-size: 13.5px; }
+.rin.port { width: 96px; }
+.racts2 { display: flex; flex-wrap: wrap; gap: 6px; }
+.rcode { border: 1px solid var(--line2); border-radius: 10px; overflow: hidden; }
+.rcodeh { display: flex; align-items: center; gap: 8px; justify-content: space-between; padding: 6px 10px; background: #f4f5f7; font-size: 12.5px; color: var(--ink2); }
+.rcode pre { margin: 0; padding: 8px 10px; font: 12px/18px ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rlines, .rpair { display: flex; flex-direction: column; gap: 8px; }
+.rqr { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.rqr > div:last-child { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 6px; }
+.rqr p { margin: 0; }
+.rqrimg { width: 220px; height: 220px; background: #fff; border: 1px solid var(--line2); border-radius: 10px; overflow: hidden; }
+.rqrimg svg { width: 100%; height: 100%; display: block; }
+.rvia { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: #eef0f3; color: var(--ink2); }
+.rpair > button { align-self: flex-start; }

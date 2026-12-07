@@ -3986,28 +3986,79 @@ window.HFViews = (() => {
   }
 
 
-  // 설정 → 다른 컴퓨터: 이 Mac 을 밖에서 보게 허락하기, 다른 컴퓨터에 붙기 (SSH)
+  // 설정 → 다른 컴퓨터: 이 Mac 을 밖에서 보게 허락하기(직접 SSH · 중계 서버), 다른 컴퓨터에 붙기
   let remoteBusy = null
+  let relayOpen = null // 중계 칸을 펼쳐 둘지 (사람이 접고 편 것을 기억)
+  let pairShown = null // [짝짓기 글 보기] 로 받은 글·주소·QR
   async function renderRemote(force = false) {
     const { h } = HF
     const box = document.getElementById('settings-remote')
     if (!box) return
     let v
     try { v = await HF.api('/api/remote') } catch { return }
-    if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', JSON.stringify([v, remoteBusy]))) && box.childElementCount) return
-    HF.changed('settings-remote', JSON.stringify([v, remoteBusy]))
+    const sig = JSON.stringify([v, remoteBusy, relayOpen, !!pairShown])
+    if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', sig)) && box.childElementCount) return
+    HF.changed('settings-remote', sig)
     const op = async (args, busyKey) => {
       remoteBusy = busyKey || args.op
       renderRemote(true)
       try { return await HF.api('/api/remote/op', args, { timeout: 60000 }) } catch (e) { HF.toast(e.message); return null } finally { remoteBusy = null; renderRemote(true) }
     }
     const copy = async (text) => { try { await navigator.clipboard.writeText(text); HF.toast('복사했어요') } catch { HF.toast('복사하지 못했어요. 글을 골라 복사해 주세요') } }
-    // 이 Mac 을 밖에서 보기
+    const code = (label, text) => h('div', { class: 'rcode' },
+      h('div', { class: 'rcodeh' }, h('span', {}, label), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => copy(text) }, '복사')),
+      h('pre', {}, text))
+    const ago = (t) => { const m = Math.max(0, Math.round((v.now - t) / 60)); return m < 1 ? '방금' : m < 60 ? `${m}분째` : `${Math.floor(m / 60)}시간째` }
+    // 이 Mac 을 밖에서 보기 — 직접 SSH
     const allowName = h('input', { type: 'text', class: 'rin', placeholder: '이름 (예: 노트북)', 'aria-label': '허락할 컴퓨터 이름' })
     const allowKey = h('textarea', { class: 'rkey', rows: 2, placeholder: 'ssh-ed25519 AAAA… hudson-fleet-app@… (다른 컴퓨터 앱의 설정 → 다른 컴퓨터 → 이 앱의 키)', 'aria-label': '허락할 키' })
+    // 중계 서버
+    const R = v.relay
+    const st = !R ? null
+      : R.state === 'on' ? ['rok', `● 중계 연결됨 · ${ago(R.since)}`]
+      : R.state === 'connecting' ? ['', '● 중계 서버에 붙는 중…']
+      : R.state === 'retry' ? ['rno', `● 다시 잇는 중${R.retry_at ? ` (${Math.max(0, R.retry_at - v.now)}초 뒤)` : ''} — ${R.error || ''}`]
+      : ['', '● 꺼짐 — [중계 연결 켜기] 를 누르면 이어 두고, 앱을 다시 켜도 이어 붙어요']
+    const rTarget = h('input', { type: 'text', class: 'rin wide', placeholder: '중계 서버 user@주소 (포트는 :2222)', 'aria-label': '중계 서버 SSH 주소', spellcheck: 'false', value: R ? `${R.target}${R.ssh_port ? `:${R.ssh_port}` : ''}` : '' })
+    const rPort = h('input', { type: 'number', class: 'rin port', min: 1024, max: 65535, 'aria-label': '중계 포트', title: '중계 서버 안(127.0.0.1)에서 열 포트', value: R ? R.relay_port : 18770 })
+    const rDomain = h('input', { type: 'text', class: 'rin wide', placeholder: '도메인 (선택, 휴대폰·브라우저용: studio.example.com)', 'aria-label': '중계 도메인', spellcheck: 'false', value: R?.domain || '' })
+    const pairBox = pairShown && R ? h('div', { class: 'rpair' },
+      code('짝짓기 글 — 노트북 앱의 설정 → 다른 컴퓨터 → 다른 컴퓨터에 붙기에 붙여 넣어요', pairShown.text),
+      pairShown.url ? h('div', { class: 'rqr' },
+        (() => { const q = h('div', { class: 'rqrimg', role: 'img', 'aria-label': '휴대폰으로 찍을 QR' }); q.innerHTML = pairShown.qr || ''; return q })(),
+        h('div', {}, h('p', {}, h('b', {}, '휴대폰: 카메라로 찍어 열어요')), code('짝짓기 주소', pairShown.url))) : null,
+      h('p', { class: 'sub' }, '이 글·주소를 가진 기기는 이 Mac 에 들어올 수 있어요. 남에게 보이지 않게 하고, 잃어버리면 [새 원격용 값] 으로 바꿔요.'),
+      h('button', { class: 'btn quiet sm', type: 'button', onclick: () => { pairShown = null; renderRemote(true) } }, '짝짓기 글 감추기')) : null
+    const relay = h('details', { class: 'rrelay', open: relayOpen ?? !!R, ontoggle: (e) => { relayOpen = e.currentTarget.open } },
+      h('summary', {}, h('b', {}, '중계 서버 쓰기'), h('span', { class: 'sub' }, ' — 안쪽 네트워크로 들어오는 문을 열 수 없을 때 (원격 로그인 필요 없음)')),
+      h('p', { class: 'sub' }, '이 Mac 이 밖의 중계 서버로 연결을 열어 두고, 노트북·휴대폰은 중계 서버로 들어와요. 중계 서버는 밖에서 SSH 로 닿는 리눅스 컴퓨터(VPS·회사 서버)예요. 중계 포트는 그 서버 안에서만 열리고, 도메인은 휴대폰·브라우저로 열 때만 필요해요 (그 서버의 Caddy 가 https 로 받음).'),
+      st ? h('p', { class: `rstat ${st[0]}` }, st[1]) : null,
+      h('div', { class: 'rform' }, rTarget, rPort, rDomain,
+        h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+          if (!rTarget.value.trim()) { rTarget.focus(); return }
+          await op({ op: 'relay_save', target: rTarget.value.trim(), relay_port: Number(rPort.value) || 0, domain: rDomain.value.trim() })
+        } }, R ? '바꾸기' : '저장')),
+      R ? h('div', { class: 'racts2' },
+        R.on
+          ? h('button', { class: 'btn ghost sm', type: 'button', disabled: !!remoteBusy, onclick: () => op({ op: 'relay_off' }) }, '중계 연결 끄기')
+          : h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: () => op({ op: 'relay_on' }) }, '중계 연결 켜기'),
+        pairShown ? null : h('button', { class: 'btn ghost sm', type: 'button', disabled: !!remoteBusy, onclick: async () => { const r = await op({ op: 'pairing' }); if (r) { pairShown = r; renderRemote(true) } } }, '짝짓기 글 보기'),
+        h('button', { class: 'btn quiet sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+          if (await HF.ask({ title: '원격용 값을 새로 만들까요?', body: '지금까지 짝지은 노트북·휴대폰은 더 들어오지 못하고, 새 짝짓기 글로 다시 짝지어야 해요.', ok: '새로 만들기', danger: true })) { pairShown = null; op({ op: 'visit_rotate' }) }
+        } }, '새 원격용 값'),
+        h('button', { class: 'btn quiet sm', type: 'button', disabled: !!remoteBusy, onclick: async () => {
+          if (await HF.ask({ title: '중계 서버를 그만 쓸까요?', body: '연결을 끊고 설정과 원격용 값을 지워요. 짝지은 기기는 더 들어오지 못해요. 중계 서버에 넣은 줄은 그 서버에서 지워 주세요.', ok: '그만 쓰기', danger: true })) { pairShown = null; op({ op: 'relay_clear' }) }
+        } }, '중계 그만 쓰기')) : null,
+      pairBox,
+      R ? h('div', { class: 'rlines' },
+        h('p', { class: 'sub' }, '중계 서버에 한 번 넣을 글 (중계 서버의 한 계정에):'),
+        R.lines.mac ? code('이 Mac 의 키 → ~/.ssh/authorized_keys (중계 포트로만 내보내기, 셸·다른 터널 막힘)', R.lines.mac) : null,
+        code('붙을 앱의 키 → 같은 파일 (<붙을 앱의 키> 자리에 노트북 앱의 키, 중계 포트로만 터널)', R.lines.visitor),
+        R.lines.caddy ? code('Caddy → /etc/caddy/Caddyfile (https 인증서는 Caddy 가 받아요)', R.lines.caddy) : null,
+        code('끊긴 연결을 빨리 정리 → /etc/ssh/sshd_config 에 넣고 sshd 다시 읽기', R.lines.sshd)) : null)
     const me = h('div', { class: 'rpart' },
       h('h3', {}, '이 Mac 을 밖에서 보기'),
-      h('p', { class: 'sub' }, v.remote_login ? h('span', { class: 'rok' }, '● 원격 로그인 켜짐') : h('span', { class: 'rno' }, '● 원격 로그인 꺼짐 — 시스템 설정 → 일반 → 공유 → 원격 로그인을 켜야 밖에서 붙을 수 있어요'),
+      h('p', { class: 'sub' }, v.remote_login ? h('span', { class: 'rok' }, '● 원격 로그인 켜짐') : h('span', { class: 'rno' }, '● 원격 로그인 꺼짐 — 직접 SSH 로 붙게 하려면 시스템 설정 → 일반 → 공유 → 원격 로그인을 켜요'),
         v.remote_login ? ` · 붙을 주소: ${v.user}@(이 Mac 의 주소)` : null),
       v.allowed.length
         ? h('ul', { class: 'rlist' }, v.allowed.map((a) => h('li', {}, h('b', {}, a.name), h('code', {}, `${a.kind} …${a.tail}`),
@@ -4018,19 +4069,22 @@ window.HFViews = (() => {
           if (!allowKey.value.trim()) { allowKey.focus(); return }
           if (await op({ op: 'allow', key: allowKey.value.trim(), name: allowName.value.trim() || '컴퓨터' })) { allowKey.value = ''; allowName.value = '' }
         } }, '허락')),
-      h('p', { class: 'sub' }, '허락한 키로는 셸이 열리지 않고, 이 앱(127.0.0.1:' + v.app_port + ')으로 가는 터널과 앱 비밀 값 읽기만 돼요 (~/.ssh/authorized_keys 에 제한 줄로 더함).'))
+      h('p', { class: 'sub' }, '허락한 키로는 셸이 열리지 않고, 이 앱(127.0.0.1:' + v.app_port + ')으로 가는 터널과 앱 비밀 값 읽기만 돼요 (~/.ssh/authorized_keys 에 제한 줄로 더함).'),
+      relay)
     // 다른 컴퓨터에 붙기
+    const VIA = { relay: '중계', url: '주소' }
     const peerName = h('input', { type: 'text', class: 'rin', placeholder: '이름 (예: Mac Studio)', 'aria-label': '컴퓨터 이름' })
-    const peerTarget = h('input', { type: 'text', class: 'rin wide', placeholder: 'user@주소 (예: dongyeop@studio.tailnet.ts.net, 포트는 :2222)', 'aria-label': 'SSH 주소', spellcheck: 'false' })
+    const peerTarget = h('input', { type: 'text', class: 'rin wide', placeholder: 'user@주소 (포트는 :2222) · 짝짓기 글 · https 짝짓기 주소', 'aria-label': 'SSH 주소 또는 짝짓기 글', spellcheck: 'false' })
     const peers = h('div', { class: 'rpart' },
       h('h3', {}, '다른 컴퓨터에 붙기'),
       v.key
-        ? h('div', { class: 'rmykey' }, h('span', { class: 'sub' }, '이 앱의 키 — 붙을 컴퓨터의 앱에서 허락해요'), h('code', {}, v.key), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => copy(v.key) }, '복사'))
+        ? h('div', { class: 'rmykey' }, h('span', { class: 'sub' }, '이 앱의 키 — 붙을 컴퓨터의 앱에서 허락하거나, 중계 서버에 붙을 앱 줄로 넣어요'), h('code', {}, v.key), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => copy(v.key) }, '복사'))
         : h('button', { class: 'btn ghost sm', type: 'button', disabled: !!remoteBusy, onclick: () => op({ op: 'key' }) }, '이 앱의 키 만들기'),
       v.peers.length
-        ? h('ul', { class: 'rlist' }, v.peers.map((p) => h('li', { class: p.connected ? 'on' : 'off' },
-            h('span', { class: `rdot${p.connected ? ' on' : ''}`, 'aria-label': p.connected ? '연결됨' : '끊김' }),
-            h('b', {}, p.name), h('code', {}, `${p.target}${p.ssh_port ? `:${p.ssh_port}` : ''}`),
+        ? h('ul', { class: 'rlist' }, v.peers.map((p) => h('li', { class: p.connected || p.via === 'url' ? 'on' : 'off' },
+            p.via === 'url' ? null : h('span', { class: `rdot${p.connected ? ' on' : ''}`, 'aria-label': p.connected ? '연결됨' : '끊김' }),
+            h('b', {}, p.name), p.via ? h('span', { class: 'rvia' }, VIA[p.via] || p.via) : null,
+            h('code', {}, p.via === 'url' ? p.url : p.via === 'relay' ? `${p.target}${p.ssh_port ? `:${p.ssh_port}` : ''} → 중계 :${p.app_port}` : `${p.target}${p.ssh_port ? `:${p.ssh_port}` : ''}`),
             remoteBusy === `connect-${p.id}` ? h('span', { class: 'sub' }, '붙는 중…') : null,
             p.error && !p.connected ? h('span', { class: 'rerr' }, p.error) : null,
             h('span', { class: 'racts' },
@@ -4046,10 +4100,9 @@ window.HFViews = (() => {
           if (!peerTarget.value.trim()) { peerTarget.focus(); return }
           if (await op({ op: 'add', name: peerName.value.trim(), target: peerTarget.value.trim() })) { peerName.value = ''; peerTarget.value = '' }
         } }, '더하기')),
-      h('p', { class: 'sub' }, '[열기] 하면 SSH 터널로 그 컴퓨터의 hudson-fleet 화면을 새 창에 열어요 (세션·터미널·작업 그대로). 그 컴퓨터에 원격 로그인과 hudson-fleet 앱이 있어야 하고, 이 앱의 키를 거기서 허락해야 해요. 그 컴퓨터의 터미널은 웹 방식으로 그려요.'))
+      h('p', { class: 'sub' }, '[열기] 하면 그 컴퓨터의 hudson-fleet 화면을 새 창에 열어요 (세션·터미널·작업 그대로, 터미널은 웹 방식). 직접 SSH 는 그 컴퓨터에 원격 로그인이 켜져 있고 이 앱의 키를 거기서 허락해야 해요. 중계는 그 Mac 앱의 짝짓기 글을 붙여 넣고, 이 앱의 키를 중계 서버에 붙을 앱 줄로 넣어요.'))
     HF.fill(box, h('h2', { id: 'settings-remote-title' }, '다른 컴퓨터'), me, peers)
   }
-
   // 설정 → 터미널로 옮기기: [터미널로 옮기기] 로 열 밖의 터미널 앱 (이 창에 기억)
   function renderOutTerm() {
     const { h } = HF
