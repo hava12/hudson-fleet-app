@@ -1454,3 +1454,8 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .updpill { margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: var(--orange); color: var(--ink); font-size: 12px; font-weight: 600; text-decoration: none; }
 .updpill[hidden] { display: none; }
 .updnotes { margin-top: 8px; font-size: 14px; max-height: 320px; overflow: auto; }
+
+/* 기기 고르기: 다른 기기 터미널 보기만 */
+.sterm.speer { display: flex; flex-direction: column; }
+.speerbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: #fdf3ea; color: #6b3a10; font-size: 13px; border-radius: 10px 10px 0 0; }
+.speerx { flex: 1; min-height: 0; overflow: hidden; }

@@ -484,6 +484,7 @@ impl Server {
             .route("/api/session/answer", post(session_answer))
             .route("/api/remote", get(remote_view))
             .route("/api/remote/op", post(remote_op))
+            .route("/api/peer/{id}/term/ws", get(peer_term_ws))
             .route("/api/peer/{id}/{*rest}", get(peer_get))
             .route("/api/update", get(update_view).post(update_op))
             .route("/api/session/to-terminal", post(session_to_terminal))
@@ -2435,6 +2436,69 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+/// 기기 고르기: 그 기기의 터미널을 보기만 (웹소켓). 터널로 그 기기의 /api/term/ws 에 붙어 출력·지난 출력·크기·끝남만 화면으로 넘기고,
+/// 화면에서 오는 키 입력·크기 바꾸기는 그 기기로 보내지 않는다 (그 Mac 의 세션을 조종하지 않게)
+async fn peer_term_ws(
+    State(st): S,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(q): axum::extract::Query<TermIdBody>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let link = {
+        let st = st.clone();
+        blocking(move || st.remote.peer_link(&id)).await
+    };
+    let (local, key) = match link {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, &e),
+    };
+    ws.on_upgrade(move |socket| peer_term_socket(socket, local, key, q.id))
+}
+
+async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) {
+    use axum::extract::ws::Message as M;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::{Message as T, client::IntoClientRequest};
+    let term: String = term.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let up = async {
+        let mut req = format!("ws://127.0.0.1:{local}/api/term/ws?id={term}&k={key}").into_client_request().ok()?;
+        // 그 기기 서버는 웹소켓을 같은 출처에서 온 것만 받는다 (Origin = 그 기기 쪽에서 본 주소)
+        req.headers_mut().insert(header::ORIGIN, header::HeaderValue::from_str(&format!("http://127.0.0.1:{local}")).ok()?);
+        tokio_tungstenite::connect_async(req).await.ok().map(|(s, _)| s)
+    };
+    let Some(mut up) = up.await else {
+        let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+        return;
+    };
+    loop {
+        tokio::select! {
+            m = up.next() => match m {
+                Some(Ok(T::Binary(b))) => {
+                    if socket.send(M::Binary(b.to_vec().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(T::Text(t))) => {
+                    if socket.send(M::Text(t.as_str().to_owned().into())).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(T::Close(_))) | Some(Err(_)) | None => {
+                    let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+                    break;
+                }
+                _ => {}
+            },
+            // 보기만: 화면에서 오는 키 입력·크기는 버린다
+            m = socket.recv() => match m {
+                Some(Ok(M::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+        }
+    }
+    let _ = up.close(None).await;
+}
+
 /// 앱 업데이트: 지금·최신 버전, 변경 내용, 진행
 async fn update_view(State(st): S) -> Json<Value> {
     Json(blocking(move || st.update.view()).await)

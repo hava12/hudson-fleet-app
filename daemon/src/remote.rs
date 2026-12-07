@@ -912,7 +912,7 @@ impl Remote {
     }
 
     /// 워크스페이스: 그 기기로 가는 터널(없으면 연다)과 보낼 값
-    fn peer_link(&self, id: &str) -> Result<(u16, String), String> {
+    pub fn peer_link(&self, id: &str) -> Result<(u16, String), String> {
         let _one = lock(&self.linking);
         {
             let mut t = lock(&self.tunnels);

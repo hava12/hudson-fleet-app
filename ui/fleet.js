@@ -2968,14 +2968,70 @@ window.HFViews = (() => {
     })
   }
 
+  // 다른 기기를 보는 중: 그 기기의 터미널을 보기만 (이 앱 서버가 터널로 받아 출력만 넘김, 키 입력·크기는 보내지 않음).
+  // 크기는 그 기기 터미널에 맞추고(넘치면 스크롤), 입력은 [그 Mac 창 열기] 에서
+  function mkPeerTerm(id) {
+    const { h } = HF
+    const inner = h('div', { class: 'stermx speerx' })
+    const note = h('p', { class: 'stermnote', hidden: true })
+    const bar = h('div', { class: 'speerbar' }, h('span', {}, '보기만 해요 · 입력은 그 Mac 창에서'),
+      h('button', { class: 'btn quiet sm', type: 'button', onclick: () => HF.openDeviceWindow() }, '그 Mac 창 열기'))
+    const box = h('div', { class: 'sterm speer' }, bar, inner, note)
+    if (!window.Terminal) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
+    const T = new window.Terminal({ ...lookOpts(termLook()), disableStdin: true, cursorBlink: false, scrollback: 5000, cols: 100, rows: 30 })
+    linkify(T)
+    const me = { id, box, T, ws: null, gone: false, dead: false, timer: null, ro: null }
+    // 그 기기 터미널 크기(칸 수)는 그대로 두고, 이 칸에 다 들어가게 글자 크기만 줄인다 (넘치면 위쪽 줄이 가려졌다)
+    const baseSize = T.options.fontSize
+    const fitFont = () => {
+      const sc = T.element?.querySelector('.xterm-screen')
+      if (!sc || !inner.clientWidth || !inner.clientHeight || !sc.offsetWidth || !sc.offsetHeight) return
+      const k = Math.min(inner.clientWidth / sc.offsetWidth, inner.clientHeight / sc.offsetHeight)
+      const fs = Math.max(8, Math.min(baseSize, Math.floor(T.options.fontSize * k * 2) / 2))
+      if (Math.abs(fs - T.options.fontSize) >= 0.5) { T.options.fontSize = fs; requestAnimationFrame(fitFont) }
+    }
+    me.dispose = () => {
+      me.gone = true
+      try { me.ro?.disconnect() } catch { /* 이미 */ }
+      clearTimeout(me.timer)
+      try { me.ws?.close() } catch { /* 이미 */ }
+      try { T.dispose() } catch { /* 이미 */ }
+    }
+    me.focus = () => {}
+    const connect = () => {
+      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/peer/${encodeURIComponent(HF.device)}/term/ws?id=${encodeURIComponent(id)}`)
+      ws.binaryType = 'arraybuffer'
+      me.ws = ws
+      ws.onopen = () => { note.hidden = true }
+      ws.onmessage = (e) => {
+        if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data)); return }
+        let m = {}
+        try { m = JSON.parse(e.data) } catch { return }
+        if (m.t === 'size' && m.c > 0 && m.r > 0) { try { T.resize(m.c, m.r); requestAnimationFrame(fitFont) } catch { /* 열기 전 */ } }
+        if (m.t === 'replay') T.reset()
+        if (m.t === 'exit') { me.dead = true; note.hidden = false; note.textContent = `그 Mac 의 이 터미널은 끝났어요${m.code != null ? ` (코드 ${m.code})` : ''}.` }
+        if (m.t === 'gone') { note.hidden = false; note.textContent = '그 Mac 의 이 터미널에 닿지 않아요. 다시 잇는 중이에요…' }
+      }
+      ws.onclose = () => {
+        if (me.gone || me.dead) return
+        note.hidden = false
+        if (!note.textContent) note.textContent = '그 Mac 과 연결이 끊겼어요. 다시 잇는 중이에요…'
+        me.timer = setTimeout(connect, 2000)
+      }
+    }
+    faceReady.then(() => requestAnimationFrame(() => {
+      if (me.gone) return
+      T.open(inner)
+      me.ro = new ResizeObserver(() => { T.options.fontSize = baseSize; requestAnimationFrame(fitFont) })
+      me.ro.observe(inner)
+      connect()
+    }))
+    return me
+  }
+
   function mkTerm(id, { focus = false, web = false } = {}) {
     // 다른 기기를 보는 중: 그 기기의 터미널은 이 앱 것이 아니라 붙이지 않는다 (그 Mac 창에서 열기)
-    if (HF.device) {
-      const { h } = HF
-      const box = h('div', { class: 'sterm sremote' }, h('p', {}, '다른 기기의 터미널은 그 Mac 창에서 열어요'),
-        h('button', { class: 'btn sm', type: 'button', onclick: () => HF.openDeviceWindow() }, '그 Mac 창 열기'))
-      return { id, box, dispose() {}, focus() {} }
-    }
+    if (HF.device) return mkPeerTerm(id)
     if (!web && NATIVE !== false && nativeWanted()) return mkNativeTerm(id, { focus })
     const { h } = HF
     const inner = h('div', { class: 'stermx' })
