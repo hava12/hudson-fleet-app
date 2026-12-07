@@ -1447,8 +1447,6 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .wsbar-t { min-width: 0; overflow-wrap: anywhere; }
 .sterm.sremote { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-height: 160px; background: #f4f5f7; color: var(--ink2); border-radius: 12px; }
 .sterm.sremote p { margin: 0; }
-.ws-remote .view form.pform, .ws-remote .view .snew, .ws-remote .view .spreset, .ws-remote #job-new, .ws-remote .view a[href="#flowedit"] { display: none !important; }
-.ws-remote .ro-hide { display: none !important; }
 
 /* 설정 → 업데이트 · 사이드바의 업데이트 표시 */
 .updpill { margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: var(--orange); color: var(--ink); font-size: 12px; font-weight: 600; text-decoration: none; }

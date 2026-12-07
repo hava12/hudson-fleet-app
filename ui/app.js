@@ -63,14 +63,13 @@
   // 이 앱 서버가 그 기기로 넘긴다 (/api/peer/<id>/…, 읽기만). 나를 기다리는 일·다른 컴퓨터·설정·터미널은 늘 이 Mac 것
   let device = null
   try { device = localStorage.getItem('hfdevice') || null } catch { /* 이 창만 */ }
-  const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|term|update)\b/
+  const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|update)\b/
   const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
   const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
 
-  // 다른 기기에도 보내는 것: 세션에 말 보내기·바로 답하기 (기록을 만들고 지우는 것은 그 Mac 창에서)
-  const DEVICE_WRITE = /^\/api\/session\/(say|answer)$/
   async function api(path, body, { timeout = body ? 0 : 20000, local = false } = {}) {
-    if (!local && body && viaDevice(path) && !DEVICE_WRITE.test(path)) throw new Error('다른 기기에서는 말 보내기·답하기·터미널 입력만 돼요. 만들기·지우기 같은 것은 위의 [그 Mac 창 열기] 에서 해 주세요')
+    // 폴더 고르는 창은 이 Mac 화면에 떠 이 Mac 의 폴더를 고르므로, 다른 기기를 볼 때는 경로를 적게 한다
+    if (!local && device && path === '/api/pick-folder') throw new Error('다른 Mac 을 볼 때는 폴더 고르는 창을 쓸 수 없어요. 그 Mac 의 폴더 경로를 적어 주세요')
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
     const ctl = timeout ? new AbortController() : null
     const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null
@@ -1304,26 +1303,6 @@
       h('button', { class: 'btn quiet sm', type: 'button', onclick: openDeviceWindow }, '그 Mac 창 열기'),
       h('button', { class: 'btn sm', type: 'button', onclick: () => switchDevice(null) }, '이 Mac 으로'))
   }
-  // 다른 기기를 보는 중: 본문에서 바꾸는 버튼(만들기·고치기·지우기·실행 …)을 누르면 막고 알린다 (만들기 칸·새 세션 같은 것은 CSS 로 숨김)
-  const WRITE = /^(\+ )?(새 |만들기|고치기|숨기기|지우기|저장|실행|다시 실행|멈추기|시작|끝내기|끄기|켜기|승인|반려|이어 하기)/
-  document.addEventListener('click', (e) => {
-    if (!device) return
-    const b = e.target.closest?.('.view button, .view a.btn')
-    if (!b || !WRITE.test(b.textContent.trim())) return
-    e.preventDefault(); e.stopPropagation()
-    toast('다른 기기에서는 말 보내기·답하기·터미널 입력만 돼요. 만들기·지우기 같은 것은 [그 Mac 창 열기] 에서 해 주세요')
-  }, true)
-  // 그런 버튼은 아예 감춘다 (화면이 새로 그릴 때마다 다시 본다)
-  if (device) {
-    let queued = false
-    const hideWrites = () => {
-      queued = false
-      for (const b of document.querySelectorAll('.view button, .view a.btn')) b.classList.toggle('ro-hide', WRITE.test(b.textContent.trim()))
-    }
-    new MutationObserver(() => { if (!queued) { queued = true; requestAnimationFrame(hideWrites) } }).observe(document.querySelector('main'), { childList: true, subtree: true, characterData: true })
-    hideWrites()
-  }
-
   // 나를 기다리는 일(이 Mac 것)을 누르면 이 Mac 으로 돌아가 그 세션을 연다
   $('waiting').addEventListener('click', (e) => {
     const a = e.target.closest?.('a[href^="#"]')

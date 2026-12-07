@@ -933,9 +933,7 @@ impl Remote {
 
     /// 워크스페이스: 그 기기의 API 를 터널로 읽는다 (GET 만). → (상태, 내용 종류, 내용)
     pub fn peer_get(&self, id: &str, path: &str) -> Result<(u16, String, Vec<u8>), String> {
-        // 그 기기의 터미널·다른 기기 넘기기·설정은 넘기지 않는다
-        let bad = ["/api/peer/", "/api/term", "/api/remote", "/api/pick-folder", "/api/settings", "/api/mcp", "/api/hook"];
-        if !path.starts_with("/api/") || path.contains("..") || path.contains(['\r', '\n', ' ']) || bad.iter().any(|b| path.starts_with(b)) {
+        if !peer_path_ok(path) {
             return Err("다른 기기에서 읽을 수 없는 주소예요".into());
         }
         let (local, secret) = self.peer_link(id)?;
@@ -950,10 +948,10 @@ impl Remote {
         }
     }
 
-    /// 기기 고르기에서 그 기기에 보내도 되는 것: 세션에 말 보내기·바로 답하기 (기록을 만들고 지우는 것은 안 넘김)
+    /// 기기 고르기: 그 기기에 보내는 것 (만들기·고치기·지우기·실행·터미널 열기 … 이 Mac 에서처럼). 설정·연결 관리·업데이트·폴더 고르기 창은 안 넘김
     pub fn peer_post(&self, id: &str, path: &str, body: &[u8]) -> Result<(u16, String, Vec<u8>), String> {
-        if !["/api/session/say", "/api/session/answer"].contains(&path) {
-            return Err("다른 기기에는 말 보내기·바로 답하기만 보낼 수 있어요".into());
+        if !peer_path_ok(path) {
+            return Err("다른 기기에는 보낼 수 없는 것이에요 (설정·다른 컴퓨터·업데이트는 그 Mac 에서)".into());
         }
         let (local, secret) = self.peer_link(id)?;
         match http_req(local, "POST", path, &secret, Some(body)) {
@@ -1143,6 +1141,12 @@ fn reaches_app(port: u16) -> bool {
     let n = s.read(&mut buf).unwrap_or(0);
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200")
+}
+
+/// 기기 고르기에서 그 기기로 넘기는 주소: 그 기기의 설정·다른 컴퓨터 연결·업데이트·폴더 고르기 창(그 Mac 화면에 뜸)·터미널 웹소켓(따로 넘김)은 빼고 다
+fn peer_path_ok(path: &str) -> bool {
+    let bad = ["/api/peer/", "/api/remote", "/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/pick-folder", "/api/term/ws"];
+    path.starts_with("/api/") && !path.contains("..") && !path.contains(['\r', '\n', ' ']) && !bad.iter().any(|b| path.starts_with(b))
 }
 
 /// 터널 끝 앱에 GET (HTTP/1.0 이라 내용은 끝까지 읽으면 됨). → (상태, 내용 종류, 내용)
