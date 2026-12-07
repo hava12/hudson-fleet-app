@@ -67,8 +67,10 @@
   const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
   const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
 
+  // 다른 기기에도 보내는 것: 세션에 말 보내기·바로 답하기 (기록을 만들고 지우는 것은 그 Mac 창에서)
+  const DEVICE_WRITE = /^\/api\/session\/(say|answer)$/
   async function api(path, body, { timeout = body ? 0 : 20000, local = false } = {}) {
-    if (!local && body && viaDevice(path)) throw new Error('다른 기기는 보기만 해요. 바꾸려면 위의 [그 Mac 창 열기] 에서 해 주세요')
+    if (!local && body && viaDevice(path) && !DEVICE_WRITE.test(path)) throw new Error('다른 기기에서는 말 보내기·답하기·터미널 입력만 돼요. 만들기·지우기 같은 것은 위의 [그 Mac 창 열기] 에서 해 주세요')
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
     const ctl = timeout ? new AbortController() : null
     const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null
@@ -1297,19 +1299,19 @@
     bar.hidden = false
     fill(bar,
       h('span', { class: `rdot${deviceState[0] === 'on' ? ' on' : ''}`, 'aria-hidden': 'true' }),
-      h('span', { class: 'wsbar-t' }, '지금 보는 기기: ', h('b', {}, name), ` · 보기만 해요 · ${deviceState[1]}`),
+      h('span', { class: 'wsbar-t' }, '지금 보는 기기: ', h('b', {}, name), ` · ${deviceState[1]}`),
       h('span', { class: 'grow' }),
       h('button', { class: 'btn quiet sm', type: 'button', onclick: openDeviceWindow }, '그 Mac 창 열기'),
       h('button', { class: 'btn sm', type: 'button', onclick: () => switchDevice(null) }, '이 Mac 으로'))
   }
   // 다른 기기를 보는 중: 본문에서 바꾸는 버튼(만들기·고치기·지우기·실행 …)을 누르면 막고 알린다 (만들기 칸·새 세션 같은 것은 CSS 로 숨김)
-  const WRITE = /^(\+ )?(새 |만들기|고치기|숨기기|지우기|저장|실행|다시 실행|멈추기|보내기|시작|끝내기|끄기|켜기|승인|반려|이어 하기)/
+  const WRITE = /^(\+ )?(새 |만들기|고치기|숨기기|지우기|저장|실행|다시 실행|멈추기|시작|끝내기|끄기|켜기|승인|반려|이어 하기)/
   document.addEventListener('click', (e) => {
     if (!device) return
     const b = e.target.closest?.('.view button, .view a.btn')
     if (!b || !WRITE.test(b.textContent.trim())) return
     e.preventDefault(); e.stopPropagation()
-    toast('다른 기기는 보기만 해요. 바꾸려면 위의 [그 Mac 창 열기] 에서 해 주세요')
+    toast('다른 기기에서는 말 보내기·답하기·터미널 입력만 돼요. 만들기·지우기 같은 것은 [그 Mac 창 열기] 에서 해 주세요')
   }, true)
   // 그런 버튼은 아예 감춘다 (화면이 새로 그릴 때마다 다시 본다)
   if (device) {

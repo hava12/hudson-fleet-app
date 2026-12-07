@@ -950,6 +950,24 @@ impl Remote {
         }
     }
 
+    /// 기기 고르기에서 그 기기에 보내도 되는 것: 세션에 말 보내기·바로 답하기 (기록을 만들고 지우는 것은 안 넘김)
+    pub fn peer_post(&self, id: &str, path: &str, body: &[u8]) -> Result<(u16, String, Vec<u8>), String> {
+        if !["/api/session/say", "/api/session/answer"].contains(&path) {
+            return Err("다른 기기에는 말 보내기·바로 답하기만 보낼 수 있어요".into());
+        }
+        let (local, secret) = self.peer_link(id)?;
+        match http_req(local, "POST", path, &secret, Some(body)) {
+            Ok((401, _, _)) | Err((true, _)) => {
+                // 비밀 값이 바뀌었거나 보내기 전에 끊겼으면 다시 잇고 한 번 더 (보낸 뒤 끊긴 것은 다시 보내지 않음)
+                self.disconnect(id);
+                let (local, secret) = self.peer_link(id)?;
+                http_req(local, "POST", path, &secret, Some(body)).map_err(|e| e.1)
+            }
+            Ok(r) => Ok(r),
+            Err((false, e)) => Err(e),
+        }
+    }
+
     pub fn disconnect(&self, id: &str) {
         if let Some(mut t) = lock(&self.tunnels).remove(id) {
             let _ = t.child.kill();
@@ -1129,16 +1147,30 @@ fn reaches_app(port: u16) -> bool {
 
 /// 터널 끝 앱에 GET (HTTP/1.0 이라 내용은 끝까지 읽으면 됨). → (상태, 내용 종류, 내용)
 fn http_get(port: u16, path: &str, key: &str) -> Result<(u16, String, Vec<u8>), String> {
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|e| format!("그 기기에 닿지 않아요: {e}"))?;
+    http_req(port, "GET", path, key, None).map_err(|e| e.1)
+}
+
+/// 터널 끝 앱에 요청. 실패하면 (보내기 전에 실패했는지, 까닭) — 보낸 뒤의 실패는 다시 보내지 않으려고 (말이 두 번 가지 않게)
+fn http_req(port: u16, method: &str, path: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, String, Vec<u8>), (bool, String)> {
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|e| (true, format!("그 기기에 닿지 않아요: {e}")))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-HF-Key: {key}\r\nConnection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut head = format!("{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-HF-Key: {key}\r\nConnection: close\r\n");
+    if let Some(b) = body {
+        head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
+    }
+    head.push_str("\r\n");
+    let mut req = head.into_bytes();
+    if let Some(b) = body {
+        req.extend_from_slice(b);
+    }
+    s.write_all(&req).map_err(|e| (true, e.to_string()))?;
     let mut raw = Vec::new();
-    s.take(64 << 20).read_to_end(&mut raw).map_err(|e| format!("그 기기의 답을 다 받지 못했어요: {e}"))?;
-    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("그 기기의 답 모양이 이상해요")?;
+    s.take(64 << 20).read_to_end(&mut raw).map_err(|e| (false, format!("그 기기의 답을 다 받지 못했어요: {e}")))?;
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or((false, "그 기기의 답 모양이 이상해요".to_string()))?;
     let head = String::from_utf8_lossy(&raw[..at]).into_owned();
     let mut body = raw[at + 4..].to_vec();
-    let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("그 기기의 답 모양이 이상해요")?;
+    let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or((false, "그 기기의 답 모양이 이상해요".to_string()))?;
     let header = |name: &str| {
         head.lines().skip(1).find_map(|l| {
             let (k, v) = l.split_once(':')?;

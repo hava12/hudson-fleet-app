@@ -485,7 +485,7 @@ impl Server {
             .route("/api/remote", get(remote_view))
             .route("/api/remote/op", post(remote_op))
             .route("/api/peer/{id}/term/ws", get(peer_term_ws))
-            .route("/api/peer/{id}/{*rest}", get(peer_get))
+            .route("/api/peer/{id}/{*rest}", get(peer_get).post(peer_post))
             .route("/api/update", get(update_view).post(update_op))
             .route("/api/session/to-terminal", post(session_to_terminal))
             .route("/api/terminal-apps", get(terminal_apps))
@@ -2436,8 +2436,23 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
-/// 기기 고르기: 그 기기의 터미널을 보기만 (웹소켓). 터널로 그 기기의 /api/term/ws 에 붙어 출력·지난 출력·크기·끝남만 화면으로 넘기고,
-/// 화면에서 오는 키 입력·크기 바꾸기는 그 기기로 보내지 않는다 (그 Mac 의 세션을 조종하지 않게)
+/// 기기 고르기: 그 기기에 세션 말 보내기·바로 답하기만 넘긴다 (POST)
+async fn peer_post(State(st): S, axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>, body: axum::body::Bytes) -> Response {
+    let path = format!("/api/{rest}");
+    match blocking(move || st.remote.peer_post(&id, &path, &body)).await {
+        Ok((status, ctype, body)) => {
+            let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), body).into_response();
+            if let Ok(v) = header::HeaderValue::from_str(&ctype) {
+                res.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            res
+        }
+        Err(e) => err(StatusCode::FORBIDDEN, &e),
+    }
+}
+
+/// 기기 고르기: 그 기기의 터미널 (웹소켓). 터널로 그 기기의 /api/term/ws 에 붙어 출력·지난 출력·크기·끝남을 화면으로 넘기고,
+/// 화면의 키 입력을 그 기기로 보낸다. 크기 바꾸기는 보내지 않는다 (그 Mac 에서 보는 화면이 흐트러지지 않게, 이쪽은 글자 크기로 맞춤)
 async fn peer_term_ws(
     State(st): S,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -2489,8 +2504,14 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
                 }
                 _ => {}
             },
-            // 보기만: 화면에서 오는 키 입력·크기는 버린다
+            // 화면의 키 입력만 그 기기로 (크기는 버림)
             m = socket.recv() => match m {
+                Some(Ok(M::Text(t))) => {
+                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| v["t"] == "i" && v["d"].is_string());
+                    if ok && futures_util::SinkExt::send(&mut up, T::Text(t.as_str().to_owned().into())).await.is_err() {
+                        break;
+                    }
+                }
                 Some(Ok(M::Close(_))) | Some(Err(_)) | None => break,
                 _ => {}
             },
