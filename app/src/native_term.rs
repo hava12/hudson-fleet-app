@@ -54,6 +54,8 @@ struct Ctx {
     terms: Arc<Terms>,
     id: String,
     sized: AtomicBool,
+    /// 이 뷰의 칸 수 (열 << 16 | 줄). 다른 화면(다른 창·다른 Mac)이 크기를 가져갔으면 키를 칠 때 되찾는다
+    view: std::sync::atomic::AtomicU32,
     app: AppHandle,
     /// 뷰가 있는 창 (단축키를 그 창의 웹 화면에 넘긴다)
     window: String,
@@ -82,6 +84,12 @@ extern "C" fn on_write(ctx: *mut c_void, bytes: *const u8, len: usize) {
     }
     // SAFETY: ctx 는 뷰가 살아 있는 동안 살아 있는 Box<Ctx> (뷰를 없앤 뒤에 푼다), bytes 는 len 만큼 유효
     let (c, data) = unsafe { (&*(ctx as *const Ctx), std::slice::from_raw_parts(bytes, len)) };
+    // 입력하는 쪽이 크기를 갖는다: 터미널 크기가 이 뷰와 다르면 (다른 화면에서 입력했으면) 이 뷰 크기로
+    let v = c.view.load(Ordering::Relaxed);
+    let (vc, vr) = ((v >> 16) as u16, (v & 0xffff) as u16);
+    if vc > 0 && vr > 0 && c.terms.info(&c.id).is_some_and(|i| (i.cols, i.rows) != (vc, vr)) {
+        let _ = c.terms.resize(&c.id, vc, vr);
+    }
     let _ = c.terms.write(&c.id, data);
 }
 
@@ -91,6 +99,7 @@ extern "C" fn on_resize(ctx: *mut c_void, cols: u16, rows: u16) {
     }
     // SAFETY: 위와 같음
     let c = unsafe { &*(ctx as *const Ctx) };
+    c.view.store((u32::from(cols) << 16) | u32::from(rows), Ordering::Relaxed);
     let _ = c.terms.resize(&c.id, cols, rows);
     // 처음 붙은 뷰는 크기를 맞춘 뒤 다시 그리게 한다 (웹 터미널과 같게)
     if !c.sized.swap(true, Ordering::SeqCst) {
@@ -179,7 +188,7 @@ impl NativeTerms {
                     *self.config.lock().unwrap_or_else(|e| e.into_inner()) = c.to_string();
                 }
                 let cfg = CString::new(self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap_or_default();
-                let ctx = Box::into_raw(Box::new(Ctx { terms: self.terms.clone(), id: id.clone(), sized: AtomicBool::new(false), app: self.app.clone(), window: label.clone() }));
+                let ctx = Box::into_raw(Box::new(Ctx { terms: self.terms.clone(), id: id.clone(), sized: AtomicBool::new(false), view: std::sync::atomic::AtomicU32::new(0), app: self.app.clone(), window: label.clone() }));
                 // SAFETY: 메인 스레드, 살아 있는 NSWindow, 콜백은 이 파일의 extern "C" 함수
                 let h = unsafe { hf_term_new(nswindow, ctx as *mut c_void, on_write, on_resize, on_hotkey, cfg.as_ptr()) };
                 if h.is_null() {

@@ -2968,8 +2968,8 @@ window.HFViews = (() => {
     })
   }
 
-  // 다른 기기를 보는 중: 그 기기의 터미널 (이 앱 서버가 터널로 이어 줌). 키 입력은 그 기기로 가고, 크기는 그 기기 터미널 것을 그대로
-  // (그 Mac 에서 보는 화면이 흐트러지지 않게) 이 칸에 다 들어가게 글자 크기만 줄인다
+  // 다른 기기를 보는 중: 그 기기의 터미널 (이 앱 서버가 터널로 이어 줌). 보기만 할 때는 그 기기 크기 그대로 이 칸에 다 들어가게 글자를 줄이고,
+  // 눌러서 입력하면 설정의 글꼴·크기로 이 칸에 맞춰 그 크기를 그 기기 터미널에 알린다 (입력하는 쪽이 크기를 갖는다. 그 Mac 에서 다시 치면 그쪽으로)
   function mkPeerTerm(id) {
     const { h } = HF
     const inner = h('div', { class: 'stermx speerx' })
@@ -2978,13 +2978,32 @@ window.HFViews = (() => {
     const box = h('div', { class: 'sterm speer' }, inner, note)
     if (!window.Terminal) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
     const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, cols: 100, rows: 30, macOptionIsMeta: true })
+    const fit = window.FitAddon ? new window.FitAddon.FitAddon() : null
+    if (fit) T.loadAddon(fit)
     linkify(T)
-    const me = { id, box, T, ws: null, gone: false, dead: false, timer: null, ro: null, muted: false }
+    // owner: 이쪽이 크기를 가졌나 (눌러서 입력하면). pty: 그 기기 터미널의 지금 크기
+    const me = { id, box, T, ws: null, gone: false, dead: false, timer: null, ro: null, muted: false, owner: false, pty: null }
+    const send = (o) => { if (me.ws?.readyState === 1) me.ws.send(JSON.stringify(o)) }
+    // 이쪽 칸에 설정의 글꼴·크기로 맞추고 그 크기를 그 기기에
+    const claim = () => {
+      if (!fit) return
+      me.owner = true
+      Object.assign(T.options, lookOpts(termLook()))
+      requestAnimationFrame(() => {
+        try { if (inner.clientWidth > 0 && inner.clientHeight > 0) fit.fit() } catch { /* 숨겨진 동안 */ }
+        if (!me.pty || me.pty.c !== T.cols || me.pty.r !== T.rows) send({ t: 'r', c: T.cols, r: T.rows })
+      })
+    }
     // 친 키를 그 기기로. 지난 출력을 다시 트는 동안(muted)에는 xterm 이 터미널 질문에 스스로 하는 답을 보내지 않는다
-    T.onData((d) => { if (!me.muted && me.ws?.readyState === 1) me.ws.send(JSON.stringify({ t: 'i', d })) })
-    // 그 기기 터미널 크기(칸 수)는 그대로 두고, 이 칸에 다 들어가게 글자 크기만 줄인다 (넘치면 위쪽 줄이 가려졌다)
-    const baseSize = T.options.fontSize
+    T.onData((d) => {
+      if (me.muted) return
+      if (!me.owner) claim()
+      send({ t: 'i', d })
+    })
+    // 보기만 할 때: 그 기기 터미널 크기(칸 수)는 그대로 두고, 이 칸에 다 들어가게 글자 크기만 줄인다 (넘치면 위쪽 줄이 가려졌다)
+    let baseSize = T.options.fontSize
     const fitFont = () => {
+      if (me.owner) return
       const sc = T.element?.querySelector('.xterm-screen')
       if (!sc || !inner.clientWidth || !inner.clientHeight || !sc.offsetWidth || !sc.offsetHeight) return
       const k = Math.min(inner.clientWidth / sc.offsetWidth, inner.clientHeight / sc.offsetHeight)
@@ -2993,12 +3012,20 @@ window.HFViews = (() => {
     }
     me.dispose = () => {
       me.gone = true
+      terms.delete(me)
       try { me.ro?.disconnect() } catch { /* 이미 */ }
       clearTimeout(me.timer)
       try { me.ws?.close() } catch { /* 이미 */ }
       try { T.dispose() } catch { /* 이미 */ }
     }
     me.focus = () => { try { T.focus() } catch { /* 아직 안 열림 */ } }
+    // 설정 → 터미널 글자를 바꾸면 따라간다
+    me.restyle = (l) => {
+      Object.assign(T.options, lookOpts(l))
+      baseSize = T.options.fontSize
+      if (me.owner) claim(); else requestAnimationFrame(fitFont)
+    }
+    terms.add(me)
     const connect = () => {
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/peer/${encodeURIComponent(HF.device)}/term/ws?id=${encodeURIComponent(id)}`)
       ws.binaryType = 'arraybuffer'
@@ -3008,7 +3035,12 @@ window.HFViews = (() => {
         if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data)); return }
         let m = {}
         try { m = JSON.parse(e.data) } catch { return }
-        if (m.t === 'size' && m.c > 0 && m.r > 0) { try { T.resize(m.c, m.r); requestAnimationFrame(fitFont) } catch { /* 열기 전 */ } }
+        if (m.t === 'size' && m.c > 0 && m.r > 0) {
+          me.pty = { c: m.c, r: m.r }
+          // 그 Mac(또는 다른 창)에서 입력해 크기를 가져갔으면 보기만으로 돌아가 그 크기로
+          if (me.owner && (m.c !== T.cols || m.r !== T.rows)) me.owner = false
+          if (!me.owner) { try { T.resize(m.c, m.r); requestAnimationFrame(fitFont) } catch { /* 열기 전 */ } }
+        }
         if (m.t === 'replay') { me.muted = true; T.reset() }
         if (m.t === 'live') T.write('', () => { me.muted = false })
         if (m.t === 'exit') { me.dead = true; note.hidden = false; note.textContent = `그 Mac 의 이 터미널은 끝났어요${m.code != null ? ` (코드 ${m.code})` : ''}.` }
@@ -3024,8 +3056,10 @@ window.HFViews = (() => {
     faceReady.then(() => requestAnimationFrame(() => {
       if (me.gone) return
       T.open(inner)
-      me.ro = new ResizeObserver(() => { T.options.fontSize = baseSize; requestAnimationFrame(fitFont) })
+      me.ro = new ResizeObserver(() => { if (me.owner) claim(); else { T.options.fontSize = baseSize; requestAnimationFrame(fitFont) } })
       me.ro.observe(inner)
+      // 눌러서 초점이 오면 이쪽이 크기를 갖는다
+      T.textarea?.addEventListener('focus', () => { if (!me.muted) claim() })
       connect()
     }))
     return me
@@ -3074,6 +3108,8 @@ window.HFViews = (() => {
       if (d) send({ t: 'i', d })
     }
     const input = (d, auto) => {
+      // 입력하는 쪽이 크기를 갖는다: 다른 화면(다른 창·다른 Mac)이 크기를 가져갔으면 이 칸 크기로 되찾는다
+      if (!auto && me.pty && (me.pty.c !== T.cols || me.pty.r !== T.rows)) send({ t: 'r', c: T.cols, r: T.rows })
       if (!me.muted && me.ws?.readyState === 1) { flush(); send({ t: 'i', d }); return }
       if (auto && me.muted && REPLY.test(d)) return
       if (held.reduce((n, x) => n + x.d.length, 0) < 4096) held.push({ d, at: Date.now() })
@@ -3091,6 +3127,7 @@ window.HFViews = (() => {
         if (typeof e.data !== 'string') { T.write(new Uint8Array(e.data)); return }
         let m = {}
         try { m = JSON.parse(e.data) } catch { return }
+        if (m.t === 'size') me.pty = { c: m.c, r: m.r }
         if (m.t === 'replay') { me.muted = true; T.reset() }
         // 앞서 넣은 지난 출력을 xterm 이 다 처리한 뒤에 답을 다시 보낸다
         if (m.t === 'live') T.write('', () => { me.muted = false; flush() })

@@ -2452,7 +2452,7 @@ async fn peer_post(State(st): S, axum::extract::Path((id, rest)): axum::extract:
 }
 
 /// 기기 고르기: 그 기기의 터미널 (웹소켓). 터널로 그 기기의 /api/term/ws 에 붙어 출력·지난 출력·크기·끝남을 화면으로 넘기고,
-/// 화면의 키 입력을 그 기기로 보낸다. 크기 바꾸기는 보내지 않는다 (그 Mac 에서 보는 화면이 흐트러지지 않게, 이쪽은 글자 크기로 맞춤)
+/// 화면의 키 입력과 크기(이쪽에서 눌러 입력할 때 이쪽 칸에 맞춘 것)를 그 기기로 보낸다. 입력하는 쪽이 크기를 갖는다
 async fn peer_term_ws(
     State(st): S,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -2504,10 +2504,10 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
                 }
                 _ => {}
             },
-            // 화면의 키 입력만 그 기기로 (크기는 버림)
+            // 화면의 키 입력·크기를 그 기기로
             m = socket.recv() => match m {
                 Some(Ok(M::Text(t))) => {
-                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| v["t"] == "i" && v["d"].is_string());
+                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64()));
                     if ok && futures_util::SinkExt::send(&mut up, T::Text(t.as_str().to_owned().into())).await.is_err() {
                         break;
                     }
