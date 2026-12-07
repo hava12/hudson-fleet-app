@@ -3993,6 +3993,47 @@ window.HFViews = (() => {
   }
 
 
+  // 설정 → 업데이트: GitHub 의 새 버전을 받아 확인하고 바꿔 끼운 뒤 다시 켠다 (앱 터미널은 이어짐)
+  let updBusy = false
+  async function renderUpdate(force = false) {
+    const { h } = HF
+    const box = document.getElementById('settings-update')
+    if (!box) return
+    let u
+    try { u = await HF.api('/api/update', null, { local: true }) } catch { return }
+    const sig = JSON.stringify([u, updBusy])
+    if (!force && (HF.handsOn(box) || !HF.changed('settings-update', sig)) && box.childElementCount) return
+    HF.changed('settings-update', sig)
+    const PH = { downloading: '새 버전을 받는 중…', verifying: '받은 앱을 확인하는 중… (확인 값·서명)', installing: '새 앱을 놓는 중…', restarting: '앱을 다시 켜는 중… 잠시 뒤 새 창이 떠요', done: '바꿔 끼웠어요' }
+    const working = ['downloading', 'verifying', 'installing', 'restarting'].includes(u.phase)
+    const pill = working ? ['warn', '업데이트하는 중'] : u.newer ? ['warn', `새 버전 ${u.latest}`] : u.latest ? ['on', '최신 버전이에요'] : ['off', '확인 전']
+    const op = async (o) => {
+      updBusy = true; renderUpdate(true)
+      try { await HF.api('/api/update', { op: o }, { local: true, timeout: 30000 }) } catch (e) { HF.toast(e.message) } finally { updBusy = false; renderUpdate(true) }
+    }
+    const day = (s) => (s ? s.slice(0, 10) : '')
+    HF.fill(box,
+      h('div', { class: 'dhead' }, h('h2', { id: 'settings-update-title' }, '업데이트'), h('span', { class: `pill mcp-${pill[0]}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), pill[1])),
+      h('p', { class: 'mcp-text' }, u.newer
+        ? `새 버전이 나왔어요 (v${u.latest}${u.published ? ` · ${day(u.published)}` : ''}). [업데이트] 를 누르면 받아서 확인한 뒤 바꿔 끼우고 앱을 다시 켜요. 앱 터미널 세션은 그대로 이어져요.`
+        : '6시간마다 GitHub 에서 새 버전을 확인해요. 새 버전이 나오면 여기와 사이드바 아래에 알려요.'),
+      h('dl', { class: 'meta' },
+        h('div', {}, h('dt', {}, '지금 버전'), h('dd', { class: 'mono' }, `v${u.current}`)),
+        u.latest ? h('div', {}, h('dt', {}, '최신 버전'), h('dd', { class: 'mono' }, `v${u.latest}`)) : null,
+        u.checked_at ? h('div', {}, h('dt', {}, '마지막 확인'), h('dd', {}, HF.when ? HF.when(u.checked_at) : u.checked_at)) : null),
+      working || u.phase === 'done' ? h('div', { class: 'rbig warn', role: 'status' }, h('span', { class: 'rdot warn', 'aria-hidden': 'true' }), PH[u.phase]) : null,
+      u.error ? h('p', { class: 'rerr', role: 'alert' }, u.error) : null,
+      u.check_error && !u.latest ? h('p', { class: 'rerr' }, u.check_error) : null,
+      u.newer && u.blocked ? h('p', { class: 'rerr' }, u.blocked) : null,
+      h('div', { class: 'acts' },
+        u.newer && !u.blocked ? h('button', { class: 'btn', type: 'button', disabled: updBusy || working, onclick: async () => {
+          if (await HF.ask({ title: `v${u.latest} 버전으로 업데이트할까요?`, body: '새 버전을 받아 확인 값과 서명을 확인한 뒤, 앱을 껐다가 새 앱으로 다시 켜요. 앱 터미널 세션은 끊기지 않아요.', ok: '업데이트' })) op('install')
+        } }, working ? '업데이트하는 중…' : '업데이트') : null,
+        h('button', { class: 'btn ghost', type: 'button', disabled: updBusy || working, onclick: () => op('check') }, updBusy && !working ? '확인하는 중…' : '다시 확인'),
+        u.page ? h('a', { class: 'btn quiet', href: u.page, target: '_blank', rel: 'noopener' }, '릴리스 페이지') : null),
+      u.newer && u.notes ? h('details', { class: 'tmore' }, h('summary', {}, `v${u.latest} 에서 바뀐 것`), h('div', { class: 'updnotes' }, HF.md(u.notes))) : null)
+  }
+
   // 설정 → 다른 컴퓨터: 카드는 지금 상태만 (붙는 컴퓨터 · 이 Mac 에 연결한 기기). 잇는 일은 연결 코드 하나로:
   // 이 Mac 이 [기기 연결하기] 로 코드를 만들고, 붙는 Mac 은 [다른 Mac 더하기] 에 붙여 넣기만 한다
   let remoteView = null
@@ -4434,6 +4475,7 @@ window.HFViews = (() => {
       renderTermLook()
       renderOutTerm()
       renderRemote()
+      renderUpdate()
       if (!dirs) { try { dirs = await HF.api('/api/status') } catch { /* 그대로 */ } }
       renderDirs()
       if (!keepBusy) await loadKeep()

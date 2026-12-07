@@ -1,0 +1,374 @@
+//! 앱 업데이트 (설정 → 업데이트).
+//!
+//! GitHub 의 최신 릴리스(`api.github.com/repos/<저장소>/releases/latest`)를 6시간마다(그리고 [다시 확인] 때) 보고,
+//! 지금보다 새 버전이면 [업데이트] 로:
+//! 1. zip(`hudson-fleet-<버전>-mac-arm64.zip`)과 `SHA256SUMS` 를 받는다 (curl)
+//! 2. zip 의 SHA-256 이 SHA256SUMS 의 값과 같은지, 풀어 낸 앱의 서명이 온전한지(`codesign --verify --deep --strict`),
+//!    번들 ID 가 지금 앱과 같고 버전이 그 릴리스인지 본다. 하나라도 어긋나면 설치하지 않는다
+//! 3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미가 앱을 정상 종료(`quit`)로 끈 뒤 바꿔 끼우고 다시 켠다.
+//!    앱 터미널은 터미널 지기가 들고 있어 끊기지 않는다. 앱이 꺼지지 않으면 바꾸지 않고 `update/state.json` 에 까닭을 남긴다
+//!
+//! 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) ·
+//! `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄고 다시 켜지 않고 바로 바꿔 끼움)
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const REPO: &str = "hava12/hudson-fleet-app";
+/// 저절로 확인하는 간격
+const EVERY: Duration = Duration::from_secs(6 * 3600);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// "v0.5.1" · "0.5.1" → (0, 5, 1)
+fn ver(s: &str) -> Option<(u64, u64, u64)> {
+    let mut it = s.trim().trim_start_matches('v').split(['.', '-', '+']).map(|p| p.parse::<u64>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
+
+#[derive(Clone, Default)]
+struct Release {
+    version: String,
+    notes: String,
+    published: String,
+    page: String,
+    zip: Option<(String, String)>,
+    sums: Option<String>,
+}
+
+struct State {
+    checked: Option<Instant>,
+    /// 마지막으로 확인한 때 (unix 초)
+    checked_at: Option<u64>,
+    latest: Option<Release>,
+    check_error: Option<String>,
+    /// idle · downloading · verifying · installing · restarting · done · error
+    phase: &'static str,
+    error: Option<String>,
+}
+
+/// 앱을 정상 종료로 끄는 것 (Mac 앱이 넣어 준다: app.exit)
+pub type QuitHook = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Updater {
+    data: PathBuf,
+    state: Arc<Mutex<State>>,
+    quit: Mutex<Option<QuitHook>>,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// 지금 앱 버전
+fn current() -> String {
+    env("HUDSON_FLEET_UPDATE_CURRENT").unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
+/// 바꿔 끼울 앱 묶음 (지금 돌고 있는 .app). 앱이 아니라 `hudson-fleet serve` 로 돌면 None
+fn target_bundle() -> Option<PathBuf> {
+    if let Some(t) = env("HUDSON_FLEET_UPDATE_TARGET") {
+        return Some(PathBuf::from(t));
+    }
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+}
+
+/// Info.plist 의 값
+fn plist(app: &Path, key: &str) -> Option<String> {
+    let o = Command::new("/usr/bin/defaults").arg("read").arg(app.join("Contents/Info.plist")).arg(key).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// 실행해서 성공했는지와 오류 말
+fn run(cmd: &mut Command) -> Result<String, String> {
+    let o = cmd.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+}
+
+fn curl_json(url: &str) -> Result<Value, String> {
+    let out = run(Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "20", "-H", "Accept: application/vnd.github+json", url]))
+        .map_err(|e| format!("GitHub 에서 새 버전을 확인하지 못했어요 ({})", if e.is_empty() { "네트워크" } else { e.as_str() }))?;
+    serde_json::from_str(&out).map_err(|_| "GitHub 의 답을 읽지 못했어요".to_string())
+}
+
+fn download(url: &str, to: &Path) -> Result<(), String> {
+    run(Command::new("/usr/bin/curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(to).arg(url)).map(|_| ()).map_err(|e| format!("받지 못했어요: {e}"))
+}
+
+impl Updater {
+    pub fn new(data: &Path) -> Arc<Self> {
+        let u = Arc::new(Self {
+            data: data.to_path_buf(),
+            state: Arc::new(Mutex::new(State { checked: None, checked_at: None, latest: None, check_error: None, phase: "idle", error: None })),
+            quit: Mutex::new(None),
+        });
+        // 지난 업데이트가 남긴 까닭 (도우미가 앱을 끄지 못했을 때 등)
+        if let Ok(t) = std::fs::read_to_string(u.dir().join("state.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&t)
+                && let Some(e) = v["error"].as_str()
+            {
+                let mut s = lock(&u.state);
+                s.phase = "error";
+                s.error = Some(e.to_string());
+            }
+            let _ = std::fs::remove_file(u.dir().join("state.json"));
+        }
+        // 켜지고 조금 뒤, 그리고 6시간마다 저절로 확인 (시험 서버는 끄기)
+        if env("HUDSON_FLEET_UPDATE_NO_AUTO").is_none() {
+            let me = u.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(20));
+                loop {
+                    let _ = me.check();
+                    std::thread::sleep(EVERY);
+                }
+            });
+        }
+        u
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.data.join("update")
+    }
+
+    /// Mac 앱이 넣어 주는 정상 종료 (없으면 도우미가 osascript 로 끈다)
+    pub fn set_quit(&self, f: QuitHook) {
+        *lock(&self.quit) = Some(f);
+    }
+
+    /// GitHub 의 최신 릴리스를 읽는다
+    pub fn check(&self) -> Result<(), String> {
+        let api = env("HUDSON_FLEET_UPDATE_API").unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}/releases/latest"));
+        let r = curl_json(&api).and_then(|v| {
+            let tag = v["tag_name"].as_str().ok_or("릴리스 버전을 찾지 못했어요")?.to_string();
+            let version = tag.trim_start_matches('v').to_string();
+            ver(&version).ok_or("릴리스 버전 모양이 이상해요")?;
+            let assets = v["assets"].as_array().cloned().unwrap_or_default();
+            let url_of = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| a["browser_download_url"].as_str()).map(String::from);
+            let zip_name = format!("hudson-fleet-{version}-mac-arm64.zip");
+            Ok(Release {
+                zip: url_of(&zip_name).map(|u| (zip_name, u)),
+                sums: url_of("SHA256SUMS"),
+                notes: v["body"].as_str().unwrap_or("").to_string(),
+                published: v["published_at"].as_str().unwrap_or("").to_string(),
+                page: v["html_url"].as_str().unwrap_or("").to_string(),
+                version,
+            })
+        });
+        let mut s = lock(&self.state);
+        s.checked = Some(Instant::now());
+        s.checked_at = Some(now_secs());
+        match r {
+            Ok(rel) => {
+                s.latest = Some(rel);
+                s.check_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                s.check_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// 화면용 상태. 오래됐으면 뒤에서 다시 확인한다
+    pub fn view(self: &Arc<Self>) -> Value {
+        let stale = lock(&self.state).checked.is_none_or(|t| t.elapsed() > EVERY);
+        if stale && env("HUDSON_FLEET_UPDATE_NO_AUTO").is_none() {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                let _ = me.check();
+            });
+        }
+        let s = lock(&self.state);
+        let cur = current();
+        let newer = s.latest.as_ref().is_some_and(|r| ver(&r.version) > ver(&cur));
+        let target = target_bundle();
+        let blocked = if target.is_none() {
+            Some("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요")
+        } else if s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
+            Some("이 릴리스에는 확인 값(SHA256SUMS)이 없어 이 화면에서 업데이트할 수 없어요. 릴리스 페이지에서 받아 주세요")
+        } else {
+            None
+        };
+        json!({
+            "current": cur,
+            "latest": s.latest.as_ref().map(|r| r.version.clone()),
+            "newer": newer,
+            "notes": s.latest.as_ref().map(|r| r.notes.clone()),
+            "published": s.latest.as_ref().map(|r| r.published.clone()),
+            "page": s.latest.as_ref().map(|r| r.page.clone()),
+            "checked_at": s.checked_at,
+            "check_error": s.check_error,
+            "phase": s.phase,
+            "error": s.error,
+            "blocked": blocked,
+        })
+    }
+
+    fn set(&self, phase: &'static str, error: Option<String>) {
+        let mut s = lock(&self.state);
+        s.phase = phase;
+        s.error = error;
+    }
+
+    /// [업데이트]: 뒤에서 받고 확인하고 바꿔 끼운다
+    pub fn start(self: &Arc<Self>) -> Result<(), String> {
+        {
+            let s = lock(&self.state);
+            if matches!(s.phase, "downloading" | "verifying" | "installing" | "restarting") {
+                return Err("이미 업데이트하는 중이에요".into());
+            }
+            let rel = s.latest.as_ref().ok_or("먼저 새 버전을 확인해 주세요")?;
+            if ver(&rel.version) <= ver(&current()) {
+                return Err("이미 최신 버전이에요".into());
+            }
+        }
+        if target_bundle().is_none() {
+            return Err("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요".into());
+        }
+        self.set("downloading", None);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = me.install() {
+                me.set("error", Some(e));
+            }
+        });
+        Ok(())
+    }
+
+    fn install(&self) -> Result<(), String> {
+        let rel = lock(&self.state).latest.clone().ok_or("새 버전 정보가 없어요")?;
+        let (zip_name, zip_url) = rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")?;
+        let sums_url = rel.sums.clone().ok_or("이 릴리스에 확인 값(SHA256SUMS)이 없어요")?;
+        let target = target_bundle().ok_or("바꿀 앱을 찾지 못했어요")?;
+        let work = self.dir().join(&rel.version);
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        // 1. 받기
+        let zip = work.join(&zip_name);
+        let sums = work.join("SHA256SUMS");
+        download(&zip_url, &zip)?;
+        download(&sums_url, &sums)?;
+        // 2. 확인: 값 → 풀기 → 서명 → 번들 ID·버전
+        self.set("verifying", None);
+        let want = std::fs::read_to_string(&sums)
+            .map_err(|e| e.to_string())?
+            .lines()
+            .find_map(|l| {
+                let mut it = l.split_whitespace();
+                let (h, name) = (it.next()?, it.next()?);
+                (name.trim_start_matches('*') == zip_name).then(|| h.to_ascii_lowercase())
+            })
+            .ok_or("확인 값(SHA256SUMS)에 이 zip 이 없어요")?;
+        let got = run(Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&zip))?.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        if got.is_empty() || got != want {
+            return Err("받은 zip 의 확인 값이 맞지 않아 설치하지 않았어요 (받다가 깨졌거나 바뀐 파일일 수 있어요)".into());
+        }
+        let x = work.join("x");
+        run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&x)).map_err(|e| format!("zip 을 풀지 못했어요: {e}"))?;
+        let new_app = x.join("hudson-fleet.app");
+        if !new_app.is_dir() {
+            return Err("zip 안에 hudson-fleet.app 이 없어요".into());
+        }
+        run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app)).map_err(|e| format!("새 앱의 서명이 온전하지 않아 설치하지 않았어요: {e}"))?;
+        let (want_id, got_id) = (plist(&target, "CFBundleIdentifier"), plist(&new_app, "CFBundleIdentifier"));
+        if want_id.is_none() || want_id != got_id {
+            return Err("새 앱이 이 앱과 다른 앱이라 설치하지 않았어요".into());
+        }
+        if plist(&new_app, "CFBundleShortVersionString").as_deref() != Some(rel.version.as_str()) {
+            return Err("새 앱의 버전이 릴리스와 달라 설치하지 않았어요".into());
+        }
+        // 3. 지금 앱 옆에 놓기 (같은 폴더라 바꿔 끼우기가 한 번에 됨)
+        self.set("installing", None);
+        let parent = target.parent().ok_or("앱 폴더를 찾지 못했어요")?;
+        let stage = parent.join(".hudson-fleet.app.new");
+        let _ = std::fs::remove_dir_all(&stage);
+        run(Command::new("/usr/bin/ditto").arg(&new_app).arg(&stage)).map_err(|e| format!("{} 에 새 앱을 놓지 못했어요 (쓰기 권한을 확인해 주세요): {e}", parent.display()))?;
+        let _ = std::fs::remove_dir_all(&x);
+        if env("HUDSON_FLEET_UPDATE_NO_RESTART").is_some() {
+            // 시험: 끄고 다시 켜지 않고 바로 바꿔 끼운다
+            let old = parent.join(".hudson-fleet.app.old");
+            let _ = std::fs::remove_dir_all(&old);
+            std::fs::rename(&target, &old).map_err(|e| e.to_string())?;
+            if let Err(e) = std::fs::rename(&stage, &target) {
+                let _ = std::fs::rename(&old, &target);
+                return Err(e.to_string());
+            }
+            let _ = std::fs::remove_dir_all(&old);
+            self.set("done", None);
+            return Ok(());
+        }
+        // 4. 따로 도는 도우미: 이 앱이 정상 종료로 꺼지면(중계 연결·터널을 닫고) 바꿔 끼운 뒤 다시 켠다.
+        //    앱이 넣어 준 종료가 있으면 이 프로세스만 끈다 (같은 번들 ID 의 다른 앱을 끄지 않게). 없으면 osascript 로
+        self.set("restarting", None);
+        let quit = lock(&self.quit).clone();
+        let id = if quit.is_some() { String::new() } else { plist(&target, "CFBundleIdentifier").unwrap_or_default() };
+        let script = r#"pid="$1"; app="$2"; stage="$3"; id="$4"; state="$5"
+sleep 1
+[ -n "$id" ] && osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1
+i=0
+while kill -0 "$pid" 2>/dev/null && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
+if kill -0 "$pid" 2>/dev/null; then
+  rm -rf "$stage"
+  printf '{"error":"앱이 꺼지지 않아 업데이트하지 못했어요. 앱을 끄고 다시 켠 뒤 다시 해 주세요"}' > "$state"
+  exit 1
+fi
+old="$(dirname "$app")/.hudson-fleet.app.old"
+rm -rf "$old"
+if mv "$app" "$old" && mv "$stage" "$app"; then rm -rf "$old"; else
+  [ -d "$app" ] || mv "$old" "$app"
+  printf '{"error":"새 앱으로 바꿔 끼우지 못해 예전 앱으로 다시 켰어요"}' > "$state"
+fi
+open "$app"
+"#;
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(script)
+            .arg("hf-update")
+            .arg(std::process::id().to_string())
+            .arg(&target)
+            .arg(&stage)
+            .arg(&id)
+            .arg(self.dir().join("state.json"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        {
+            use std::os::unix::process::CommandExt;
+            // 앱이 꺼져도 도우미는 남게 (새 프로세스 묶음)
+            c.process_group(0);
+        }
+        c.spawn().map_err(|e| format!("업데이트 도우미를 띄우지 못했어요: {e}"))?;
+        if let Some(q) = quit {
+            std::thread::sleep(Duration::from_millis(400));
+            q();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_versions() {
+        assert!(ver("v0.5.1") > ver("0.5.0"));
+        assert!(ver("0.10.0") > ver("0.9.9"));
+        assert_eq!(ver("1.2"), Some((1, 2, 0)));
+        assert_eq!(ver("v1.2.3-beta"), Some((1, 2, 3)));
+        assert!(ver("abc").is_none());
+    }
+}

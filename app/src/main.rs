@@ -48,6 +48,9 @@ fn native_term(window: tauri::WebviewWindow, state: tauri::State<'_, Native>, ar
 /// 이 앱이 띄운 서버의 실행기와 앱 터미널 (앱이 꺼질 때 끝내려고)
 struct Owned(Option<(Arc<Runner>, Arc<Terms>)>);
 
+/// 이 앱이 띄운 서버가 꺼질 때 부를 정리 (다른 컴퓨터 터널·중계 연결 닫기)
+struct Closer(Option<Arc<dyn Fn() + Send + Sync>>);
+
 fn show(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -181,9 +184,14 @@ fn main() {
                 Ok(Start::Ready(server)) => Some(server.secret()),
                 _ => hudson_fleet::read_secret(&cfg.data_dir),
             };
+            let mut closer = None;
             let runner = match started {
                 Ok(Start::Ready(server)) => {
                     let runner = (server.runner(), server.terms());
+                    closer = Some(server.on_exit());
+                    // 업데이트가 앱을 끌 때: 이 앱만 정상 종료로 (꺼질 때의 정리가 돌게)
+                    let quit_handle = app.handle().clone();
+                    server.set_quit(Arc::new(move || quit_handle.exit(0)));
                     tauri::async_runtime::spawn(async move {
                         if let Err(e) = server.run(std::future::pending()).await {
                             eprintln!("{e}");
@@ -197,6 +205,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.manage(Native(runner.as_ref().map(|(_, terms)| Arc::new(native_term::NativeTerms::new(terms.clone(), app.handle().clone())))));
             app.manage(Owned(runner));
+            app.manage(Closer(closer));
 
             // 첫 화면 주소에 ?k= 로 비밀 값을 붙인다: 서버가 쿠키로 바꿔 주고 주소에서 뺀다
             let mut base: Url = url.parse()?;
@@ -270,6 +279,10 @@ fn main() {
                     terms.end_all();
                     runner.kill_all();
                 }
+            }
+            // 다른 컴퓨터 터널·중계 연결을 닫는다
+            if let Some(Closer(Some(close))) = app.try_state::<Closer>().as_deref() {
+                close();
             }
         }
         _ => {}

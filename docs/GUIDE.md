@@ -436,6 +436,7 @@ job = "summarize"
 | `POST /api/helper/ask` `{owner, message, role?}` · `GET /api/helper/request?id=&wait=` · `POST /api/helper/cancel` `{id}` · `GET /api/helper/image?id=&i=` | 부탁 받기 → `{id}` · 부탁 상태 `{status: queued·starting·sent·working·waiting·done·failed·cancelled, answer, images, error, …}` (`wait` 초만큼 끝나기를 기다렸다가 답함, 많아야 600) · 취소(보낸 뒤면 도우미에 Esc) · 그 부탁의 그림 |
 | `GET /api/presets` · `POST /api/preset/save` `{preset: {id?, name, agent, model?, effort?, mode?, tools?, deny?, sandbox?, approval?}}` · `POST /api/preset/delete` `{id}` | 세션 프리셋 목록 · 검사 뒤 저장 → `{id}` (id 가 없으면 새로) · 지우기. `POST /api/term/start` 는 `mode`·`tools`·`deny`(Claude Code), `sandbox`·`approval`(Codex) 도 받음 |
 | `GET /api/agents` | 새 세션 창에서 고를 에이전트 `[{id, name, ok, path, install?, models: [{id, name, desc?, efforts?, default_effort?}], efforts}]` (Codex 는 PATH 에 있을 때 ok). `POST /api/term/start` 에 `agent: "codex"` 를 주면 Codex 를 띄움 |
+| `GET /api/update` · `POST /api/update` `{op: check \| install}` | 업데이트: `{current, latest, newer, notes, published, page, checked_at, check_error, phase(idle·downloading·verifying·installing·restarting·done·error), error, blocked}`. install 은 뒤에서 받고 확인하고 바꿔 끼운 뒤 앱을 다시 켬 |
 | `GET /api/peer/{id}/{*path}` | 기기 고르기: 그 기기의 `GET /api/{path}` 를 터널로 읽어 그대로 넘김 (터미널·다른 컴퓨터·설정 주소는 안 넘김, 못 닿으면 502 `{error, offline: true}`) |
 | `GET /api/remote` | 다른 컴퓨터: `{remote_login, addr, app_port, allowed: [{name, kind, tail, key}], visits: [{id, name, created}], peers: [{id, name, addr, via, url, connected, error}], relay: {target, ssh_port, relay_port, domain, on, state(off·connecting·on·retry), since, error, retry_at, lines: {setup, caddy, sshd}} \| null, now}` |
 | `POST /api/remote/op` `{op, …}` | 받는 쪽: `pair_direct {name, addr}` → `{text, name}` · `disallow {key}` · `relay_save {target, relay_port, domain}` · `relay_on` · `relay_off` · `relay_clear` · `pair_relay {name}` → `{text, url, qr, name}` · `visit_revoke {id}` · `visits_clear` · `open_sharing` / 붙는 쪽: `add {name, target}` (target: 연결 코드 · 휴대폰용 https 주소 · `user@주소`) · `update {id, target}` · `remove {id}` · `connect {id}` → `{url, local?}` · `disconnect {id}` |
@@ -459,11 +460,24 @@ job = "summarize"
 | `GET /api/hook` · `POST /api/hook` `{action: "on" \| "off"}` | [도우미 알림] 훅 상태 `{state: on · elsewhere · off, command, current?, file}` · Claude Code 사용자 설정의 `hooks.UserPromptSubmit` 에 `(이 앱) hook prompt` 를 넣거나 뺌 |
 
 
+## 업데이트 (Mac 앱)
+
+**설정 → 업데이트** 에서 앱을 새 버전으로 바꿉니다. 앱은 켜지고 20초 뒤와 6시간마다(그리고 [다시 확인] 때) GitHub 의 최신 릴리스(`api.github.com/repos/hava12/hudson-fleet-app/releases/latest`, curl, 이 사람의 정보는 보내지 않음)를 읽고, 지금보다 새 버전이면 카드와 사이드바의 **설정** 옆에 "새 버전" 을 띄웁니다. 카드에는 지금·최신 버전, 마지막 확인, 그 버전에서 바뀐 것(릴리스 노트), [업데이트]·[다시 확인]·[릴리스 페이지].
+
+[업데이트] 를 누르면 (`daemon/src/update.rs`):
+1. 릴리스의 `hudson-fleet-<버전>-mac-arm64.zip` 과 `SHA256SUMS` 를 `기록 폴더/update/<버전>/` 에 받습니다.
+2. zip 의 SHA-256 이 `SHA256SUMS` 의 값과 같은지, 풀어 낸 앱의 서명이 온전한지(`codesign --verify --deep --strict`), 번들 ID 가 지금 앱과 같고 버전이 그 릴리스인지 봅니다. 하나라도 어긋나면 설치하지 않고 까닭을 보입니다. `SHA256SUMS` 가 없는 릴리스(0.5.0 까지)는 이 화면에서 설치하지 않고 릴리스 페이지로 안내합니다.
+3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미를 띄운 뒤 앱을 정상 종료합니다 (Mac 앱이 넣어 준 `app.exit` 로 이 앱만 끔 — 같은 번들 ID 의 다른 앱은 건드리지 않음. 꺼질 때의 정리가 돌아 앱 터미널은 연결만 놓고, 다른 컴퓨터 터널·중계 연결은 닫힘). 도우미는 그 프로세스가 끝나기를(길어야 30초) 기다려 바꿔 끼우고 다시 엽니다. 앱이 꺼지지 않거나 바꿔 끼우지 못하면 예전 앱으로 두고 `update/state.json` 에 까닭을 남겨 다음에 켜질 때 카드에 보입니다.
+
+앱 터미널은 터미널 지기가 들고 있어 업데이트 중에도 끊기지 않습니다. `hudson-fleet serve` 로 돌릴 때는 바꿀 앱이 없어 이 화면에서 업데이트하지 않습니다. 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) · `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄지 않고 바로 바꿔 끼움) · `HUDSON_FLEET_UPDATE_NO_AUTO`(저절로 확인하지 않음).
+
+**릴리스 만들기:** `cargo tauri build` (앱 전체 임시 서명) → `ditto -c -k --sequesterRsrc --keepParent hudson-fleet.app hudson-fleet-<버전>-mac-arm64.zip` → `shasum -a 256 hudson-fleet-<버전>-mac-arm64.zip > SHA256SUMS` → `gh release create v<버전> --target main --notes-file <노트> hudson-fleet-<버전>-mac-arm64.zip SHA256SUMS` (main 을 먼저 올려 둠). 이 두 파일이 있어야 앱의 [업데이트] 가 받습니다.
+
 ## 다른 컴퓨터 (SSH)
 
 다른 Mac 의 hudson-fleet 화면(세션·터미널·작업)을 이 앱의 새 창으로 엽니다. 잇는 일은 **연결 코드** 하나로 합니다: 받는 Mac 에서 **설정 → 다른 컴퓨터 → [기기 연결하기]** 로 코드를 만들고, 붙는 Mac 의 **[다른 Mac 더하기]** 에 붙여 넣으면 끝입니다. 두 Mac 모두 hudson-fleet 앱이 있어야 합니다.
 
-- **기기 고르기 (워크스페이스):** 연결 코드로 더한 Mac 이 있으면 사이드바 맨 위에 **기기** 드롭다운이 생깁니다 ([이 Mac ▾ / Mac Studio …], 이 창에 기억). 다른 기기를 고르면 화면을 새로 열고 현황·Tasks·Sessions·Workflows·Projects 가 그 기기 것으로 바뀝니다: 화면의 `HF.api` 가 `/api/…` 를 `/api/peer/<id>/…` 로 부르고, 이 앱 서버가 그 기기로 가는 SSH 터널(없으면 열고, 끊겼거나 그 앱이 다시 켜져 401 이면 한 번 다시 이음)로 HTTP/1.0 GET 을 보내 답을 그대로 넘깁니다 (그 기기의 비밀 값·원격용 값은 터널과 함께 메모리에). **보기만 합니다:** GET 만 넘기고(그 기기의 터미널·다른 컴퓨터·설정 주소는 안 넘김), 화면은 그 기기에 POST 를 보내지 않고 "보기만 해요" 로 알리며, 본문의 바꾸는 버튼(만들기·고치기·지우기·실행 …)과 만들기 칸·새 세션은 감춥니다. 터미널은 붙이지 않고 [그 Mac 창 열기] 로 그 기기 화면을 새 창으로 엽니다 (지금 보던 화면 그대로). 본문 위 띠에 "지금 보는 기기 · 보기만 해요 · 연결됨/끊김" 과 [그 Mac 창 열기]·[이 Mac 으로]. 나를 기다리는 일·설정은 늘 이 Mac 것이고, 나를 기다리는 일을 누르면 이 Mac 으로 돌아가 그 세션을 엽니다. 그 기기가 꺼지면 띠가 "끊김" 으로 바뀌고(5초마다 확인) 다시 켜지면 저절로 이어집니다. 휴대폰용 주소로 더한 기기는 고를 수 없습니다.
+- **기기 고르기 (워크스페이스):** 연결 코드로 더한 Mac 이 있으면 사이드바 맨 위에 **기기** 드롭다운이 생깁니다 ([이 Mac ▾ / Mac Studio …], 이 창에 기억). 다른 기기를 고르면 화면을 새로 열고 현황·Tasks·Sessions·Workflows·Projects 가 그 기기 것으로 바뀝니다: 화면의 `HF.api` 가 `/api/…` 를 `/api/peer/<id>/…` 로 부르고, 이 앱 서버가 그 기기로 가는 SSH 터널(없으면 열고, 끊겼거나 그 앱이 다시 켜져 401 이면 한 번 다시 이음)로 HTTP/1.0 GET 을 보내 답을 그대로 넘깁니다 (그 기기의 비밀 값·원격용 값은 터널과 함께 메모리에). **보기만 합니다:** GET 만 넘기고(그 기기의 터미널·다른 컴퓨터·설정 주소는 안 넘김), 화면은 그 기기에 POST 를 보내지 않고 "보기만 해요" 로 알리며, 본문의 바꾸는 버튼(만들기·고치기·지우기·실행 …)과 만들기 칸·새 세션은 감춥니다. 터미널은 붙이지 않고 [그 Mac 창 열기] 로 그 기기 화면을 새 창으로 엽니다 (지금 보던 화면 그대로). 본문 위 띠에 "지금 보는 기기 · 보기만 해요 · 연결됨/끊김" 과 [그 Mac 창 열기]·[이 Mac 으로]. 나를 기다리는 일·설정·업데이트는 늘 이 Mac 것이고, 나를 기다리는 일을 누르면 이 Mac 으로 돌아가 그 세션을 엽니다. 그 기기가 꺼지면 띠가 "끊김" 으로 바뀌고(5초마다 확인) 다시 켜지면 저절로 이어집니다. 휴대폰용 주소로 더한 기기는 고를 수 없습니다.
 - **카드:** 지금 상태만 보입니다. 붙는 컴퓨터 목록([열기]·[끊기]·[빼기], 직접 SSH 가 못 붙으면 [주소 바꾸기]), 이 Mac 에 연결한 기기 목록([거두기]), 원격 로그인·중계 서버 상태([중계 켜기]/[중계 끄기]).
 - **[기기 연결하기] — 같은 네트워크 · 직접 SSH:** 원격 로그인(시스템 설정 → 일반 → 공유, macOS 내장 SSH 서버)을 켭니다 (2초마다 상태를 보고, [시스템 설정 열기] 로 공유 창을 엶. 이미 켜져 있으면 이 단계를 건너뜀). 그 기기 이름과 이 Mac 의 주소(기본 `user@<LocalHostName>.local`, 밖에서 붙으면 공유기·VPN 주소)를 적고 [연결 코드 만들기] → 그 기기 전용 키 쌍을 만들어 공개 키는 `~/.ssh/authorized_keys` 에 제한 줄 `command="cat '<기록 폴더>/secret'",restrict,port-forwarding,permitopen="127.0.0.1:<앱 포트>" <키> hudson-fleet-app:<기기 이름>` 으로 더하고(그 키로는 무엇을 실행해도 앱 비밀 값만 찍히고 셸·다른 포트 터널은 막힘), 개인 키는 연결 코드에만 담습니다 (이 Mac 에 남기지 않음, 임시 폴더째 지움).
 - **[기기 연결하기] — 중계 서버 (안쪽 네트워크로 들어오는 문을 열 수 없을 때):** 중계 서버는 밖에서 SSH 로 닿는 리눅스 컴퓨터(VPS·회사 서버)로 사용자가 준비합니다. 이 Mac 은 원격 로그인 없이 밖으로 나가기만 합니다.

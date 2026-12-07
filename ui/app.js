@@ -63,7 +63,7 @@
   // 이 앱 서버가 그 기기로 넘긴다 (/api/peer/<id>/…, 읽기만). 나를 기다리는 일·다른 컴퓨터·설정·터미널은 늘 이 Mac 것
   let device = null
   try { device = localStorage.getItem('hfdevice') || null } catch { /* 이 창만 */ }
-  const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|term)\b/
+  const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|term|update)\b/
   const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
   const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
 
@@ -1370,4 +1370,8 @@
   setInterval(tick, 2000)
   renderDevices().then(renderDeviceBar)
   setInterval(() => renderDevices().then(renderDeviceBar), 5000)
+  // 새 버전이 있으면 사이드바 아래 버전 옆에 [업데이트] (설정 → 업데이트로)
+  const updDot = async () => { try { const u = await api('/api/update', null, { local: true }); $('upd').hidden = !u.newer; $('upd').title = u.newer ? `새 버전 ${u.latest}` : '' } catch { /* 그대로 */ } }
+  updDot()
+  setInterval(updDot, 60000)
 }

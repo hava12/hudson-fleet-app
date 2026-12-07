@@ -38,6 +38,7 @@ use tokio::{
 mod helper;
 pub mod hook;
 mod remote;
+mod update;
 pub mod mcp;
 pub mod mcp_link;
 
@@ -119,6 +120,8 @@ struct AppState {
     helpers: helper::Helpers,
     /// 다른 컴퓨터 잇기 (SSH 허락·붙기·터널)
     remote: remote::Remote,
+    /// 앱 업데이트 (설정 → 업데이트)
+    update: Arc<update::Updater>,
     watcher: std::sync::Mutex<Watcher>,
     /// 세션이 입력을 기다리거나 끝났을 때 알림
     on_session: Option<ApprovalHook>,
@@ -255,6 +258,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let presets = fleet_core::preset::Presets::new(&cfg.data_dir);
     let helpers = helper::Helpers::new(&cfg.data_dir);
     let remote = remote::Remote::new(&cfg.data_dir, cfg.port);
+    let update = update::Updater::new(&cfg.data_dir);
     let state = Arc::new(AppState {
         clock: Clock::start(),
         port: cfg.port,
@@ -275,6 +279,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         presets,
         helpers,
         remote,
+        update,
         watcher,
         on_session,
         mcp_link,
@@ -322,6 +327,18 @@ impl Server {
     /// 앱 터미널들 (앱이 꺼질 때 `Terms::end_all`: 지기가 든 것은 연결만 놓고, 직접 든 것은 끝낸다)
     pub fn terms(&self) -> Arc<Terms> {
         self.state.terms.clone()
+    }
+
+    /// 앱이 꺼질 때 부를 정리: 다른 컴퓨터 터널·중계 연결(ssh)을 닫는다 (안 닫으면 앱이 꺼져도 ssh 가 남아 중계 포트를 잡고 있음).
+    /// 켜 둔 중계는 다시 켜지면 이어 붙는다
+    pub fn on_exit(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let st = self.state.clone();
+        Arc::new(move || st.remote.close_all())
+    }
+
+    /// 업데이트가 앱을 끌 때 부를 정상 종료 (Mac 앱이 넣어 준다)
+    pub fn set_quit(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        self.state.update.set_quit(f);
     }
 
     /// `shutdown` 이 끝날 때까지 요청을 받는다. 끝나면 도는 claude 도 끈다.
@@ -468,6 +485,7 @@ impl Server {
             .route("/api/remote", get(remote_view))
             .route("/api/remote/op", post(remote_op))
             .route("/api/peer/{id}/{*rest}", get(peer_get))
+            .route("/api/update", get(update_view).post(update_op))
             .route("/api/session/to-terminal", post(session_to_terminal))
             .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
@@ -2417,6 +2435,26 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+/// 앱 업데이트: 지금·최신 버전, 변경 내용, 진행
+async fn update_view(State(st): S) -> Json<Value> {
+    Json(blocking(move || st.update.view()).await)
+}
+
+/// 앱 업데이트 {op: check(다시 확인) · install(받고 확인하고 바꿔 끼우기)}
+async fn update_op(State(st): S, Json(b): Json<Value>) -> Response {
+    reply(
+        blocking(move || {
+            match b["op"].as_str().unwrap_or("") {
+                "check" => st.update.check(),
+                "install" => st.update.start(),
+                o => Err(format!("모르는 명령: {o}")),
+            }
+            .map(|_| st.update.view())
+        })
+        .await,
+    )
+}
+
 /// 다른 기기 워크스페이스: 그 기기의 API 를 터널로 읽어 넘긴다 (GET 만, 화면이 기기를 고르면 /api/… 대신 부름)
 async fn peer_get(State(st): S, axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>, uri: axum::http::Uri) -> Response {
     let path = format!("/api/{rest}{}", uri.query().map(|q| format!("?{q}")).unwrap_or_default());
