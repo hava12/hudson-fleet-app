@@ -2995,11 +2995,14 @@ window.HFViews = (() => {
       })
     }
     // 친 키를 그 기기로. 지난 출력을 다시 트는 동안(muted)에는 xterm 이 터미널 질문에 스스로 하는 답을 보내지 않는다
-    T.onData((d) => {
+    const keyIn = (d) => {
       if (me.muted) return
       if (!me.owner) claim()
       send({ t: 'i', d })
-    })
+    }
+    T.onData(keyIn)
+    // 앱(WebKit) 의 한글 입력: 조합 중인 글자를 모았다가 완성된 글자로 보낸다 (이것 없이는 자모가 따로 가 "ㅇㅁㄹ" 처럼 들어갔다)
+    termKeys(me, inner, keyIn)
     // 보기만 할 때: 그 기기 터미널 크기(칸 수)는 그대로 두고, 이 칸에 다 들어가게 글자 크기만 줄인다 (넘치면 위쪽 줄이 가려졌다)
     let baseSize = T.options.fontSize
     const fitFont = () => {
