@@ -590,8 +590,7 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     // 받는 값: 앱 비밀 값(켤 때마다 바뀜) 또는 원격용 값(중계로 들어오는 기기, 앱을 다시 켜도 같음)
-    let visit = st.remote.visit_key();
-    let good = |k: &str| fleet_core::secret::same(k, &st.secret) || visit.as_deref().is_some_and(|v| fleet_core::secret::same(k, v));
+    let good = |k: &str| fleet_core::secret::same(k, &st.secret) || st.remote.visit_ok(k);
     if req.method() == Method::GET && !path.starts_with("/api/") {
         let (k, rest): (Vec<&str>, Vec<&str>) = query.split('&').filter(|p| !p.is_empty()).partition(|p| p.starts_with("k="));
         if let Some(k) = k.first().map(|p| &p[2..]) {
@@ -2422,7 +2421,7 @@ async fn remote_view(State(st): S) -> Json<Value> {
     Json(blocking(move || st.remote.view()).await)
 }
 
-/// 다른 컴퓨터 명령 {op: key·allow·disallow·add·remove·connect·disconnect · relay_save·relay_on·relay_off·relay_clear·pairing·visit_rotate, …}
+/// 다른 컴퓨터 명령 {op: pair_direct·allow·disallow · add·update·remove·connect·disconnect · relay_save·relay_on·relay_off·relay_clear·pair_relay·visit_revoke·visits_clear·open_sharing, …}
 async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
     reply(
         blocking(move || {
@@ -2442,8 +2441,11 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
                 "relay_on" => st.remote.relay_set(true).map(|_| json!({ "ok": true })),
                 "relay_off" => st.remote.relay_set(false).map(|_| json!({ "ok": true })),
                 "relay_clear" => st.remote.relay_clear().map(|_| json!({ "ok": true })),
-                "pairing" => st.remote.pairing(),
-                "visit_rotate" => st.remote.visit_rotate().map(|_| json!({ "ok": true })),
+                "pair_direct" => st.remote.pair_direct(&s("name"), &s("addr")),
+                "pair_relay" => st.remote.pair_relay(&s("name")),
+                "visit_revoke" => st.remote.visit_revoke(&s("id")).map(|_| json!({ "ok": true })),
+                "visits_clear" => st.remote.visits_clear().map(|_| json!({ "ok": true })),
+                "update" => st.remote.peer_update(&s("id"), &s("target")).map(|p| json!(p)),
                 "open_sharing" => remote::Remote::open_sharing().map(|_| json!({ "ok": true })),
                 o => Err(format!("모르는 명령: {o}")),
             }

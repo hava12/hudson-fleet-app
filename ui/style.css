@@ -1427,6 +1427,8 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .rcodeh { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px 6px 12px; background: #f4f5f7; font-size: 12.5px; color: var(--ink2); }
 .rcode pre { margin: 0; padding: 10px 12px; font: 12.5px/1.55 var(--mono, ui-monospace, Menlo, monospace); white-space: pre-wrap; word-break: break-all; }
 .rwizb > button { align-self: flex-start; }
+.rwizb .tmore .rcode { margin-top: 8px; }
+
 .rqr { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
 .rqr > div:last-child { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 8px; }
 .rqr p { margin: 0; font-size: 14px; }
