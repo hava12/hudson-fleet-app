@@ -2974,9 +2974,8 @@ window.HFViews = (() => {
     const { h } = HF
     const inner = h('div', { class: 'stermx speerx' })
     const note = h('p', { class: 'stermnote', hidden: true })
-    const bar = h('div', { class: 'speerbar' }, h('span', {}, '그 Mac 의 터미널이에요 · 치는 키는 그 Mac 으로 가요'),
-      h('button', { class: 'btn quiet sm', type: 'button', onclick: () => HF.openDeviceWindow() }, '그 Mac 창 열기'))
-    const box = h('div', { class: 'sterm speer' }, bar, inner, note)
+    // 위 띠(지금 보는 기기 · [그 Mac 창 열기])가 있으니 터미널에는 따로 문구를 달지 않는다
+    const box = h('div', { class: 'sterm speer' }, inner, note)
     if (!window.Terminal) { note.hidden = false; note.textContent = '터미널 화면을 불러오지 못했어요'; return { id, box, dispose() {}, focus() {} } }
     const T = new window.Terminal({ ...lookOpts(termLook()), cursorBlink: true, scrollback: 5000, cols: 100, rows: 30, macOptionIsMeta: true })
     linkify(T)
