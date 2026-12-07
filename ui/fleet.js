@@ -4141,7 +4141,8 @@ window.HFViews = (() => {
   const remoteOp = (args) => HF.api('/api/remote/op', args, { timeout: 60000 })
   async function loadRemote() { try { remoteView = await HF.api('/api/remote') } catch { /* 그대로 */ } return remoteView }
   async function copyText(text) { try { await navigator.clipboard.writeText(text); HF.toast('복사했어요') } catch { HF.toast('복사하지 못했어요. 글을 골라 복사해 주세요') } }
-  const VIA = { relay: '중계 서버', url: '휴대폰용 주소' }
+  const VIA = { relay: '중계 서버', url: '휴대폰용 주소', gate: '바로 연결' }
+  const ROUTE = { lan: '집 안으로', wan: '바깥으로' }
   function codeBox(label, text) {
     const { h } = HF
     return h('div', { class: 'rcode' },
@@ -4222,7 +4223,8 @@ window.HFViews = (() => {
           title: '연결 코드를 붙여 넣어요',
           text: '그 Mac 의 hudson-fleet → 설정 → 다른 컴퓨터 → [기기 연결하기] 에서 만든 연결 코드예요. 붙으면 그 Mac 의 세션·터미널·작업을 이 앱의 새 창으로 열어요.',
           body: [rField(ctx, 'code', '연결 코드', { multiline: true, rows: 4, placeholder: 'hudson-fleet://pair?…', spellcheck: 'false' }),
-            ctx.data.failed && ctx.data.via !== 'url' ? rField(ctx, 'addr', '그 Mac 의 주소', { type: 'text', spellcheck: 'false', autocomplete: 'off' }, '밖에서 붙으면 같은 네트워크 이름(.local)이 안 닿아요. 공유기·VPN 주소로 바꿔 다시 붙어 보세요') : null],
+            ctx.data.failed && ctx.data.via === 'gate' ? rField(ctx, 'addr', '그 Mac 의 바깥 주소', { type: 'text', spellcheck: 'false', autocomplete: 'off', placeholder: 'myhome.iptime.org:443' }, '밖에서 붙는데 안 되면, 그 Mac 의 공유기 DDNS 이름(또는 외부 IP)과 포트를 적어 다시 붙어 보세요') : null,
+            ctx.data.failed && ctx.data.via !== 'url' && ctx.data.via !== 'gate' ? rField(ctx, 'addr', '그 Mac 의 주소', { type: 'text', spellcheck: 'false', autocomplete: 'off' }, '밖에서 붙으면 같은 네트워크 이름(.local)이 안 닿아요. 공유기·VPN 주소로 바꿔 다시 붙어 보세요') : null],
           primary: { label: ctx.data.failed ? '다시 붙기' : '붙기', busy: '붙는 중…', run: async () => {
             const code = (ctx.data.code || '').trim()
             if (!code) throw new Error('연결 코드를 붙여 넣어 주세요')
@@ -4230,7 +4232,8 @@ window.HFViews = (() => {
             if (ctx.data.pid && ctx.data.used !== code) { await remoteOp({ op: 'remove', id: ctx.data.pid }); ctx.data.pid = null; ctx.data.failed = false; ctx.data.addr = null }
             if (!ctx.data.pid) {
               const p = await remoteOp({ op: 'add', name: '', target: code })
-              Object.assign(ctx.data, { pid: p.id, used: code, via: p.via || 'direct', shown: p.name, addr: p.ssh_port ? `${p.target}:${p.ssh_port}` : p.target })
+              const wan = (p.routes || []).find((x) => x.kind === 'wan')
+              Object.assign(ctx.data, { pid: p.id, used: code, via: p.via || 'direct', shown: p.name, addr: p.via === 'gate' ? (wan ? `${wan.host}:${wan.port}` : '') : p.ssh_port ? `${p.target}:${p.ssh_port}` : p.target })
             } else if (ctx.data.addr?.trim()) {
               await remoteOp({ op: 'update', id: ctx.data.pid, target: ctx.data.addr.trim() })
             }
@@ -4252,7 +4255,9 @@ window.HFViews = (() => {
     })
   }
 
-  // [기기 연결하기]: 다른 기기가 이 Mac 에 붙을 연결 코드를 만든다 (직접 SSH · 중계 서버)
+  // [기기 연결하기]: 다른 기기가 이 Mac 에 붙을 연결 코드를 만든다 (바로 연결: 앱의 입구 · 중계 서버)
+  // 중계 서버 단계 번호: 서버 적기 4 · 서버 설정 5 · 연결 코드 6
+  const relayStep = (ctx) => (ctx.v.relay?.state === 'on' ? 6 : ctx.v.relay ? 5 : 4)
   function hostWizard(opts = {}) {
     const { h } = HF
     const choice = (name, desc, now, onclick) => h('button', { type: 'button', onclick }, h('b', {}, name), h('span', {}, desc), h('em', {}, now))
@@ -4264,43 +4269,112 @@ window.HFViews = (() => {
       data: opts.data ?? {},
       steps: [
         { label: '방법', view: (ctx) => {
-          const v = ctx.v, R = v.relay, rs = relayState(R, v.now)
+          const v = ctx.v, R = v.relay, rs = relayState(R, v.now), G = v.gate
           return {
             title: '그 기기가 이 Mac 에 어떻게 닿나요?',
             text: '다른 Mac(노트북)의 hudson-fleet 이나 휴대폰에서 이 Mac 의 세션·터미널·작업을 열게 해요. 연결 코드를 만들어 그 기기에 붙여 넣으면 끝이에요.',
             body: [h('div', { class: 'rchoice' },
-              choice('같은 네트워크 · 직접 SSH', '같은 Wi-Fi 이거나, 공유기 포트·VPN 으로 이 Mac 에 닿을 때. 이 Mac 의 원격 로그인을 켜요.',
-                v.remote_login ? '지금: 원격 로그인 켜짐' : '지금: 원격 로그인 꺼짐',
-                () => { ctx.data.way = 'direct'; ctx.go(v.remote_login ? 2 : 1) }),
-              choice('중계 서버', '안쪽 네트워크로 들어오는 문을 열 수 없을 때. 밖의 서버(VPS·회사 서버)를 거쳐요. 휴대폰도 돼요.',
+              choice('바로 연결 (추천)', '같은 와이파이에서는 바로, 집 공유기 포트를 열면 밖에서도 붙어요. 원격 로그인은 필요 없어요.',
+                G?.state === 'on' ? `지금: 켜짐${G.routes?.wan ? ' · 밖에서도' : ' · 집 와이파이에서만'}` : '지금: 꺼짐',
+                () => { ctx.data.way = 'gate'; ctx.go(1) }),
+              choice('중계 서버', '공유기 포트를 열 수 없을 때(공인 주소가 없는 회선 등). 밖의 서버(VPS·회사 서버)를 거쳐요. 휴대폰도 돼요.',
                 rs ? `지금: ${rs[1]}` : '지금: 쓰지 않음',
-                () => { ctx.data.way = 'relay'; ctx.go(R?.state === 'on' ? 5 : R ? 4 : 3) }))],
+                () => { ctx.data.way = 'relay'; ctx.go(relayStep(ctx)) }))],
           }
         } },
-        { label: '원격 로그인', skip: (ctx) => ctx.data.way !== 'direct', view: (ctx) => ({
-          title: '원격 로그인을 켜요',
-          text: '시스템 설정 → 일반 → 공유 → 원격 로그인을 켜요 (관리자 암호를 물을 수 있어요). "원격 사용자에게 디스크 전체 접근 허용" 은 켜지 않아도 돼요.',
-          live: true,
-          body: [h('div', { class: `rbig ${ctx.v.remote_login ? 'on' : ''}` }, h('span', { class: `rdot${ctx.v.remote_login ? ' on' : ''}`, 'aria-hidden': 'true' }), ctx.v.remote_login ? '원격 로그인 켜짐' : '원격 로그인 꺼짐 — 켜면 여기가 바로 바뀌어요'),
-            ctx.v.remote_login ? null : h('button', { class: 'btn ghost', type: 'button', onclick: () => remoteOp({ op: 'open_sharing' }).catch((e) => HF.toast(e.message)) }, '시스템 설정 열기')],
-          primary: { label: ctx.v.remote_login ? '다음' : '켜지 않고 다음', run: () => true },
+        { label: '밖에서도', skip: (ctx) => ctx.data.way !== 'gate', view: (ctx) => ({
+          title: '밖에서도 붙게 할까요?',
+          text: '집 와이파이에서는 바로 붙어요. 카페·핫스팟에서도 붙으려면 집 공유기가 밖에서 온 연결을 이 Mac 으로 보내 줘야 해요 (포트포워딩). 연결 코드를 가진 기기만 들어오고, 이 앱으로 가는 길만 열려요.',
+          body: [h('div', { class: 'rchoice' },
+            choice('집 와이파이에서만', '공유기는 그대로 둬요. 나중에 언제든 밖에서도 붙게 바꿀 수 있어요.', '', () => ctx.run(async () => {
+              await remoteOp({ op: 'gate_on' })
+              const G = ctx.v.gate || {}
+              await remoteOp({ op: 'gate_save', upnp: false, wan_host: G.wan_host || '', wan_port: G.wan_port || 0 })
+              ctx.data.outside = false; ctx.v = await loadRemote()
+              return 3
+            })),
+            choice('밖에서도', '공유기에 포트를 자동으로 열어 볼게요 (UPnP). 안 되면 공유기 화면에 넣을 값을 알려 드려요.', '', () => ctx.run(async () => {
+              await remoteOp({ op: 'gate_on' })
+              await remoteOp({ op: 'gate_save', upnp: true, wan_host: ctx.v.gate?.wan_host || '', wan_port: 0 })
+              ctx.data.outside = true
+              for (let n = 0; n < 24; n++) {
+                await new Promise((res) => setTimeout(res, 400))
+                ctx.v = await loadRemote()
+                if (['ok', 'fail'].includes(ctx.v.gate?.nat?.state)) break
+              }
+              return 2
+            })))],
         }) },
-        { label: '연결 코드', skip: (ctx) => ctx.data.way !== 'direct', view: (ctx) => ctx.data.code ? {
-          title: '연결 코드를 그 기기에 붙여 넣어요',
-          text: `붙을 Mac 의 hudson-fleet → 설정 → 다른 컴퓨터 → [다른 Mac 더하기] 에 붙여 넣어요. "${ctx.data.made}" 전용 코드예요.`,
-          body: [codeBox('연결 코드', ctx.data.code), warn()],
-          extra: [moreBtn(ctx)],
-          primary: { label: '완료', run: () => { ctx.close() } },
-        } : {
-          title: '연결 코드를 만들어요',
-          text: '그 기기 전용 키가 담긴 코드를 만들어요. 기기마다 따로 만들면 나중에 하나씩 끊을 수 있어요.',
-          body: [rField(ctx, 'dname', '그 기기 이름', { type: 'text', placeholder: '예: 노트북' }),
-            rField(ctx, 'daddr', '이 Mac 의 주소', { type: 'text', spellcheck: 'false', autocomplete: 'off', value: ctx.v.addr }, '같은 네트워크에서 쓰는 주소예요. 밖에서 붙으면 공유기·VPN 주소로 바꿔요 (붙는 쪽에서도 바꿀 수 있어요)')],
-          primary: { label: '연결 코드 만들기', run: async () => {
-            const r = await remoteOp({ op: 'pair_direct', name: ctx.data.dname || '', addr: ctx.data.daddr || '' })
-            ctx.data.code = r.text; ctx.data.made = r.name
-            ctx.v = await loadRemote()
-          } },
+        { label: '공유기', skip: (ctx) => ctx.data.way !== 'gate' || !ctx.data.outside, view: (ctx) => {
+          const G = ctx.v.gate || {}, N = G.nat || {}
+          if (N.state === 'ok') return {
+            title: '공유기에 포트를 열었어요',
+            text: '밖에서 온 연결이 이 Mac 의 입구로 와요. 앱이 10분마다 확인해서 공유기를 껐다 켜도 다시 열어요.',
+            live: true,
+            body: [h('div', { class: 'rbig on' }, h('span', { class: 'rdot on', 'aria-hidden': 'true' }), `바깥 ${N.ext_ip}:${N.ext_port} → 이 Mac ${N.lan_ip}:${G.port}`),
+              rField(ctx, 'wh', '바깥 주소 이름 (선택)', { type: 'text', placeholder: 'myhome.iptime.org', spellcheck: 'false', autocomplete: 'off', value: G.wan_host ?? null }, '공유기의 DDNS 이름이 있으면 적어 두세요. 집 주소가 바뀌어도 그대로 붙어요')],
+            primary: { label: '다음', run: async () => {
+              await remoteOp({ op: 'gate_save', upnp: true, wan_host: ctx.data.wh?.trim() || '', wan_port: 0 })
+              ctx.v = await loadRemote()
+              return true
+            } },
+          }
+          if (N.cgnat) return {
+            title: '이 회선은 밖에서 들어올 수 없어요',
+            text: N.error || '공인 주소가 없는 회선이에요.',
+            body: [h('p', { class: 'sub' }, '통신사가 여러 집을 주소 하나로 묶는 회선이라 공유기 포트를 열어도 밖에서 닿지 않아요. 밖의 서버를 거치는 중계 서버를 쓰면 돼요. 집 와이파이에서는 지금도 바로 붙어요.')],
+            extra: [h('button', { class: 'btn quiet', type: 'button', onclick: () => { ctx.data.outside = false; ctx.go(3) } }, '집 와이파이에서만 쓰기')],
+            primary: { label: '중계 서버 쓰기', run: () => { ctx.data.way = 'relay'; return relayStep(ctx) } },
+          }
+          const lanIp = N.lan_ip || G.lan_ip || '이 Mac 의 IP'
+          return {
+            title: N.state === 'checking' || !N.state ? '공유기에 포트를 여는 중…' : '공유기에 직접 넣어 주세요',
+            text: N.state === 'checking' || !N.state ? '공유기에 물어보는 중이에요.' : (N.error || '공유기가 자동 열기에 답하지 않아요'),
+            live: true,
+            body: N.state === 'fail' ? [
+              h('p', { class: 'sub' }, '공유기 관리 화면의 포트포워딩(NAT·포트 설정)에 아래처럼 하나만 넣으면 돼요.'),
+              h('dl', { class: 'rhost' },
+                h('dt', {}, '바깥 포트'), h('dd', { class: 'mono' }, String(ctx.data.wp || 443)),
+                h('dt', {}, '내부 IP'), h('dd', { class: 'mono' }, lanIp),
+                h('dt', {}, '내부 포트'), h('dd', { class: 'mono' }, String(G.port || 8722)),
+                h('dt', {}, '방식'), h('dd', { class: 'mono' }, 'TCP')),
+              h('p', { class: 'sub' }, '이 Mac 의 내부 IP 가 바뀌지 않게 공유기에서 고정(DHCP 고정 할당)해 두면 좋아요.'),
+              h('div', { class: 'rrow2' },
+                rField(ctx, 'wh', '바깥 주소', { type: 'text', placeholder: 'myhome.iptime.org 또는 공유기 외부 IP', spellcheck: 'false', autocomplete: 'off', value: G.wan_host ?? N.ext_ip ?? null }, '공유기의 DDNS 이름이 가장 좋아요. 없으면 공유기 관리 화면의 외부 IP'),
+                rField(ctx, 'wp', '바깥 포트', { type: 'number', min: 1, max: 65535, value: G.wan_port ?? 443 }, '회사·카페에서도 잘 통하는 443 을 권해요'))] : [],
+            extra: N.state === 'fail' ? [h('button', { class: 'btn quiet', type: 'button', onclick: () => ctx.run(async () => { await remoteOp({ op: 'gate_save', upnp: true, wan_host: ctx.data.wh?.trim() || '', wan_port: 0 }); await new Promise((res) => setTimeout(res, 2500)); ctx.v = await loadRemote() }) }, '자동으로 다시 열어 보기')] : null,
+            primary: N.state === 'fail' ? { label: '넣었어요', run: async () => {
+              if (!ctx.data.wh?.trim()) throw new Error('바깥 주소를 적어 주세요 (공유기의 DDNS 이름이나 외부 IP)')
+              await remoteOp({ op: 'gate_save', upnp: false, wan_host: ctx.data.wh.trim(), wan_port: Number(ctx.data.wp) || 443 })
+              ctx.v = await loadRemote()
+              return true
+            } } : null,
+          }
+        } },
+        { label: '연결 코드', skip: (ctx) => ctx.data.way !== 'gate', view: (ctx) => {
+          const r = ctx.data.code
+          if (r) return {
+            title: '연결 코드를 그 기기에 붙여 넣어요',
+            text: `붙을 Mac 의 hudson-fleet → 설정 → 다른 컴퓨터 → [다른 Mac 더하기] 에 붙여 넣어요. "${ctx.data.made}" 전용 코드예요.`,
+            body: [codeBox('연결 코드', r.text),
+              h('dl', { class: 'rhost' },
+                h('dt', {}, '집 안'), h('dd', { class: 'mono' }, r.lan || '없음'),
+                h('dt', {}, '바깥'), h('dd', { class: r.wan ? 'mono' : '' }, r.wan || '없음 (집 와이파이에서만)')),
+              h('p', { class: 'sub' }, '그 기기는 집 안과 바깥을 함께 시도해 닿는 쪽으로 붙어요. 주소가 바뀌면 붙을 때 저절로 새 주소를 받아요.'),
+              warn()],
+            extra: [moreBtn(ctx)],
+            primary: { label: '완료', run: () => { ctx.close() } },
+          }
+          return {
+            title: '연결 코드를 만들어요',
+            text: '그 기기 전용 열쇠가 담긴 코드를 만들어요. 기기마다 따로 만들면 나중에 하나씩 끊을 수 있어요.',
+            body: [rField(ctx, 'dname', '그 기기 이름', { type: 'text', placeholder: '예: 노트북' })],
+            primary: { label: '연결 코드 만들기', busy: '만드는 중…', run: async () => {
+              const r = await remoteOp({ op: 'pair_gate', name: ctx.data.dname || '' })
+              ctx.data.code = r; ctx.data.made = r.name
+              ctx.v = await loadRemote()
+            } },
+          }
         } },
         { label: '서버', skip: (ctx) => ctx.data.way !== 'relay', view: (ctx) => {
           const r = ctx.v.relay
@@ -4384,23 +4458,33 @@ window.HFViews = (() => {
     const sig = JSON.stringify([{ ...v, now: Math.floor(v.now / 60) }, remoteBusy])
     if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', sig)) && box.childElementCount) return
     HF.changed('settings-remote', sig)
-    const R = v.relay, rs = relayState(R, v.now)
+    const R = v.relay, rs = relayState(R, v.now), G = v.gate || {}, N = G.nat || {}
     const devices = [...v.allowed.map((a) => ({ name: a.name, via: '직접 SSH', revoke: () => remoteOp({ op: 'disallow', key: a.key }) })),
-      ...v.visits.map((x) => ({ name: x.name, via: '중계 서버', revoke: () => remoteOp({ op: 'visit_revoke', id: x.id }) }))]
-    const pill = R?.on ? (rs[0] === 'on' ? ['on', `기기 ${devices.length} · 중계 연결됨`] : ['warn', '중계 다시 잇는 중'])
-      : devices.length && v.remote_login ? ['on', `기기 ${devices.length} · 직접 SSH`] : ['off', '이 Mac 에 연결한 기기 없음']
+      ...v.visits.map((x) => ({ name: x.name, via: x.kind === 'gate' ? '바로 연결' : '중계 서버', revoke: () => remoteOp({ op: 'visit_revoke', id: x.id }) }))]
+    const pill = G.on && G.state === 'retry' ? ['warn', '입구 다시 켜는 중']
+      : R?.on && rs[0] !== 'on' ? ['warn', '중계 다시 잇는 중']
+      : devices.length && (G.state === 'on' || R?.on || v.remote_login) ? ['on', `기기 ${devices.length} · ${[G.state === 'on' ? (G.routes?.wan ? '밖에서도 연결' : '집 와이파이 연결') : null, R?.on ? '중계' : null].filter(Boolean).join(' · ') || '직접 SSH'}`]
+      : ['off', '이 Mac 에 연결한 기기 없음']
+    const gateText = G.state === 'on' ? `켜짐 · 집 안 ${G.routes?.lan || '-'}${G.routes?.wan ? ` · 바깥 ${G.routes.wan}` : ' · 집 와이파이에서만'}`
+      : G.state === 'starting' ? '켜는 중…' : G.state === 'retry' ? '다시 켜는 중' : '꺼짐'
+    const natText = !G.upnp ? (G.wan_host ? `직접 넣음 · 바깥 ${G.wan_host}${G.wan_port ? `:${G.wan_port}` : ''}` : '열지 않음')
+      : N.state === 'ok' ? `자동으로 열림 · 바깥 ${N.ext_ip}:${N.ext_port}` : N.state === 'fail' ? '자동으로 열지 못함' : '확인하는 중…'
     const act = async (busyKey, fn) => { remoteBusy = busyKey; renderRemote(true); try { return await fn() } catch (e) { HF.toast(e.message) } finally { remoteBusy = null; renderRemote(true) } }
     const peerRow = (p) => {
       const busy = remoteBusy === `c-${p.id}`
-      const sub = [VIA[p.via] || '직접 SSH', p.connected ? '연결됨' : null].filter(Boolean).join(' · ')
+      const sub = [VIA[p.via] || '직접 SSH', p.connected ? (ROUTE[p.route] ? `${ROUTE[p.route]} 연결됨` : '연결됨') : null].filter(Boolean).join(' · ')
       return h('li', {},
         h('span', { class: `rdot${p.connected ? ' on' : ''}`, 'aria-hidden': 'true' }),
         h('div', { class: 'rrowt' }, h('b', {}, p.name), h('span', { class: 'sub' }, busy ? '붙는 중…' : sub), p.error && !p.connected && !busy ? h('span', { class: 'rerr' }, p.error) : null),
         h('div', { class: 'racts' },
-          !p.via && p.error && !p.connected ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
-            const r = await HF.ask({ title: '붙을 주소 바꾸기', body: '밖에서 붙으면 같은 네트워크 이름(.local)이 안 닿아요. 공유기·VPN 주소로 바꿔요.', ok: '바꾸기', fields: [{ label: 'SSH 주소', value: p.addr, placeholder: 'user@주소:포트' }] })
+          (!p.via || p.via === 'gate') && p.error && !p.connected ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
+            const gate = p.via === 'gate'
+            const wan = (p.routes || []).find((x) => x.kind === 'wan')?.addr || ''
+            const r = gate
+              ? await HF.ask({ title: '바깥 주소 적기', body: '밖에서 붙을 주소예요. 그 Mac 의 공유기 DDNS 이름(또는 외부 IP)과 포트를 적어요. 붙으면 그 Mac 이 알려 주는 주소로 저절로 고쳐져요.', ok: '적기', fields: [{ label: '바깥 주소', value: wan, placeholder: 'myhome.iptime.org:443' }] })
+              : await HF.ask({ title: '붙을 주소 바꾸기', body: '밖에서 붙으면 같은 네트워크 이름(.local)이 안 닿아요. 공유기·VPN 주소로 바꿔요.', ok: '바꾸기', fields: [{ label: 'SSH 주소', value: p.addr, placeholder: 'user@주소:포트' }] })
             if (r?.[0]?.trim()) act('u', () => remoteOp({ op: 'update', id: p.id, target: r[0].trim() }))
-          } }, '주소 바꾸기') : null,
+          } }, p.via === 'gate' ? '바깥 주소 적기' : '주소 바꾸기') : null,
           h('button', { class: 'btn sm', type: 'button', disabled: !!remoteBusy, onclick: () => act(`c-${p.id}`, async () => { const r = await remoteOp({ op: 'connect', id: p.id }); if (r?.url) window.open(r.url, '_blank') }) }, p.connected ? '창 열기' : '열기'),
           p.connected ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => act('d', () => remoteOp({ op: 'disconnect', id: p.id })) }, '끊기') : null,
           h('button', { class: 'btn quiet sm', type: 'button', disabled: !!remoteBusy, 'aria-label': `${p.name} 빼기`, onclick: async () => {
@@ -4423,17 +4507,26 @@ window.HFViews = (() => {
         h('h3', {}, '이 Mac 에 연결한 기기'),
         devices.length ? h('ul', { class: 'rpeers' }, devices.map(deviceRow)) : h('p', { class: 'sub' }, '아직 없어요.'),
         h('dl', { class: 'rhost' },
-          h('dt', {}, '원격 로그인'), h('dd', {}, v.remote_login ? '켜짐 (직접 SSH 로 들어올 수 있음)' : '꺼짐'),
+          h('dt', {}, '바로 연결'), h('dd', { class: `rst ${G.state === 'on' ? 'on' : G.state === 'retry' ? 'warn' : 'off'}` }, gateText),
+          G.on ? h('dt', {}, '공유기') : null, G.on ? h('dd', { class: `rst ${!G.upnp ? 'off' : N.state === 'ok' ? 'on' : N.state === 'fail' ? 'warn' : 'off'}` }, natText) : null,
+          v.allowed.length ? h('dt', {}, '원격 로그인') : null, v.allowed.length ? h('dd', {}, v.remote_login ? '켜짐 (직접 SSH 로 들어올 수 있음)' : '꺼짐') : null,
           h('dt', {}, '중계 서버'), h('dd', { class: rs ? `rst ${rs[0]}` : '' }, R ? `${R.on ? rs[1] : '꺼짐'} · ${R.target.split('@').pop()}${R.domain ? ` · ${R.domain}` : ''}` : '쓰지 않음')),
         R?.on && R.state === 'retry' && R.error ? h('p', { class: 'rerr' }, R.error) : null,
+        G.on && G.state === 'retry' && G.error ? h('p', { class: 'rerr' }, G.error) : null,
+        G.on && G.upnp && N.state === 'fail' && N.error ? h('p', { class: 'rerr' }, N.error) : null,
         h('div', { class: 'acts' },
           h('button', { class: 'btn ghost', type: 'button', onclick: () => hostWizard() }, '기기 연결하기'),
+          G.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => hostWizard({ start: 1, data: { way: 'gate' } }) }, '밖에서 붙기 설정') : null,
+          G.on ? h('button', { class: 'btn quiet', type: 'button', onclick: async () => {
+            if (await HF.ask({ title: '바로 연결을 끌까요?', body: '이 Mac 의 입구를 닫아요. 바로 연결로 붙은 기기는 들어오지 못해요 (기기 목록은 그대로라 다시 켜면 이어져요). 공유기에 자동으로 연 포트도 닫아요.', ok: '끄기', danger: true })) act('goff', () => remoteOp({ op: 'gate_off' }))
+          } }, '바로 연결 끄기') : null,
+          !G.on && v.visits.some((x) => x.kind === 'gate') ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('gon', () => remoteOp({ op: 'gate_on' })) }, '바로 연결 켜기') : null,
           R && !R.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('on', () => remoteOp({ op: 'relay_on' })) }, '중계 켜기') : null,
           R?.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('off', () => remoteOp({ op: 'relay_off' })) }, '중계 끄기') : null)),
       h('details', { class: 'tmore' }, h('summary', {}, '무엇을 하나요'),
         h('ul', {},
           h('li', {}, '이 Mac 에서 [기기 연결하기] 로 연결 코드를 만들어 그 기기의 [다른 Mac 더하기] 에 붙여 넣으면 이어져요. [열기] 하면 그 Mac 의 hudson-fleet 화면을 새 창으로 열어요 (세션·터미널·작업 그대로).'),
-          h('li', {}, '같은 네트워크 · 직접 SSH: 이 Mac 의 원격 로그인을 켜요. 연결 코드에는 그 기기 전용 키가 담기고, 그 키로는 셸이 열리지 않고 hudson-fleet 으로 가는 터널만 돼요.'),
+          h('li', {}, '바로 연결: 이 앱이 직접 여는 입구(포트 ' + (G.port || 8722) + ')로 붙어요. 원격 로그인은 필요 없어요. 연결 코드에는 그 기기 전용 열쇠와 입구 지문이 담기고, 그 열쇠로는 셸이 열리지 않고 이 앱으로 가는 터널만 돼요. 집 공유기 포트를 이 입구로 넘기면 밖에서도 붙어요.'),
           h('li', {}, '중계 서버: 안쪽 네트워크로 들어오는 문을 열 수 없을 때. 이 Mac 이 밖의 서버로 연결을 열어 두고, 다른 기기는 그 서버로 들어와요. 원격 로그인은 필요 없고 휴대폰도 돼요.'),
           h('li', {}, '연결 코드는 그 Mac 에 들어오는 열쇠예요. 기기 목록에서 [거두기] 하면 그 기기만 끊겨요.'))))
   }

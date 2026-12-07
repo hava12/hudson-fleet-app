@@ -484,6 +484,8 @@ impl Server {
             .route("/api/session/answer", post(session_answer))
             .route("/api/remote", get(remote_view))
             .route("/api/remote/op", post(remote_op))
+            // 입구로 붙은 기기가 붙을 때마다 지금 길 목록(집 안·바깥 주소·입구 지문)을 받아 간다
+            .route("/api/remote/routes", get(remote_routes))
             .route("/api/peer/{id}/term/ws", get(peer_term_ws))
             .route("/api/peer/{id}/{*rest}", get(peer_get).post(peer_post))
             .route("/api/update", get(update_view).post(update_op))
@@ -2562,6 +2564,10 @@ async fn remote_view(State(st): S) -> Json<Value> {
 }
 
 /// 다른 컴퓨터 명령 {op: pair_direct·allow·disallow · add·update·remove·connect·disconnect · relay_save·relay_on·relay_off·relay_clear·pair_relay·visit_revoke·visits_clear·open_sharing, …}
+async fn remote_routes(State(st): S) -> Response {
+    reply(blocking(move || Ok::<_, String>(st.remote.gate.routes())).await)
+}
+
 async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
     reply(
         blocking(move || {
@@ -2583,6 +2589,14 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
                 "relay_clear" => st.remote.relay_clear().map(|_| json!({ "ok": true })),
                 "pair_direct" => st.remote.pair_direct(&s("name"), &s("addr")),
                 "pair_relay" => st.remote.pair_relay(&s("name")),
+                "pair_gate" => st.remote.pair_gate(&s("name")),
+                "gate_on" => st.remote.gate.set_on(true).map(|_| json!({ "ok": true })),
+                "gate_off" => st.remote.gate.set_on(false).map(|_| json!({ "ok": true })),
+                "gate_save" => st.remote.gate.save_wan(b["upnp"].as_bool().unwrap_or(false), &s("wan_host"), b["wan_port"].as_u64().and_then(|p| u16::try_from(p).ok())).map(|_| json!({ "ok": true })),
+                "nat_check" => {
+                    st.remote.gate.nat_kick();
+                    Ok(json!({ "ok": true }))
+                }
                 "visit_revoke" => st.remote.visit_revoke(&s("id")).map(|_| json!({ "ok": true })),
                 "visits_clear" => st.remote.visits_clear().map(|_| json!({ "ok": true })),
                 "update" => st.remote.peer_update(&s("id"), &s("target")).map(|p| json!(p)),

@@ -11,6 +11,9 @@
 //! - **붙기 (이 Mac 이 붙는 쪽)**: 연결 코드(`hudson-fleet://pair?…`)를 붙여 넣으면 그 안의 키를 `remote/peers/<id>.key` 에 두고,
 //!   직접이면 그 키로 상대 앱의 비밀 값을 받아(상대 앱을 다시 켜면 바뀌어 붙을 때마다 새로) `ssh -N -L` 터널을, 중계면 원격용 값으로 중계 서버에 터널을 연다.
 //!   화면은 `http://127.0.0.1:<빈 포트>/?k=<값>&hfr=1` 을 새 창으로 연다 (상대 앱 화면 그대로).
+//! - **입구 (공유기 포트포워딩 → 이 앱, `remote/gate.rs`)**: 이 앱이 직접 띄우는 SSH 서버(macOS 의 sshd 를 이 사용자 권한으로).
+//!   원격 로그인 없이, 기기 열쇠로만, 이 앱 포트로 가는 터널만. 연결 코드에는 열쇠와 입구 지문, 길 목록(집 안 이름.local · 바깥 주소)을 담고,
+//!   붙는 쪽은 길들을 동시에 시도해 먼저 닿는 길로(둘 다면 집 안) 붙는다. 붙으면 그 Mac 이 지금 길 목록을 알려 줘 바뀐 주소가 저절로 고쳐진다.
 //! - 처음 붙는 컴퓨터의 호스트 키는 받아 둔다 (`remote/known_hosts`, accept-new: 다음부터 바뀌면 붙지 않음).
 //! - 시스템 ssh-agent 는 쓰지 않는다 (`IdentityAgent=none`: 물어보기만 해도 에이전트가 깨어나 ~/.ssh/agent 를 만든다).
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+mod gate;
 
 /// 허락한 줄에 붙이는 표시 (이 앱이 더한 줄만 보이고 지운다)
 const MARK: &str = "hudson-fleet-app:";
@@ -55,6 +60,40 @@ pub struct Peer {
     /// 연결 코드에 담겨 온 그 기기 전용 키 (remote/peers/ 안의 파일 이름). 없으면 이 앱 키
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ident: Option<String>,
+    /// 입구로 붙기: 길 목록 (집 안 · 바깥). 붙을 때마다 그 Mac 이 알려 준 것으로 고친다
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+    /// 입구로 붙기: 그 Mac 입구의 호스트 열쇠 ("ssh-ed25519 AAAA…"). 이 열쇠가 아니면 붙지 않는다
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostkey: Option<String>,
+}
+
+/// 입구로 가는 길 하나
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Route {
+    /// lan (집 안) · wan (바깥)
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+}
+
+/// "host:port" · "[v6]:port" → 길
+fn parse_route(kind: &str, s: &str) -> Option<Route> {
+    let s = s.trim();
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+        let (h, p) = rest.split_once("]:")?;
+        (h.to_string(), p)
+    } else {
+        let (h, p) = s.rsplit_once(':')?;
+        (h.to_string(), p)
+    };
+    let port: u16 = port.parse().ok().filter(|p| *p > 0)?;
+    let ok = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    ok.then(|| Route { kind: kind.into(), host, port })
+}
+
+fn route_text(r: &Route) -> String {
+    if r.host.contains(':') { format!("[{}]:{}", r.host, r.port) } else { format!("{}:{}", r.host, r.port) }
 }
 
 fn default_app_port() -> u16 {
@@ -66,6 +105,8 @@ struct Tunnel {
     local: u16,
     /// 그 기기에 보낼 값 (직접이면 그 앱의 비밀 값, 중계면 원격용 값). 워크스페이스에서 읽을 때 다시 받지 않게
     secret: String,
+    /// 입구로 붙었으면 어느 길로 (lan · wan)
+    route: Option<String>,
 }
 
 /// 중계 서버 설정 (remote/relay.json)
@@ -128,6 +169,8 @@ pub struct Remote {
     relay_live: Arc<Mutex<RelayLive>>,
     /// 중계로 들어오는 기기들의 원격용 값 (guard 가 요청마다 본다)
     visits: Mutex<Vec<Visit>>,
+    /// 입구: 공유기 포트포워딩이 오는 이 앱의 SSH 서버
+    pub gate: gate::Gate,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -242,8 +285,12 @@ fn unpack_private(s: &str) -> Option<String> {
 }
 
 /// 연결 코드 hudson-fleet://pair?via=direct|relay&ssh=user@host[:22]&port=…&id=<키>&k=<원격용 값(중계)>&name=…
+/// 입구: via=gate&user=…&lan=<이름.local:포트>&wan=<바깥 주소:포트>&hk=<입구 열쇠>&port=…&id=…&k=…&name=…
 struct Pairing {
     relay: bool,
+    gate: bool,
+    routes: Vec<Route>,
+    hostkey: Option<String>,
     target: String,
     ssh_port: Option<u16>,
     port: u16,
@@ -261,16 +308,25 @@ fn parse_pairing(s: &str) -> Result<Pairing, String> {
             m.insert(k, pct_decode(v));
         }
     }
-    let relay = match m.get("via").map(String::as_str) {
-        Some("relay") => true,
-        Some("direct") => false,
+    let (relay, gate) = match m.get("via").map(String::as_str) {
+        Some("relay") => (true, false),
+        Some("direct") => (false, false),
+        Some("gate") => (false, true),
         _ => return Err("연결 코드 모양이 아니에요 (via)".into()),
     };
-    let (target, ssh_port) = split_target(m.get("ssh").map(String::as_str).unwrap_or(""))?;
     let port: u16 = m.get("port").and_then(|p| p.parse().ok()).filter(|p| *p > 0).ok_or("연결 코드의 포트가 맞지 않아요")?;
     let ident = m.get("id").cloned().filter(|i| unpack_private(i).is_some()).ok_or("연결 코드가 잘렸어요. 끝까지 복사해 붙여 넣어 주세요")?;
-    let key = if relay { Some(m.get("k").cloned().filter(|k| good_key(k)).ok_or("연결 코드의 원격용 값이 맞지 않아요")?) } else { None };
-    Ok(Pairing { relay, target, ssh_port, port, ident, key, name: m.get("name").cloned().unwrap_or_default() })
+    let key = if relay || gate { Some(m.get("k").cloned().filter(|k| good_key(k)).ok_or("연결 코드의 원격용 값이 맞지 않아요")?) } else { None };
+    let name = m.get("name").cloned().unwrap_or_default();
+    if gate {
+        let user = m.get("user").cloned().filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).ok_or("연결 코드의 사용자 이름이 맞지 않아요")?;
+        let routes: Vec<Route> = [("lan", m.get("lan")), ("wan", m.get("wan"))].into_iter().filter_map(|(k, v)| parse_route(k, v?)).collect();
+        let first = routes.first().cloned().ok_or("연결 코드에 그 Mac 의 주소가 없어요")?;
+        let hostkey = m.get("hk").cloned().filter(|h| h.starts_with("ssh-") && h.split_whitespace().count() == 2).ok_or("연결 코드의 입구 열쇠가 맞지 않아요")?;
+        return Ok(Pairing { relay, gate, routes, hostkey: Some(hostkey), target: format!("{user}@{}", first.host), ssh_port: Some(first.port), port, ident, key, name });
+    }
+    let (target, ssh_port) = split_target(m.get("ssh").map(String::as_str).unwrap_or(""))?;
+    Ok(Pairing { relay, gate, routes: Vec::new(), hostkey: None, target, ssh_port, port, ident, key, name })
 }
 
 /// https://도메인/?k=… (주소로 붙기) → (https://도메인, 값)
@@ -381,6 +437,7 @@ impl Remote {
             relay: Mutex::default(),
             relay_live: Arc::default(),
             visits: Mutex::default(),
+            gate: gate::Gate::new(&data.join("remote").join("gate"), port),
         };
         *lock(&r.relay) = std::fs::read_to_string(r.relay_path()).ok().and_then(|t| serde_json::from_str(&t).ok());
         *lock(&r.visits) = std::fs::read_to_string(r.visits_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -541,6 +598,9 @@ impl Remote {
 
     /// 중계로 연결한 기기 하나를 끊는다 (그 원격용 값만 지움)
     pub fn visit_revoke(&self, id: &str) -> Result<(), String> {
+        if id.starts_with('g') {
+            self.gate.remove_key(id)?;
+        }
         let mut v = lock(&self.visits);
         v.retain(|x| x.id != id);
         self.save_visits(&v)
@@ -548,6 +608,7 @@ impl Remote {
 
     /// 중계로 연결한 기기를 모두 끊는다
     pub fn visits_clear(&self) -> Result<(), String> {
+        self.gate.clear_keys()?;
         let mut v = lock(&self.visits);
         v.clear();
         self.save_visits(&v)
@@ -690,6 +751,47 @@ impl Remote {
         Ok(json!({ "text": text, "url": url, "qr": qr, "name": name }))
     }
 
+    /// 입구 연결 코드: 그 기기 전용 열쇠 쌍(공개 키는 입구에, 개인 키는 코드에만)과 원격용 값, 입구 지문, 지금 길 목록을 담는다.
+    /// 입구가 꺼져 있으면 켠다
+    pub fn pair_gate(&self, name: &str) -> Result<Value, String> {
+        let name = label(name, "기기");
+        let k = random_key()?;
+        let id = format!("g{}", &k[..10]);
+        let tmp = self.dir().join(format!("pair-{}", &random_key()?[..12]));
+        let made = (|| {
+            let kp = tmp.join("k");
+            keygen(&kp, "hf")?;
+            let pubk = pub_of(&kp).ok_or("키를 읽지 못했어요")?;
+            let packed = pack_private(&std::fs::read_to_string(&kp).map_err(|e| e.to_string())?).ok_or("키를 담지 못했어요")?;
+            Ok::<_, String>((pubk, packed))
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (pubk, packed) = made?;
+        self.gate.add_key(&pubk, &id)?;
+        {
+            let mut v = lock(&self.visits);
+            v.push(Visit { id: id.clone(), name: name.clone(), key: k.clone(), created: now() });
+            self.save_visits(&v)?;
+        }
+        self.gate.ensure_on()?;
+        self.gate.settle();
+        let r = self.gate.routes();
+        let s = |key: &str| r[key].as_str().unwrap_or("").to_string();
+        if s("lan").is_empty() && s("wan").is_empty() {
+            return Err("이 Mac 의 주소를 찾지 못했어요".into());
+        }
+        let text = format!(
+            "{PAIR}via=gate&user={}&lan={}&wan={}&port={}&hk={}&id={packed}&k={k}&name={}",
+            pct_encode(&s("user")),
+            pct_encode(&s("lan")),
+            pct_encode(&s("wan")),
+            self.port,
+            pct_encode(&s("hk")),
+            pct_encode(&computer_name())
+        );
+        Ok(json!({ "text": text, "name": name, "lan": r["lan"], "wan": r["wan"] }))
+    }
+
     /// 시스템 설정의 공유(원격 로그인) 창을 연다 (켜는 것은 사람이)
     pub fn open_sharing() -> Result<(), String> {
         Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.Sharing-Settings.extension").status().map_err(|e| e.to_string())?;
@@ -727,14 +829,18 @@ impl Remote {
                 return Err("연결 코드가 잘렸거나 깨졌어요. 그 Mac 에서 연결 코드를 다시 복사해 주세요".into());
             }
             let fallback = if p.name.is_empty() { p.target.clone() } else { p.name.clone() };
-            Peer { id, name: label(name, &fallback), target: p.target, ssh_port: p.ssh_port, app_port: p.port, via: p.relay.then(|| "relay".into()), key: p.key, url: None, ident: Some(ident) }
+            let via = if p.gate { Some("gate".to_string()) } else { p.relay.then(|| "relay".to_string()) };
+            if let Some(hk) = &p.hostkey {
+                write_private(&self.known_path(&id), &format!("hf-gate-{id} {hk}\n"))?;
+            }
+            Peer { id, name: label(name, &fallback), target: p.target, ssh_port: p.ssh_port, app_port: p.port, via, key: p.key, url: None, ident: Some(ident), routes: p.routes, hostkey: p.hostkey }
         } else if t.contains("://") {
             let (url, key) = parse_visit_url(t)?;
             let host = url.split_once("://").map(|(_, h)| h.to_string()).unwrap_or_default();
-            Peer { id, name: label(name, &host), target: String::new(), ssh_port: None, app_port: 0, via: Some("url".into()), key: Some(key), url: Some(url), ident: None }
+            Peer { id, name: label(name, &host), target: String::new(), ssh_port: None, app_port: 0, via: Some("url".into()), key: Some(key), url: Some(url), ident: None, routes: Vec::new(), hostkey: None }
         } else {
             let (host, ssh_port) = split_target(t)?;
-            Peer { id, name: label(name, &host), target: host, ssh_port, app_port: app_port.unwrap_or(8770), via: None, key: None, url: None, ident: None }
+            Peer { id, name: label(name, &host), target: host, ssh_port, app_port: app_port.unwrap_or(8770), via: None, key: None, url: None, ident: None, routes: Vec::new(), hostkey: None }
         };
         let mut list = self.peers();
         list.push(peer.clone());
@@ -744,6 +850,21 @@ impl Remote {
 
     /// 붙을 주소를 바꾼다 (같은 네트워크 이름이 밖에서 안 닿을 때 등)
     pub fn peer_update(&self, id: &str, target: &str) -> Result<Peer, String> {
+        if self.peers().iter().any(|p| p.id == id && p.via.as_deref() == Some("gate")) {
+            // 입구로 붙는 컴퓨터: 바깥 주소(host:포트)를 적는다
+            let t = target.trim();
+            let t = t.rsplit_once('@').map_or(t, |(_, h)| h);
+            let r = parse_route("wan", t).or_else(|| parse_route("wan", &format!("{t}:443"))).ok_or("바깥 주소는 myhome.iptime.org:443 처럼 적어 주세요")?;
+            self.disconnect(id);
+            let mut list = self.peers();
+            let p = list.iter_mut().find(|p| p.id == id).ok_or("없는 컴퓨터예요")?;
+            p.routes.retain(|x| x.kind != "wan");
+            p.routes.push(r);
+            let out = p.clone();
+            self.save_peers(&list)?;
+            lock(&self.last_error).remove(id);
+            return Ok(out);
+        }
         let (host, ssh_port) = split_target(target)?;
         self.disconnect(id);
         let mut list = self.peers();
@@ -765,8 +886,177 @@ impl Remote {
         if let Some(ident) = all.iter().find(|p| p.id == id).and_then(|p| p.ident.clone()) {
             let _ = std::fs::remove_file(self.ident_path(&ident));
         }
+        let _ = std::fs::remove_file(self.known_path(id));
         let list: Vec<Peer> = all.into_iter().filter(|p| p.id != id).collect();
         self.save_peers(&list)
+    }
+
+    /// 입구로 붙는 컴퓨터의 호스트 열쇠 파일 (그 열쇠만 믿는다)
+    fn known_path(&self, id: &str) -> PathBuf {
+        self.ident_path(&format!("{id}.known"))
+    }
+
+    /// 입구로 가는 ssh: 그 열쇠만, 입구 지문만 믿고(처음 보는 열쇠도 받지 않음), 빨리 끊김을 알아챈다
+    fn gate_args(&self, p: &Peer, r: &Route, local: u16) -> Vec<String> {
+        let user = p.target.split_once('@').map(|(u, _)| u).unwrap_or("");
+        let o = |s: String| ["-o".to_string(), s];
+        let mut a = vec!["-i".to_string(), self.ident_of(p).to_string_lossy().into_owned()];
+        for opt in [
+            "IdentitiesOnly=yes".to_string(),
+            "IdentityAgent=none".into(),
+            "BatchMode=yes".into(),
+            format!("HostKeyAlias=hf-gate-{}", p.id),
+            "StrictHostKeyChecking=yes".into(),
+            "CheckHostIP=no".into(),
+            format!("UserKnownHostsFile={}", self.known_path(&p.id).display()),
+            format!("ConnectTimeout={}", if r.kind == "lan" { 4 } else { 8 }),
+            "ServerAliveInterval=5".into(),
+            "ServerAliveCountMax=3".into(),
+            "ExitOnForwardFailure=yes".into(),
+        ] {
+            a.extend(o(opt));
+        }
+        a.extend(["-N".into(), "-p".into(), r.port.to_string(), "-L".into(), format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port), format!("{user}@{}", r.host)]);
+        a
+    }
+
+    /// 입구의 길들을 동시에 시도해 먼저 닿는 길로 (집 안이 곧 닿으면 집 안). → (ssh, 터널 포트, 길)
+    fn open_gate(&self, p: &Peer) -> Result<(Child, u16, String), String> {
+        struct Try {
+            kind: String,
+            child: Child,
+            local: u16,
+            done: bool,
+            err: String,
+        }
+        let routes = if p.routes.is_empty() {
+            vec![Route { kind: "lan".into(), host: p.target.split_once('@').map_or(p.target.as_str(), |(_, h)| h).to_string(), port: p.ssh_port.unwrap_or(22) }]
+        } else {
+            p.routes.clone()
+        };
+        let mut tries: Vec<Try> = Vec::new();
+        for r in &routes {
+            let local = free_port().ok_or("빈 포트를 찾지 못했어요")?;
+            let child = Command::new("ssh").args(self.gate_args(p, r, local)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("ssh 를 실행하지 못했어요: {e}"))?;
+            tries.push(Try { kind: r.kind.clone(), child, local, done: false, err: String::new() });
+        }
+        let t0 = Instant::now();
+        let mut won: Option<usize> = None;
+        let mut won_at: Option<Instant> = None;
+        while t0.elapsed() < Duration::from_secs(15) {
+            for (i, t) in tries.iter_mut().enumerate() {
+                if t.done || won == Some(i) {
+                    continue;
+                }
+                if let Ok(Some(_)) = t.child.try_wait() {
+                    t.done = true;
+                    if let Some(mut e) = t.child.stderr.take() {
+                        let _ = e.read_to_string(&mut t.err);
+                    }
+                    continue;
+                }
+                if port_open(t.local) {
+                    if reaches_app(t.local) {
+                        // 집 안이 이기면 바로, 바깥이 먼저면 집 안을 1초 더 기다린다
+                        if t.kind == "lan" || won.is_none() {
+                            won = Some(i);
+                            won_at.get_or_insert_with(Instant::now);
+                        }
+                    } else {
+                        t.done = true;
+                        let _ = t.child.kill();
+                        let _ = t.child.wait();
+                        t.err = "그 Mac 의 hudson-fleet 앱에 닿지 않아요 (앱이 켜져 있는지 확인해 주세요)".into();
+                    }
+                }
+            }
+            let lan_pending = tries.iter().enumerate().any(|(i, t)| t.kind == "lan" && !t.done && won != Some(i));
+            match won {
+                Some(i) if tries[i].kind == "lan" || !lan_pending || won_at.is_some_and(|w| w.elapsed() > Duration::from_secs(1)) => break,
+                None if tries.iter().all(|t| t.done) => break,
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut out = None;
+        for (i, mut t) in tries.into_iter().enumerate() {
+            if won == Some(i) {
+                out = Some((t.child, t.local, t.kind));
+                continue;
+            }
+            let _ = t.child.kill();
+            let _ = t.child.wait();
+            if let (true, Some(mut e)) = (t.err.is_empty(), t.child.stderr.take()) {
+                let _ = e.read_to_string(&mut t.err);
+            }
+            if out.is_none() && won.is_none() {
+                lock(&self.last_error).insert(format!("{}:{}", p.id, t.kind), t.err.trim().to_string());
+            }
+        }
+        if let Some(o) = out {
+            return Ok(o);
+        }
+        let say = |kind: &str| {
+            let raw = lock(&self.last_error).remove(&format!("{}:{kind}", p.id)).unwrap_or_default();
+            let low = raw.to_lowercase();
+            if raw.is_empty() {
+                "15초 안에 닿지 않았어요".to_string()
+            } else if kind == "lan" && (low.contains("could not resolve") || low.contains("timed out") || low.contains("no route")) {
+                "집 밖이라 닿지 않아요".to_string()
+            } else if low.contains("connection refused") {
+                "그 Mac 의 입구가 꺼져 있거나 공유기 포트포워딩이 없어요".to_string()
+            } else if low.contains("host key verification failed") || low.contains("remote host identification has changed") {
+                "입구 열쇠가 연결 코드와 달라요. 다른 컴퓨터일 수 있어 붙지 않았어요".to_string()
+            } else {
+                ssh_error(&raw).unwrap_or(raw)
+            }
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if routes.iter().any(|r| r.kind == "lan") {
+            parts.push(format!("집 안: {}", say("lan")));
+        }
+        if routes.iter().any(|r| r.kind == "wan") {
+            parts.push(format!("바깥: {}", say("wan")));
+        } else {
+            parts.push("바깥 주소가 없어요 (밖에서 붙으려면 그 Mac 의 설정 → 다른 컴퓨터에서 공유기 포트 열기를 켜 주세요)".into());
+        }
+        Err(parts.join(" · "))
+    }
+
+    /// 붙은 뒤 그 Mac 이 알려 주는 지금 길 목록으로 고친다 (바뀐 바깥 주소·이름이 저절로 퍼진다)
+    fn refresh_routes(&self, id: &str, local: u16, key: &str) {
+        let Ok((200, _, body)) = http_get(local, "/api/remote/routes", key) else { return };
+        let Ok(v) = serde_json::from_slice::<Value>(&body) else { return };
+        let mut list = self.peers();
+        let Some(p) = list.iter_mut().find(|p| p.id == id) else { return };
+        let mut routes: Vec<Route> = ["lan", "wan"].iter().filter_map(|k| parse_route(k, v[*k].as_str()?)).collect();
+        // 그 Mac 이 바깥 주소를 모르면 여기서 적어 둔 바깥 주소는 남긴다
+        if !routes.iter().any(|r| r.kind == "wan")
+            && let Some(w) = p.routes.iter().find(|r| r.kind == "wan")
+        {
+            routes.push(w.clone());
+        }
+        let hk = v["hk"].as_str().filter(|h| h.starts_with("ssh-") && h.split_whitespace().count() == 2).map(String::from);
+        let user = v["user"].as_str().filter(|u| !u.is_empty()).map(String::from).or_else(|| p.target.split_once('@').map(|(u, _)| u.to_string())).unwrap_or_default();
+        let app_port = v["port"].as_u64().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(p.app_port);
+        if routes.is_empty() || (routes == p.routes && (hk.is_none() || hk == p.hostkey) && app_port == p.app_port) {
+            return;
+        }
+        if let Some(lan) = routes.iter().find(|r| r.kind == "lan").or(routes.first()) {
+            p.target = format!("{user}@{}", lan.host);
+            p.ssh_port = Some(lan.port);
+        }
+        p.routes = routes;
+        p.app_port = app_port;
+        if let Some(h) = hk
+            && p.hostkey.as_ref() != Some(&h)
+        {
+            if write_private(&self.known_path(id), &format!("hf-gate-{id} {h}\n")).is_err() {
+                return;
+            }
+            p.hostkey = Some(h);
+        }
+        let _ = self.save_peers(&list);
     }
 
     fn ident_of(&self, p: &Peer) -> PathBuf {
@@ -832,6 +1122,7 @@ impl Remote {
 
     fn connect_inner(&self, p: &Peer) -> Result<Value, String> {
         let relay = p.via.as_deref() == Some("relay");
+        let gate = p.via.as_deref() == Some("gate");
         // 주소로 붙기: 터널 없이 그 주소를 연다
         if p.via.as_deref() == Some("url") {
             let (url, key) = (p.url.as_deref().ok_or("주소가 없어요")?, p.key.as_deref().ok_or("원격용 값이 없어요")?);
@@ -840,7 +1131,7 @@ impl Remote {
         if p.ident.is_none() {
             self.my_key()?;
         }
-        let secret = if relay { p.key.clone().ok_or("원격용 값이 없어요. 연결 코드를 다시 붙여 넣어 주세요")? } else { self.fetch_secret(p)? };
+        let secret = if relay || gate { p.key.clone().ok_or("원격용 값이 없어요. 연결 코드를 다시 붙여 넣어 주세요")? } else { self.fetch_secret(p)? };
         // 살아 있는 터널이 있으면 그대로
         let alive = {
             let mut t = lock(&self.tunnels);
@@ -862,6 +1153,12 @@ impl Remote {
         };
         let local = match alive {
             Some(l) => l,
+            None if gate => {
+                let (child, local, kind) = self.open_gate(p)?;
+                lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local, secret: secret.clone(), route: Some(kind) });
+                self.refresh_routes(&p.id, local, &secret);
+                local
+            }
             None => {
                 let local = free_port().ok_or("빈 포트를 찾지 못했어요")?;
                 let mut c = Command::new("ssh");
@@ -904,7 +1201,7 @@ impl Remote {
                         "그 Mac 의 hudson-fleet 앱에 닿지 않아요 (앱이 켜져 있는지 확인해 주세요)".into()
                     });
                 }
-                lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local, secret: secret.clone() });
+                lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local, secret: secret.clone(), route: None });
                 local
             }
         };
@@ -980,29 +1277,31 @@ impl Remote {
             let _ = t.child.wait();
         }
         self.relay_stop();
+        self.gate.stop();
     }
 
     /// 화면용: 이 Mac 에 연결한 기기·중계 상태와 붙는 컴퓨터 목록·연결 상태
     pub fn view(&self) -> Value {
-        let tunnels: HashMap<String, u16> = {
+        let tunnels: HashMap<String, (u16, Option<String>)> = {
             let mut t = lock(&self.tunnels);
             let dead: Vec<String> = t.iter_mut().filter_map(|(k, tu)| (!matches!(tu.child.try_wait(), Ok(None))).then(|| k.clone())).collect();
             for k in dead {
                 t.remove(&k);
             }
-            t.iter().map(|(k, tu)| (k.clone(), tu.local)).collect()
+            t.iter().map(|(k, tu)| (k.clone(), (tu.local, tu.route.clone()))).collect()
         };
         let errors = lock(&self.last_error).clone();
         let peers: Vec<Value> = self
             .peers()
             .into_iter()
             .map(|p| {
-                let local = tunnels.get(&p.id).copied();
+                let (local, route) = tunnels.get(&p.id).cloned().map_or((None, None), |(l, r)| (Some(l), r));
                 let addr = match p.ssh_port {
                     Some(port) => format!("{}:{port}", p.target),
                     None => p.target.clone(),
                 };
-                json!({ "id": p.id, "name": p.name, "addr": addr, "via": p.via, "url": p.url,
+                let routes: Vec<Value> = p.routes.iter().map(|r| json!({ "kind": r.kind, "addr": route_text(r) })).collect();
+                json!({ "id": p.id, "name": p.name, "addr": addr, "via": p.via, "url": p.url, "route": route, "routes": routes,
                         "connected": local.is_some_and(port_open), "local": local, "error": errors.get(&p.id) })
             })
             .collect();
@@ -1011,7 +1310,7 @@ impl Remote {
             json!({ "target": c.target, "ssh_port": c.ssh_port, "relay_port": c.relay_port, "domain": c.domain, "on": c.on,
                     "state": l.state, "since": l.since, "error": l.error, "retry_at": l.retry_at, "lines": self.relay_lines(&c) })
         });
-        let visits: Vec<Value> = lock(&self.visits).iter().map(|v| json!({ "id": v.id, "name": v.name, "created": v.created })).collect();
+        let visits: Vec<Value> = lock(&self.visits).iter().map(|v| json!({ "id": v.id, "name": v.name, "created": v.created, "kind": if v.id.starts_with('g') { "gate" } else { "relay" } })).collect();
         json!({
             "remote_login": Self::remote_login_on(),
             "allowed": self.allowed(),
@@ -1020,6 +1319,7 @@ impl Remote {
             "addr": self.default_addr(),
             "peers": peers,
             "relay": relay,
+            "gate": self.gate.view(),
             "now": now(),
         })
     }
