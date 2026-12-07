@@ -46,6 +46,7 @@ and chain agent jobs into workflows with approval steps.</p>
    ```
    xattr -dr com.apple.quarantine /Applications/hudson-fleet.app
    ```
+   If macOS says the app **"is damaged and can't be opened"** (releases up to 0.4.0 were not fully signed), use this Terminal command — **Open Anyway** does not appear for that message.
 3. To let sessions record tasks, open **Settings (gear icon) → [MCP 연결]** in the app. It runs `claude mcp add` for you.
 
 ### Build from source
@@ -84,6 +85,7 @@ See the [full guide](docs/GUIDE.md) (Korean) for job and workflow file formats, 
 **설치:** Apple Silicon Mac(M1 이상), macOS 13 이상, Claude Code 가 설치되어 로그인돼 있어야 해요.
 [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest) 에서 zip 을 받아 풀고 `hudson-fleet.app` 을 응용 프로그램 폴더로 옮겨요.
 아직 Apple 개발자 서명이 없어서 처음 열 때 macOS 가 막아요. 한 번 연 뒤 **시스템 설정 → 개인정보 보호 및 보안 → [그래도 열기]** 를 누르거나, 터미널에서 `xattr -dr com.apple.quarantine /Applications/hudson-fleet.app` 을 한 번 실행해요.
+**"손상되었기 때문에 열 수 없습니다"** 가 뜨면(0.4.0 까지의 릴리스는 앱 전체가 서명되지 않았음) [그래도 열기] 가 나오지 않으니 위 터미널 명령으로 열어요.
 앱의 **설정 → [MCP 연결]** 을 누르면 세션이 작업을 기록할 수 있어요.
 
 자세한 동작은 [설명서](docs/GUIDE.md)에 있어요.
