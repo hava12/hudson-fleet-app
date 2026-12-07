@@ -64,6 +64,8 @@ fn default_app_port() -> u16 {
 struct Tunnel {
     child: Child,
     local: u16,
+    /// 그 기기에 보낼 값 (직접이면 그 앱의 비밀 값, 중계면 원격용 값). 워크스페이스에서 읽을 때 다시 받지 않게
+    secret: String,
 }
 
 /// 중계 서버 설정 (remote/relay.json)
@@ -118,6 +120,8 @@ pub struct Remote {
     /// ~/.ssh (시험에서는 바꿀 수 있게)
     ssh_dir: PathBuf,
     tunnels: Mutex<HashMap<String, Tunnel>>,
+    /// 워크스페이스 읽기가 한꺼번에 와도 터널을 하나만 열게
+    linking: Mutex<()>,
     last_error: Mutex<HashMap<String, String>>,
     /// 중계 설정 (요청마다 guard 가 도메인을 보므로 메모리에)
     relay: Mutex<Option<RelayConf>>,
@@ -372,6 +376,7 @@ impl Remote {
             port,
             ssh_dir: home.join(".ssh"),
             tunnels: Mutex::default(),
+            linking: Mutex::default(),
             last_error: Mutex::default(),
             relay: Mutex::default(),
             relay_live: Arc::default(),
@@ -841,7 +846,10 @@ impl Remote {
             let mut t = lock(&self.tunnels);
             let ok = t.get_mut(&p.id).map(|tu| matches!(tu.child.try_wait(), Ok(None)) && port_open(tu.local));
             match ok {
-                Some(true) => t.get(&p.id).map(|tu| tu.local),
+                Some(true) => t.get_mut(&p.id).map(|tu| {
+                    tu.secret = secret.clone();
+                    tu.local
+                }),
                 Some(false) => {
                     if let Some(mut old) = t.remove(&p.id) {
                         let _ = old.child.kill();
@@ -896,11 +904,50 @@ impl Remote {
                         "그 Mac 의 hudson-fleet 앱에 닿지 않아요 (앱이 켜져 있는지 확인해 주세요)".into()
                     });
                 }
-                lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local });
+                lock(&self.tunnels).insert(p.id.clone(), Tunnel { child, local, secret: secret.clone() });
                 local
             }
         };
         Ok(json!({ "url": format!("http://127.0.0.1:{local}/?k={secret}&hfr=1"), "local": local }))
+    }
+
+    /// 워크스페이스: 그 기기로 가는 터널(없으면 연다)과 보낼 값
+    fn peer_link(&self, id: &str) -> Result<(u16, String), String> {
+        let _one = lock(&self.linking);
+        {
+            let mut t = lock(&self.tunnels);
+            if let Some(tu) = t.get_mut(id)
+                && matches!(tu.child.try_wait(), Ok(None))
+            {
+                return Ok((tu.local, tu.secret.clone()));
+            }
+        }
+        if self.peers().iter().any(|p| p.id == id && p.via.as_deref() == Some("url")) {
+            return Err("휴대폰용 주소로 더한 기기는 여기서 볼 수 없어요 (연결 코드로 더해 주세요)".into());
+        }
+        self.connect(id)?;
+        let t = lock(&self.tunnels);
+        let tu = t.get(id).ok_or("터널을 열지 못했어요")?;
+        Ok((tu.local, tu.secret.clone()))
+    }
+
+    /// 워크스페이스: 그 기기의 API 를 터널로 읽는다 (GET 만). → (상태, 내용 종류, 내용)
+    pub fn peer_get(&self, id: &str, path: &str) -> Result<(u16, String, Vec<u8>), String> {
+        // 그 기기의 터미널·다른 기기 넘기기·설정은 넘기지 않는다
+        let bad = ["/api/peer/", "/api/term", "/api/remote", "/api/pick-folder", "/api/settings", "/api/mcp", "/api/hook"];
+        if !path.starts_with("/api/") || path.contains("..") || path.contains(['\r', '\n', ' ']) || bad.iter().any(|b| path.starts_with(b)) {
+            return Err("다른 기기에서 읽을 수 없는 주소예요".into());
+        }
+        let (local, secret) = self.peer_link(id)?;
+        match http_get(local, path, &secret) {
+            // 그 기기 앱이 다시 켜져 비밀 값이 바뀌었거나 터널이 죽었으면 한 번 다시 잇는다
+            Ok((401, _, _)) | Err(_) => {
+                self.disconnect(id);
+                let (local, secret) = self.peer_link(id)?;
+                http_get(local, path, &secret)
+            }
+            Ok(r) => Ok(r),
+        }
     }
 
     pub fn disconnect(&self, id: &str) {
@@ -1078,6 +1125,49 @@ fn reaches_app(port: u16) -> bool {
     let n = s.read(&mut buf).unwrap_or(0);
     let head = String::from_utf8_lossy(&buf[..n]);
     head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200")
+}
+
+/// 터널 끝 앱에 GET (HTTP/1.0 이라 내용은 끝까지 읽으면 됨). → (상태, 내용 종류, 내용)
+fn http_get(port: u16, path: &str, key: &str) -> Result<(u16, String, Vec<u8>), String> {
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|e| format!("그 기기에 닿지 않아요: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-HF-Key: {key}\r\nConnection: close\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.take(64 << 20).read_to_end(&mut raw).map_err(|e| format!("그 기기의 답을 다 받지 못했어요: {e}"))?;
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("그 기기의 답 모양이 이상해요")?;
+    let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+    let mut body = raw[at + 4..].to_vec();
+    let status: u16 = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or("그 기기의 답 모양이 이상해요")?;
+    let header = |name: &str| {
+        head.lines().skip(1).find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    };
+    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        body = unchunk(&body);
+    }
+    Ok((status, header("content-type").unwrap_or_else(|| "application/octet-stream".into()), body))
+}
+
+/// chunked 내용 풀기
+fn unchunk(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(nl) = b[i..].windows(2).position(|w| w == b"\r\n") {
+        let size = usize::from_str_radix(String::from_utf8_lossy(&b[i..i + nl]).split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        i += nl + 2;
+        if size == 0 || i + size > b.len() {
+            break;
+        }
+        out.extend_from_slice(&b[i..i + size]);
+        i += size + 2;
+        if i >= b.len() {
+            break;
+        }
+    }
+    out
 }
 
 fn free_port() -> Option<u16> {

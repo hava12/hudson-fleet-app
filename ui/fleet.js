@@ -2967,6 +2967,13 @@ window.HFViews = (() => {
   }
 
   function mkTerm(id, { focus = false, web = false } = {}) {
+    // 다른 기기를 보는 중: 그 기기의 터미널은 이 앱 것이 아니라 붙이지 않는다 (그 Mac 창에서 열기)
+    if (HF.device) {
+      const { h } = HF
+      const box = h('div', { class: 'sterm sremote' }, h('p', {}, '다른 기기의 터미널은 그 Mac 창에서 열어요'),
+        h('button', { class: 'btn sm', type: 'button', onclick: () => HF.openDeviceWindow() }, '그 Mac 창 열기'))
+      return { id, box, dispose() {}, focus() {} }
+    }
     if (!web && NATIVE !== false && nativeWanted()) return mkNativeTerm(id, { focus })
     const { h } = HF
     const inner = h('div', { class: 'stermx' })

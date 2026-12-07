@@ -467,6 +467,7 @@ impl Server {
             .route("/api/session/answer", post(session_answer))
             .route("/api/remote", get(remote_view))
             .route("/api/remote/op", post(remote_op))
+            .route("/api/peer/{id}/{*rest}", get(peer_get))
             .route("/api/session/to-terminal", post(session_to_terminal))
             .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
@@ -2416,6 +2417,22 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 /// 세션 목록 우클릭 [앱 터미널로 옮기기]: 밖의 터미널(또는 뒤에서) 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 연다 → {id, sid}
+/// 다른 기기 워크스페이스: 그 기기의 API 를 터널로 읽어 넘긴다 (GET 만, 화면이 기기를 고르면 /api/… 대신 부름)
+async fn peer_get(State(st): S, axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>, uri: axum::http::Uri) -> Response {
+    let path = format!("/api/{rest}{}", uri.query().map(|q| format!("?{q}")).unwrap_or_default());
+    match blocking(move || st.remote.peer_get(&id, &path)).await {
+        Ok((status, ctype, body)) => {
+            let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), body).into_response();
+            if let Ok(v) = header::HeaderValue::from_str(&ctype) {
+                res.headers_mut().insert(header::CONTENT_TYPE, v);
+            }
+            res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            res
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": e, "offline": true }))).into_response(),
+    }
+}
+
 /// 다른 컴퓨터: 이 컴퓨터의 허락 상태와 다른 컴퓨터 목록·연결 상태
 async fn remote_view(State(st): S) -> Json<Value> {
     Json(blocking(move || st.remote.view()).await)

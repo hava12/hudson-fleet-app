@@ -59,13 +59,22 @@
 
   // 읽기(GET)는 20초 안에 답이 없으면 그만둔다 (한 요청이 멈추면 2초마다 새로 읽기가 다 멈추므로).
   // 사람이 누른 동작(POST)은 서버가 오래 걸릴 수 있어(세션 옮기기, Finder 고르기) 기본으로 끊지 않는다. timeout 으로 따로 줄 수 있다
-  async function api(path, body, { timeout = body ? 0 : 20000 } = {}) {
+  // 워크스페이스: 사이드바에서 고른 기기 (없으면 이 Mac, 이 창에 기억). 다른 기기면 화면이 읽는 /api/… 를
+  // 이 앱 서버가 그 기기로 넘긴다 (/api/peer/<id>/…, 읽기만). 나를 기다리는 일·다른 컴퓨터·설정·터미널은 늘 이 Mac 것
+  let device = null
+  try { device = localStorage.getItem('hfdevice') || null } catch { /* 이 창만 */ }
+  const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|term)\b/
+  const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
+  const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
+
+  async function api(path, body, { timeout = body ? 0 : 20000, local = false } = {}) {
+    if (!local && body && viaDevice(path)) throw new Error('다른 기기는 보기만 해요. 바꾸려면 위의 [그 Mac 창 열기] 에서 해 주세요')
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
     const ctl = timeout ? new AbortController() : null
     const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null
     if (ctl) opts.signal = ctl.signal
     let r
-    try { r = await fetch(path, opts) } catch (e) { throw new Error(ctl?.signal.aborted ? '서버 응답이 늦어요 (시간 초과)' : e.message) } finally { clearTimeout(timer) }
+    try { r = await fetch(local ? path : apiPath(path), opts) } catch (e) { throw new Error(ctl?.signal.aborted ? '서버 응답이 늦어요 (시간 초과)' : e.message) } finally { clearTimeout(timer) }
     const data = await r.json().catch(() => ({}))
     if (!r.ok) throw new Error(data.error || `요청 실패 (${r.status})`)
     return data
@@ -293,7 +302,8 @@
   }
 
   // 파일 미리 보기 (결과물·세션이 만든 파일 같이 쓴다): HTML 은 떼어 띄우고, 마크다운·CSV·글자는 읽어서 그린다
-  function preview(kind, raw, title) {
+  function preview(kind, raw0, title) {
+    const raw = apiPath(raw0)
     const body = h('div', { class: 'art-body' })
     if (kind === 'html') body.append(h('iframe', { src: raw, sandbox: 'allow-scripts', title }))
     else if (kind === 'image') body.append(h('img', { src: raw, alt: title }))
@@ -480,7 +490,7 @@
     return `${who} 가 고르기를 기다려요`
   }
   // x: {sid, title, agent, menu}. onDone(결과): 보낸 뒤 (다시 그리기)
-  function menuCard(x, { onDone, head = true } = {}) {
+  function menuCard(x, { onDone, head = true, local = false } = {}) {
     const m = x.menu
     const agentName = x.agent === 'codex' ? 'GPT' : 'Claude'
     const status = h('p', { class: 'mstatus', role: 'status' })
@@ -492,7 +502,7 @@
       box.classList.add('busy')
       status.textContent = '보내는 중…'
       try {
-        const r = await api('/api/session/answer', { sid: x.sid, sig: m.sig, pick: o.n, text: text || null })
+        const r = await api('/api/session/answer', { sid: x.sid, sig: m.sig, pick: o.n, text: text || null }, { local })
         status.textContent = r.next ? '보냈어요. 다음 질문이 떴어요' : '보냈어요'
         // 키보드로 답했으면 새로 그린 카드로 초점을 옮긴다 (다음 질문도 숫자 키로)
         const hadFocus = box.contains(document.activeElement)
@@ -597,6 +607,7 @@
     if (!pop) return
     pop.sig = x.menu.sig
     const card = menuCard(x, {
+      local: true,
       onDone: (r) => {
         changed('waiting', null)
         // 다음 질문이 떴으면 이 창에서 이어서, 아니면 닫는다
@@ -1237,6 +1248,79 @@
     paintRun(box, 'run', [data, arts], () => runView(data, { artifacts: arts.artifacts }), data.run)
   }
 
+  // ── 워크스페이스 (기기 고르기) ──
+  // 기기를 바꾸면 화면이 들고 있던 선택·캐시를 버리고 새로 연다 (그 기기의 같은 화면 첫머리로)
+  function switchDevice(id, hash) {
+    try { if (id) localStorage.setItem('hfdevice', id); else localStorage.removeItem('hfdevice') } catch { /* 이번만 */ }
+    const base = { live: '#live', tasks: '#tasks', sessions: '#sessions', flows: '#flows', jobs: '#jobs', para: '#para', settings: '#settings' }[sel.view] || '#live'
+    location.hash = hash ?? base
+    location.reload()
+  }
+  let devicePeers = []
+  let deviceState = null // [on|off, 말]
+  async function openDeviceWindow() {
+    try {
+      const r = await api('/api/remote/op', { op: 'connect', id: device }, { local: true, timeout: 60000 })
+      if (r?.url) window.open(`${r.url}${location.hash}`, '_blank')
+    } catch (e) { toast(e.message) }
+  }
+  async function renderDevices() {
+    const box = $('ws')
+    if (!box) return
+    let v
+    try { v = await api('/api/remote', null, { local: true }) } catch { return }
+    devicePeers = (v.peers || []).filter((p) => p.via !== 'url')
+    if (device && !devicePeers.some((p) => p.id === device)) { switchDevice(null); return }
+    box.hidden = !devicePeers.length
+    if (!changed('ws', JSON.stringify([devicePeers.map((p) => [p.id, p.name]), device]))) return
+    const pick = h('select', { id: 'ws-select', 'aria-label': '볼 기기', onchange: (e) => switchDevice(e.target.value || null) },
+      h('option', { value: '' }, '이 Mac'), devicePeers.map((p) => h('option', { value: p.id, selected: p.id === device }, p.name)))
+    fill(box, h('label', { class: 'wslabel', for: 'ws-select' }, '기기'), pick)
+  }
+  async function renderDeviceBar() {
+    const bar = $('ws-bar')
+    document.body.classList.toggle('ws-remote', !!device)
+    if (!device) { bar.hidden = true; return }
+    try {
+      await api(`/api/peer/${encodeURIComponent(device)}/status`, null, { local: true, timeout: 15000 })
+      deviceState = ['on', '연결됨']
+    } catch (e) { deviceState = ['off', `끊김 — ${e.message}`] }
+    const name = devicePeers.find((p) => p.id === device)?.name || '다른 기기'
+    if (!changed('ws-bar', JSON.stringify([name, deviceState]))) return
+    bar.hidden = false
+    fill(bar,
+      h('span', { class: `rdot${deviceState[0] === 'on' ? ' on' : ''}`, 'aria-hidden': 'true' }),
+      h('span', { class: 'wsbar-t' }, '지금 보는 기기: ', h('b', {}, name), ` · 보기만 해요 · ${deviceState[1]}`),
+      h('span', { class: 'grow' }),
+      h('button', { class: 'btn quiet sm', type: 'button', onclick: openDeviceWindow }, '그 Mac 창 열기'),
+      h('button', { class: 'btn sm', type: 'button', onclick: () => switchDevice(null) }, '이 Mac 으로'))
+  }
+  // 다른 기기를 보는 중: 본문에서 바꾸는 버튼(만들기·고치기·지우기·실행 …)을 누르면 막고 알린다 (만들기 칸·새 세션 같은 것은 CSS 로 숨김)
+  const WRITE = /^(\+ )?(새 |만들기|고치기|숨기기|지우기|저장|실행|다시 실행|멈추기|보내기|시작|끝내기|끄기|켜기|승인|반려|이어 하기)/
+  document.addEventListener('click', (e) => {
+    if (!device) return
+    const b = e.target.closest?.('.view button, .view a.btn')
+    if (!b || !WRITE.test(b.textContent.trim())) return
+    e.preventDefault(); e.stopPropagation()
+    toast('다른 기기는 보기만 해요. 바꾸려면 위의 [그 Mac 창 열기] 에서 해 주세요')
+  }, true)
+  // 그런 버튼은 아예 감춘다 (화면이 새로 그릴 때마다 다시 본다)
+  if (device) {
+    let queued = false
+    const hideWrites = () => {
+      queued = false
+      for (const b of document.querySelectorAll('.view button, .view a.btn')) b.classList.toggle('ro-hide', WRITE.test(b.textContent.trim()))
+    }
+    new MutationObserver(() => { if (!queued) { queued = true; requestAnimationFrame(hideWrites) } }).observe(document.querySelector('main'), { childList: true, subtree: true, characterData: true })
+    hideWrites()
+  }
+
+  // 나를 기다리는 일(이 Mac 것)을 누르면 이 Mac 으로 돌아가 그 세션을 연다
+  $('waiting').addEventListener('click', (e) => {
+    const a = e.target.closest?.('a[href^="#"]')
+    if (device && a) { e.preventDefault(); switchDevice(null, a.getAttribute('href')) }
+  }, true)
+
   // ── 2초마다 새로 읽기 ──
 
   let busy = false
@@ -1279,9 +1363,11 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null, menuCard, menuTitle }
+  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null, menuCard, menuTitle, device, openDeviceWindow }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()
   setInterval(tick, 2000)
+  renderDevices().then(renderDeviceBar)
+  setInterval(() => renderDevices().then(renderDeviceBar), 5000)
 }
