@@ -81,7 +81,56 @@ fn target_bundle() -> Option<PathBuf> {
         return Some(PathBuf::from(t));
     }
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)
+    let running = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf)?;
+    if translocated(&running) { original_of(&running) } else { Some(running) }
+}
+
+/// macOS 가 받은 앱을 Finder 로 옮기지 않고 열면 숨은 읽기 전용 자리(App Translocation)에서 돌린다.
+/// 그 자리에는 새 앱을 놓을 수 없어 원래 앱을 찾아 바꾼다
+fn translocated(app: &Path) -> bool {
+    app.to_string_lossy().contains("/AppTranslocation/")
+}
+
+/// 격리 실행 중인 앱의 원래 자리: 응용 프로그램 폴더 → ~/Applications → Spotlight 로 같은 번들 ID 의 앱
+fn original_of(running: &Path) -> Option<PathBuf> {
+    let id = plist(running, "CFBundleIdentifier")?;
+    let name = running.file_name()?.to_owned();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut cands = vec![PathBuf::from("/Applications").join(&name), home.join("Applications").join(&name)];
+    if let Ok(o) = Command::new("/usr/bin/mdfind").arg(format!("kMDItemCFBundleIdentifier == '{id}'")).stdin(Stdio::null()).output() {
+        cands.extend(String::from_utf8_lossy(&o.stdout).lines().map(PathBuf::from));
+    }
+    cands.into_iter().find(|c| c.is_dir() && !translocated(c) && plist(c, "CFBundleIdentifier").as_deref() == Some(id.as_str()))
+}
+
+/// 그 폴더에 이 사용자가 쓸 수 있는지 (해 본다)
+fn writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".hf-write-{}", std::process::id()));
+    let ok = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// 관리자 암호를 물어 새 앱으로 바꿔 끼운다 (응용 프로그램 폴더에 쓸 수 없는 사용자). 앱이 도는 중에 바꿔도 도는 앱은 그대로이고, 다시 켜면 새 앱
+fn swap_as_admin(new_app: &Path, target: &Path) -> Result<(), String> {
+    let parent = target.parent().ok_or("앱 폴더를 찾지 못했어요")?;
+    let (stage, old) = (parent.join(".hudson-fleet.app.new"), parent.join(".hudson-fleet.app.old"));
+    let script = [
+        "on run argv",
+        "set {src, stg, dst, old} to argv",
+        "do shell script \"/bin/rm -rf \" & quoted form of stg & \" \" & quoted form of old & \" && /usr/bin/ditto \" & quoted form of src & \" \" & quoted form of stg & \" && /bin/mv \" & quoted form of dst & \" \" & quoted form of old & \" && /bin/mv \" & quoted form of stg & \" \" & quoted form of dst & \" && /bin/rm -rf \" & quoted form of old with prompt \"hudson-fleet 을 새 버전으로 바꾸려면 관리자 암호가 필요해요.\" with administrator privileges",
+        "end run",
+    ];
+    let mut c = Command::new("/usr/bin/osascript");
+    for l in script {
+        c.arg("-e").arg(l);
+    }
+    c.arg(new_app).arg(&stage).arg(target).arg(&old);
+    match run(&mut c) {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("-128") => Err("관리자 암호를 넣지 않아 업데이트하지 않았어요".into()),
+        Err(e) => Err(format!("관리자 권한으로도 바꿔 끼우지 못했어요: {e}")),
+    }
 }
 
 /// Info.plist 의 값
@@ -195,7 +244,12 @@ impl Updater {
         let cur = current();
         let newer = s.latest.as_ref().is_some_and(|r| ver(&r.version) > ver(&cur));
         let target = target_bundle();
-        let blocked = if target.is_none() {
+        let lost = env("HUDSON_FLEET_UPDATE_TARGET").is_none()
+            && std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).is_some_and(|e| translocated(&e))
+            && target.is_none();
+        let blocked = if lost {
+            Some("받은 자리에서 그대로 연 앱이라 바꿀 곳을 찾지 못했어요. Finder 에서 hudson-fleet 을 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요")
+        } else if target.is_none() {
             Some("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요")
         } else if s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
             Some("이 릴리스에는 확인 값(SHA256SUMS)이 없어 이 화면에서 업데이트할 수 없어요. 릴리스 페이지에서 받아 주세요")
@@ -290,13 +344,23 @@ impl Updater {
         if plist(&new_app, "CFBundleShortVersionString").as_deref() != Some(rel.version.as_str()) {
             return Err("새 앱의 버전이 릴리스와 달라 설치하지 않았어요".into());
         }
-        // 3. 지금 앱 옆에 놓기 (같은 폴더라 바꿔 끼우기가 한 번에 됨)
+        // 3. 지금 앱 옆에 놓기 (같은 폴더라 바꿔 끼우기가 한 번에 됨). 쓸 수 없는 폴더면 관리자 암호를 물어 지금 바꿔 끼운다
         self.set("installing", None);
         let parent = target.parent().ok_or("앱 폴더를 찾지 못했어요")?;
         let stage = parent.join(".hudson-fleet.app.new");
-        let _ = std::fs::remove_dir_all(&stage);
-        run(Command::new("/usr/bin/ditto").arg(&new_app).arg(&stage)).map_err(|e| format!("{} 에 새 앱을 놓지 못했어요 (쓰기 권한을 확인해 주세요): {e}", parent.display()))?;
+        let swapped = if writable(parent) {
+            let _ = std::fs::remove_dir_all(&stage);
+            run(Command::new("/usr/bin/ditto").arg(&new_app).arg(&stage)).map_err(|e| format!("{} 에 새 앱을 놓지 못했어요: {e}", parent.display()))?;
+            false
+        } else {
+            swap_as_admin(&new_app, &target)?;
+            true
+        };
         let _ = std::fs::remove_dir_all(&x);
+        if env("HUDSON_FLEET_UPDATE_NO_RESTART").is_some() && swapped {
+            self.set("done", None);
+            return Ok(());
+        }
         if env("HUDSON_FLEET_UPDATE_NO_RESTART").is_some() {
             // 시험: 끄고 다시 켜지 않고 바로 바꿔 끼운다
             let old = parent.join(".hudson-fleet.app.old");
@@ -325,11 +389,14 @@ if kill -0 "$pid" 2>/dev/null; then
   printf '{"error":"앱이 꺼지지 않아 업데이트하지 못했어요. 앱을 끄고 다시 켠 뒤 다시 해 주세요"}' > "$state"
   exit 1
 fi
-old="$(dirname "$app")/.hudson-fleet.app.old"
-rm -rf "$old"
-if mv "$app" "$old" && mv "$stage" "$app"; then rm -rf "$old"; else
-  [ -d "$app" ] || mv "$old" "$app"
-  printf '{"error":"새 앱으로 바꿔 끼우지 못해 예전 앱으로 다시 켰어요"}' > "$state"
+# 이미 바꿔 끼웠으면(관리자 암호로) 다시 켜기만
+if [ -n "$stage" ]; then
+  old="$(dirname "$app")/.hudson-fleet.app.old"
+  rm -rf "$old"
+  if mv "$app" "$old" && mv "$stage" "$app"; then rm -rf "$old"; else
+    [ -d "$app" ] || mv "$old" "$app"
+    printf '{"error":"새 앱으로 바꿔 끼우지 못해 예전 앱으로 다시 켰어요"}' > "$state"
+  fi
 fi
 open "$app"
 "#;
@@ -339,7 +406,7 @@ open "$app"
             .arg("hf-update")
             .arg(std::process::id().to_string())
             .arg(&target)
-            .arg(&stage)
+            .arg(if swapped { PathBuf::new() } else { stage.clone() })
             .arg(&id)
             .arg(self.dir().join("state.json"))
             .stdin(Stdio::null())
@@ -362,6 +429,41 @@ open "$app"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_writable_and_translocated() {
+        assert!(translocated(Path::new("/private/var/folders/x/T/AppTranslocation/ABC/d/hudson-fleet.app")));
+        assert!(!translocated(Path::new("/Applications/hudson-fleet.app")));
+        let d = std::env::temp_dir().join(format!("hfupd-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(writable(&d));
+        assert!(!writable(Path::new("/System")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn finds_the_original_of_a_translocated_app() {
+        let d = std::env::temp_dir().join(format!("hfupd-tl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let id = format!("dev.hf.test{}", std::process::id());
+        let mk = |app: &Path| {
+            std::fs::create_dir_all(app.join("Contents")).unwrap();
+            std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{id}</string></dict></plist>")).unwrap();
+        };
+        let running = d.join("AppTranslocation/ABC/d/hudson-fleet.app");
+        let original = d.join("home/Applications/hudson-fleet.app");
+        mk(&running);
+        mk(&original);
+        // SAFETY: 이 시험만 HOME 을 바꾼다
+        let old = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", d.join("home")) };
+        let found = original_of(&running);
+        if let Some(h) = old {
+            unsafe { std::env::set_var("HOME", h) };
+        }
+        assert_eq!(found.as_deref(), Some(original.as_path()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn compares_versions() {

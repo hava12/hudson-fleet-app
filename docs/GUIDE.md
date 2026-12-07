@@ -470,6 +470,8 @@ job = "summarize"
 2. zip 의 SHA-256 이 `SHA256SUMS` 의 값과 같은지, 풀어 낸 앱의 서명이 온전한지(`codesign --verify --deep --strict`), 번들 ID 가 지금 앱과 같고 버전이 그 릴리스인지 봅니다. 하나라도 어긋나면 설치하지 않고 까닭을 보입니다. `SHA256SUMS` 가 없는 릴리스(0.5.0 까지)는 이 화면에서 설치하지 않고 릴리스 페이지로 안내합니다.
 3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미를 띄운 뒤 앱을 정상 종료합니다 (Mac 앱이 넣어 준 `app.exit` 로 이 앱만 끔 — 같은 번들 ID 의 다른 앱은 건드리지 않음. 꺼질 때의 정리가 돌아 앱 터미널은 연결만 놓고, 다른 컴퓨터 터널·중계 연결은 닫힘). 도우미는 그 프로세스가 끝나기를(길어야 30초) 기다려 바꿔 끼우고 다시 엽니다. 앱이 꺼지지 않거나 바꿔 끼우지 못하면 예전 앱으로 두고 `update/state.json` 에 까닭을 남겨 다음에 켜질 때 카드에 보입니다.
 
+**받은 자리에서 그대로 연 앱 (App Translocation):** Finder 로 옮기지 않은 채 연 받은 앱은 macOS 가 숨은 읽기 전용 자리(`…/AppTranslocation/…`)에서 돌려, 그 옆에는 새 앱을 놓을 수 없습니다. 그래서 그 경우 원래 앱을 응용 프로그램 폴더 → `~/Applications` → Spotlight(같은 번들 ID) 순서로 찾아 그것을 바꿉니다. 못 찾으면 "Finder 에서 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요" 로 막습니다. **쓸 수 없는 폴더 (관리자가 아닌 사용자 등):** 관리자 암호를 물어(`osascript … with administrator privileges`) 그 자리에서 바꿔 끼운 뒤 앱을 다시 켭니다 (취소하면 업데이트하지 않음). 0.5.2 까지의 업데이트는 이 둘을 몰라 "새 앱을 놓지 못했어요" 로 멈췄습니다.
+
 앱 터미널은 터미널 지기가 들고 있어 업데이트 중에도 끊기지 않습니다. `hudson-fleet serve` 로 돌릴 때는 바꿀 앱이 없어 이 화면에서 업데이트하지 않습니다. 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) · `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄지 않고 바로 바꿔 끼움) · `HUDSON_FLEET_UPDATE_NO_AUTO`(저절로 확인하지 않음).
 
 **릴리스 만들기:** `cargo tauri build` (앱 전체 임시 서명) → `ditto -c -k --sequesterRsrc --keepParent hudson-fleet.app hudson-fleet-<버전>-mac-arm64.zip` → `shasum -a 256 hudson-fleet-<버전>-mac-arm64.zip > SHA256SUMS` → `gh release create v<버전> --target main --notes-file <노트> hudson-fleet-<버전>-mac-arm64.zip SHA256SUMS` (main 을 먼저 올려 둠). 이 두 파일이 있어야 앱의 [업데이트] 가 받습니다.
