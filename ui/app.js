@@ -596,6 +596,13 @@
     const outside = (e) => { if (pop && !dlg.contains(e.target) && !e.target.closest?.('[data-ask]')) closeAnswer() }
     pop = { sid: x.sid, sig: null, dlg, outside }
     dlg.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); closeAnswer() } })
+    // [터미널에서 보기]: 답 창을 닫고 그 세션으로 (다른 기기를 보는 중이면 이 Mac 으로 돌아가서)
+    dlg.addEventListener('click', (e) => {
+      const a = e.target.closest?.('a[href^="#session-"]')
+      if (!a) return
+      closeAnswer()
+      if (device) { e.preventDefault(); switchDevice(null, a.getAttribute('href')) }
+    })
     document.addEventListener('mousedown', outside, true)
     fillAnswer(x)
     // 대화창처럼 열지 않는다 (뒤 화면도 누를 수 있게). [open] 이라 네이티브 터미널은 열린 동안 숨는다

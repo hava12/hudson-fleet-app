@@ -2845,10 +2845,12 @@ window.HFViews = (() => {
     return JSON.stringify({ fonts, size: l.size, light: l.light, bg: t.background, fg: t.foreground, cellHeight: Math.round((l.gap - 1.15) * 60) })
   }
   let nativeHidden = false
-  const syncOverlay = () => {
+  // force: 새로 붙인 터미널에도 지금 상태를 맞춘다 (답 창·대화창이 이미 열린 채 화면이 새로 그려져 터미널이 새로 붙으면
+  // 그 터미널만 위에 떠 답 창을 가렸다)
+  const syncOverlay = (force = false) => {
     if (!NATIVE) return
     const open = !!document.querySelector('dialog[open], .ctxmenu')
-    if (open === nativeHidden) return
+    if (open === nativeHidden && force !== true) return
     nativeHidden = open
     nativeOp({ op: open ? 'hide' : 'show' }).catch(() => {})
   }
@@ -2911,8 +2913,8 @@ window.HFViews = (() => {
       window.addEventListener('resize', place)
       // 크기는 그대로인데 자리만 바뀌는 것(옆 칸 열고 닫기 등)은 크기 관찰로 못 잡아 자주 본다
       me.timer = setInterval(place, 250)
-      syncOverlay()
-      if (focus) me.focus()
+      syncOverlay(true)
+      if (focus && !nativeHidden) me.focus()
     })
     return me
   }
