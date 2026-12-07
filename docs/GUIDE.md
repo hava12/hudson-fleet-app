@@ -474,7 +474,7 @@ job = "summarize"
 
 앱 터미널은 터미널 지기가 들고 있어 업데이트 중에도 끊기지 않습니다. `hudson-fleet serve` 로 돌릴 때는 바꿀 앱이 없어 이 화면에서 업데이트하지 않습니다. 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) · `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄지 않고 바로 바꿔 끼움) · `HUDSON_FLEET_UPDATE_NO_AUTO`(저절로 확인하지 않음).
 
-**릴리스 만들기:** `cargo tauri build` (앱 전체 임시 서명) → `ditto -c -k --sequesterRsrc --keepParent hudson-fleet.app hudson-fleet-<버전>-mac-arm64.zip` → `shasum -a 256 hudson-fleet-<버전>-mac-arm64.zip > SHA256SUMS` → `gh release create v<버전> --target main --notes-file <노트> hudson-fleet-<버전>-mac-arm64.zip SHA256SUMS` (main 을 먼저 올려 둠). 이 두 파일이 있어야 앱의 [업데이트] 가 받습니다.
+**릴리스 만들기:** 버전(app/tauri.conf.json·Cargo.toml)을 올려 커밋하고 main 을 올린 뒤 `scripts/release.sh <버전> <노트.md>`: `cargo tauri build`(앱 전체 임시 서명) → zip(`ditto -c -k --sequesterRsrc --keepParent`, 앱 안 업데이트가 받음) · **dmg**(`dmgbuild -s scripts/dmg-settings.py`: 열면 앱과 응용 프로그램 폴더가 화살표와 함께 뜨는 끌어다 놓는 설치 창, 바탕은 `scripts/dmg-background.swift` 로 그린 `scripts/dmg/background.png`·`@2x`, Finder 를 자동 제어하지 않고 창 모양을 직접 만듦, lzfse) → `SHA256SUMS`(zip·dmg) → 받은 사본(격리 표시)의 서명 확인 → `gh release create`. dmg 는 `pip install dmgbuild` 가 필요합니다. 사람이 받는 것은 dmg (Finder 로 옮겨 깔아 받은 자리에서 그대로 열리는 일이 없음), 앱의 [업데이트] 는 zip 과 SHA256SUMS 를 받습니다.
 
 ## 다른 컴퓨터 (SSH)
 

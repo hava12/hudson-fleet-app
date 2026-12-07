@@ -40,7 +40,7 @@ and chain agent jobs into workflows with approval steps.</p>
 
 ### Download
 
-1. Download `hudson-fleet-<version>-mac-arm64.zip` from [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest), unzip it, and move `hudson-fleet.app` to **Applications**.
+1. Download `hudson-fleet-<version>-mac-arm64.dmg` from [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest), open it, and drag `hudson-fleet` onto **Applications** in the window that appears. (Releases before 0.5.3 have only a zip: unzip it and move `hudson-fleet.app` to Applications in Finder.)
 2. The app is not signed with an Apple Developer ID yet, so macOS blocks it the first time. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
    Or run this once in Terminal:
    ```
@@ -48,6 +48,7 @@ and chain agent jobs into workflows with approval steps.</p>
    ```
    If macOS says the app **"is damaged and can't be opened"** (releases up to 0.4.0 were not fully signed), use this Terminal command — **Open Anyway** does not appear for that message.
 3. To let sessions record tasks, open **Settings (gear icon) → [MCP 연결]** in the app. It runs `claude mcp add` for you.
+4. Later versions: **Settings → Update** in the app (from 0.5.1).
 
 ### Build from source
 
@@ -83,7 +84,7 @@ See the [full guide](docs/GUIDE.md) (Korean) for job and workflow file formats, 
 - **Sessions:** 세션의 대화를 읽고, 말을 보내고, 앱 안 터미널(Claude Code·Codex)로 열어요. 화면을 나눠 여러 세션을 같이 보고, 세션이 만들거나 고친 파일도 봐요.
 
 **설치:** Apple Silicon Mac(M1 이상), macOS 13 이상, Claude Code 가 설치되어 로그인돼 있어야 해요.
-[Releases](https://github.com/hava12/hudson-fleet-app/releases/latest) 에서 zip 을 받아 풀고 `hudson-fleet.app` 을 응용 프로그램 폴더로 옮겨요.
+[Releases](https://github.com/hava12/hudson-fleet-app/releases/latest) 에서 dmg 를 받아 열고, 뜨는 창에서 `hudson-fleet` 을 **응용 프로그램** 폴더로 끌어다 놓아요 (0.5.3 전 릴리스는 zip: 풀어서 Finder 로 응용 프로그램 폴더에 옮겨요). 다음 버전부터는 앱의 **설정 → 업데이트** 로 올려요 (0.5.1 부터).
 아직 Apple 개발자 서명이 없어서 처음 열 때 macOS 가 막아요. 한 번 연 뒤 **시스템 설정 → 개인정보 보호 및 보안 → [그래도 열기]** 를 누르거나, 터미널에서 `xattr -dr com.apple.quarantine /Applications/hudson-fleet.app` 을 한 번 실행해요.
 **"손상되었기 때문에 열 수 없습니다"** 가 뜨면(0.4.0 까지의 릴리스는 앱 전체가 서명되지 않았음) [그래도 열기] 가 나오지 않으니 위 터미널 명령으로 열어요.
 앱의 **설정 → [MCP 연결]** 을 누르면 세션이 작업을 기록할 수 있어요.
