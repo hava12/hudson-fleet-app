@@ -2359,3 +2359,14 @@ html.tauri .wb-title .wb-brand b { font-size: 12.5px; }
 .wb-exp { container-type: inline-size; }
 .wb-exph > span:first-child { white-space: nowrap; }
 @container (max-width: 250px) { .wb-exph .wb-wide { display: none; } }
+/* 아이콘 줄: 아이콘 아래에 이름 (무엇인지 바로 보이게) */
+.wb-act { width: 64px; gap: 2px; }
+.wb-act .item { width: 56px; height: auto; min-height: 50px; padding: 6px 0 5px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; border-radius: 10px; }
+.wb-act .item .ilab { font-size: 10.5px; line-height: 1.1; letter-spacing: -.01em; white-space: nowrap; }
+.wb-act .item.on::before { left: -4px; top: 13px; height: 24px; }
+.wb-act .updpill { top: 3px; right: 6px; }
+.wb-act .mdot { bottom: auto; top: 6px; right: 12px; }
+/* 탭·탐색 줄의 작은 아이콘 */
+.wb-svg { flex: none; color: var(--ink3); }
+.wb-tab.on .wb-svg { color: var(--ink2); }
+.wb-row .wb-svg { margin-left: -1px; }

@@ -15,6 +15,23 @@ window.HFWB = (() => {
   if (window.__TAURI__) document.documentElement.classList.add('tauri')
   const cut = (s, n) => { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s }
   const AG = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4', shell: '#8a8f97' }
+  // 작은 아이콘 (탭·탐색 줄): 아이콘 줄과 같은 그림
+  const ICONS = {
+    live: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+    tasks: '<path d="M10 6h10M10 12h10M10 18h10"/><path d="M3.5 6l1.6 1.6L8 4.8"/><path d="M3.5 12l1.6 1.6L8 10.8"/><path d="M3.5 18l1.6 1.6L8 16.8"/>',
+    flows: '<rect x="3" y="3" width="8" height="8" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
+    para: '<path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2.5h6.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/>',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    run: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M10 8.5l5 3.5-5 3.5z"/>',
+    job: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M10 8.5l5 3.5-5 3.5z"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+    sessions: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 10l3 2.5L7 15"/><path d="M12.5 15H17"/>',
+  }
+  const icon = (k, size = 14) => {
+    const el = HF.s('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: 'wb-svg' })
+    el.innerHTML = ICONS[k] || ''
+    return el
+  }
 
   // ── 테마: 시스템 · 밝게 · 어둡게 ──
   // 처음엔 밝게 (다크는 고를 때만, 시스템은 macOS 설정을 따름)
@@ -72,23 +89,23 @@ window.HFWB = (() => {
     const [kind, id] = t.key.split(/:(.*)/s)
     const dec = (x) => { try { return decodeURIComponent(x) } catch { return x } }
     switch (kind) {
-      case 'live': return { title: '현황' }
-      case 'tasks': return { title: t.hash.match(/-(\d+)$/) ? `작업 #${t.hash.match(/-(\d+)$/)[1]}` : 'Tasks' }
-      case 'sessions': return { title: 'Sessions' }
+      case 'live': return { title: '현황', icon: 'live' }
+      case 'tasks': return { title: t.hash.match(/-(\d+)$/) ? `작업 #${t.hash.match(/-(\d+)$/)[1]}` : 'Tasks', icon: 'tasks' }
+      case 'sessions': return { title: 'Sessions', icon: 'sessions' }
       case 'session': {
         const x = data.sessions.find((s) => s.sid === id)
         const name = x ? (x.title || x.name || id.slice(0, 8)) : id.slice(0, 8)
         return { title: cut(name, 28), dot: AG[x?.agent || 'claude'], sub: x?.helper_of?.auto ? `${x.helper_of.level}단계` : '', live: x?.live, group: x?.group }
       }
-      case 'para': return { title: id ? (data.projects.find((p) => String(p.id) === id)?.name || `프로젝트 #${id}`) : 'Projects' }
-      case 'run': return { title: `실행 #${id}` }
-      case 'job': return { title: `Job · ${cut(data.jobs.find((x) => x.job?.id === dec(id))?.job?.name || dec(id), 22)}` }
-      case 'jobs': return { title: 'Job' }
-      case 'wf': return { title: `워크플로우 · ${cut(data.flows.find((x) => (x.flow?.id || x.id) === dec(id))?.flow?.name || dec(id), 22)}` }
-      case 'flowedit': return { title: id ? `편집 · ${cut(dec(id), 20)}` : '새 워크플로우' }
-      case 'flowrun': return { title: `워크플로우 실행 #${id}` }
-      case 'flows': return { title: 'Workflows' }
-      case 'settings': return { title: '설정' }
+      case 'para': return { title: id ? (data.projects.find((p) => String(p.id) === id)?.name || `프로젝트 #${id}`) : 'Projects', icon: 'para' }
+      case 'run': return { title: `실행 #${id}`, icon: 'run' }
+      case 'job': return { title: `Job · ${cut(data.jobs.find((x) => x.job?.id === dec(id))?.job?.name || dec(id), 22)}`, icon: 'job' }
+      case 'jobs': return { title: 'Job', icon: 'job' }
+      case 'wf': return { title: `워크플로우 · ${cut(data.flows.find((x) => (x.flow?.id || x.id) === dec(id))?.flow?.name || dec(id), 22)}`, icon: 'flows' }
+      case 'flowedit': return { title: id ? `편집 · ${cut(dec(id), 20)}` : '새 워크플로우', icon: 'flows' }
+      case 'flowrun': return { title: `워크플로우 실행 #${id}`, icon: 'flows' }
+      case 'flows': return { title: 'Workflows', icon: 'flows' }
+      case 'settings': return { title: '설정', icon: 'settings' }
       default: return { title: cut(t.hash, 24) }
     }
   }
@@ -166,7 +183,7 @@ window.HFWB = (() => {
           drawTabs()
         },
         ondragend: () => { dragKey = null; dropOff() } },
-        info.dot ? h('span', { class: `wb-tdot${info.live === false ? ' off' : ''}`, style: `--c:${info.dot}`, 'aria-hidden': 'true' }) : null,
+        info.dot ? h('span', { class: `wb-tdot${info.live === false ? ' off' : ''}`, style: `--c:${info.dot}`, 'aria-hidden': 'true' }) : info.icon ? icon(info.icon, 13) : null,
         h('span', { class: 'wb-tt' }, info.title),
         info.sub ? h('span', { class: 'wb-tsub' }, info.sub) : null,
         h('button', { class: 'wb-tx', type: 'button', 'aria-label': `${info.title} 탭 닫기`, title: '닫기 (⌘W)', onclick: () => closeTab(t.key) }, '×'))
@@ -228,16 +245,16 @@ window.HFWB = (() => {
     sec('proj', '프로젝트', data.projects.filter((p) => p.status !== 'archived').length, () => {
       for (const p of data.projects.filter((p) => p.status !== 'archived')) {
         rows.push(h('a', { class: `wb-row${active === `para:${p.id}` ? ' on' : ''}`, href: `#para-${p.id}`, draggable: 'true', title: `${p.name} — 끌어서 화면 오른쪽에 놓으면 나란히 봐요`, ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-hash', `#para-${p.id}`); dropOn() }, ondragend: () => dropOff() },
-          h('span', { class: 'wb-ic', 'aria-hidden': 'true' }, '▣'), h('span', { class: 'wb-name' }, p.name)))
+          icon('para'), h('span', { class: 'wb-name' }, p.name)))
       }
     })
     sec('flows', '워크플로우 · Job', data.flows.length + data.jobs.length, () => {
-      for (const f of data.flows) { const id = f.flow?.id || f.id; rows.push(h('a', { class: `wb-row${active === `wf:${id}` ? ' on' : ''}`, href: `#wf-${encodeURIComponent(id)}` }, h('span', { class: 'wb-ic', 'aria-hidden': 'true' }, '⇢'), h('span', { class: 'wb-name' }, f.flow?.name || id), f.flow?.schedule ? h('span', { class: 'wb-meta' }, f.flow.schedule) : null)) }
-      for (const j of data.jobs) { const id = j.job?.id; rows.push(h('a', { class: `wb-row${active === `job:${id}` ? ' on' : ''}`, href: `#job-${encodeURIComponent(id)}` }, h('span', { class: 'wb-ic', 'aria-hidden': 'true' }, '▸'), h('span', { class: 'wb-name' }, j.job?.name || id), j.job?.schedule ? h('span', { class: 'wb-meta' }, j.job.schedule) : null)) }
+      for (const f of data.flows) { const id = f.flow?.id || f.id; rows.push(h('a', { class: `wb-row${active === `wf:${id}` ? ' on' : ''}`, href: `#wf-${encodeURIComponent(id)}` }, icon('flows'), h('span', { class: 'wb-name' }, f.flow?.name || id), f.flow?.schedule ? h('span', { class: 'wb-meta' }, f.flow.schedule) : null)) }
+      for (const j of data.jobs) { const id = j.job?.id; rows.push(h('a', { class: `wb-row${active === `job:${id}` ? ' on' : ''}`, href: `#job-${encodeURIComponent(id)}` }, icon('job'), h('span', { class: 'wb-name' }, j.job?.name || id), j.job?.schedule ? h('span', { class: 'wb-meta' }, j.job.schedule) : null)) }
       if (!data.flows.length && !data.jobs.length) rows.push(h('p', { class: 'wb-empty' }, '저장한 워크플로우·Job 이 없어요.'))
     })
     box.replaceChildren(h('div', { class: 'wb-exph' }, h('span', {}, '탐색'), h('span', { class: 'wb-exphb' },
-      h('button', { class: 'btn quiet sm wb-find', type: 'button', title: '이름으로 열기 (⌘P)', 'aria-label': '이름으로 열기', onclick: () => HFViews.find() }, h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'aria-hidden': 'true' }, h('circle', { cx: 11, cy: 11, r: 7 }), h('path', { d: 'M20 20l-4-4' }))),
+      h('button', { class: 'btn quiet sm wb-find', type: 'button', title: '이름으로 열기 (⌘P)', 'aria-label': '이름으로 열기', onclick: () => HFViews.find() }, icon('search', 15)),
       h('button', { class: 'btn quiet sm wb-wide', type: 'button', title: '세션 프리셋 (하위 프리셋 포함)', onclick: () => HFViews.sessions.presets?.() }, '프리셋'),
       h('button', { class: 'btn ghost sm', type: 'button', title: '새 세션 (⌘N)', onclick: () => HFViews.sessions.newSession?.() }, '+', h('span', { class: 'wb-wide' }, ' 새 세션')))), h('div', { class: 'wb-tree' }, rows))
   }
