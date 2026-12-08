@@ -178,6 +178,14 @@ h1 { font-size: 40px; line-height: 1.1; letter-spacing: -0.025em; font-weight: 6
 .ev.tool_result .etext, .ev.fleet .etext { color: var(--ink2); }
 .ev.bad .etext, .ev.stderr .etext { color: var(--fail); }
 .ev.result { background: var(--soft); }
+.ev.denied .kind { color: var(--fail); }
+.tlabel.warn { background: #fdf3ea; color: #8a4b12; }
+.denywarn { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid #f0c9a4; border-radius: 12px; background: #fdf3ea; color: #6b3a10; font-size: 14px; }
+.denywarn p { margin: 0; }
+.denywarn ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.denywarn li { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.denywarn li code { font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.denywarn .copy code { background: #fff; }
 
 /* ── 워크플로우: 진행 막대, DAG, 승인 칸 ── */
 .progress { display: flex; flex-direction: column; gap: 6px; }

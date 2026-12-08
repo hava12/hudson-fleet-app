@@ -1159,7 +1159,7 @@
           job.artifacts.length ? h('div', { class: 'sub' }, `결과물: ${job.artifacts.join(', ')}`) : null,
           schedLine(sc, () => runJob(job.id))),
         last
-          ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), h('span', { class: 'sub' }, when(last.started_at)))
+          ? h('button', { class: 'last', type: 'button', onclick: () => go(`#run-${last.id}`), 'aria-label': `${job.name} 마지막 실행 보기` }, pill(last.status), deniedTag(last), h('span', { class: 'sub' }, when(last.started_at)))
           : h('span', { class: 'sub' }, '아직 안 돌림'),
         h('div', { class: 'racts' },
           h('a', { class: 'btn quiet linkbtn', href: `#job-${encodeURIComponent(job.id)}` }, '자세히'),
@@ -1175,11 +1175,12 @@
   async function refreshRuns() {
     let data
     try { data = await api('/api/runs') } catch { return }
-    if (handsOn($('runs')) || !changed('runs', [data.runs.map((r) => [r.id, r.status, r.job_name, r.trigger, when(r.started_at), took(r.started_at, r.ended_at)]), sel.run])) return
+    if (handsOn($('runs')) || !changed('runs', [data.runs.map((r) => [r.id, r.status, r.job_name, r.trigger, r.denied, when(r.started_at), took(r.started_at, r.ended_at)]), sel.run])) return
     const rows = data.runs.map((r) =>
       h('button', { class: `row run${r.id === sel.run ? ' sel' : ''}`, type: 'button', onclick: () => go(`#run-${r.id}`) },
         pill(r.status),
         h('span', { class: 'grow title' }, r.job_name),
+        deniedTag(r),
         r.trigger === 'schedule' ? h('span', { class: 'tlabel' }, '예약') : null,
         h('span', { class: 'sub nowrap' }, `${when(r.started_at)}, ${took(r.started_at, r.ended_at)}`)))
     $('runs').replaceChildren(...(rows.length ? rows : [h('p', { class: 'sub' }, '아직 실행한 적이 없어요.')]))
@@ -1199,7 +1200,22 @@
     tick()
   }
 
-  const KIND = { start: '시작', text: '에이전트', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류 출력' }
+  const KIND = { start: '시작', text: '에이전트', tool: '도구', tool_result: '결과', result: '마지막 답', fleet: '실행기', stderr: '오류 출력', denied: '권한 막힘' }
+  // 권한이 없어 막힌 도구 (Claude 가 오류 없이 끝나도 하려던 일을 못 했을 수 있다)
+  const deniedOf = (r) => { try { return r?.denied ? JSON.parse(r.denied) : [] } catch { return [] } }
+  const deniedTag = (r) => { const n = deniedOf(r).length; return n ? h('span', { class: 'tlabel warn', title: '권한이 없어 막힌 도구가 있어요. 실행 화면에서 볼 수 있어요' }, `권한 막힘 ${n}`) : null }
+
+  // 권한 막힘 칸: 무엇이 막혔고, Job 의 허용 도구에 무엇을 넣으면 되는지
+  function deniedBlock(r) {
+    const items = deniedOf(r)
+    const rules = [...new Set(items.map((x) => x.rule))]
+    const text = rules.join(', ')
+    return h('div', { class: 'denywarn' },
+      h('p', {}, h('b', {}, `권한이 없어 막힌 것 ${items.length}개`), ' — Job 은 옆에서 허락할 사람이 없어, 허용 도구에 없는 일은 막혀요. 에이전트가 오류 없이 끝나도 하려던 일을 못 했을 수 있어요.'),
+      h('ul', {}, items.map((x) => h('li', {}, h('span', {}, x.tool), x.target ? h('code', {}, x.target) : null))),
+      h('p', { class: 'sub' }, '허락하려면 Job 의 [고치기] → 허용 도구에 이것을 더해요'),
+      h('div', { class: 'copy' }, h('code', {}, text), h('button', { class: 'btn ghost', type: 'button', onclick: (ev) => copy(text, ev.currentTarget) }, '복사')))
+  }
 
   // Job 실행 하나의 내용 (Job 화면과 워크플로우의 단계 아래에 같이 쓴다)
   function runView(data, { title, jobLink, artifacts } = {}) {
@@ -1211,6 +1227,7 @@
       h('div', { class: 'dhead' },
         h('h2', {}, title || r.job_name),
         pill(r.status),
+        deniedTag(r),
         r.status === 'running' ? h('button', { class: 'btn ghost', type: 'button', onclick: () => stopRun(r.id) }, '멈추기') : null,
         jobLink ? h('a', { class: 'more', href: `#run-${r.id}` }, 'Job 화면에서 보기') : null,
         h('a', { class: 'more', href: `#job-${encodeURIComponent(r.job_id)}` }, 'Job 자세히')),
@@ -1222,6 +1239,7 @@
         item('대화', r.resumed_from ? '앞 단계에서 이어 감' : '새로 시작'),
         r.cost_usd != null ? item('비용', `$${r.cost_usd.toFixed(4)}`) : null),
       r.error ? h('p', { class: 'error' }, r.error) : null,
+      deniedOf(r).length ? deniedBlock(r) : null,
       r.result ? block('에이전트의 마지막 답', h('p', { class: 'result' }, r.result)) : null,
       artifacts?.length ? block(`결과물 ${artifacts.length}개`, artifactsBlock(`run-${r.id}`, artifacts)) : null,
       r.check_ok != null ? block(r.check_ok ? '확인 명령 통과' : '확인 명령 실패', r.check_output ? h('pre', {}, r.check_output) : null) : null,

@@ -37,6 +37,8 @@ pub struct Run {
     pub trigger: Option<String>,
     /// 보관 기간이 지나 진행 기록·결과물 사본을 지운 때 (retention.rs). 실행 줄은 남는다
     pub pruned_at: Option<i64>,
+    /// 권한이 없어 막힌 도구 (JSON 배열 [{tool, target, rule}]). 막힌 것이 없으면 없음
+    pub denied: Option<String>,
 }
 
 /// 실행을 끝낼 때 남길 것.
@@ -181,7 +183,7 @@ fn e2s(e: rusqlite::Error) -> String {
 }
 
 const COLS: &str = "id, job_id, job_name, status, attempt, started_at, ended_at, session_id, folder, \
-                    result, check_ok, check_output, error, cost_usd, resumed_from, trigger, pruned_at";
+                    result, check_ok, check_output, error, cost_usd, resumed_from, trigger, pruned_at, denied";
 
 const FLOW_COLS: &str = "id, flow_id, flow_name, status, started_at, ended_at, error, \
      (SELECT count(*) FROM flow_steps s WHERE s.flow_run_id = flow_runs.id AND s.status = 'waiting'), trigger";
@@ -243,6 +245,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
         resumed_from: r.get(14)?,
         trigger: r.get(15)?,
         pruned_at: r.get(16)?,
+        denied: r.get(17)?,
     })
 }
 
@@ -373,6 +376,7 @@ impl Db {
             "ALTER TABLE flow_steps ADD COLUMN cond TEXT",
             "ALTER TABLE flow_steps ADD COLUMN choices TEXT",
             "ALTER TABLE flow_steps ADD COLUMN choice TEXT",
+            "ALTER TABLE runs ADD COLUMN denied TEXT",
         ] {
             let _ = c.execute(sql, []);
         }
@@ -454,6 +458,11 @@ impl Db {
 
     pub fn set_attempt(&self, id: i64, n: u32) {
         let _ = self.conn().execute("UPDATE runs SET attempt = ?1 WHERE id = ?2", params![n, id]);
+    }
+
+    /// 권한이 없어 막힌 도구를 남긴다 (JSON 배열)
+    pub fn set_denied(&self, id: i64, denied: &str) {
+        let _ = self.conn().execute("UPDATE runs SET denied = ?1 WHERE id = ?2", params![denied, id]);
     }
 
     pub fn set_session(&self, id: i64, session_id: &str) {

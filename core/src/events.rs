@@ -7,7 +7,7 @@ use serde_json::Value;
 
 #[derive(Serialize)]
 pub struct Event {
-    /// start · user · app(이 앱에서 보낸 말) · peer(다른 세션의 메시지) · text · tool · tool_result · result · fleet · stderr
+    /// start · user · app(이 앱에서 보낸 말) · peer(다른 세션의 메시지) · text · tool · tool_result · result · fleet · stderr · denied(권한이 없어 막힘)
     pub kind: &'static str,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -30,6 +30,14 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
         };
         match v["type"].as_str().unwrap_or("") {
             "fleet" => push(&mut out, "fleet", s(&v["text"]), None),
+            // 권한이 없어 막힌 도구 (실행기가 결과 줄의 permission_denials 로 남긴 것)
+            "denied" => {
+                for it in v["items"].as_array().into_iter().flatten() {
+                    let target = s(&it["target"]);
+                    let what = if target.is_empty() { s(&it["tool"]) } else { format!("{} {}", s(&it["tool"]), cut(&target, 300)) };
+                    push(&mut out, "denied", format!("{what} — 허락하려면 Job 의 허용 도구에 {}", s(&it["rule"])), Some(false));
+                }
+            }
             "stderr" | "stdout" => push(&mut out, "stderr", s(&v["text"]), None),
             // / 명령의 결과 (Claude 에게 보내지 않고 Claude Code 가 바로 처리한 것)
             "system" if v["subtype"] == "local_command" => {

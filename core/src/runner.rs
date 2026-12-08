@@ -435,7 +435,7 @@ impl Runner {
                 }
             });
         }
-        let (db, out_log) = (self.db.clone(), log.clone());
+        let (db, out_log, folder) = (self.db.clone(), log.clone(), job.folder.clone());
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             let mut done = None;
@@ -448,6 +448,13 @@ impl Runner {
                         }
                     }
                     Some("result") => {
+                        // 권한이 없어 막힌 도구: 진행 기록에 한 줄 남기고 실행에도 적는다 (Claude 가 오류 없이 끝나도 화면이 알 수 있게)
+                        let items = denial_items(&v["permission_denials"], &folder);
+                        if !items.is_empty() {
+                            let list = Value::Array(items);
+                            db.set_denied(id, &list.to_string());
+                            write(&out_log, &json!({ "type": "denied", "items": list }));
+                        }
                         done = Some((
                             v["result"].as_str().map(String::from),
                             v["is_error"].as_bool().unwrap_or(false),
@@ -487,6 +494,62 @@ impl Runner {
             },
         }
     }
+}
+
+/// claude 결과의 permission_denials → [{tool, target, rule}] (rule: Job 의 허용 도구에 넣으면 되는 규칙)
+pub fn denial_items(list: &Value, folder: &str) -> Vec<Value> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // 경로 규칙: Job 폴더 안이면 폴더 기준, 집 폴더 안이면 ~/, 아니면 // 절대 경로
+    let path_rule = |path: &str| -> String {
+        let dir = std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let base = folder.trim_end_matches('/');
+        if !base.is_empty() && (dir == base || dir.starts_with(&format!("{base}/"))) {
+            let rel = dir[base.len()..].trim_start_matches('/');
+            if rel.is_empty() { "**".to_string() } else { format!("{rel}/**") }
+        } else if !home.is_empty() && (dir == home || dir.starts_with(&format!("{home}/"))) {
+            format!("~{}/**", &dir[home.len()..])
+        } else {
+            format!("/{dir}/**")
+        }
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for d in list.as_array().into_iter().flatten() {
+        let tool = d["tool_name"].as_str().unwrap_or("").to_string();
+        let input = &d["tool_input"];
+        let s = |k: &str| input[k].as_str().map(String::from);
+        let (target, rule) = match tool.as_str() {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let p = s("file_path").or_else(|| s("notebook_path")).unwrap_or_default();
+                let r = if p.is_empty() { tool.clone() } else { format!("Edit({})", path_rule(&p)) };
+                (p, r)
+            }
+            "Read" => {
+                let p = s("file_path").unwrap_or_default();
+                let r = if p.is_empty() { tool.clone() } else { format!("Read({})", path_rule(&p)) };
+                (p, r)
+            }
+            "Bash" => {
+                let c = s("command").unwrap_or_default();
+                let first = c.split_whitespace().next().unwrap_or("").to_string();
+                let r = if first.is_empty() { "Bash".to_string() } else { format!("Bash({first}:*)") };
+                (c, r)
+            }
+            "WebFetch" => {
+                let u = s("url").unwrap_or_default();
+                let host = u.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_string();
+                let r = if host.is_empty() { "WebFetch".to_string() } else { format!("WebFetch(domain:{host})") };
+                (u, r)
+            }
+            _ => (String::new(), tool.clone()),
+        };
+        let target: String = target.chars().take(300).collect();
+        // 같은 규칙으로 막힌 것은 한 번만
+        if out.iter().any(|x| x["rule"] == rule.as_str() && x["target"] == target.as_str()) {
+            continue;
+        }
+        out.push(json!({ "tool": tool, "target": target, "rule": rule }));
+    }
+    out
 }
 
 /// 확인 명령을 Job 폴더에서 돌린다. (통과 여부, 출력 끝부분). 사람이 멈추면 None.
@@ -565,6 +628,26 @@ fn sum_cost(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn denial_items_suggest_rules() {
+        let home = std::env::var("HOME").unwrap();
+        let list = json!([
+            { "tool_name": "Write", "tool_input": { "file_path": format!("{home}/Downloads/명언.txt"), "content": "x" } },
+            { "tool_name": "Write", "tool_input": { "file_path": format!("{home}/Downloads/명언.txt"), "content": "y" } },
+            { "tool_name": "Edit", "tool_input": { "file_path": "/work/app/src/a.rs" } },
+            { "tool_name": "Write", "tool_input": { "file_path": "/work/app/out.txt" } },
+            { "tool_name": "Read", "tool_input": { "file_path": "/etc/hosts" } },
+            { "tool_name": "Bash", "tool_input": { "command": "npm test -- --watch" } },
+            { "tool_name": "WebFetch", "tool_input": { "url": "https://example.com/a/b" } },
+            { "tool_name": "mcp__hudson-fleet__task_start", "tool_input": { "text": "t" } },
+        ]);
+        let items = denial_items(&list, "/work/app");
+        let rules: Vec<&str> = items.iter().map(|x| x["rule"].as_str().unwrap()).collect();
+        assert_eq!(rules, ["Edit(~/Downloads/**)", "Edit(src/**)", "Edit(**)", "Read(//etc/**)", "Bash(npm:*)", "WebFetch(domain:example.com)", "mcp__hudson-fleet__task_start"], "같은 것은 한 번만");
+        assert_eq!(items[0]["target"], format!("{home}/Downloads/명언.txt"));
+        assert!(denial_items(&json!([]), "/x").is_empty() && denial_items(&Value::Null, "/x").is_empty());
+    }
+
     use super::*;
 
     #[test]
