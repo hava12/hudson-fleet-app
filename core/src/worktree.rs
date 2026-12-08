@@ -243,6 +243,21 @@ pub fn changes(c: &Copy, max: usize) -> Value {
     }
 }
 
+/// 폴더의 git 정보 (새 세션 창에 보이려고): {git, top, branch, head, dirty(바뀐 파일 수, 200 까지), commits(커밋이 있나)}
+pub fn info(folder: &Path) -> Value {
+    if !folder.is_dir() {
+        return json!({ "git": false, "exists": false });
+    }
+    let Ok(top) = git(folder, &["rev-parse", "--show-toplevel"]) else {
+        return json!({ "git": false, "exists": true });
+    };
+    let top = PathBuf::from(top);
+    let branch = git(&top, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty());
+    let head = git(&top, &["rev-parse", "--short", "HEAD"]).ok().filter(|h| !h.is_empty());
+    let dirty = run(&top, &["status", "--porcelain", "-uall"], &[]).map(|o| String::from_utf8_lossy(&o).lines().take(200).count()).unwrap_or(0);
+    json!({ "git": true, "exists": true, "top": top, "branch": branch, "head": head, "dirty": dirty, "commits": head.is_some() })
+}
+
 /// 복사본이 아닌 폴더에서 바뀐 것: 마지막 커밋(HEAD)과 지금 작업 폴더의 차이 (새 파일 포함, 실제 index 는 건드리지 않음). 모양은 changes 와 같다
 pub fn folder_changes(folder: &Path, max: usize) -> Value {
     let Ok(top) = git(folder, &["rev-parse", "--show-toplevel"]) else {

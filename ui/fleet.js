@@ -2009,6 +2009,30 @@ window.HFViews = (() => {
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
     // 새 작업 공간: 그 저장소의 복사본(git worktree)에서 일하고, 끝나면 원래 폴더에 넣기·브랜치로 남기기·버리기
     const wsIn = h('input', { type: 'checkbox', id: 'nsp-ws', checked: store.get('nspws', '') === '1' || null, onchange: () => store.set('nspws', wsIn.checked ? '1' : '') })
+    // 폴더를 적거나 고르면 git 정보를 저절로 읽는다: 저장소인지·브랜치·바뀐 파일 수. 저장소가 아니면 작업 공간 고르기를 끈다
+    const gitLine = h('small', { class: 'ask-note nsp-git', id: 'nsp-git' })
+    let gitSeq = 0, gitTimer = null
+    const readGit = () => {
+      clearTimeout(gitTimer)
+      gitTimer = setTimeout(async () => {
+        const my = ++gitSeq
+        const path = folderIn.value.trim()
+        if (!path) { gitLine.textContent = ''; wsIn.disabled = false; return }
+        let g = null
+        try { g = await HF.api(`/api/git-info?path=${encodeURIComponent(path)}`, null, { timeout: 8000 }) } catch { return }
+        if (my !== gitSeq) return
+        const can = !!(g.git && g.commits)
+        wsIn.disabled = !can
+        if (!can) wsIn.checked = false
+        gitLine.classList.toggle('warn', !g.exists)
+        gitLine.textContent = !g.exists ? '폴더가 없어요'
+          : !g.git ? 'git 저장소가 아니에요 (새 작업 공간은 git 저장소에서만)'
+          : !g.commits ? 'git 저장소 · 아직 커밋이 없어요 (새 작업 공간은 커밋이 있어야 해요)'
+          : `git 저장소 · ${g.branch ? `브랜치 ${g.branch}` : `커밋 ${g.head} (브랜치 없음)`} · ${g.dirty ? `커밋 안 한 변경 ${g.dirty >= 200 ? '200개 넘게' : `${g.dirty}개`}` : '바뀐 것 없음'}`
+      }, 350)
+    }
+    folderIn.addEventListener('input', readGit)
+    folderIn.addEventListener('change', readGit)
     const textIn = h('textarea', { id: 'nsp-text', rows: 3, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' })
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
     const startBtn = h('button', { class: 'btn', type: 'submit', title: '⌘+Enter' }, '시작')
@@ -2031,7 +2055,7 @@ window.HFViews = (() => {
     }
     const reload = async (select) => { presets = await loadPresets(); if (select) pick = select; drawSel() }
     const pickFolder = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
-      try { const q = await HF.api('/api/pick-folder', { start: folderIn.value || undefined }); if (q.path) folderIn.value = tilde(q.path.replace(/\/$/, ''), home) } catch (e) { HF.toast(e.message) }
+      try { const q = await HF.api('/api/pick-folder', { start: folderIn.value || undefined }); if (q.path) { folderIn.value = tilde(q.path.replace(/\/$/, ''), home); readGit() } } catch (e) { HF.toast(e.message) }
       folderIn.focus()
     } }, 'Finder에서 고르기')
     const form = h('form', { class: 'ask-form', onsubmit: async (e) => {
@@ -2065,13 +2089,14 @@ window.HFViews = (() => {
       h('p', { class: 'ask-body' }, '프리셋을 고르고 폴더를 정하면 앱 안 터미널에 화면 그대로 띄워요. 앱을 끄면 세션도 끝나고, 다시 켜면 같은 설정으로 이어서 열어요.'),
       h('label', { class: 'ask-field', for: 'nsp-preset' }, h('span', {}, '프리셋'), h('div', { class: 'ask-row nsp-prow' }, sel, editBtn, newBtn), sum),
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
-        h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) })))),
+        h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) }))), gitLine),
       h('label', { class: 'nsp-ws', for: 'nsp-ws' }, wsIn, h('span', {}, h('b', {}, '새 작업 공간에서'), ' — 원래 폴더는 그대로 두고 복사본(git worktree)에서 일해요. 끝나면 [바뀐 내용] 에서 원래 폴더에 넣거나 브랜치로 남기거나 버려요. git 저장소만')),
       textField,
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
     dlg.replaceChildren(form)
     drawSel()
+    readGit()
     dlg.showModal()
     sel.focus()
   }

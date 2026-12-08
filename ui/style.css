@@ -1499,3 +1499,5 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .dnote { display: flex; gap: 8px; align-items: baseline; margin: 2px 0 4px 64px; padding: 6px 10px; border-left: 3px solid var(--orange); background: #fff8f0; font-family: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', system-ui, sans-serif; font-size: 13px; white-space: normal; }
 .dacts { align-items: center; flex-wrap: wrap; gap: 8px; }
 .dacts .btn { white-space: nowrap; }
+.nsp-git.warn { color: var(--fail); }
+.nsp-ws:has(input:disabled) { opacity: .55; }

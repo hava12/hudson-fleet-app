@@ -504,6 +504,7 @@ impl Server {
             .route("/api/terminal-apps", get(terminal_apps))
             .route("/api/host/commands", get(host_commands))
             .route("/api/folders", get(folders))
+            .route("/api/git-info", get(git_info))
             .route("/api/sessions", get(sessions_list))
             .route("/api/title", post(set_title))
             .route("/api/stop", post(stop_session))
@@ -3440,6 +3441,23 @@ async fn host_commands(State(st): S, axum::extract::Query(q): axum::extract::Que
 }
 
 /// [새 세션] 창의 폴더 고르기: 앱 세션·열린 세션·최근 세션의 폴더 (있는 것만, 겹치면 하나)
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+/// 폴더의 git 정보 (새 세션 창이 폴더를 고를 때): 저장소인지·브랜치·바뀐 파일 수
+async fn git_info(axum::extract::Query(q): axum::extract::Query<PathQuery>) -> Json<Value> {
+    Json(blocking(move || {
+        let p = q.path.trim();
+        if p.is_empty() {
+            return json!({ "git": false, "exists": false });
+        }
+        fleet_core::worktree::info(&expand(p))
+    })
+    .await)
+}
+
 async fn folders(State(st): S) -> Json<Value> {
     Json(
         blocking(move || {
