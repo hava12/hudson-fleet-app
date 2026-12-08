@@ -36,17 +36,45 @@
     window.WebSocket = S
   })()
 </script>
+<script>
+  // 테마를 그리기 전에 (깜빡이지 않게): 시스템 · 밝게(light) · 어둡게(dark)
+  try { const t = localStorage.getItem('hftheme'); if (t !== '') document.documentElement.dataset.theme = t || 'light' } catch { document.documentElement.dataset.theme = 'light' }
+</script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<div class="shell">
+<div class="wb" id="wb">
+  <header class="wb-title" data-tauri-drag-region>
+    <span class="wb-brand" data-tauri-drag-region><span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="10" r="2"/><circle cx="15.5" cy="5" r="2"/><circle cx="15.5" cy="15" r="2"/><path d="M6.5 10 H10 V5 H13.5 M10 10 V15 H13.5"/></svg></span><b>hudson-fleet</b></span>
+    <div id="ws" class="ws" hidden></div>
+    <span class="grow" data-tauri-drag-region></span>
+    <button id="wb-open" class="wb-quick" type="button" title="세션·작업·프로젝트를 이름으로 열기 (⌘P)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><span class="grow">세션·작업·프로젝트 열기</span><kbd>⌘P</kbd></button>
+    <span class="grow" data-tauri-drag-region></span>
+    <button id="wb-cmd" class="btn quiet sm" type="button" title="명령 팔레트 (⌘⇧P)">명령 <kbd>⌘⇧P</kbd></button>
+  </header>
+  <div class="wb-body">
+    <nav id="side-nav" class="wb-act" aria-label="주 메뉴">
+      <div class="menu">
+        <a class="item" href="#live" data-view="live" title="현황" aria-label="현황"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-6"/></svg></a>
+        <a class="item" href="#tasks" data-view="tasks" title="Tasks" aria-label="Tasks"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="10" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg></a>
+        <a class="item" href="#sessions" data-view="sessions" title="Sessions" aria-label="Sessions"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 10l3 2.5L7 15"/><path d="M12.5 15H17"/></svg></a>
+        <a class="item" href="#flows" data-view="flows" title="Workflows" aria-label="Workflows"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="12" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.5 6.5L15.5 11"/><path d="M8.5 17.5L15.5 13"/></svg></a>
+        <a class="item" href="#para" data-view="para" title="Projects" aria-label="Projects"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2.5h6.5A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></svg></a>
+      </div>
+      <span class="grow"></span>
+      <button id="side-close" class="item wb-exptog" type="button" aria-label="탐색 숨기기/보이기 (⌘B)" title="탐색 숨기기/보이기 (⌘B)" aria-controls="wb-exp"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg></button>
+      <div class="menu side-bottom">
+        <a class="item" href="#settings" data-view="settings" title="설정" aria-label="설정"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M4.2 6.2l2.1 2.1M17.7 15.7l2.1 2.1M2.5 12h3M18.5 12h3M4.2 17.8l2.1-2.1M17.7 8.3l2.1-2.1"/></svg><span id="upd" class="updpill" hidden>새</span><span id="mcp-dot" class="mdot" hidden></span></a>
+      </div>
+    </nav>
+    <aside id="wb-exp" class="wb-exp" aria-label="탐색"></aside>
+    <div class="wb-center">
+      <div class="wb-split">
+        <div class="wb-group" id="wb-g1">
+          <div id="wb-tabs" class="wb-tabs" role="tablist" aria-label="열어 둔 것"></div>
   <main class="main">
-    <!-- 메뉴를 숨겼을 때: 왼쪽 위의 hudson-fleet 표시를 누르면 다시 보인다 -->
-    <button id="side-open" class="sideopen" type="button" aria-label="메뉴 보기 (hudson-fleet)" title="메뉴 보기" aria-controls="side-nav">
-      <span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="#111214" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="10" r="2"/><circle cx="15.5" cy="5" r="2"/><circle cx="15.5" cy="15" r="2"/><path d="M6.5 10 H10 V5 H13.5 M10 10 V15 H13.5"/></svg></span>
-      <svg class="sideopen-ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-    </button>
+    <button id="side-open" class="sideopen" type="button" hidden aria-label="탐색 보이기"></button>
     <p id="toast" class="toast" role="status" hidden></p>
     <div id="ws-bar" class="wsbar" role="status" hidden></div>
 
@@ -156,35 +184,38 @@
       <section id="detail" class="card" aria-live="polite" hidden></section>
     </div>
   </main>
-
-  <nav id="side-nav" class="side" aria-label="주 메뉴">
-    <div class="brand">
-      <span class="mark" aria-hidden="true">
-        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="#111214" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="10" r="2"/><circle cx="15.5" cy="5" r="2"/><circle cx="15.5" cy="15" r="2"/><path d="M6.5 10 H10 V5 H13.5 M10 10 V15 H13.5"/></svg>
-      </span>
-      <span class="name">hudson-fleet</span>
-      <button id="side-close" class="sidetog" type="button" aria-label="메뉴 숨기기" title="메뉴 숨기기" aria-controls="side-nav"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/><path d="M15.5 9.5 13 12l2.5 2.5"/></svg></button>
+        </div>
+        <div class="wb-group wb-side" id="wb-g2" hidden>
+          <div id="wb-stabs" class="wb-tabs" role="tablist" aria-label="옆에 연 것"></div>
+          <div id="wb-sbody" class="wb-sbody"></div>
+        </div>
+      </div>
+      <section id="wb-panel" class="wb-panel" aria-label="아래 패널">
+        <div class="wb-ptabs" role="tablist" aria-label="아래 패널">
+          <button type="button" role="tab" data-p="wait" aria-selected="true">나를 기다리는 일 <span id="waiting-count" class="badge" hidden></span></button>
+          <button type="button" role="tab" data-p="runs" aria-selected="false">실행 기록</button>
+          <button type="button" role="tab" data-p="note" aria-selected="false">알림 <span id="wb-note-n" class="nbadge" hidden></span></button>
+          <span class="grow"></span>
+          <button id="wb-ptog" class="btn quiet sm" type="button" title="아래 패널 접기/펴기 (⌃`)">접기</button>
+        </div>
+        <div class="wb-pbody">
+          <div class="wb-pview" data-p="wait"><div id="waiting" class="wb-wait"></div></div>
+          <div class="wb-pview" data-p="runs" hidden><div id="wb-runs" class="wb-runs"></div></div>
+          <div class="wb-pview" data-p="note" hidden><div id="wb-notes" class="wb-notes"></div></div>
+        </div>
+      </section>
     </div>
-    <div id="ws" class="ws" hidden></div>
-    <div class="menu">
-      <a class="item" href="#live" data-view="live">현황</a>
-      <a class="item" href="#tasks" data-view="tasks">Tasks</a>
-      <a class="item" href="#sessions" data-view="sessions">Sessions</a>
-      <a class="item" href="#flows" data-view="flows">Workflows</a>
-      <a class="item" href="#para" data-view="para">Projects</a>
-    </div>
-    <div class="side-sec">
-      <div class="side-label">나를 기다리는 일 <span id="waiting-count" class="badge" hidden></span></div>
-      <div id="waiting"></div>
-    </div>
-    <div class="menu side-bottom">
-      <a class="item" href="#settings" data-view="settings">
-        <span class="ilabel"><svg class="gear" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>설정</span>
-        <span class="ilabel"><span id="upd" class="updpill" hidden>새 버전</span><span id="mcp-dot" class="mdot" hidden></span></span>
-      </a>
-    </div>
-    <div class="side-foot"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span><span id="version" class="mono"></span></div>
-  </nav>
+  </div>
+  <footer id="wb-status" class="wb-status">
+    <span class="wbs"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span><span id="version" class="mono"></span></span>
+    <span id="wbs-usage" class="wbs"></span>
+    <span class="grow"></span>
+    <a id="wbs-jobs" class="wbs" href="#jobs" hidden></a>
+    <span id="wbs-subs" class="wbs" hidden></span>
+    <button id="wbs-wait" class="wbs wbs-wait" type="button" hidden></button>
+    <button id="wbs-theme" class="wbs" type="button" title="테마 바꾸기"></button>
+    <button id="wbs-cmd" class="wbs mono" type="button" title="명령 팔레트">⌘⇧P 명령</button>
+  </footer>
 </div>
 <dialog id="ask" class="ask" aria-labelledby="ask-title">
   <form id="ask-form" method="dialog">
@@ -203,5 +234,6 @@
 <script src="/fleet.js"></script>
 <script src="/flowedit.js"></script>
 <script src="/app.js"></script>
+<script src="/workbench.js"></script>
 </body>
 </html>

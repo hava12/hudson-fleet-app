@@ -2960,7 +2960,10 @@ ${parts.join('\n')}
 
   function renderChatEmpty() {
     sst.el = null
-    HF.fill($('sess-chat'), HF.h('p', { class: 'sempty' }, '왼쪽에서 세션을 고르면 대화가 보이고, 아래 입력창으로 이어서 말할 수 있어요.'))
+    const { h } = HF
+    HF.fill($('sess-chat'), window.HFWB
+      ? h('div', { class: 'wb-sempty' }, h('p', {}, '왼쪽 탐색에서 세션을 누르면 여기에 탭으로 열려요.'), h('p', { class: 'sub' }, h('kbd', {}, '⌘P'), ' 로 이름을 쳐서 열거나 ', h('kbd', {}, '⌘N'), ' 으로 새 세션을 시작해요.'), h('button', { class: 'btn', type: 'button', onclick: () => newSession() }, '+ 새 세션'))
+      : h('p', { class: 'sempty' }, '왼쪽에서 세션을 고르면 대화가 보이고, 아래 입력창으로 이어서 말할 수 있어요.'))
   }
 
   function msgRows(events, pending, app, who = 'Claude') {
@@ -3172,25 +3175,39 @@ ${parts.join('\n')}
     }
     return files
   }
-  const dst = { dlg: null, sid: null, title: '', notes: [], data: null }
+  // 세션마다 상태 하나: 작업대면 오른쪽 옆 묶음에 탭으로, 아니면 창(dialog)으로
+  const dsts = {}
+  let ddlg = null
   async function openDiff(sid, title) {
     const { h } = HF
-    if (!dst.dlg) {
-      dst.dlg = h('dialog', { class: 'ask wide ddlg', 'aria-labelledby': 'ddlg-title' })
-      document.body.append(dst.dlg)
-      dst.dlg.addEventListener('cancel', (e) => { if (document.getElementById('ask')?.open) e.preventDefault() })
+    const ds = (dsts[sid] ||= { sid, title, notes: [], data: null, host: null })
+    if (title) ds.title = title
+    ds.data = null
+    if (window.HFWB?.side) {
+      window.HFWB.side.open({ key: `diff:${sid}`, title: `바뀐 내용 · ${short(ds.title || sid.slice(0, 8), 18)}`, render: (host) => { ds.host = host; renderDiff(ds) }, onclose: () => { ds.host = null } })
+    } else {
+      if (!ddlg) {
+        ddlg = h('dialog', { class: 'ask wide ddlg', 'aria-labelledby': 'ddlg-title' })
+        document.body.append(ddlg)
+        ddlg.addEventListener('cancel', (e) => { if (document.getElementById('ask')?.open) e.preventDefault() })
+      }
+      for (const x of Object.values(dsts)) if (x !== ds && x.host === ddlg) x.host = null
+      ds.host = ddlg
+      renderDiff(ds)
+      if (!ddlg.open) ddlg.showModal()
     }
-    if (dst.sid !== sid) dst.notes = []
-    Object.assign(dst, { sid, title })
-    dst.data = null
-    renderDiff()
-    if (!dst.dlg.open) dst.dlg.showModal()
-    try { dst.data = await HF.api(`/api/session/diff?sid=${encodeURIComponent(sid)}`, null, { timeout: 30000 }) } catch (e) { dst.data = { error: e.message } }
-    renderDiff()
+    try { ds.data = await HF.api(`/api/session/diff?sid=${encodeURIComponent(sid)}`, null, { timeout: 30000 }) } catch (e) { ds.data = { error: e.message } }
+    renderDiff(ds)
   }
-  function renderDiff() {
+  function closeDiff(ds) {
+    if (ds.host === ddlg) ddlg?.close()
+    else window.HFWB?.side?.close(`diff:${ds.sid}`)
+  }
+  function renderDiff(ds) {
     const { h } = HF
-    const d = dst.data
+    if (!ds.host) return
+    const side = ds.host !== ddlg
+    const d = ds.data
     const ws = d?.workspace
     const body = []
     if (!d) body.push(h('p', { class: 'sub' }, '읽는 중…'))
@@ -3202,31 +3219,31 @@ ${parts.join('\n')}
       if (!files.length) body.push(h('p', { class: 'sempty' }, ws ? '아직 바뀐 것이 없어요.' : '마지막 커밋 뒤로 바뀐 것이 없어요.'))
       if (d.truncated) body.push(h('p', { class: 'sub' }, '바뀐 내용이 많아 앞부분만 보여요.'))
       for (const f of files) {
-        const fileNotes = dst.notes.filter((x) => x.file === f.path)
+        const fileNotes = ds.notes.filter((x) => x.file === f.path)
         body.push(h('details', { class: 'dfile', open: files.length <= 8 || null },
           h('summary', {}, h('code', {}, f.path), f.isNew ? h('span', { class: 'tlabel' }, '새 파일') : null,
             h('span', { class: 'sub' }, `+${f.rows.filter((r) => r.t === 'add').length} −${f.rows.filter((r) => r.t === 'del').length}`),
             fileNotes.length ? h('span', { class: 'tlabel warn' }, `메모 ${fileNotes.length}`) : null),
           h('div', { class: 'dlines' }, f.rows.flatMap((r) => {
-            const note = r.n != null ? dst.notes.find((x) => x.file === f.path && x.line === r.n) : null
-            const row = h('div', { class: `dline d-${r.t}${r.n != null ? ' can' : ''}`, title: r.n != null ? '눌러서 이 줄에 메모 달기' : null, onclick: r.n == null ? null : () => noteLine(f.path, r.n, r.s) },
+            const note = r.n != null ? ds.notes.find((x) => x.file === f.path && x.line === r.n) : null
+            const row = h('div', { class: `dline d-${r.t}${r.n != null ? ' can' : ''}`, title: r.n != null ? '눌러서 이 줄에 메모 달기' : null, onclick: r.n == null ? null : () => noteLine(ds, f.path, r.n, r.s) },
               h('span', { class: 'dno' }, r.n ?? ''), h('span', { class: 'dsign' }, r.t === 'add' ? '+' : r.t === 'del' ? '−' : ''), h('span', { class: 'dtext' }, r.s || ' '))
-            return note ? [row, h('div', { class: 'dnote' }, h('b', {}, '메모'), h('span', {}, note.text), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => { dst.notes = dst.notes.filter((x) => x !== note); renderDiff() } }, '빼기'))] : row
+            return note ? [row, h('div', { class: 'dnote' }, h('b', {}, '메모'), h('span', {}, note.text), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => { ds.notes = ds.notes.filter((x) => x !== note); renderDiff(ds) } }, '빼기'))] : row
           }))))
       }
     }
-    const notes = dst.notes.length
+    const notes = ds.notes.length
     const wsAct = (label, action, confirm, cls = 'btn ghost') => h('button', { class: cls, type: 'button', onclick: async () => {
       if (confirm && !(await HF.ask(confirm))) return
       try {
-        const r = await HF.api('/api/session/workspace', { sid: dst.sid, action })
+        const r = await HF.api('/api/session/workspace', { sid: ds.sid, action })
         HF.toast(action === 'merge' ? (r.files?.length ? `원래 폴더에 넣었어요 (${r.files.length}개 파일, 커밋은 안 했어요)` : '넣을 바뀐 것이 없어요') : action === 'keep' ? `브랜치로 남겼어요: ${r.branch}` : '작업 공간을 버렸어요')
-        if (action === 'discard') { dst.dlg.close(); return }
+        if (action === 'discard') { closeDiff(ds); return }
       } catch (e) { HF.toast(e.message) }
     } }, label)
-    HF.fill(dst.dlg, h('div', { class: 'ask-form' },
-      h('div', { class: 'dhead' }, h('h2', { id: 'ddlg-title' }, `바뀐 내용${dst.title ? ` — ${short(dst.title, 40)}` : ''}`),
-        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => openDiff(dst.sid, dst.title) }, '새로 읽기')),
+    HF.fill(ds.host, h('div', { class: `ask-form${side ? ' dside' : ''}` },
+      h('div', { class: 'dhead' }, h('h2', { id: side ? null : 'ddlg-title' }, `바뀐 내용${ds.title ? ` — ${short(ds.title, 40)}` : ''}`),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => openDiff(ds.sid, ds.title) }, '새로 읽기')),
       h('p', { class: 'sub' }, ws ? `작업 공간에서 바꾼 것 (만들 때 모습과 비교). 원래 폴더: ${HF.tilde(ws.origin)}` : d?.top ? `${HF.tilde(d.top)} · 마지막 커밋과 지금의 차이` : ''),
       h('div', { class: 'dbody' }, body),
       h('div', { class: 'ask-acts dacts' },
@@ -3234,27 +3251,27 @@ ${parts.join('\n')}
         ws ? wsAct('브랜치로 남기기', 'keep', null) : null,
         ws ? wsAct('원래 폴더에 넣기', 'merge', { title: '바뀐 내용을 원래 폴더에 넣을까요?', body: `${HF.tilde(ws.origin)} 에 그대로 적용해요 (커밋은 하지 않아요). 그사이 원래 폴더에서 같은 곳이 바뀌었으면 아무것도 넣지 않고 알려 줘요.`, ok: '넣기' }) : null,
         h('span', { class: 'grow' }),
-        h('button', { class: 'btn ghost', type: 'button', onclick: () => dst.dlg.close() }, '닫기'),
-        h('button', { class: 'btn', type: 'button', disabled: !notes || null, 'data-primary': notes ? '1' : null, onclick: sendNotes }, notes ? `메모 ${notes}개를 세션에 보내기` : '줄을 눌러 메모 달기'))))
+        h('button', { class: 'btn ghost', type: 'button', onclick: () => closeDiff(ds) }, '닫기'),
+        h('button', { class: 'btn', type: 'button', disabled: !notes || null, 'data-primary': notes ? '1' : null, onclick: () => sendNotes(ds) }, notes ? `메모 ${notes}개를 세션에 보내기` : '줄을 눌러 메모 달기'))))
   }
-  async function noteLine(file, line, text) {
-    const cur = dst.notes.find((x) => x.file === file && x.line === line)
+  async function noteLine(ds, file, line, text) {
+    const cur = ds.notes.find((x) => x.file === file && x.line === line)
     const r = await HF.ask({ title: `${file}:${line} 에 메모`, body: text ? `"${short(text.trim(), 80)}"` : '', ok: '달기', fields: [{ label: '메모', value: cur?.text || '', multiline: true, rows: 3, placeholder: '예: 여기 이름을 더 알기 쉽게 바꿔 줘' }] })
     if (!r) return
     const t = r[0].trim()
-    dst.notes = dst.notes.filter((x) => x !== cur)
-    if (t) dst.notes.push({ file, line, text: t, code: (text || '').trim() })
-    renderDiff()
+    ds.notes = ds.notes.filter((x) => x !== cur)
+    if (t) ds.notes.push({ file, line, text: t, code: (text || '').trim() })
+    renderDiff(ds)
   }
-  async function sendNotes() {
-    if (!dst.notes.length) return
-    const lines = dst.notes.map((x) => `- ${x.file}:${x.line}${x.code ? ` (\`${short(x.code, 60)}\`)` : ''} — ${x.text}`)
+  async function sendNotes(ds) {
+    if (!ds.notes.length) return
+    const lines = ds.notes.map((x) => `- ${x.file}:${x.line}${x.code ? ` (\`${short(x.code, 60)}\`)` : ''} — ${x.text}`)
     const text = `바뀐 내용을 검토하고 남긴 메모예요. 각 줄에 맞게 고쳐 주세요:\n${lines.join('\n')}`
     try {
-      await HF.api('/api/session/say', { sid: dst.sid, text })
-      HF.toast(`메모 ${dst.notes.length}개를 세션에 보냈어요`)
-      dst.notes = []
-      renderDiff()
+      await HF.api('/api/session/say', { sid: ds.sid, text })
+      HF.toast(`메모 ${ds.notes.length}개를 세션에 보냈어요`)
+      ds.notes = []
+      renderDiff(ds)
     } catch (e) { HF.toast(e.message) }
   }
 
@@ -4869,13 +4886,16 @@ ${parts.join('\n')}
   }
 
   const sessions = {
+    newSession: () => newSession(),
+    presets: () => managePresets(),
+    diff: (sid) => openDiff(sid, sst.list.find((x) => x.sid === sid)?.title || ''),
     // 주소가 바뀌자마자 (읽는 중인 차례를 기다리지 않고) 보는 세션을 바꾼다: 입력창이 지난 세션에 보내지 않게
     select(sid) {
       if (!lay.init || multi()) return
       switchSession(sid)
     },
     async tick(sid) {
-      if (!lay.init) { lay.init = true; applyChrome(); renderBar() }
+      if (!lay.init) { lay.init = true; applyChrome(); renderBar(); if (!sid && !multi() && !sst.el) renderChatEmpty() }
       if (multi()) return gridTick(sid)
       switchSession(sid)
       let list = null

@@ -14,7 +14,7 @@ use std::sync::{
 };
 use tauri::{
     AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     webview::NewWindowResponse,
 };
@@ -231,6 +231,37 @@ fn main() {
                 let _ = w.set_focus();
             }
 
+            // 메뉴 막대: 작업대의 명령을 단축키와 함께. ⌘W 는 창이 아니라 탭을 닫는다 (창 닫기는 ⌘⇧W)
+            #[cfg(target_os = "macos")]
+            {
+                let m = |id: &str, text: &str, keys: Option<&str>| MenuItem::with_id(app, id, text, true, keys);
+                let sep = || PredefinedMenuItem::separator(app);
+                let app_menu = Submenu::with_items(app, "hudson-fleet", true, &[
+                    &PredefinedMenuItem::about(app, Some("hudson-fleet 에 대하여"), None)?, &sep()?,
+                    &m("hf:settings", "설정…", Some("CmdOrCtrl+,"))?, &sep()?,
+                    &PredefinedMenuItem::hide(app, None)?, &PredefinedMenuItem::hide_others(app, None)?, &PredefinedMenuItem::show_all(app, None)?, &sep()?,
+                    &PredefinedMenuItem::quit(app, Some("hudson-fleet 끝내기"))?,
+                ])?;
+                let file = Submenu::with_items(app, "파일", true, &[
+                    &m("hf:newSession", "새 세션…", Some("CmdOrCtrl+N"))?, &sep()?,
+                    &m("hf:close", "탭 닫기", Some("CmdOrCtrl+W"))?,
+                    &m("win:close", "창 닫기", Some("CmdOrCtrl+Shift+W"))?,
+                ])?;
+                let edit = Submenu::with_items(app, "편집", true, &[
+                    &PredefinedMenuItem::undo(app, None)?, &PredefinedMenuItem::redo(app, None)?, &sep()?,
+                    &PredefinedMenuItem::cut(app, None)?, &PredefinedMenuItem::copy(app, None)?, &PredefinedMenuItem::paste(app, None)?, &PredefinedMenuItem::select_all(app, None)?,
+                ])?;
+                let view = Submenu::with_items(app, "보기", true, &[
+                    &m("hf:palette", "명령 팔레트", Some("CmdOrCtrl+Shift+P"))?, &m("hf:open", "빠른 열기", Some("CmdOrCtrl+P"))?, &sep()?,
+                    &m("hf:explorer", "탐색 보이기/숨기기", Some("CmdOrCtrl+B"))?, &m("hf:panel", "아래 패널 접기/펴기", Some("Ctrl+Backquote"))?, &sep()?,
+                    &m("hf:next", "다음 탭", Some("CmdOrCtrl+Alt+Right"))?, &m("hf:prev", "이전 탭", Some("CmdOrCtrl+Alt+Left"))?, &sep()?,
+                    &m("hf:theme", "테마 바꾸기 (밝게 · 어둡게 · 시스템)", None)?, &PredefinedMenuItem::fullscreen(app, None)?,
+                ])?;
+                let window = Submenu::with_items(app, "창", true, &[&PredefinedMenuItem::minimize(app, None)?, &PredefinedMenuItem::maximize(app, None)?])?;
+                let bar = Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window])?;
+                app.set_menu(bar)?;
+            }
+
             let open = MenuItem::with_id(app, "open", "창 열기", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "hudson-fleet 끝내기", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -248,6 +279,23 @@ fn main() {
             }
             tray.build(app)?;
             Ok(())
+        })
+        // 메뉴 막대의 작업대 명령: 지금 앞에 있는 창의 화면에 넘긴다 (HFWB.menu)
+        .on_menu_event(|app, event| {
+            let target = || app.webview_windows().into_values().find(|w| w.is_focused().unwrap_or(false)).or_else(|| app.get_webview_window("main"));
+            // 창 닫기 (⌘⇧W): 미리 정해진 항목은 단축키가 ⌘W 라 따로 만든다. 큰 창은 숨기기만 (CloseRequested)
+            if event.id().as_ref() == "win:close" {
+                if let Some(w) = target() {
+                    let _ = w.close();
+                }
+                return;
+            }
+            if let Some(id) = event.id().as_ref().strip_prefix("hf:") {
+                if let Some(w) = target() {
+                    let id = id.replace(|c: char| !c.is_ascii_alphanumeric(), "");
+                    let _ = w.eval(&format!("window.HFWB && window.HFWB.menu && window.HFWB.menu('{id}')"));
+                }
+            }
         })
         .on_window_event(|window, event| {
             // 창이 없어지면 그 창의 네이티브 터미널을 뗀다

@@ -476,7 +476,8 @@
     try { localStorage.setItem('noside', hide ? '1' : '0') } catch { /* 기억 못 해도 됨 */ }
     if (moveFocus) (hide ? $('side-open') : $('side-close')).focus()
   }
-  $('side-close').onclick = () => setSide(true, true)
+  // 작업대: 아이콘 줄의 단추 하나로 탐색을 숨기고 보인다 (옛 사이드바는 숨기기만)
+  $('side-close').onclick = () => setSide(!document.body.classList.contains('noside'), false)
   $('side-open').onclick = () => setSide(false, true)
   setSide((() => { try { return localStorage.getItem('noside') === '1' } catch { return false } })(), false)
   const go = (hash) => (location.hash === hash ? route() : (location.hash = hash))
@@ -623,13 +624,16 @@
   }
   function placeAnswer() {
     if (!pop) return
-    const side = document.querySelector('.side')
-    const left = side && getComputedStyle(side).display !== 'none' ? side.getBoundingClientRect().right + 12 : 16
+    // 작업대: 아래 패널의 그 줄 바로 위에 (줄의 왼쪽에 맞춰), 옛 사이드바면 사이드바 오른쪽에
     const row = document.querySelector(`#waiting [data-ask="${CSS.escape(pop.sid)}"]`)
-    const top = row ? row.getBoundingClientRect().top : 80
+    const r = row?.getBoundingClientRect()
     const h = pop.dlg.offsetHeight || 360
-    pop.dlg.style.left = `${Math.round(left)}px`
-    pop.dlg.style.top = `${Math.round(Math.max(12, Math.min(top - 8, window.innerHeight - h - 12)))}px`
+    const w = pop.dlg.offsetWidth || 440
+    const side = document.querySelector('.side')
+    const left = r ? Math.min(r.left, window.innerWidth - w - 12) : side && getComputedStyle(side).display !== 'none' ? side.getBoundingClientRect().right + 12 : 16
+    const top = r ? r.top - h - 8 : 80
+    pop.dlg.style.left = `${Math.round(Math.max(12, left))}px`
+    pop.dlg.style.top = `${Math.round(Math.max(12, Math.min(top, window.innerHeight - h - 12)))}px`
   }
   function openAnswer(x) {
     if (pop?.sid === x.sid) { pop.dlg.querySelector('.mcard')?.focus(); return }
