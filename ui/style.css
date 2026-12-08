@@ -2381,6 +2381,10 @@ html.embedhead .sess, html.embedhead .sstage, html.embedhead .schat, html.embedh
 html.embedhead .schat { border: 0; border-radius: 0; box-shadow: none; }
 html.embedhead #toast { display: none !important; }
 html.embedhead .chead { padding-right: 40px; } /* 오른쪽 위 접기 단추 자리 (앱이 그림) */
+/* 머리줄 칸이 창(dialog)으로 칸 전체를 덮는 동안: 창만 보이고 웹 머리줄·바탕은 숨긴다 (뒤의 네이티브 터미널이 비쳐 보임) */
+html.embedhead.hfcover, html.embedhead.hfcover body { background: transparent !important; }
+html.embedhead.hfcover body * { visibility: hidden; }
+html.embedhead.hfcover dialog[open], html.embedhead.hfcover dialog[open] * { visibility: visible; }
 
 /* 선 아이콘 (HF.icon): 글자와 줄을 맞춘다 */
 .hfi { display: inline-block; vertical-align: -0.15em; flex: none; }

@@ -84,10 +84,11 @@ window.HFWB = (() => {
         watch()
       }
       setInterval(report, 1500)
+      // 창을 띄우는 동안은 창만 보이게 (머리줄·바탕을 숨겨 뒤의 터미널이 비쳐 보인다): html.hfcover
       const anyOpen = () => [...document.querySelectorAll('dialog')].some((d) => d.open)
       const showModal = HTMLDialogElement.prototype.showModal
-      HTMLDialogElement.prototype.showModal = function () { native.postMessage({ cover: true }); return showModal.call(this) }
-      document.addEventListener('close', () => setTimeout(() => native.postMessage({ cover: anyOpen() }), 0), true)
+      HTMLDialogElement.prototype.showModal = function () { document.documentElement.classList.add('hfcover'); native.postMessage({ cover: true }); return showModal.call(this) }
+      document.addEventListener('close', () => setTimeout(() => { const on = anyOpen(); document.documentElement.classList.toggle('hfcover', on); native.postMessage({ cover: on }) }, 0), true)
       const t = $('toast')
       if (t) new MutationObserver(() => { if (!t.hidden && t.textContent) native.postMessage({ toast: t.textContent }) }).observe(t, { attributes: true, childList: true, characterData: true, subtree: true })
     }
