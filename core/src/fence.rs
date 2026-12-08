@@ -41,7 +41,7 @@ const REGISTRIES: &[&str] = &[
 /// 고치기에서 빌드 도구가 쓰는 캐시 (집 폴더 기준)
 const CACHES: &[&str] = &[".cargo/registry", ".cargo/git", ".npm", ".cache", "Library/Caches"];
 
-fn secret_paths(home: &Path, data: &Path) -> Vec<String> {
+pub fn secret_paths(home: &Path, data: &Path) -> Vec<String> {
     SECRET_HOME
         .iter()
         .map(|p| home.join(p))

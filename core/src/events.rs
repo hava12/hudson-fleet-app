@@ -28,7 +28,36 @@ pub fn from_log(log: &str, max: usize) -> Vec<Event> {
                 out.push(Event { kind, text, ok, at: at.clone() });
             }
         };
+        // Antigravity(agy -p --output-format stream-json): init · step_update · result
+        if let Some(ev) = v["event"].as_str() {
+            match ev {
+                "init" => push(&mut out, "start", format!("세션 시작, 모델 {}", v["init"]["model"].as_str().unwrap_or("?")), None),
+                "step_update" if v["step_update"]["state"] == "DONE" => {
+                    let st = &v["step_update"];
+                    let kind = st["step_type"].as_str().unwrap_or("");
+                    if !matches!(kind, "user_input" | "agent_response" | "") {
+                        let what = [st["name"].as_str(), st["tool_name"].as_str(), st["command"].as_str(), st["path"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                        push(&mut out, "tool", cut(&format!("{kind} {what}").trim().to_string(), 400), None);
+                    }
+                }
+                "result" => push(&mut out, "result", s(&v["result"]["response"]), Some(v["result"]["status"].as_str() == Some("SUCCESS"))),
+                _ => {}
+            }
+            continue;
+        }
         match v["type"].as_str().unwrap_or("") {
+            // Codex(codex exec --json): 마지막 답·명령·오류
+            "item.completed" => {
+                let it = &v["item"];
+                match it["type"].as_str().unwrap_or("") {
+                    "agent_message" => push(&mut out, "text", s(&it["text"]), None),
+                    "command_execution" => push(&mut out, "tool", cut(&format!("명령 {}", s(&it["command"])), 400), it["exit_code"].as_i64().map(|c| c == 0)),
+                    "file_change" => push(&mut out, "tool", cut(&format!("파일 {}", it["changes"]), 400), None),
+                    "mcp_tool_call" => push(&mut out, "tool", format!("{} {}", s(&it["server"]), s(&it["tool"])), None),
+                    _ => {}
+                }
+            }
+            "turn.failed" | "error" => push(&mut out, "stderr", s(&v["error"]["message"]).to_string() + &s(&v["message"]), None),
             "fleet" => push(&mut out, "fleet", s(&v["text"]), None),
             // 권한이 없어 막힌 도구 (실행기가 결과 줄의 permission_denials 로 남긴 것)
             "denied" => {

@@ -133,6 +133,9 @@ pub struct Launch {
     pub called: bool,
     /// 이 실행에만 줄 Claude Code 설정 (JSON, `--settings`). 맡긴 일·구조도는 샌드박스 울타리(`fence`)를 준다
     pub settings: Option<String>,
+    /// 돌릴 에이전트: 없으면 Claude Code(`claude -p`). "codex" 면 `codex exec` (읽기만 샌드박스), "agy" 면 Antigravity `agy -p` (계획 모드, 고치지 않음).
+    /// 구조도 그리기처럼 읽기만 하는 일에 쓴다 (허용 도구·결과물·이어 가기는 Claude Code 만)
+    pub agent: Option<String>,
 }
 
 enum Outcome {
@@ -312,7 +315,12 @@ impl Runner {
         let with_spent = |f: Finish, spent: Option<f64>| Finish { cost_usd: sum_cost(spent, f.cost_usd), ..f };
         for n in 1..=tries {
             self.db.set_attempt(id, n);
-            note(log, format!("시도 {n}/{tries}: {} 에서 claude -p 시작", job.folder));
+            let how = match launch.agent.as_deref() {
+                Some("codex") => "codex exec",
+                Some("agy") => "agy -p",
+                _ => "claude -p",
+            };
+            note(log, format!("시도 {n}/{tries}: {} 에서 {how} 시작", job.folder));
             if let Some(sid) = &launch.resume {
                 note(log, if launch.called { format!("부른 세션의 대화를 이어서 시작 (세션 {sid})") } else { format!("앞 단계 대화를 이어서 시작 (세션 {sid})") });
             }
@@ -350,6 +358,10 @@ impl Runner {
     }
 
     async fn claude(&self, id: i64, job: &Job, launch: &Launch, log: &Log, stop: &Notify) -> Outcome {
+        let agent = launch.agent.as_deref().unwrap_or("claude");
+        if agent != "claude" {
+            return self.other_agent(agent, id, job, launch, log, stop).await;
+        }
         let mut cmd = Command::new(&self.claude);
         cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
         if let Some(sid) = &launch.resume {
@@ -406,7 +418,7 @@ impl Runner {
                 list.join("\n")
             ));
         }
-        let outcome = self.watch(id, job, &prompt, log, stop, &mut child).await;
+        let outcome = self.watch(id, job, &prompt, log, stop, &mut child, "claude").await;
         if let Some(pid) = pid {
             signal_group(pid, libc::SIGTERM); // 에이전트가 뒤에 띄워 두고 간 명령 정리
             self.pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
@@ -414,8 +426,71 @@ impl Runner {
         outcome
     }
 
-    /// 띄운 claude 의 출력을 받아 적고, 끝나거나 시간이 넘거나 멈출 때까지 기다린다.
-    async fn watch(&self, id: i64, job: &Job, prompt: &str, log: &Log, stop: &Notify, child: &mut Child) -> Outcome {
+    /// Codex·Antigravity 로 한 번 돌린다 (읽기만): 마지막 답을 결과로
+    async fn other_agent(&self, agent: &str, id: i64, job: &Job, launch: &Launch, log: &Log, stop: &Notify) -> Outcome {
+        let prompt = format!("{}{}", launch.preface.as_deref().unwrap_or(""), job.prompt);
+        let some = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let (program, mut cmd) = match agent {
+            "codex" => {
+                let mut c = Command::new("codex");
+                // 지시문은 표준 입력으로 (-), 읽기만 샌드박스, 기록을 남기지 않음
+                c.args(["exec", "--json", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-C", &job.folder]);
+                if let Some(m) = some(&job.model) {
+                    c.args(["-m", &m]);
+                }
+                if let Some(e) = some(&job.effort) {
+                    c.args(["-c", &format!("model_reasoning_effort=\"{e}\"")]);
+                }
+                c.arg("-");
+                c.stdin(Stdio::piped());
+                ("codex", c)
+            }
+            "agy" => {
+                let mut c = Command::new("agy");
+                // 지시문은 인자로만 받는다 (= 로 붙여 '-' 로 시작해도 옵션으로 읽히지 않게). 계획 모드라 고치지 않는다 (고치려 하면 계획만 남김).
+                // 묻지 못하는 실행에서 허락 목록에 없는 명령을 쓰면 답이 비어 끝나므로 쓸 명령을 지시문에 적어 준다
+                let rule = format!("\n\n[명령]\n터미널 명령은 {} 만 쓴다. 그 밖의 명령은 막혀 답이 비어 버리니 쓰지 말고, 파일을 읽고 찾는 도구로 대신한다.", AGY_READ_COMMANDS.join(", "));
+                c.arg(format!("--print={prompt}{rule}"));
+                c.args(["--output-format", "stream-json", "--mode", "plan"]);
+                if let Some(m) = some(&job.model) {
+                    c.args(["--model", &m]);
+                }
+                // 묻지 못하는 실행이라 읽기 명령만 허락하고(그 밖은 막힘), 비밀 폴더(~/.ssh·앱 기록 폴더 등)는 읽지 못하게
+                let home = crate::job::home();
+                let deny: Vec<String> = crate::fence::secret_paths(&home, &self.data).into_iter().map(|p| format!("read_file({p})")).collect();
+                let allow: Vec<String> = AGY_READ_COMMANDS.iter().map(|c| format!("command({c})")).chain([format!("read_file({})", job.folder)]).collect();
+                c.args(["--settings", &json!({ "permissions": { "allow": allow, "deny": deny } }).to_string()]);
+                c.stdin(Stdio::null());
+                ("agy", c)
+            }
+            other => return Outcome::Exited(format!("모르는 에이전트예요: {other}")),
+        };
+        cmd.current_dir(&job.folder).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        for k in SESSION_VARS {
+            cmd.env_remove(k);
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Outcome::Exited(format!("{program} 를 실행하지 못함: {e}")),
+        };
+        let pid = child.id();
+        if let Some(pid) = pid {
+            self.pids.lock().unwrap_or_else(|e| e.into_inner()).insert(id, pid);
+        }
+        let outcome = self.watch(id, job, &prompt, log, stop, &mut child, agent).await;
+        if let Some(pid) = pid {
+            signal_group(pid, libc::SIGTERM);
+            self.pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        }
+        outcome
+    }
+
+    /// 띄운 에이전트의 출력을 받아 적고, 끝나거나 시간이 넘거나 멈출 때까지 기다린다.
+    /// claude: stream-json 의 result, codex: exec --json 의 마지막 agent_message 와 turn.completed, agy: stream-json 의 result
+    #[allow(clippy::too_many_arguments)]
+    async fn watch(&self, id: i64, job: &Job, prompt: &str, log: &Log, stop: &Notify, child: &mut Child, agent: &str) -> Outcome {
         if let Some(mut stdin) = child.stdin.take() {
             let prompt = prompt.to_string();
             tokio::spawn(async move {
@@ -435,12 +510,42 @@ impl Runner {
                 }
             });
         }
-        let (db, out_log, folder) = (self.db.clone(), log.clone(), job.folder.clone());
+        let (db, out_log, folder, agent) = (self.db.clone(), log.clone(), job.folder.clone(), agent.to_string());
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             let mut done = None;
+            // codex: 마지막 답 (agent_message)
+            let mut last_text: Option<String> = None;
             while let Ok(Some(line)) = lines.next_line().await {
                 let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| json!({ "type": "stdout", "text": line }));
+                if agent == "codex" {
+                    match v["type"].as_str() {
+                        Some("item.completed") if v["item"]["type"] == "agent_message" => last_text = v["item"]["text"].as_str().map(String::from),
+                        Some("turn.completed") => done = Some((last_text.clone(), false, None)),
+                        Some("turn.failed") | Some("error") => {
+                            let msg = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("Codex 가 오류로 끝남").to_string();
+                            done = Some((Some(msg), true, None));
+                        }
+                        _ => {}
+                    }
+                    write(&out_log, &v);
+                    continue;
+                }
+                if agent == "agy" {
+                    if v["event"] == "result" {
+                        let r = &v["result"];
+                        let text = r["response"].as_str().unwrap_or("").trim().to_string();
+                        // 허락 목록에 없는 것을 쓰려다 막혀 답이 비었으면 무엇이 막혔는지 실패 이유로
+                        let denied: Vec<String> = r["denied_actions"].as_array().into_iter().flatten().map(|d| d["display_name"].as_str().or(d["target"].as_str()).or(d["action"].as_str()).unwrap_or("?").to_string()).collect();
+                        done = Some(if text.is_empty() && !denied.is_empty() {
+                            (Some(format!("Antigravity 가 허락 목록에 없는 것을 쓰려다 막혀 답이 비었어요: {}", denied.join(", "))), true, None)
+                        } else {
+                            (Some(text).filter(|t| !t.is_empty()), r["status"].as_str() != Some("SUCCESS"), None)
+                        });
+                    }
+                    write(&out_log, &v);
+                    continue;
+                }
                 match v["type"].as_str() {
                     Some("system") if v["subtype"] == "init" => {
                         if let Some(sid) = v["session_id"].as_str() {
@@ -490,11 +595,17 @@ impl Runner {
             Ended::Exit(status) => match (reader.await.ok().flatten(), status) {
                 (Some((result, is_error, cost)), _) => Outcome::Done { result, is_error, cost },
                 (None, Ok(s)) => Outcome::Exited(format!("결과 없이 끝남 ({s})")),
-                (None, Err(e)) => Outcome::Exited(format!("claude 를 기다리지 못함: {e}")),
+                (None, Err(e)) => Outcome::Exited(format!("에이전트를 기다리지 못함: {e}")),
             },
         }
     }
 }
+
+/// Antigravity 로 읽기만 하는 실행에서 묻지 않고 쓸 명령 (계획 모드라 파일을 바꾸지 않는다)
+const AGY_READ_COMMANDS: &[&str] = &[
+    "git log", "git ls-files", "git show", "git status", "git diff", "git rev-parse", "git branch",
+    "ls", "find", "cat", "head", "tail", "grep", "rg", "wc", "tree", "file", "pwd",
+];
 
 /// claude 결과의 permission_denials → [{tool, target, rule}] (rule: Job 의 허용 도구에 넣으면 되는 규칙)
 pub fn denial_items(list: &Value, folder: &str) -> Vec<Value> {

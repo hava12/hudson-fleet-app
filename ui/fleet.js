@@ -597,8 +597,30 @@ window.HFViews = (() => {
     return host
   }
 
+  // 구조도에 쓸 모델: Claude Code·Codex·Antigravity 모델 전부 (깔리지 않은 에이전트는 고를 수 없게). 값은 Claude 는 "sonnet" 처럼, 나머지는 "codex:모델"·"agy:모델"
+  let mapAgents = null
+  const MAP_CLAUDE = ['sonnet', 'opus', 'haiku', 'fable']
+  function mapModelGroups() {
+    const a = mapAgents || []
+    const claude = a.find((x) => x.id === 'claude')
+    const cms = (claude?.models || []).filter((m) => MAP_CLAUDE.includes(m.id))
+    const groups = [{ name: 'Claude Code', ok: true, opts: (cms.length ? cms : [{ id: 'sonnet', name: 'Sonnet' }, { id: 'opus', name: 'Opus' }]).map((m) => [m.id, m.id === 'opus' ? 'Opus (꼼꼼, 비쌈)' : m.name]) }]
+    for (const id of ['codex', 'agy']) {
+      const x = a.find((y) => y.id === id)
+      if (x?.models?.length) groups.push({ name: x.name, ok: !!x.ok, opts: x.models.map((m) => [`${id}:${m.id}`, m.name]) })
+    }
+    return groups
+  }
+  const mapModelName = (spec) => {
+    for (const g of mapModelGroups()) for (const [v, n] of g.opts) if (v === spec) return g.name === 'Claude Code' ? n.replace(/ \(.*\)$/, '') : `${g.name} ${n}`
+    if (!spec) return 'Sonnet'
+    const [ag, m] = spec.includes(':') ? spec.split(/:(.*)/s) : ['claude', spec]
+    return ag === 'claude' ? m.replace(/^./, (c) => c.toUpperCase()) : `${ag === 'agy' ? 'Antigravity' : ag === 'codex' ? 'Codex' : ag} ${m}`
+  }
+
   async function loadMap(pid, host = pst.mapHost[pid]) {
     if (!host) return
+    if (!mapAgents) mapAgents = await loadAgents().catch(() => [])
     let m
     try { m = await HF.api(`/api/project-map?id=${pid}`) } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)); return }
     pst.maps[pid] = m
@@ -652,7 +674,7 @@ window.HFViews = (() => {
       ? (sec.running ? ['점검하는 중… ', h('a', { href: `#run-${sec.running.run_id}` }, '진행 기록 보기')]
         : chk ? `${when(chk.created_at)}에 점검 · ${chk.model === 'opus' ? 'Opus' : 'Sonnet'} · ${chk.findings.length ? ['high', 'medium', 'low'].filter(sevCount).map((k) => `${SEV[k]} ${sevCount(k)}`).join(' · ') : '찾은 문제 없음'}` : '아직 점검하지 않았어요')
       : (m.running ? ['그리는 중… ', h('a', { href: `#run-${m.running.run_id}` }, '진행 기록 보기')]
-        : mm ? `${when(mm.created_at)}에 그림 · ${mm.model === 'opus' ? 'Opus' : 'Sonnet'}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요')
+        : mm ? `${when(mm.created_at)}에 그림 · ${mapModelName(mm.model)}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요')
     const action = isSec
       ? h('button', { class: 'btn sm', type: 'button', disabled: !!sec.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => checkSecurity(pid) }, sec.running ? '점검하는 중…' : chk ? '다시 점검' : '보안 점검')
       : h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')
@@ -668,8 +690,9 @@ window.HFViews = (() => {
         h('nav', { class: 'vtabs', role: 'tablist', 'aria-label': '구조도' }, tabs.map(([k, v]) =>
           h('button', { type: 'button', role: 'tab', class: `${ui.tab === k ? 'on' : ''}${k === 'sec' && high ? ' hot' : ''}`, 'aria-selected': ui.tab === k ? 'true' : 'false', onclick: () => { ui.tab = k; store.set('maptab', k); again() } }, v))),
         h('span', { class: 'sub grow' }, status),
-        h('select', { 'aria-label': '쓸 모델', disabled: !!running, onchange: (e) => { ui.model = e.target.value; ui.modelSet = true } },
-          (m.models || ['sonnet']).map((x) => h('option', { value: x, selected: ui.model === x }, x === 'opus' ? 'Opus (꼼꼼, 비쌈)' : 'Sonnet'))),
+        h('select', { 'aria-label': '쓸 모델', class: 'mmodel', disabled: !!running, onchange: (e) => { ui.model = e.target.value; ui.modelSet = true } },
+          mapModelGroups().map((g) => h('optgroup', { label: g.ok ? g.name : `${g.name} (설치 안 됨)` },
+            g.opts.map(([v, n]) => h('option', { value: v, selected: ui.model === v, disabled: !g.ok || null }, n))))),
         action),
       failed ? h('p', { class: 'merr' }, `지난번 ${isSec ? '점검' : '그리기'}가 실패했어요: ${failed.error || ''} `, failed.run_id ? h('a', { href: `#run-${failed.run_id}` }, '진행 기록') : null) : null,
     ]

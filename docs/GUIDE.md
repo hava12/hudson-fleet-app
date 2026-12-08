@@ -427,7 +427,7 @@ job = "summarize"
 | `GET /api/board?days=7` | Tasks 칸반: 남은 일·중단은 모두, 완료·반려는 최근 days 일 `{days, since, tasks: [{…, brief, col, live, asg_id, asg_state, asg_result, req_sid, req_bg, req_live}]}` (col: todo · doing · review · stopped · done) |
 | `GET /api/usage?fresh=` | 남은 사용량 `{claude: {ok, plan, limits: [{label, used, resets}], note?}, codex: {ok, plan, limits: [{label, used, resets_at}]} \| null, antigravity: {ok, limits: [{label, used, resets_at}]} \| null, at}` (3분 기억, fresh=1 이면 다시 읽음) |
 | `GET /api/project-map?id=` | 프로젝트 구조도 `{project: {folder, effective}, map: {plan, dev, status, tasks, new, gone, since, model, created_at, run_id} \| null, running, failed, models}` (status: 상자 id → done·doing·todo·stopped·none) |
-| `POST /api/project-map` `{id, model?, kind?}` | 구조도 그리기 시작 → `{id, run_id}` (model: sonnet·opus, kind: security 면 보안 점검). 코드 폴더가 없거나 도는 중이면 422. `GET` 의 `security: {check: {id, summary, checked, findings: [{id, title, severity, category, comp, files, why, fix, task?}]}, running, failed}` |
+| `POST /api/project-map` `{id, model?, kind?}` | 구조도 그리기 시작 → `{id, run_id}` (model: Claude 는 sonnet·opus·haiku·fable, Codex 는 `codex:<모델>`(codex exec, 읽기만 샌드박스), Antigravity 는 `agy:<모델>`(agy -p 계획 모드, 읽기 명령만 허락·비밀 폴더 막음), kind: security 면 보안 점검). 코드 폴더가 없거나 도는 중이면 422. `GET` 의 `security: {check: {id, summary, checked, findings: [{id, title, severity, category, comp, files, why, fix, task?}]}, running, failed}` |
 | `POST /api/project-map/task` `{id, check, finding}` | 보안 점검의 문제 하나를 그 프로젝트의 남은 일로 → `{task}` (이미 남겼으면 그 번호) |
 | `POST /api/project` `{id, folder}` | 프로젝트 코드 폴더 바꾸기 (절대 경로, 비우면 지움) |
 | `GET /api/sessions` | Sessions 탭 목록: 열린 세션 먼저, 그 아래 대화 기록이 남은 최근 세션 `[{sid, title, cwd, live, group, kind, app, last}]` |

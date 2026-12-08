@@ -1475,3 +1475,5 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 /* 기기 고르기: 다른 기기 터미널 보기만 */
 .sterm.speer { display: flex; flex-direction: column; }
 .speerx { flex: 1; min-height: 0; overflow: hidden; }
+/* 구조도 그리기의 모델 고르기 (Claude·Codex·Antigravity 이름이 길다) */
+.mmodel { max-width: 240px; }

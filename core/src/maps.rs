@@ -48,7 +48,19 @@ const DENY: &[&str] = &[
     "mcp__hudson-fleet",
 ];
 
-pub const MODELS: &[&str] = &["sonnet", "opus"];
+pub const MODELS: &[&str] = &["sonnet", "opus", "haiku", "fable"];
+
+/// 고른 모델 값 → (에이전트, 모델). Claude Code 는 "sonnet"·"opus" … 그대로, Codex 는 "codex:<모델>", Antigravity 는 "agy:<모델>".
+/// 모르는 값이면 Claude Sonnet
+pub fn model_spec(spec: Option<&str>) -> (&'static str, String) {
+    let ok_id = |m: &str| !m.is_empty() && m.len() <= 80 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    match spec.map(str::trim).and_then(|s| s.split_once(':')) {
+        Some(("codex", m)) if ok_id(m) => ("codex", m.to_string()),
+        Some(("agy", m)) if ok_id(m) => ("agy", m.to_string()),
+        Some(("claude", m)) if MODELS.contains(&m) => ("claude", m.to_string()),
+        _ => ("claude", spec.map(str::trim).filter(|m| MODELS.contains(m)).unwrap_or("sonnet").to_string()),
+    }
+}
 
 // 개수·길이 제한 (화면에 들어가게)
 const MAX_GROUPS: usize = 10;
@@ -735,7 +747,9 @@ impl Maps {
         if busy.iter().any(|r| r["run_id"].as_i64().and_then(|id| self.db.get(id)).is_some_and(|run| run.status == "running")) {
             return Err(if kind == "security" { "이미 점검하는 중이에요" } else { "이미 그리는 중이에요" }.into());
         }
-        let model = model.filter(|m| MODELS.contains(m)).unwrap_or("sonnet").to_string();
+        let (agent, model_id) = model_spec(model);
+        // 그림에 남길 모델 값 (화면이 이름을 보인다): Claude 는 그대로, 나머지는 "에이전트:모델"
+        let model = if agent == "claude" { model_id.clone() } else { format!("{agent}:{model_id}") };
         let prev = self.latest(project, None).map(|(_, m)| m);
         let name = history["project"]["name"].as_str().unwrap_or("").to_string();
         let (job_id, job_name, job_prompt) = if kind == "security" {
@@ -752,8 +766,9 @@ impl Maps {
             check: None,
             tools: TOOLS.iter().map(|s| s.to_string()).collect(),
             deny: DENY.iter().map(|s| s.to_string()).chain(crate::fence::deny_reads(&crate::job::home(), self.runner.data_dir())).collect(),
-            model: Some(model.clone()),
-            effort: Some("medium".into()),
+            model: Some(model_id.clone()),
+            // Antigravity 는 모델 이름에 생각 깊이가 들어 있다
+            effort: if agent == "agy" { None } else { Some("medium".into()) },
             session: None,
             timeout_secs: 20 * 60,
             retry: 0,
@@ -762,7 +777,8 @@ impl Maps {
         };
         // 읽기만: 샌드박스로 어디에도 쓰지 못하게, 비밀 폴더는 읽지 못하게
         let fence = crate::fence::read_only(Path::new(&folder), &crate::job::home(), self.runner.data_dir());
-        let run_id = self.runner.start_with(job, Launch { settings: Some(fence), ..Launch::default() })?;
+        let launch = if agent == "claude" { Launch { settings: Some(fence), ..Launch::default() } } else { Launch { agent: Some(agent.to_string()), ..Launch::default() } };
+        let run_id = self.runner.start_with(job, launch)?;
         let c = self.db.conn();
         c.execute(
             "INSERT INTO project_maps (project_id, run_id, state, model, folder, created_at, updated_at, kind) VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?5, ?6)",
@@ -1042,6 +1058,19 @@ impl Maps {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reads_model_choices() {
+        assert_eq!(model_spec(None), ("claude", "sonnet".to_string()));
+        assert_eq!(model_spec(Some("opus")), ("claude", "opus".to_string()));
+        assert_eq!(model_spec(Some("haiku")), ("claude", "haiku".to_string()));
+        assert_eq!(model_spec(Some("codex:gpt-6.2-sol")), ("codex", "gpt-6.2-sol".to_string()));
+        assert_eq!(model_spec(Some("agy:gemini-4-hydrogen-high")), ("agy", "gemini-4-hydrogen-high".to_string()));
+        assert_eq!(model_spec(Some("agy:--bad")), ("claude", "sonnet".to_string()), "옵션처럼 보이는 모델은 받지 않는다");
+        assert_eq!(model_spec(Some("codex:a b")), ("claude", "sonnet".to_string()));
+        assert_eq!(model_spec(Some("gpt-x")), ("claude", "sonnet".to_string()));
+    }
+
     use super::*;
     use std::time::Duration;
 
