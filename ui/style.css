@@ -1585,3 +1585,13 @@ svg.erd { display: block; }
 .sysd.focus .snode:not(.hl) { opacity: .35; }
 svg.sysd { display: block; }
 .slegend svg { flex: none; }
+/* 확인 창의 여러 개 고르기·켜고 끄기 */
+.ask-checks { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: #fff; }
+.ask-check { display: flex; gap: 8px; align-items: flex-start; font-size: 13.5px; padding: 3px 0; cursor: pointer; }
+.ask-check input { margin-top: 3px; }
+.ask-check span { display: flex; flex-direction: column; min-width: 0; }
+.ask-checkline { display: flex; gap: 8px; align-items: center; font-size: 13.5px; cursor: pointer; }
+/* 프리셋 목록의 하위 */
+.psubs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 3px; }
+/* 세션 목록: 하위의 하위 들여 쓰기 */
+.sitem.shelper[style*="--depth"] { margin-left: calc(var(--depth) * 16px + 2px); }

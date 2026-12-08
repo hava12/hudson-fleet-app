@@ -9,11 +9,18 @@
 //!   Claude Code 도우미는 대화 기록에서 그 부탁 글 뒤의 Claude 답. 쉬는 중은 Codex 는 화면, Claude Code 는 Claude Code 가 알려 준 상태로 본다.
 //! - Codex 가 부르는 쪽일 수도 있다: 앱이 띄운 Codex 에는 도우미 도구가 붙는다 (lib.rs codex_mcp_args).
 //! - 서로를 기다리게 되는 부탁(A 가 B 를 기다리는데 B 가 A 에게 부탁)은 받지 않는다.
+//!
+//! 하위 프리셋 계층 (core/src/preset.rs): 하위 프리셋이 있는 프리셋으로 띄운 세션에는 그 하위들이 도우미 연결(auto)로 저절로 붙는다.
+//! - 부탁이 오면 그 하위 프리셋으로 세션을 띄운다. 보이는 세션이면 앱 터미널(작업 공간이면 저장소 복사본), 띄운 세션에도 그 프리셋의
+//!   하위가 붙는다 (단계 +1, 4단계까지). 뒤에서면 Job 처럼 화면 없이 돌리고(runner) 마지막 답을 돌려준다.
+//! - 정리(tree_tick, 5초마다): 부탁한 세션이 끝나면 그 아래 보이는 하위 세션을 닫고(아래로 이어서 닫힘),
+//!   하위 세션이 할 일 없이 10분 쉬면 닫는다. 연결은 남아 다음 부탁 때 새로 띄운다.
 
 use super::{AppState, TermStartBody, busy_on_screen, codex_thread, menu_on_screen, open_term, term_group, which};
 use fleet_core::term::TermInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +29,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const ASK_TIMEOUT: i64 = 30 * 60;
 /// 띄운 도우미가 입력을 받을 때까지 길어야 (초)
 const START_TIMEOUT: i64 = 120;
+/// 계층으로 띄운 하위 세션이 할 일 없이 이만큼 쉬면 닫는다 (초). 시험은 HUDSON_FLEET_TREE_IDLE 로 줄인다
+fn idle_close() -> i64 {
+    std::env::var("HUDSON_FLEET_TREE_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(10 * 60)
+}
+/// 앱이 켜진 뒤 이만큼은 계층 정리를 하지 않는다 (터미널이 다시 열리는 중). 시험은 HUDSON_FLEET_TREE_GRACE 로 줄인다
+fn tree_grace() -> i64 {
+    std::env::var("HUDSON_FLEET_TREE_GRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(90)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Link {
@@ -36,6 +51,16 @@ pub struct Link {
     /// 도우미가 꺼져 있을 때 띄울 프리셋 id
     #[serde(default)]
     pub preset: Option<String>,
+    /// 하위 프리셋 계층으로 저절로 붙은 연결 (사람이 이은 것이 아님)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// 부탁하는 세션의 단계 (1 = 사람이 띄운 세션). 사람이 이은 연결은 0
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub level: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,6 +81,8 @@ pub struct Ask {
     /// 도우미가 만든 그림 파일 (Codex 가 저장한 자리)
     pub images: Vec<String>,
     pub error: Option<String>,
+    /// 뒤에서 도는 하위면 그 실행 번호 (Job 화면 #run-번호)
+    pub run: Option<i64>,
     /// 화면이 쉬는 중으로 이어서 본 횟수
     #[serde(skip)]
     calm: u32,
@@ -74,6 +101,10 @@ pub struct Helpers {
     file: PathBuf,
     asks: Mutex<Vec<Ask>>,
     seq: AtomicU64,
+    /// 계층 하위 세션이 마지막으로 바빴던 때 (쉬면 닫기)
+    active_at: Mutex<HashMap<String, i64>>,
+    /// 처음 정리한 때 (앱이 켜진 직후에는 터미널이 다시 열리는 중이라 닫지 않는다)
+    born: i64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -106,7 +137,7 @@ fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<Strin
 
 impl Helpers {
     pub fn new(data_dir: &std::path::Path) -> Self {
-        Self { file: data_dir.join("helpers.json"), asks: Mutex::default(), seq: AtomicU64::new(1) }
+        Self { file: data_dir.join("helpers.json"), asks: Mutex::default(), seq: AtomicU64::new(1), active_at: Mutex::default(), born: now() }
     }
 
     pub fn links(&self) -> Vec<Link> {
@@ -132,7 +163,32 @@ impl Helpers {
             }
             None => {
                 let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, auto: false, level: 0 });
+                id
+            }
+        };
+        self.write(&all)?;
+        Ok(id)
+    }
+
+    /// 하위 프리셋 계층의 연결: owner 세션(단계 level)에 하위 프리셋을 역할로 붙인다. 사람이 같은 역할 이름으로 이어 둔 연결은 그대로 둔다 → id
+    pub fn link_auto(&self, owner: &str, role: &str, preset: &str, level: u8) -> Result<String, String> {
+        let role: String = role.trim().chars().take(40).collect();
+        let (role, _, preset) = check_link(owner, &role, None, Some(preset.to_string()))?;
+        let mut all = self.links();
+        let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role) {
+            Some(l) if !l.auto => return Ok(l.id.clone()),
+            Some(l) => {
+                if l.preset != preset {
+                    l.sid = None;
+                }
+                l.preset = preset;
+                l.level = level;
+                l.id.clone()
+            }
+            None => {
+                let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset, auto: true, level });
                 id
             }
         };
@@ -212,6 +268,7 @@ impl Helpers {
             answer: None,
             images: Vec::new(),
             error: None,
+            run: None,
             calm: 0,
             launched: None,
         });
@@ -236,6 +293,7 @@ impl Helpers {
             answer: None,
             images: Vec::new(),
             error: None,
+            run: None,
             calm: 0,
             launched: None,
         };
@@ -278,6 +336,10 @@ impl Helpers {
         let a = g.iter_mut().find(|a| a.id == id).ok_or("그런 부탁이 없어요")?;
         if !a.active() {
             return Ok(());
+        }
+        // 뒤에서 도는 하위면 그 실행을 멈춘다
+        if let Some(run) = a.run {
+            st.runner.stop(run);
         }
         // 보낸 부탁이면 도우미의 일을 멈춘다 (Esc)
         if a.sent.is_some()
@@ -348,7 +410,9 @@ fn helper_ready(st: &AppState, t: &TermInfo, screen: &str) -> bool {
 fn claude_input_empty(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let Some(prompt) = lines.iter().rev().take(8).find(|l| l.trim_start().starts_with('❯')) else { return false };
-    prompt.trim_start().trim_start_matches('❯').trim().is_empty() || lines.iter().rev().take(4).any(|l| l.contains("for shortcuts"))
+    let typed = prompt.trim_start().trim_start_matches('❯').trim();
+    // 빈 입력창에 흐리게 보이는 예시 글 (Try "…"): 권한 모드가 켜져 있으면 아래 안내가 "for shortcuts" 대신 모드 이름이라 이것으로 본다
+    typed.is_empty() || typed.starts_with("Try \"") || lines.iter().rev().take(4).any(|l| l.contains("for shortcuts"))
 }
 
 /// 도우미가 일하는 중인가 (Codex 는 화면의 일하는 중 줄, Claude Code 는 그 줄이나 Claude Code 가 알려 준 상태)
@@ -366,6 +430,12 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     let Some(link) = st.helpers.links().into_iter().find(|l| l.id == a.link) else {
         return fail(a, "도우미 연결이 없어졌어요");
     };
+    if link.auto
+        && let Some(p) = link.preset.as_deref().and_then(|id| st.presets.list().into_iter().find(|x| x.id == id))
+        && p.background()
+    {
+        return step_background(st, a, &link, &p);
+    }
     // 보내기 전에는 지금 연결된 도우미(사람이 그 사이 다시 연결했을 수 있음), 보낸 뒤에는 보낸 그 도우미
     let pick = if a.sent.is_none() { link.sid.clone().or(a.helper.clone()) } else { a.helper.clone() };
     let term: Option<TermInfo> = pick.and_then(|s| st.terms.by_sid(&s)).filter(|t| t.alive);
@@ -527,15 +597,127 @@ fn collect(st: &AppState, t: &TermInfo, sent: i64) -> Option<(String, Vec<String
     Some((answer, images))
 }
 
-/// 꺼져 있는 도우미를 프리셋으로 띄운다 (부탁한 세션의 폴더에서) → 도우미 세션 id
+/// 부탁한 세션의 폴더
+fn owner_folder(st: &AppState, owner: &str) -> Result<String, String> {
+    st.terms.by_sid(owner).map(|t| t.folder).or_else(|| st.live.cwd_of(owner)).ok_or_else(|| "부탁한 세션의 폴더를 찾지 못했어요".to_string())
+}
+
+/// 하위 프리셋 계층: owner 세션(단계 level)에 그 프리셋의 하위들을 도우미로 붙인다 (4단계까지) → 붙인 수
+pub fn attach_subs(st: &AppState, owner: &str, preset: &str, level: u8) -> usize {
+    if level as usize >= fleet_core::preset::MAX_LEVELS {
+        return 0;
+    }
+    let all = st.presets.list();
+    let Some(p) = all.iter().find(|x| x.id == preset) else { return 0 };
+    p.subs.iter().filter_map(|id| all.iter().find(|x| &x.id == id)).filter(|sp| st.helpers.link_auto(owner, &sp.name, &sp.id, level).is_ok()).count()
+}
+
+/// 뒤에서 도는 하위: Job 처럼 화면 없이 돌리고 마지막 답을 돌려준다 (Claude 는 프리셋의 도구로, Codex·Antigravity 는 읽기만)
+fn step_background(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Preset) -> Ask {
+    let Some(id) = a.run else {
+        let folder = match owner_folder(st, &link.owner) {
+            Ok(f) => f,
+            Err(e) => return fail(a, &e),
+        };
+        let mut tools = p.tools.clone();
+        // 권한 모드를 화면 없는 실행의 허용 도구로 옮긴다 (물어볼 사람이 없다)
+        let edits = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+        match p.mode.as_deref() {
+            Some("acceptEdits") | Some("auto") => tools.extend(edits.iter().map(|s| s.to_string())),
+            Some("bypassPermissions") => tools.extend(edits.iter().chain(["Bash"].iter()).map(|s| s.to_string())),
+            _ => {}
+        }
+        let role_line = if p.desc.is_empty() { format!("당신은 \"{}\" 역할이에요.", link.role) } else { format!("당신은 \"{}\" 역할이에요: {}", link.role, p.desc) };
+        let job = fleet_core::job::Job {
+            id: format!("sub-{}", link.id),
+            file: String::new(),
+            name: fleet_core::records::cut(&format!("하위 일: {} ← {}", link.role, a.owner_title), 80),
+            folder,
+            prompt: format!("[{} 세션의 부탁] {}\n\n{role_line} 화면 없이 돌고 있어 사람에게 물을 수 없어요. 일을 마치면 결과를 마지막 답으로 정리해 주세요.", a.owner_title, a.message),
+            check: None,
+            tools,
+            deny: p.deny.clone(),
+            model: p.model.clone(),
+            effort: if p.agent == "agy" { None } else { p.effort.clone() },
+            session: None,
+            timeout_secs: ASK_TIMEOUT as u64,
+            retry: 0,
+            artifacts: Vec::new(),
+            schedule: None,
+        };
+        let launch = if p.agent == "claude" { fleet_core::runner::Launch::default() } else { fleet_core::runner::Launch { agent: Some(p.agent.clone()), ..Default::default() } };
+        return match st.runner.start_with(job, launch) {
+            Ok(id) => {
+                a.run = Some(id);
+                a.sent = Some(now());
+                a.status = "working";
+                a
+            }
+            Err(e) => fail(a, &format!("뒤에서 돌리지 못했어요: {e}")),
+        };
+    };
+    let Some(run) = st.db.get(id) else { return fail(a, "실행 기록이 없어졌어요") };
+    match run.status.as_str() {
+        "running" => {
+            a.status = "working";
+            a
+        }
+        "success" => {
+            let mut answer = run.result.clone().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "(하위가 글로 답하지 않았어요)".into());
+            if let Some(d) = run.denied.as_deref().filter(|d| !d.trim().is_empty() && d.trim() != "[]") {
+                answer.push_str(&format!("\n\n(권한 때문에 막힌 것: {})", fleet_core::records::cut(d, 400)));
+            }
+            a.answer = Some(fleet_core::records::cut(&answer, 8000));
+            a.status = "done";
+            a.done = Some(now());
+            a
+        }
+        "stopped" => fail(a, "뒤에서 돌던 하위 일이 멈췄어요"),
+        _ => fail(a, &format!("뒤에서 돌던 하위 일이 실패했어요: {}", run.error.clone().unwrap_or_default())),
+    }
+}
+
+/// 계층 정리 (5초마다): 부탁한 세션이 끝난 하위 세션은 닫고(아래로 이어서), 할 일 없이 10분 쉰 하위 세션도 닫는다
+pub fn tree_tick(st: &AppState) {
+    // 앱이 켜진 직후에는 터미널이 다시 열리는 중이라 기다린다
+    if now() - st.helpers.born < tree_grace() {
+        return;
+    }
+    let links: Vec<Link> = st.helpers.links().into_iter().filter(|l| l.auto && l.sid.is_some()).collect();
+    if links.is_empty() {
+        return;
+    }
+    let asks: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
+    let live: Vec<String> = super::live_agents(&st.live).iter().filter_map(|x| x["sessionId"].as_str().map(String::from)).collect();
+    let alive = |sid: &str| st.terms.by_sid(sid).is_some_and(|t| t.alive) || live.iter().any(|x| x == sid);
+    let mut seen = lock(&st.helpers.active_at);
+    for l in links {
+        let child = l.sid.clone().unwrap_or_default();
+        let Some(t) = st.terms.by_sid(&child).filter(|t| t.alive) else {
+            seen.remove(&child);
+            continue;
+        };
+        if !alive(&l.owner) {
+            let _ = st.terms.close(&t.id);
+            seen.remove(&child);
+            continue;
+        }
+        let busy = asks.iter().any(|a| a.helper.as_deref() == Some(child.as_str()) || a.owner == child) || term_group(st, &t) != "idle";
+        let at = seen.entry(child.clone()).or_insert_with(now);
+        if busy {
+            *at = now();
+        } else if now() - *at > idle_close() {
+            let _ = st.terms.close(&t.id);
+            seen.remove(&child);
+        }
+    }
+}
+
+/// 꺼져 있는 도우미를 프리셋으로 띄운다 (부탁한 세션의 폴더에서) → 도우미 세션 id.
+/// 계층 연결이면 그 프리셋의 작업 공간 설정을 따르고(저장소가 아니면 그냥 폴더에서), 띄운 세션에 그 프리셋의 하위를 붙인다
 fn launch(st: &AppState, link: &Link, preset: &str) -> Result<String, String> {
     let p = st.presets.list().into_iter().find(|p| p.id == preset).ok_or("연결한 프리셋이 없어요")?;
-    let folder = st
-        .terms
-        .by_sid(&link.owner)
-        .map(|t| t.folder)
-        .or_else(|| st.live.cwd_of(&link.owner))
-        .ok_or("부탁한 세션의 폴더를 찾지 못했어요")?;
+    let folder = owner_folder(st, &link.owner)?;
     let body = TermStartBody {
         folder: Some(folder),
         agent: Some(p.agent.clone()),
@@ -546,10 +728,18 @@ fn launch(st: &AppState, link: &Link, preset: &str) -> Result<String, String> {
         deny: p.deny.clone(),
         sandbox: p.sandbox.clone(),
         approval: p.approval.clone(),
+        workspace: link.auto && p.workspace,
         ..Default::default()
     };
-    let r = open_term(st, &body)?;
-    r["sid"].as_str().map(String::from).ok_or_else(|| "도우미 세션 id 를 받지 못했어요".into())
+    let r = match open_term(st, &body) {
+        Err(e) if body.workspace && e.contains("git 저장소") => open_term(st, &TermStartBody { workspace: false, ..body.clone() })?,
+        r => r?,
+    };
+    let sid = r["sid"].as_str().map(String::from).ok_or_else(|| "도우미 세션 id 를 받지 못했어요".to_string())?;
+    if link.auto {
+        attach_subs(st, &sid, &p.id, link.level.saturating_add(1));
+    }
+    Ok(sid)
 }
 
 /// 화면에 보일 도우미 정보: 이 세션의 연결과 한 부탁, 받은 부탁
@@ -570,10 +760,14 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => String::new(),
             };
             let group = t.map(|t| term_group(st, t)).unwrap_or("closed");
+            let pr = l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p));
             json!({
                 "id": l.id, "role": l.role, "sid": l.sid, "preset": l.preset,
-                "preset_name": l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p)).map(|x| x.name.clone()),
-                "alive": t.is_some(), "title": title, "group": group, "agent": t.map(|t| t.agent.clone()),
+                "preset_name": pr.map(|x| x.name.clone()),
+                "alive": t.is_some(), "title": title, "group": group, "agent": t.map(|t| t.agent.clone()).or_else(|| pr.map(|x| x.agent.clone())),
+                "auto": l.auto, "level": l.level, "desc": pr.map(|x| x.desc.clone()).unwrap_or_default(),
+                "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace),
+                "subs": pr.map(|x| x.subs.len()).unwrap_or(0),
             })
         })
         .collect();
@@ -586,7 +780,9 @@ pub fn view(st: &AppState, sid: &str) -> Value {
         "agy" => t.cmd.iter().any(|c| c.starts_with("HUDSON_FLEET_MCP_SID=")),
         _ => true,
     });
-    json!({ "links": links, "asks": asks, "incoming": incoming, "can_call": can_call })
+    // 이 세션이 계층으로 띄워진 하위면: 부탁한 세션·역할·단계
+    let parent = st.helpers.links().into_iter().find(|l| l.auto && l.sid.as_deref() == Some(sid)).map(|l| json!({ "sid": l.owner, "role": l.role, "level": l.level + 1 }));
+    json!({ "links": links, "asks": asks, "incoming": incoming, "can_call": can_call, "parent": parent })
 }
 
 #[cfg(test)]
@@ -628,6 +824,30 @@ mod tests {
     }
 
     #[test]
+    fn links_sub_presets_without_touching_manual_links() {
+        let dir = std::env::temp_dir().join(format!("fleet-helper-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Helpers::new(&dir);
+        let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
+        let manual = h.link(me, "리뷰", None, Some("p9".into())).unwrap();
+        let a = h.link_auto(me, "개발", "p2", 1).unwrap();
+        assert_eq!(h.link_auto(me, "리뷰", "p3", 1).unwrap(), manual, "사람이 이은 같은 역할은 그대로");
+        let l = |id: &str| h.links().into_iter().find(|l| l.id == id).unwrap();
+        assert_eq!((l(&a).auto, l(&a).level, l(&a).preset.as_deref()), (true, 1, Some("p2")));
+        assert_eq!((l(&manual).auto, l(&manual).preset.as_deref()), (false, Some("p9")));
+        // 다시 붙이면 같은 연결, 프리셋이 바뀌면 띄워 둔 세션은 놓는다
+        h.set_sid(&a, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(h.link_auto(me, "개발", "p2", 1).unwrap(), a);
+        assert!(l(&a).sid.is_some());
+        h.link_auto(me, "개발", "p4", 1).unwrap();
+        assert_eq!((l(&a).preset.as_deref(), l(&a).sid.as_deref()), (Some("p4"), None));
+        // 역할 이름은 40자로 자른다
+        let long = h.link_auto(me, &"가".repeat(60), "p5", 2).unwrap();
+        assert_eq!(l(&long).role.chars().count(), 40);
+    }
+
+    #[test]
     fn refuses_asks_that_would_wait_on_each_other() {
         let dir = std::env::temp_dir().join(format!("fleet-helper-cycle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -643,6 +863,14 @@ mod tests {
         // C 가 B 에게 부탁하는 것은 괜찮다 (B 는 C 를 기다리지 않음)
         assert!(h.ask(c, "C", Some("그림"), "그려 줘").is_ok());
         assert!(!waits_on(&lock(&h.asks), b, c));
+    }
+
+    #[test]
+    fn reads_an_empty_claude_input_box() {
+        assert!(claude_input_empty("❯ \n  ? for shortcuts\n"));
+        assert!(claude_input_empty("─────\n❯ Try \"refactor <filepath>\"\n─────\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"), "권한 모드 + 예시 글");
+        assert!(!claude_input_empty("❯ 쓰다 만 글\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"));
+        assert!(!claude_input_empty("Booting...\n"));
     }
 
     #[test]

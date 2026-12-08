@@ -388,10 +388,21 @@ fn helper_list_text(v: &Value) -> String {
             } else {
                 "꺼져 있음"
             };
+            if l["auto"].as_bool() == Some(true) {
+                // 하위 프리셋: 맡는 일과 띄우는 방식
+                let how = if l["run"] == "background" { "뒤에서 화면 없이 돌고 답만 돌려줌" } else if l["workspace"].as_bool() == Some(true) { "보이는 세션 · 저장소 복사본에서" } else { "보이는 세션" };
+                let state = if l["alive"].as_bool() == Some(true) { state } else { "부탁하면 띄움" };
+                let desc = l["desc"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — 맡는 일: {d}")).unwrap_or_default();
+                return format!("- role \"{}\": 하위 프리셋 ({}, {how}, {state}){desc}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("claude"));
+            }
             format!("- role \"{}\": {} ({}, {})", l["role"].as_str().unwrap_or(""), who, l["agent"].as_str().unwrap_or("codex"), state)
         })
         .collect();
-    format!("연결된 도우미:\n{}", lines.join("\n"))
+    let mut out = format!("연결된 도우미:\n{}", lines.join("\n"));
+    if links.iter().any(|l| l["auto"].as_bool() == Some(true)) {
+        out.push_str("\n\n하위 프리셋은 이 세션의 일 가운데 그 역할에 맞는 부분을 helper_ask 로 맡기는 하위 세션이에요. 맡길 때는 무엇을 어디까지 해서 무엇을 돌려줘야 하는지 분명히 적고, 여러 하위에 동시에 맡긴 뒤 helper_wait 로 모아 받을 수 있어요.");
+    }
+    out
 }
 
 /// 부탁이 끝날 때까지 (길어야 wait 초) 기다렸다가 답을 글로 → (글, 오류인지)

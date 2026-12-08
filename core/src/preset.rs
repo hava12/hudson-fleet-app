@@ -1,5 +1,9 @@
 //! 세션 프리셋: 에이전트·모델·effort·권한을 미리 정해 두고, 새 세션을 띄우거나 Job 을 만들 때 골라 쓴다.
 //! 기록 폴더의 presets.json 에 적는다. 고를 때 값을 복사해 쓰므로, 프리셋을 고쳐도 이미 만든 세션·Job 은 그대로다.
+//!
+//! 하위 프리셋(계층): 프리셋에 하위 프리셋을 정해 두면, 그 프리셋으로 띄운 세션이 필요할 때 하위 프리셋으로 세션을 띄워 일을 맡긴다
+//! (도우미 도구 helper_ask). 처음 띄운 세션이 1단계, 4단계까지. 하위로 불릴 때 띄우는 방식(보이는 세션 · 뒤에서)과
+//! 작업 공간(저장소 복사본)에서 할지는 불리는 쪽 프리셋에 적는다.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -12,6 +16,8 @@ pub const SANDBOXES: [&str; 3] = ["read-only", "workspace-write", "danger-full-a
 pub const APPROVALS: [&str; 2] = ["on-request", "never"];
 /// Antigravity(agy) 권한 모드 (--mode). 비우면 agy 기본
 pub const AGY_MODES: [&str; 3] = ["accept-edits", "auto", "plan"];
+/// 계층은 4단계까지 (처음 띄운 세션이 1단계)
+pub const MAX_LEVELS: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
@@ -37,6 +43,53 @@ pub struct Preset {
     pub sandbox: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// 맡는 일: 위 세션이 하위로 부를 때 보는 설명 (예: "코드를 고치고 테스트까지 돌림")
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub desc: String,
+    /// 하위 프리셋 id: 이 프리셋으로 띄운 세션이 필요할 때 띄워 일을 맡길 수 있는 것
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subs: Vec<String>,
+    /// 하위로 불릴 때 띄우는 방식: "" · "session" (보이는 앱 터미널 세션, 일 끝나고 쉬면 닫힘) · "background" (화면 없이 돌리고 답만)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run: String,
+    /// 하위로 불릴 때 저장소 복사본(작업 공간)에서 (보이는 세션일 때)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace: bool,
+}
+
+impl Preset {
+    /// 하위로 불릴 때 화면 없이 도나
+    pub fn background(&self) -> bool {
+        self.run == "background"
+    }
+}
+
+/// 하위 프리셋이 돌고 돌거나 4단계를 넘으면 오류 (모든 프리셋을 본다)
+pub fn check_tree(all: &[Preset]) -> Result<(), String> {
+    let name = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
+    fn walk(all: &[Preset], id: &str, path: &mut Vec<String>) -> Result<usize, Vec<String>> {
+        if let Some(at) = path.iter().position(|x| x == id) {
+            let mut c = path[at..].to_vec();
+            c.push(id.to_string());
+            return Err(c);
+        }
+        let Some(p) = all.iter().find(|p| p.id == id) else { return Ok(0) };
+        path.push(id.to_string());
+        let mut deepest = 0;
+        for s in &p.subs {
+            deepest = deepest.max(walk(all, s, path)?);
+        }
+        path.pop();
+        Ok(deepest + 1)
+    }
+    for p in all {
+        match walk(all, &p.id, &mut Vec::new()) {
+            Err(cycle) => return Err(format!("하위 프리셋이 돌고 돌아요: {}", cycle.iter().map(|x| name(x)).collect::<Vec<_>>().join(" → "))),
+            Ok(d) if d > MAX_LEVELS => return Err(format!("하위 프리셋은 {MAX_LEVELS}단계까지예요 (\"{}\" 아래로 {d}단계)", p.name)),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn claude() -> String {
@@ -70,6 +123,11 @@ impl Presets {
                 all.push(p.clone());
             }
         }
+        // 하위 프리셋: 있는 것만, 자기 자신은 빼고, 돌고 돌거나 4단계를 넘으면 안 됨
+        if let Some(bad) = p.subs.iter().find(|s| *s == &p.id || !all.iter().any(|x| &x.id == *s)) {
+            return Err(if bad == &p.id { "자기 자신을 하위 프리셋으로 넣을 수는 없어요".to_string() } else { format!("하위 프리셋 \"{bad}\" 이 없어요") });
+        }
+        check_tree(&all)?;
         self.write(&all)?;
         Ok(p.id)
     }
@@ -80,6 +138,10 @@ impl Presets {
         all.retain(|x| x.id != id);
         if all.len() == n {
             return Err("그런 프리셋이 없어요".into());
+        }
+        // 다른 프리셋의 하위 목록에서도 뺀다
+        for x in &mut all {
+            x.subs.retain(|s| s != id);
         }
         self.write(&all)
     }
@@ -117,6 +179,22 @@ fn tidy(p: &mut Preset) -> Result<(), String> {
     for list in [&mut p.tools, &mut p.deny] {
         *list = list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     }
+    p.desc = p.desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    if p.desc.chars().count() > 200 {
+        return Err("맡는 일은 200자까지예요".into());
+    }
+    let mut subs: Vec<String> = Vec::new();
+    for x in p.subs.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if !subs.contains(&x) {
+            subs.push(x);
+        }
+    }
+    p.subs = subs;
+    p.run = match p.run.trim() {
+        "" | "session" => String::new(),
+        "background" => "background".into(),
+        r => return Err(format!("띄우는 방식 \"{r}\" 은 몰라요 (session, background)")),
+    };
     if let Some(m) = &p.model
         && (m.len() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c)))
     {
@@ -225,6 +303,33 @@ mod tests {
         ps.delete(&id).unwrap();
         assert!(ps.list().is_empty());
         assert!(ps.delete(&id).is_err());
+    }
+
+    #[test]
+    fn keeps_sub_presets_in_a_tree() {
+        let dir = std::env::temp_dir().join(format!("fleet-preset-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = Presets::new(&dir);
+        let mk = |name: &str, subs: Vec<String>| Preset { name: name.into(), agent: "claude".into(), subs, ..Preset::default() };
+        let d = ps.save(Preset { desc: "  단순   작업 ".into(), run: "background".into(), ..mk("단순", vec![]) }).unwrap();
+        let c = ps.save(mk("테스트", vec![d.clone(), d.clone(), " ".into()])).unwrap();
+        let b = ps.save(Preset { workspace: true, ..mk("개발", vec![c.clone()]) }).unwrap();
+        let a = ps.save(mk("리드", vec![b.clone()])).unwrap();
+        let got = |id: &str| ps.list().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(got(&c).subs, vec![d.clone()], "겹친·빈 하위는 뺀다");
+        assert_eq!((got(&d).desc.as_str(), got(&d).background(), got(&b).workspace), ("단순 작업", true, true));
+        // 다섯 단계째는 안 됨
+        assert!(ps.save(mk("총괄", vec![a.clone()])).unwrap_err().contains("4단계"));
+        // 돌고 도는 것·자기 자신·없는 것은 안 됨
+        assert!(ps.save(Preset { id: d.clone(), ..mk("단순", vec![a.clone()]) }).unwrap_err().contains("돌고"));
+        assert!(ps.save(Preset { id: d.clone(), ..mk("단순", vec![d.clone()]) }).unwrap_err().contains("자기 자신"));
+        assert!(ps.save(mk("없음", vec!["p99".into()])).unwrap_err().contains("없어요"));
+        assert!(ps.save(Preset { run: "warp".into(), ..mk("방식", vec![]) }).is_err());
+        assert_eq!(got(&d).subs, Vec::<String>::new(), "실패한 저장은 남지 않는다");
+        // 지우면 다른 프리셋의 하위 목록에서도 빠진다
+        ps.delete(&c).unwrap();
+        assert!(got(&b).subs.is_empty());
     }
 
     #[test]

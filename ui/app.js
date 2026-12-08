@@ -142,7 +142,21 @@
       const groups = [...new Set(list.filter((o) => o.group).map((o) => o.group))]
       return [...list.filter((o) => !o.group).map(one), ...groups.map((g) => h('optgroup', { label: g }, list.filter((o) => o.group === g).map(one)))]
     }
-    const inputs = fields.map((f, i) => f.options
+    // checks: 여러 개 고르기(값은 고른 value 배열), check: 켜고 끄기 하나(값은 true/false)
+    const checksEl = (f, i) => {
+      const box = h('div', { id: `ask-f${i}`, class: 'ask-checks', role: 'group', 'aria-label': f.label },
+        f.checks.length ? f.checks.map((o) => h('label', { class: 'ask-check' },
+          h('input', { type: 'checkbox', value: o.value, checked: (f.value || []).includes(o.value) || null, disabled: o.disabled || null }),
+          h('span', {}, h('b', {}, o.label), o.note ? h('small', { class: 'sub' }, o.note) : null))) : h('small', { class: 'sub' }, f.empty || '고를 것이 없어요'))
+      Object.defineProperty(box, 'value', { get: () => [...box.querySelectorAll('input:checked')].map((x) => x.value) })
+      return box
+    }
+    const checkEl = (f, i) => {
+      const c = h('input', { type: 'checkbox', id: `ask-f${i}`, checked: f.value ? true : null })
+      Object.defineProperty(c, 'value', { get: () => c.checked, set: (v) => { c.checked = !!v } })
+      return c
+    }
+    const inputs = fields.map((f, i) => f.checks ? checksEl(f, i) : f.check ? checkEl(f, i) : f.options
       ? h('select', { id: `ask-f${i}`, 'aria-describedby': f.note ? `ask-n${i}` : null }, optEls(f.options, f.value))
       : f.multiline
         ? (() => { const t = h('textarea', { id: `ask-f${i}`, rows: f.rows || 3, placeholder: f.placeholder || '' }); t.value = f.value ?? ''; return t })()
@@ -158,8 +172,10 @@
       return [h('div', { class: 'ask-row' }, inputs[i], btn), ...parts]
     }
     $('ask-fields').replaceChildren(...fields.map((f, i) => {
-      const more = f.options || f.multiline ? [] : extra(f, i)
       const note = f.note ? h('small', { class: 'ask-note', id: `ask-n${i}` }, f.note) : null
+      if (f.checks) return h('div', { class: 'ask-field' }, h('span', {}, f.label), inputs[i], note)
+      if (f.check) return h('div', { class: 'ask-field' }, h('label', { class: 'ask-checkline', for: `ask-f${i}` }, inputs[i], h('span', {}, f.label)), note)
+      const more = f.options || f.multiline ? [] : extra(f, i)
       return h('label', { class: 'ask-field', for: `ask-f${i}` }, h('span', {}, f.label), ...(more.length && f.pick ? more : [inputs[i], ...more]), note)
     }))
     // 한 칸을 바꾸면 다른 고르기 칸의 목록이 따라 바뀌게 (예: 에이전트 → 모델·effort)
@@ -192,7 +208,7 @@
       $('ask-cancel').onclick = () => finish(null)
       dlg.oncancel = (e) => { e.preventDefault(); finish(null) } // Esc
       dlg.showModal()
-      ;(inputs[0] || $('ask-cancel')).focus()
+      ;(inputs[0]?.focus ? inputs[0] : $('ask-cancel')).focus()
     })
   }
 

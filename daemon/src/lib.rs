@@ -426,6 +426,15 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
+        // 5초마다 하위 프리셋 계층 정리 (부탁한 세션이 끝난 하위·오래 쉰 하위를 닫는다)
+        let tree_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let st = tree_state.clone();
+                let _ = tokio::task::spawn_blocking(move || helper::tree_tick(&st)).await;
+            }
+        });
         let app = Router::new()
             .route("/", get(|| async { Html(INDEX) }))
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -1161,6 +1170,7 @@ async fn waiting(State(st): S) -> Json<Value> {
     let sessions = {
         let st = st.clone();
         blocking(move || {
+            let live_sids: std::collections::HashSet<String> = live_agents(&st.live).iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect();
             live_agents(&st.live)
                 .into_iter()
                 .filter(|a| a["kind"] != "auto")
@@ -1201,6 +1211,14 @@ async fn waiting(State(st): S) -> Json<Value> {
                     }
                     Some(v)
                 })
+                // 앱 터미널의 Claude Code 가 세션을 알리기 전에 묻는 것 (새 폴더 믿기 등): 화면에 메뉴가 떠 있을 때만.
+                // 하위 프리셋·도우미로 띄운 세션은 새 폴더(작업 공간)에서 뜨는 일이 많아 여기서 답하게 한다
+                .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "claude" && t.sid.as_ref().is_some_and(|s| !live_sids.contains(s))).filter_map(|t| {
+                    let sid = t.sid.clone()?;
+                    let m = fleet_core::menu::parse(&st.terms.screen_text(&t.id))?;
+                    let title = st.db.my_title(&sid).filter(|x| !x.is_empty()).unwrap_or_else(|| format!("Claude Code · {}", t.folder.rsplit('/').next().unwrap_or("")));
+                    Some(json!({ "sid": sid, "title": title, "group": "wait", "since": t.started_at, "agent": "claude", "menu": m }))
+                }))
                 // 앱 터미널의 Codex: 화면으로 칸을 정하고, 마지막으로 대화가 바뀐 때부터 기다린 것으로
                 .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").filter_map(|t| {
                     let sid = t.sid.clone()?;
@@ -2375,11 +2393,12 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     }
                 }
                 if let Some(l) = links.iter().find(|l| l.sid.as_deref() == Some(sid.as_str())) {
-                    x["helper_of"] = json!({ "sid": l.owner, "role": l.role });
+                    x["helper_of"] = json!({ "sid": l.owner, "role": l.role, "auto": l.auto, "level": l.level + 1 });
                 }
                 let n = links.iter().filter(|l| l.owner == sid).count();
                 if n > 0 {
                     x["helpers"] = json!(n);
+                    x["helpers_auto"] = json!(links.iter().filter(|l| l.owner == sid).all(|l| l.auto));
                 }
                 // 다른 세션(도우미)의 답을 기다리는 중 / 다른 세션의 부탁을 처리하는 중
                 if x["live"] == true {
@@ -2566,6 +2585,9 @@ struct TermStartBody {
     /// 새 작업 공간(저장소 복사본)에서 띄우기
     #[serde(default)]
     workspace: bool,
+    /// 고른 프리셋 id: 하위 프리셋이 있으면 띄운 세션에 하위들을 도우미로 붙인다 (1단계)
+    #[serde(default)]
+    preset: Option<String>,
 }
 
 impl TermStartBody {
@@ -2577,7 +2599,17 @@ impl TermStartBody {
 
 /// 앱 안 터미널에서 Claude Code 를 화면 그대로 띄운다 (새 세션 또는 끝난 세션 이어 열기) → {id, sid}
 async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
-    reply(blocking(move || open_term(&st, &b)).await)
+    reply(
+        blocking(move || {
+            let mut v = open_term(&st, &b)?;
+            // 하위 프리셋이 있는 프리셋으로 띄우면 하위들을 도우미로 붙인다 (이 세션이 1단계)
+            if let (Some(p), Some(sid)) = (b.preset.as_deref().filter(|p| !p.is_empty()), v["sid"].as_str().map(String::from)) {
+                v["subs"] = json!(helper::attach_subs(&st, &sid, p, 1));
+            }
+            Ok(v)
+        })
+        .await,
+    )
 }
 
 /// 앱 터미널에서 Codex 띄우기: `codex -C <폴더> [-m 모델] [-c model_reasoning_effort=…] [첫 마디]`. 세션 번호는 이 앱이 붙이는 것(Codex 의 세션 id 와 다름).

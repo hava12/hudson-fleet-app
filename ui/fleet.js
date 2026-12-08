@@ -2454,21 +2454,26 @@ ${parts.join('\n')}
     }
     const words = sst.q.toLowerCase().split(/\s+/).filter(Boolean)
     const list = sst.list.filter((x) => words.every((w) => `${x.title || ''} ${x.name || ''} ${x.cwd || ''} ${x.app || ''}`.toLowerCase().includes(w)))
-    const item = (x) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}${x.helper_of && x.live ? ' shelper' : ''}`, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
+    const item = (x, depth = 0) => h('a', { class: `sitem ag-${x.agent || 'claude'}${x.sid === sst.sid ? ' sel' : ''}${depth ? ' shelper' : ''}`, style: depth > 1 ? `--depth:${depth}` : null, href: `#session-${x.sid}`, 'aria-current': x.sid === sst.sid ? 'true' : null, oncontextmenu: (e) => sessMenu(e, x),
       // 여러 칸 보기에서 칸에 끌어다 놓기
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
       h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.workspace ? h('span', { class: 'tlabel', title: `원래 폴더: ${x.workspace.origin}` }, '작업 공간') : null, x.live ? whereTag(x) : null, x.live
-        ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : outside(x) ? null : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
+        ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? (x.helper_of.auto ? `하위 · ${x.helper_of.role} · ${x.helper_of.level}단계` : `도우미 · ${x.helper_of.role}`) : null, x.helpers ? (x.helpers_auto ? `하위 ${x.helpers}` : `도우미 ${x.helpers}`) : null, x.kind === 'app' ? '앱 세션' : outside(x) ? null : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
     const live0 = list.filter((x) => x.live)
     const kids = {}
     for (const x of live0) if (x.helper_of && live0.some((o) => o.sid === x.helper_of.sid)) (kids[x.helper_of.sid] ||= []).push(x)
     const nested = new Set(Object.values(kids).flat().map((x) => x.sid))
+    // 하위의 하위까지 단계별로 들여 쓴다 (계층은 4단계까지)
     const live = []
-    for (const x of live0) { if (nested.has(x.sid)) continue; live.push(x); live.push(...(kids[x.sid] || [])) }
+    const depthOf = new Map()
+    const put = (x, d, seen) => { if (seen.has(x.sid)) return; seen.add(x.sid); live.push(x); depthOf.set(x.sid, d); for (const k of kids[x.sid] || []) put(k, d + 1, seen) }
+    const seenS = new Set()
+    for (const x of live0) if (!nested.has(x.sid)) put(x, 0, seenS)
+    for (const x of live0) if (!seenS.has(x.sid)) put(x, 0, seenS)
     // 지금 도는 서브에이전트: 그 세션 바로 아래에 도우미처럼 └ 로 묶고 보라 테두리 (누르면 부모 세션으로)
     const subRows = (x) => (x.subagents || []).map((a) => h('a', { class: 'sitem ssub', href: `#session-${x.sid}`, title: `${short(x.title || x.name || '', 40)} 의 서브에이전트${a.type ? ` (${a.type})` : ''}. 누르면 그 세션으로` },
       h('span', { class: 'sdot g-sub', 'aria-hidden': 'true' }),
@@ -2479,7 +2484,7 @@ ${parts.join('\n')}
     const open = sst.closedOpen || words.length > 0
     const shown = open ? closed : closed.filter((x) => x.sid === sst.sid)
     HF.fill($('sess-list'),
-      live.length ? h('p', { class: 'slabel' }, `열린 세션 ${live.length}`) : null, live.flatMap((x) => [item(x), ...subRows(x)]),
+      live.length ? h('p', { class: 'slabel' }, `열린 세션 ${live.length}`) : null, live.flatMap((x) => [item(x, depthOf.get(x.sid) || 0), ...subRows(x)]),
       closed.length ? h('button', { class: 'slabel stog', type: 'button', 'aria-expanded': String(open), disabled: words.length > 0 || null,
         title: open ? '최근 끝난 세션 접기' : '최근 끝난 세션 펼치기',
         onclick: () => { sst.closedOpen = !sst.closedOpen; store.set('sclosed', sst.closedOpen ? '1' : ''); renderSessList() } },
@@ -2669,9 +2674,11 @@ ${parts.join('\n')}
     return [o.ag[p.agent]?.name || p.agent, p.model ? o.modelName(p.agent, p.model) : '기본 모델', p.effort, ...perm].filter(Boolean).join(' · ')
   }
 
-  async function editPreset(p, agents, intro = '', ok = '저장') {
+  const RUN_OPTS = [['', '보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요. 일 끝나고 10분 쉬면 닫혀요'], ['background', '뒤에서 — 화면 없이 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)']]
+  async function editPreset(p, agents, intro = '', ok = '저장', all = null) {
     const o = agentOpts(agents)
-    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', ...p }
+    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', subs: [], run: '', workspace: false, ...p }
+    const others = (all || (await loadPresets())).filter((x) => x.id !== p.id)
     // Claude Code: 권한 모드·도구, Codex: 샌드박스·승인, Antigravity: 권한 모드만 (effort 는 모델 이름에 들어 있음)
     const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); for (const j of [5, 6]) f.show(j, agent === 'claude'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
     let error = ''
@@ -2691,12 +2698,17 @@ ${parts.join('\n')}
           { label: '막을 도구 (쉼표로)', value: (p.deny || []).join(', '), placeholder: '예: Bash(git push:*)', note: '세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.' },
           { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
           { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: p.approval || '' },
+          { label: '맡는 일', value: p.desc || '', placeholder: '예: 코드를 고치고 테스트까지 돌림', note: '다른 프리셋이 이 프리셋을 하위로 부를 때 보는 설명이에요. 무엇을 맡기면 좋은지 한 줄로.' },
+          { label: '하위 프리셋', checks: others.map((x) => ({ value: x.id, label: x.name, note: [x.desc, x.run === 'background' ? '뒤에서' : '보이는 세션', x.workspace ? '작업 공간' : '', x.subs?.length ? `하위 ${x.subs.length}` : ''].filter(Boolean).join(' · ') })), value: p.subs || [],
+            empty: '다른 프리셋이 아직 없어요. 하위로 쓸 프리셋을 먼저 만들어요.', note: '이 프리셋으로 띄운 세션이 필요할 때 이 프리셋들로 하위 세션을 띄워 일을 맡겨요 (도우미 도구 helper_ask). 하위의 하위까지 4단계.' },
+          { label: '하위로 불릴 때', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: p.run || '' },
+          { label: '하위로 불릴 때 작업 공간(저장소 복사본)에서 일하기', check: true, value: !!p.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
         ],
         onopen: (f) => perms(f, p.agent),
       })
       if (!r) return null
-      const [name, agent, model, effort, mode, tools, deny, sandbox, approval] = r
-      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval }
+      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc, subs, run, workspace] = r
+      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, subs, run, workspace }
       try { return (await HF.api('/api/preset/save', { preset: p })).id } catch (e) { error = e.message }
     }
   }
@@ -2714,9 +2726,15 @@ ${parts.join('\n')}
     const draw = async () => {
       const list = await loadPresets()
       const o = agentOpts(agents)
+      const nameOf = (id) => list.find((x) => x.id === id)?.name || id
       const row = (p) => h('div', { class: `pset-row ag-${p.agent}` },
-        h('div', { class: 'grow' }, h('b', {}, p.name), h('div', { class: 'sub' }, presetLine(p, o))),
-        h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents)) draw() } }, '고치기'),
+        h('div', { class: 'grow' }, h('b', {}, p.name),
+          p.run === 'background' ? h('span', { class: 'tlabel' }, '하위로 불리면 뒤에서') : null,
+          p.workspace ? h('span', { class: 'tlabel' }, '작업 공간') : null,
+          h('div', { class: 'sub' }, presetLine(p, o)),
+          p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null,
+          p.subs?.length ? h('div', { class: 'psubs' }, h('span', { class: 'sub' }, '하위'), p.subs.map((id) => h('span', { class: 'pill' }, nameOf(id)))) : null),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents, '', '저장', list)) draw() } }, '고치기'),
         h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${p.name} 지우기`, onclick: async () => {
           if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
           try { await HF.api('/api/preset/delete', { id: p.id }); draw() } catch (e) { HF.toast(e.message) }
@@ -2726,7 +2744,7 @@ ${parts.join('\n')}
         h('p', { class: 'sub' }, '에이전트·모델·effort·권한을 미리 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요.'),
         h('div', { class: 'pset-list' }, list.length ? list.map(row) : h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.')),
         h('div', { class: 'ask-acts' },
-          h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents)) draw() } }, '+ 새 프리셋'),
+          h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents, '', '저장', list)) draw() } }, '+ 새 프리셋'),
           h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, '닫기'))))
     }
     await draw()
@@ -2746,7 +2764,7 @@ ${parts.join('\n')}
     let pick = store.get('spreset', '')
     if (!presets.some(ok)) {
       // 프리셋이 없으면 먼저 만들게 한다. 안 만들면(취소) 프리셋이 필요 없는 "터미널만" 으로 창을 연다
-      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요. (터미널만 열려면 취소)', '만들고 계속')
+      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요. (터미널만 열려면 취소)', '만들고 계속', presets)
       if (id) {
         presets = await loadPresets()
         pick = id
@@ -2766,9 +2784,9 @@ ${parts.join('\n')}
     const sum = h('small', { class: 'ask-note', id: 'nsp-sum' })
     const editBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
       const p = presets.find((x) => x.id === pick)
-      if (p && (await editPreset(p, agents))) await reload()
+      if (p && (await editPreset(p, agents, '', '저장', presets))) await reload()
     } }, '고치기')
-    const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents); if (id) await reload(id) } }, '+ 새 프리셋')
+    const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents, '', '저장', presets); if (id) await reload(id) } }, '+ 새 프리셋')
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
     // 새 작업 공간: 그 저장소의 복사본(git worktree)에서 일하고, 끝나면 원래 폴더에 넣기·브랜치로 남기기·버리기
     const wsIn = h('input', { type: 'checkbox', id: 'nsp-ws', checked: store.get('nspws', '') === '1' || null, onchange: () => store.set('nspws', wsIn.checked ? '1' : '') })
@@ -2803,7 +2821,8 @@ ${parts.join('\n')}
     const drawSum = () => {
       const shell = pick === SHELL
       const p = presets.find((x) => x.id === pick)
-      sum.textContent = shell ? '로그인 셸(zsh)만 열어요. 그 안에서 claude 나 codex 를 치면 그때부터 세션이에요.' : p ? presetLine(p, o) : ''
+      const subNames = (p?.subs || []).map((id) => presets.find((x) => x.id === id)?.name).filter(Boolean)
+      sum.textContent = shell ? '로그인 셸(zsh)만 열어요. 그 안에서 claude 나 codex 를 치면 그때부터 세션이에요.' : p ? `${presetLine(p, o)}${subNames.length ? ` · 하위 ${subNames.join(', ')} (필요할 때 띄워 일을 맡겨요)` : ''}` : ''
       editBtn.disabled = !p
       startBtn.disabled = !shell && (!p || !ok(p))
       textField.hidden = shell
@@ -2842,7 +2861,7 @@ ${parts.join('\n')}
       const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : p.agent === 'agy' ? { mode: p.mode || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
       startBtn.disabled = true
       try {
-        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, workspace: wsIn.checked || undefined, ...perm })
+        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, workspace: wsIn.checked || undefined, preset: p.id, ...perm })
         store.set('spreset', p.id)
         dlg.close()
         HF.go(`#session-${q.sid}`)
@@ -3077,13 +3096,16 @@ ${parts.join('\n')}
         h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
         l.alive
           ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
-          : h('span', {}, `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
+          : h('span', { title: l.desc || null }, l.auto ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : '부탁하면 띄움'}${l.workspace ? ' · 작업 공간' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, '✎'),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
         } }, '×'))
-      rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...links.map(chip),
+      const auto = links.filter((l) => l.auto), manual = links.filter((l) => !l.auto)
+      if (auto.length) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel', title: '이 세션을 띄운 프리셋의 하위 프리셋. 필요할 때 세션을 띄워 일을 맡겨요' }, `하위${auto[0].level ? ` (${auto[0].level + 1}단계)` : ''}`), ...auto.map(chip)))
+      if (hp.parent) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '위'), h('a', { href: `#session-${hp.parent.sid}` }, '부탁한 세션 보기'), h('span', { class: 'sub' }, `이 세션은 "${hp.parent.role}" 하위 · ${hp.parent.level}단계`)))
+      rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...manual.map(chip),
         h('button', { class: 'btn ghost sm', type: 'button', onclick: () => linkHelper(d.sid, d.agent) }, '+ 도우미 연결'),
         hp.can_call === false && links.length ? h('span', { class: 'sherr' }, '이 Codex 세션은 도우미 도구 없이 띄워졌어요. 터미널을 닫았다 다시 열면(앱을 다시 켜면) 부탁할 수 있어요') : null))
     }
