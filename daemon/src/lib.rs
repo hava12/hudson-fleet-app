@@ -360,6 +360,11 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
             }
         });
+        // 켤 때 한 번: Claude Code·Antigravity 에 이 앱의 작업 기록 도구(MCP)를 저절로 등록 (깐 앱만)
+        let reg_state = state.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || auto_register(&reg_state)).await;
+        });
         // 켤 때와 1분마다: 앱이 꺼져 있던 동안 MCP 가 들고 있던 작업 기록(끝난 세션의 보낼 함)을 넣는다
         let box_state = state.clone();
         tokio::spawn(async move {
@@ -1516,6 +1521,37 @@ fn ensure_agy_mcp(agy: &str) {
         }
     }
     *done = true;
+}
+
+/// 앱을 깔거나 올린 뒤 켤 때: Claude Code·Antigravity 에 이 앱의 작업 기록 도구(MCP)를 저절로 등록한다.
+/// - /Applications 에 깐 앱일 때만 (시험·개발 빌드가 사람의 설정을 바꾸지 않게. 시험은 HUDSON_FLEET_AUTO_REGISTER=1)
+/// - Claude Code: 등록이 없거나, 같은 이름이 지워진 실행 파일을 가리키면 이 앱으로 (`claude mcp add --scope user`).
+///   사람이 설정에서 [연결 끊기] 를 눌렀으면(기록 폴더 mcp-off) 다시 등록하지 않는다. 다른 실행 파일을 가리키면 그대로 둔다
+/// - Antigravity: agy 가 있으면 전역 MCP 설정에 등록 (ensure_agy_mcp)
+/// - Codex: 앱이 Codex 를 띄울 때마다 이 실행에만 붙이므로 등록할 것이 없다
+fn auto_register(st: &AppState) {
+    let exe = std::env::current_exe().map(|p| p.canonicalize().unwrap_or(p)).unwrap_or_default().to_string_lossy().into_owned();
+    if !exe.starts_with("/Applications/") && std::env::var("HUDSON_FLEET_AUTO_REGISTER").as_deref() != Ok("1") {
+        return;
+    }
+    if !st.data_dir.join("mcp-off").exists() {
+        let s = st.mcp_link.status();
+        let current_gone = s["current"].as_str().and_then(|c| c.split_whitespace().next()).is_some_and(|c| !std::path::Path::new(c).exists());
+        let need = match s["state"].as_str() {
+            Some("none") => true,
+            Some("elsewhere") => current_gone,
+            _ => false,
+        };
+        if need {
+            match st.mcp_link.connect() {
+                Ok(v) => eprintln!("Claude Code 에 작업 기록 도구(MCP)를 등록함: {}", v["command"].as_str().unwrap_or("")),
+                Err(e) => eprintln!("Claude Code 에 MCP 를 등록하지 못함: {e}"),
+            }
+        }
+    }
+    if let Some(agy) = which("agy") {
+        ensure_agy_mcp(&agy);
+    }
 }
 
 /// 앱 터미널에서 agy 를 띄울 프로그램·인자: `/usr/bin/env` 로 이 세션 번호·앱 포트·기록 폴더를 주고(agy 가 MCP 서버에 넘김, env 는 exec 라 pid 그대로),
@@ -4119,8 +4155,15 @@ struct McpRequest {
 
 async fn mcp_change(State(st): S, Json(b): Json<McpRequest>) -> Response {
     let r = blocking(move || match b.action.as_str() {
-        "connect" => st.mcp_link.connect(),
-        "disconnect" => st.mcp_link.disconnect(),
+        // 사람이 끊으면 켤 때 저절로 다시 등록하지 않게 표시해 두고, 다시 연결하면 지운다
+        "connect" => {
+            let _ = std::fs::remove_file(st.data_dir.join("mcp-off"));
+            st.mcp_link.connect()
+        }
+        "disconnect" => {
+            let _ = std::fs::write(st.data_dir.join("mcp-off"), "사람이 설정에서 MCP 연결을 끊음\n");
+            st.mcp_link.disconnect()
+        }
         _ => Err("connect 나 disconnect 만 됩니다".into()),
     })
     .await;

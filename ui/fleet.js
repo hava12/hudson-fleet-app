@@ -4042,6 +4042,8 @@ window.HFViews = (() => {
       h('div', { class: 'acts' }, acts),
       h('details', { class: 'tmore' }, h('summary', {}, '무엇을 하나요'),
         h('ul', {},
+          h('li', {}, '앱을 깔거나 올린 뒤 켤 때 저절로 연결해요 (등록이 없거나 지워진 앱을 가리킬 때). [연결 끊기] 를 누르면 그 뒤로는 저절로 다시 연결하지 않아요.'),
+          h('li', {}, 'Antigravity(agy)가 깔려 있으면 그 전역 MCP 설정(~/.gemini/config/mcp_config.json)에도 같이 등록해요. Codex 는 앱에서 띄울 때마다 붙여서 등록할 것이 없어요.'),
           h('li', {}, '연결: claude mcp add --scope user hudson-fleet -- (이 앱) mcp. 같은 이름이 있으면 먼저 지우고 다시 등록해요.'),
           h('li', {}, '그 뒤 Claude Code 가 세션마다 이 앱을 창 없이 기록 도구로 띄워요 (표준 입출력). 기록은 이 Mac 의 앱 DB 에만 쌓여요.'),
           h('li', {}, '도구 이름은 mcp__hudson-fleet__task_start 처럼 보여요.'),
