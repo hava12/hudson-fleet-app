@@ -29,6 +29,26 @@
     return el
   }
 
+  // 선 아이콘 (이모지·기호 글자 대신): 글자색을 따르고 글자 크기에 맞춘다
+  const ICON = {
+    hand: '<path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-6-2.4l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"/>',
+    play: '<path d="M7 4.5v15l12-7.5z"/>',
+    check: '<path d="M4.5 12.5l5 5L19.5 7"/>',
+    checkbox: '<rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="M8 12.5l3 3 5-6"/>',
+    pencil: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+    x: '<path d="M6 6l12 12M18 6L6 18"/>',
+    expand: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>',
+    shrink: '<path d="M10 4v6H4M14 20v-6h6M10 10L3 3M14 14l7 7"/>',
+    external: '<path d="M8 16L18 6M9 6h9v9"/>',
+    right: '<path d="M9 5l7 7-7 7"/>',
+    down: '<path d="M5 9l7 7 7-7"/>',
+  }
+  function lineIcon(name, size = 13, cls = 'hfi') {
+    const el = s('svg', { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: cls })
+    el.innerHTML = ICON[name] || ''
+    return el
+  }
+
   const STATUS = { running: '도는 중', success: '성공', failed: '실패', stopped: '멈춤', pending: '대기', waiting: '나를 기다림', skipped: '건너뜀' }
   const pill = (st) => h('span', { class: `pill ${st}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), STATUS[st] || st)
 
@@ -721,7 +741,7 @@
             return h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },
               h('span', { class: 'wdot', 'aria-hidden': 'true' }),
               h('span', {}, h('b', {}, x.group === 'wait' ? '세션이 답을 기다려요' : '세션이 일을 마쳤어요'), h('span', { class: 'wsub' }, cut(x.title || x.sid.slice(0, 8), 40)),
-                x.group === 'wait' && x.app ? h('span', { class: 'wsub wout' }, `↗ ${x.app} · 앱 밖 터미널이라 그 창에서 답해요`) : null))
+                x.group === 'wait' && x.app ? h('span', { class: 'wsub wout' }, lineIcon('external', 11), ` ${x.app} · 앱 밖 터미널이라 그 창에서 답해요`) : null))
           }),
           ...reviews.map((a) => h('a', { class: 'wait', href: `#assign-${a.id}` },
             h('span', { class: 'wdot', 'aria-hidden': 'true' }),
@@ -918,7 +938,7 @@
         style: `left:${p.x}px;top:${p.y}px;width:${W}px;height:${H}px`,
         'aria-label': `${st.title}, ${subOf(st)}`,
         onclick: () => (opts.pick || pickStep)(st.step_id),
-      }, opts.def ? h('span', { class: `dicon k-${st.kind}`, 'aria-hidden': 'true' }, st.kind === 'approve' ? '✋' : '▶') : icon(st.status), h('span', { class: 'ntext' }, h('b', {}, st.title), h('span', {}, subOf(st))))
+      }, opts.def ? h('span', { class: `dicon k-${st.kind}`, 'aria-hidden': 'true' }, lineIcon(st.kind === 'approve' ? 'hand' : 'play', 14)) : icon(st.status), h('span', { class: 'ntext' }, h('b', {}, st.title), h('span', {}, subOf(st))))
     })
     return h('div', { class: 'graph-wrap' }, h('div', { class: 'graph', style: `width:${width}px;height:${height}px` }, edges, ...nodes))
   }
@@ -1137,7 +1157,7 @@
     const stepCard = (s) => {
       if (s.kind === 'approve') {
         const out = f.steps.filter((x) => x.needs.includes(s.id))
-        return h('div', { class: 'dstep' }, h('h4', {}, `✋ 승인 칸 · ${s.id}`), h('p', {}, s.message || '다음으로 넘어갈까요?'),
+        return h('div', { class: 'dstep' }, h('h4', {}, lineIcon('hand', 15), ` 승인 칸 · ${s.id}`), h('p', {}, s.message || '다음으로 넘어갈까요?'),
           s.choices?.length ? h('div', { class: 'dchips' }, h('span', { class: 'sub' }, '보기 버튼'), ...s.choices.map((c) => h('span', { class: 'dchip' }, c))) : null,
           out.length ? h('ul', { class: 'dused' }, out.map((x) => h('li', {}, `${condText(x, s.id).replace(/^ \(|\)$/g, '') || (s.choices?.length ? '무엇을 고르든' : '승인하면')} → ${jobName(x)} (${x.id})`))) : null,
           h('p', { class: 'sub' }, `앞 단계: ${needsText(s) || '없음'}. ${s.choices?.length ? '사람이 고른 보기의 갈래만 돌고 나머지는 건너뛰어요.' : '승인하면 다음 단계로, 거절하면 (거절 갈래가 없으면) 워크플로우가 멈춰요.'} 메모와 고른 보기는 다음 단계에 전해져요.`))
@@ -1145,7 +1165,7 @@
       const j = d.jobs[s.job] || {}
       const val = (k, base) => (s[k] ? h('span', {}, h('b', {}, k === 'session' && s[k] === 'none' ? '부르지 않음' : k === 'folder' ? HF.tilde(s[k]) : s[k]), h('span', { class: 'sub' }, ' (이 단계만)')) : base)
       return h('div', { class: 'dstep' },
-        h('h4', {}, `▶ ${jobName(s)} · ${s.id}`, h('a', { class: 'more', href: `#job-${encodeURIComponent(s.job)}` }, 'Job 자세히')),
+        h('h4', {}, lineIcon('play', 14), ` ${jobName(s)} · ${s.id}`, h('a', { class: 'more', href: `#job-${encodeURIComponent(s.job)}` }, 'Job 자세히')),
         h('dl', { class: 'meta dmeta' },
           item('앞 단계', needsText(s) || '없음 (처음에 시작)'),
           item('대화', s.context === 'fresh' ? '새 대화로 시작' : s.needs.length ? '앞 단계 대화를 이어 감' : '새 대화로 시작'),
@@ -1436,7 +1456,7 @@
   // 현황·PARA 화면(fleet.js)이 쓰는 도구
   // 이 Mac 사용자의 홈 폴더 아래 경로는 ~ 로 줄여 보인다 (/Users/이름/… 이 어느 한 사람의 경로처럼 보이지 않게)
   const tildeHome = (p) => { const home = window.HF?.home; return p && home && (p === home || p.startsWith(`${home}/`)) ? `~${p.slice(home.length)}` : p || '' }
-  window.HF = { h, s, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null, menuCard, menuTitle, device, openDeviceWindow }
+  window.HF = { h, s, icon: lineIcon, fill, api, toast, changed, block, md, go, ask, keep, handsOn, selecting, bytes, when, preview, tilde: tildeHome, home: null, menuCard, menuTitle, device, openDeviceWindow }
   $('job-new').onclick = async () => { if (await window.HFEdit.editJob(null)) refreshJobs() }
 
   route()

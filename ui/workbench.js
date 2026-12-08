@@ -278,7 +278,7 @@ window.HFWB = (() => {
     const sec = (k, label, count, body, d = true, extra = null) => {
       const on = isOpen(k, d)
       rows.push(h('div', { class: 'wb-sec' },
-        h('button', { class: 'wb-sech', type: 'button', 'aria-expanded': String(on), onclick: () => toggle(k, d) }, h('span', { class: 'wb-caret', 'aria-hidden': 'true' }, on ? '▾' : '▸'), label, count != null ? h('span', { class: 'wb-cnt' }, String(count)) : null),
+        h('button', { class: 'wb-sech', type: 'button', 'aria-expanded': String(on), onclick: () => toggle(k, d) }, h('span', { class: 'wb-caret', 'aria-hidden': 'true' }, HF.icon(on ? 'down' : 'right', 11)), label, count != null ? h('span', { class: 'wb-cnt' }, String(count)) : null),
         extra))
       if (on) body()
     }

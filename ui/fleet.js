@@ -1771,7 +1771,7 @@ ${parts.join('\n')}
     const open = pst.open.has(p.id)
     const row = h('div', { class: `prow${open ? ' open' : ''}` },
       h('div', { class: 'phead' },
-        h('button', { class: 'pname', type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => { open ? pst.open.delete(p.id) : pst.open.add(p.id); HF.changed('para', null); renderPara() } }, `${open ? '▾' : '▸'} ${p.name}`),
+        h('button', { class: 'pname', type: 'button', 'aria-expanded': open ? 'true' : 'false', onclick: () => { open ? pst.open.delete(p.id) : pst.open.add(p.id); HF.changed('para', null); renderPara() } }, HF.icon(open ? 'down' : 'right', 12), ` ${p.name}`),
         h('span', { class: 'sub' }, `#${p.id}`),
         h('select', { 'aria-label': '영역', onchange: (e) => post('/api/project', { ...body, area_id: Number(e.target.value) || null }) },
           h('option', { value: '' }, '영역 없음'), areas.filter((a) => !a.archived_at || a.id === p.area_id).map((a) => h('option', { value: a.id, selected: a.id === p.area_id }, a.name))),
@@ -2162,7 +2162,7 @@ ${parts.join('\n')}
         h('span', { class: 'bid' }, `#${t.id}`),
         t.tag ? h('span', { class: 'btag' }, t.tag) : null,
         t.status === 'rejected' ? h('span', { class: 'btag rej' }, '반려') : null,
-        pr ? h('span', { class: `bprog${pr.done === pr.total ? ' full' : ''}`, title: '완료 조건' }, `☑ ${pr.done}/${pr.total}`) : null,
+        pr ? h('span', { class: `bprog${pr.done === pr.total ? ' full' : ''}`, title: '완료 조건' }, HF.icon('checkbox', 12), ` ${pr.done}/${pr.total}`) : null,
         t.project ? h('span', { class: 'bproj', title: t.project }, short(t.project, 16)) : null),
       h('div', { class: 'bfoot' },
         h('span', { class: `bsess${t.live ? ' live' : ''}`, title: t.live ? '열려 있는 세션' : '끝난 세션' }, sessName(t)),
@@ -2435,7 +2435,7 @@ ${parts.join('\n')}
   }
   // 앱 밖의 터미널(Ghostty·Terminal 등)에서 열린 세션: 목록에 따로 표시 (앱 터미널·앱 세션·뒤에서 도는 세션은 아님)
   const outside = (x) => !!(x?.live && !x.term && x.kind !== 'app' && x.kind !== 'background' && x.app && x.app !== '앱 터미널')
-  const whereTag = (x) => (outside(x) ? HF.h('span', { class: 'swhere', title: `앱 밖의 ${x.app}에서 열린 세션이에요. 앱에서는 대화로 보고, 말은 메시지로 보내요` }, `↗ ${x.app}`) : null)
+  const whereTag = (x) => (outside(x) ? HF.h('span', { class: 'swhere', title: `앱 밖의 ${x.app}에서 열린 세션이에요. 앱에서는 대화로 보고, 말은 메시지로 보내요` }, HF.icon('external', 10), ` ${x.app}`) : null)
   const gpill2 = (g) => { const [c, l] = GL[g] || GL.closed; return HF.h('span', { class: `pill ${c}` }, HF.h('span', { class: 'pdot', 'aria-hidden': 'true' }), l) }
   const lastDir = (p) => (p || '').split('/').filter(Boolean).pop() || ''
 
@@ -2488,7 +2488,7 @@ ${parts.join('\n')}
       closed.length ? h('button', { class: 'slabel stog', type: 'button', 'aria-expanded': String(open), disabled: words.length > 0 || null,
         title: open ? '최근 끝난 세션 접기' : '최근 끝난 세션 펼치기',
         onclick: () => { sst.closedOpen = !sst.closedOpen; store.set('sclosed', sst.closedOpen ? '1' : ''); renderSessList() } },
-        h('span', { class: 'stog-arrow', 'aria-hidden': 'true' }, open ? '▾' : '▸'), `최근 끝난 세션 ${closed.length}`) : null,
+        h('span', { class: 'stog-arrow', 'aria-hidden': 'true' }, HF.icon(open ? 'down' : 'right', 11)), `최근 끝난 세션 ${closed.length}`) : null,
       shown.map(item),
       list.length ? null : h('p', { class: 'sub' }, sst.list.length ? '찾는 세션이 없어요.' : '대화 기록이 있는 세션이 없어요.'))
   }
@@ -2552,7 +2552,7 @@ ${parts.join('\n')}
     const { h } = HF
     // 항목: [글, 할 일, {danger, on}] · null 은 나눔 줄
     const menu = h('div', { class: 'ctxmenu', role: 'menu', 'aria-label': short(label, 40) },
-      items.map((it) => (it ? h('button', { type: 'button', role: 'menuitem', class: [it[2]?.danger ? 'danger-text' : '', it[2]?.on ? 'on' : ''].filter(Boolean).join(' ') || null, onclick: () => { closeMenu(); it[1]() } }, it[2]?.on ? `✓ ${it[0]}` : it[0]) : h('hr', { class: 'ctxsep' }))))
+      items.map((it) => (it ? h('button', { type: 'button', role: 'menuitem', class: [it[2]?.danger ? 'danger-text' : '', it[2]?.on ? 'on' : ''].filter(Boolean).join(' ') || null, onclick: () => { closeMenu(); it[1]() } }, it[2]?.on ? [HF.icon('check', 12), ` ${it[0]}`] : it[0]) : h('hr', { class: 'ctxsep' }))))
     document.body.append(menu)
     // 키보드로 연 메뉴(좌표 0)는 그 줄 아래에
     let { clientX: left, clientY: top } = e
@@ -3109,7 +3109,7 @@ ${parts.join('\n')}
         l.alive
           ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
           : h('span', { title: l.desc || null }, l.auto ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : '부탁하면 띄움'}${l.workspace ? ' · 작업 공간' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
-        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, '✎'),
+        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
@@ -3380,7 +3380,7 @@ ${parts.join('\n')}
       h('div', { class: 'fhead' },
         h('h2', { id: 'fdlg-title' }, '이 세션이 만들거나 고친 파일'),
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => reloadFiles().then(renderFiles) }, '새로 읽기'),
-        h('button', { class: 'pbtn fclose', type: 'button', 'aria-label': '닫기', onclick: () => fst.dlg.close() }, '✕')),
+        h('button', { class: 'pbtn fclose', type: 'button', 'aria-label': '닫기', onclick: () => fst.dlg.close() }, HF.icon('x', 13))),
       h('div', { class: 'fbar' },
         h('div', { class: 'art-tabs', role: 'tablist' }, tab('unseen', `미확인 ${unseen.length}`), tab('all', `전체 ${all.length}`)),
         h('div', { class: 'fseg', role: 'group', 'aria-label': '종류' }, seg('all', `모두 ${base.length}`), seg('new', `만듦 ${nNew}`), seg('edit', `고침 ${base.length - nNew}`)),
@@ -4674,7 +4674,7 @@ ${parts.join('\n')}
         h('span', { class: 'pmeta' }, x ? [where, lastDir(x.cwd)].filter(Boolean).join(' · ') : ''),
         sid ? filesBtn(sid, 'pfiles') : null,
         sid ? h('button', { class: 'pbtn', type: 'button', 'aria-label': '새 창으로 열기', title: '새 창으로 열기', onclick: () => openWindow(sid) }, winIcon()) : null,
-        h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, zoomed ? '⤡' : '⤢'))
+        h('button', { class: 'pbtn', type: 'button', 'aria-pressed': String(zoomed), 'aria-label': zoomed ? '원래 크기로' : '이 칸만 크게', title: zoomed ? '원래 크기로 (띠 더블클릭)' : '이 칸만 크게 (띠 더블클릭)', onclick: () => toggleZoom(i) }, HF.icon(zoomed ? 'shrink' : 'expand', 13)))
     }
     // 본문: 앱 터미널 화면, 대화(말풍선+입력창), 또는 안내
     const lo = mode === 'chat' && outside(x)
@@ -5204,7 +5204,7 @@ ${parts.join('\n')}
       const k = vis.indexOf(ctx.i)
       const out = steps[ctx.i].view(ctx)
       const stepper = ctx.data.way && vis.length > 2 ? h('ol', { class: 'rsteps' }, vis.map((idx, n) => h('li', { class: n < k ? 'done' : n === k ? 'now' : '' },
-        h('span', { class: 'rnum', 'aria-hidden': 'true' }, n < k ? '✓' : String(n + 1)), h('span', {}, steps[idx].label)))) : null
+        h('span', { class: 'rnum', 'aria-hidden': 'true' }, n < k ? HF.icon('check', 12) : String(n + 1)), h('span', {}, steps[idx].label)))) : null
       const primary = out.primary ? h('button', { class: `btn${out.primary.danger ? ' danger' : ''}`, type: 'button', title: '⌘+Enter', disabled: ctx.busy || !!out.primary.disabled, onclick: () => ctx.run(out.primary.run) },
         ctx.busy ? (out.primary.busy || '하는 중…') : out.primary.label) : null
       const back = k > 0 && !out.noBack ? h('button', { class: 'btn quiet', type: 'button', disabled: ctx.busy, onclick: () => ctx.go(vis[k - 1]) }, '이전') : null
