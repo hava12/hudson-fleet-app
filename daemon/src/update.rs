@@ -76,6 +76,9 @@ fn current() -> String {
 }
 
 /// 바꿔 끼울 앱 묶음 (지금 돌고 있는 .app). 앱이 아니라 `hudson-fleet serve` 로 돌면 None
+/// 맥 네이티브 베타 앱(mac/)의 번들 ID — 그 앱 안의 서버는 스스로 업데이트하지 않는다
+const NATIVE_BETA_ID: &str = "app.hudson-fleet.native";
+
 fn target_bundle() -> Option<PathBuf> {
     if let Some(t) = env("HUDSON_FLEET_UPDATE_TARGET") {
         return Some(PathBuf::from(t));
@@ -247,7 +250,11 @@ impl Updater {
         let lost = env("HUDSON_FLEET_UPDATE_TARGET").is_none()
             && std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).is_some_and(|e| translocated(&e))
             && target.is_none();
-        let blocked = if lost {
+        // 맥 네이티브 베타 앱이 띄운 서버: 바꿀 앱이 베타 앱이라 여기서 기존 앱을 깔지 않는다 (베타는 mac/build.sh 로 다시 묶는다)
+        let native_beta = target.as_ref().is_some_and(|t| plist(t, "CFBundleIdentifier").as_deref() == Some(NATIVE_BETA_ID));
+        let blocked = if native_beta {
+            Some("맥 네이티브 베타 앱이 띄운 서버라 여기서는 업데이트하지 않아요. 기존 hudson-fleet 앱을 켜서 그 앱에서 업데이트해 주세요")
+        } else if lost {
             Some("받은 자리에서 그대로 연 앱이라 바꿀 곳을 찾지 못했어요. Finder 에서 hudson-fleet 을 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요")
         } else if target.is_none() {
             Some("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요")
@@ -307,6 +314,9 @@ impl Updater {
         let (zip_name, zip_url) = rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")?;
         let sums_url = rel.sums.clone().ok_or("이 릴리스에 확인 값(SHA256SUMS)이 없어요")?;
         let target = target_bundle().ok_or("바꿀 앱을 찾지 못했어요")?;
+        if plist(&target, "CFBundleIdentifier").as_deref() == Some(NATIVE_BETA_ID) {
+            return Err("맥 네이티브 베타 앱이 띄운 서버라 여기서는 업데이트하지 않아요. 기존 hudson-fleet 앱을 켜서 그 앱에서 업데이트해 주세요".into());
+        }
         let work = self.dir().join(&rel.version);
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
