@@ -855,6 +855,9 @@ impl Remote {
             let t = target.trim();
             let t = t.rsplit_once('@').map_or(t, |(_, h)| h);
             let r = parse_route("wan", t).or_else(|| parse_route("wan", &format!("{t}:443"))).ok_or("바깥 주소는 myhome.iptime.org:443 처럼 적어 주세요")?;
+            if let Some(m) = gate::outside_host_problem(&r.host) {
+                return Err(m);
+            }
             self.disconnect(id);
             let mut list = self.peers();
             let p = list.iter_mut().find(|p| p.id == id).ok_or("없는 컴퓨터예요")?;

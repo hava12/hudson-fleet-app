@@ -4377,12 +4377,11 @@ window.HFViews = (() => {
                 h('dt', {}, '방식'), h('dd', { class: 'mono' }, 'TCP')),
               h('p', { class: 'sub' }, '이 Mac 의 내부 IP 가 바뀌지 않게 공유기에서 고정(DHCP 고정 할당)해 두면 좋아요.'),
               h('div', { class: 'rrow2' },
-                rField(ctx, 'wh', '바깥 주소', { type: 'text', placeholder: 'myhome.iptime.org 또는 공유기 외부 IP', spellcheck: 'false', autocomplete: 'off', value: G.wan_host ?? N.ext_ip ?? null }, '공유기의 DDNS 이름이 가장 좋아요. 없으면 공유기 관리 화면의 외부 IP'),
+                rField(ctx, 'wh', '바깥 주소 (선택)', { type: 'text', placeholder: '비워 두면 공인 IP 를 찾아 써요', spellcheck: 'false', autocomplete: 'off', value: (G.wan_host_problem ? null : G.wan_host) ?? null }, '공유기의 DDNS 이름(myhome.iptime.org)이 있으면 적어요. 0.0.0.0 이나 192.168.x 는 안쪽 주소라 밖에서 닿지 않아요'),
                 rField(ctx, 'wp', '바깥 포트', { type: 'number', min: 1, max: 65535, value: G.wan_port ?? 443 }, '회사·카페에서도 잘 통하는 443 을 권해요'))] : [],
             extra: N.state === 'fail' ? [h('button', { class: 'btn quiet', type: 'button', onclick: () => ctx.run(async () => { await remoteOp({ op: 'gate_save', upnp: true, wan_host: ctx.data.wh?.trim() || '', wan_port: 0 }); await new Promise((res) => setTimeout(res, 2500)); ctx.v = await loadRemote() }) }, '자동으로 다시 열어 보기')] : null,
             primary: N.state === 'fail' ? { label: '넣었어요', run: async () => {
-              if (!ctx.data.wh?.trim()) throw new Error('바깥 주소를 적어 주세요 (공유기의 DDNS 이름이나 외부 IP)')
-              await remoteOp({ op: 'gate_save', upnp: false, wan_host: ctx.data.wh.trim(), wan_port: Number(ctx.data.wp) || 443 })
+              await remoteOp({ op: 'gate_save', upnp: false, wan_host: ctx.data.wh?.trim() || '', wan_port: Number(ctx.data.wp) || 443 })
               ctx.v = await loadRemote()
               return true
             } } : null,
@@ -4504,7 +4503,8 @@ window.HFViews = (() => {
       : ['off', '이 Mac 에 연결한 기기 없음']
     const gateText = G.state === 'on' ? `켜짐 · 집 안 ${G.routes?.lan || '-'}${G.routes?.wan ? ` · 바깥 ${G.routes.wan}` : ' · 집 와이파이에서만'}`
       : G.state === 'starting' ? '켜는 중…' : G.state === 'retry' ? '다시 켜는 중' : '꺼짐'
-    const natText = !G.upnp ? (G.wan_host ? `직접 넣음 · 바깥 ${G.wan_host}${G.wan_port ? `:${G.wan_port}` : ''}` : '열지 않음')
+    // 직접 넣기: 지금 바깥 길로 쓰는 주소 (적은 DDNS 이름, 없으면 앱이 찾은 공인 IP)
+    const natText = !G.upnp ? (G.wan_port ? `직접 넣음 · 바깥 ${G.routes?.wan || (N.state === 'checking' ? '공인 IP 를 찾는 중…' : '주소를 모름')}${!G.wan_host || G.wan_host_problem ? (N.ext_ip && G.routes?.wan ? ' (공인 IP 를 찾아 씀)' : '') : ''}` : '열지 않음 (집 안만)')
       : N.state === 'ok' ? `자동으로 열림 · 바깥 ${N.ext_ip}:${N.ext_port}` : N.state === 'fail' ? '자동으로 열지 못함' : '확인하는 중…'
     const act = async (busyKey, fn) => { remoteBusy = busyKey; renderRemote(true); try { return await fn() } catch (e) { HF.toast(e.message) } finally { remoteBusy = null; renderRemote(true) } }
     const peerRow = (p) => {
@@ -4551,6 +4551,8 @@ window.HFViews = (() => {
         R?.on && R.state === 'retry' && R.error ? h('p', { class: 'rerr' }, R.error) : null,
         G.on && G.state === 'retry' && G.error ? h('p', { class: 'rerr' }, G.error) : null,
         G.on && G.upnp && N.state === 'fail' && N.error ? h('p', { class: 'rerr' }, N.error) : null,
+        G.on && !G.upnp && G.wan_port && (N.cgnat || (N.error && !G.routes?.wan)) ? h('p', { class: 'rerr' }, N.error) : null,
+        G.on && G.wan_host_problem ? h('p', { class: 'rerr' }, `적어 둔 바깥 주소를 쓰지 않아요: ${G.wan_host_problem}`) : null,
         h('div', { class: 'acts' },
           h('button', { class: 'btn ghost', type: 'button', onclick: () => hostWizard() }, '기기 연결하기'),
           G.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => hostWizard({ start: 1, data: { way: 'gate' } }) }, '밖에서 붙기 설정') : null,

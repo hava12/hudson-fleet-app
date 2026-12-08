@@ -335,6 +335,9 @@ impl Gate {
         if !host.is_empty() && !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')) {
             return Err("바깥 주소는 myhome.iptime.org 나 203.0.113.7 처럼 적어 주세요".into());
         }
+        if let Some(m) = outside_host_problem(&host) {
+            return Err(m);
+        }
         let mut c = self.conf();
         c.upnp = upnp;
         c.wan_host = (!host.is_empty()).then_some(host);
@@ -364,7 +367,12 @@ impl Gate {
         let c = self.conf();
         let n = lock(&self.nat).clone();
         let lan = std::env::var("HUDSON_FLEET_GATE_LAN").ok().filter(|s| !s.is_empty()).unwrap_or_else(local_host_name);
-        let wan_host = c.wan_host.clone().or_else(|| if n.state == "ok" && !n.cgnat { n.ext_ip.clone() } else { None });
+        // 적어 둔 바깥 주소가 안쪽 주소(0.0.0.0·192.168.x …)면 쓰지 않는다 (예전에 받아 둔 잘못된 값)
+        let written = c.wan_host.clone().filter(|h| outside_host_problem(h).is_none());
+        // 바깥 주소를 적지 않았으면: 자동 열기는 공유기가 알려 준 공인 주소, 직접 넣기(바깥 포트를 적음)는 찾아 둔 공인 IP
+        let manual = !c.upnp && c.wan_port.is_some();
+        let found = ((c.upnp && n.state == "ok") || (manual && n.state == "manual")) && !n.cgnat;
+        let wan_host = written.or_else(|| if found { n.ext_ip.clone() } else { None });
         let wan_port = c.wan_port.or(if n.state == "ok" { n.ext_port } else { None }).unwrap_or(c.port);
         json!({
             "user": std::env::var("USER").unwrap_or_default(),
@@ -385,6 +393,8 @@ impl Gate {
         json!({
             "on": c.on, "port": c.port, "state": state, "since": since, "error": error,
             "upnp": c.upnp, "wan_host": c.wan_host, "wan_port": c.wan_port,
+            // 적어 둔 바깥 주소가 안쪽 주소면 그 까닭 (예전에 받아 둔 0.0.0.0 등. 길에는 쓰지 않는다)
+            "wan_host_problem": c.wan_host.as_deref().and_then(outside_host_problem),
             "nat": n, "lan_ip": n.lan_ip.clone().or_else(|| lan_ip_toward("1.1.1.1".parse().ok()?).map(|ip| ip.to_string())),
             "routes": self.routes(),
         })
@@ -549,6 +559,23 @@ fn keeper(conf: Arc<Mutex<GateConf>>, nat: Arc<Mutex<Nat>>, wake: Arc<(Mutex<u64
         let c = lock(&conf).clone();
         if c.on && c.upnp {
             nat_round(&c, &nat);
+        } else if c.on && c.wan_port.is_some() {
+            // 직접 넣기: 공유기에 연 포트가 있었으면 닫고, 이 집의 공인 IP 만 찾아 둔다 (바깥 주소를 적지 않았을 때 바깥 길로)
+            let had = {
+                let n = lock(&nat);
+                (n.state == "ok").then_some(n.ext_port).flatten()
+            };
+            if let Some(p) = had {
+                nat_remove(p);
+            }
+            lock(&nat).state = "checking".into();
+            // 시험: HUDSON_FLEET_PUBLIC_FAKE=<IP> 면 그 IP, HUDSON_FLEET_NAT_FAKE 가 있으면 그 흉내
+            let n = match (std::env::var("HUDSON_FLEET_PUBLIC_FAKE").ok().filter(|s| !s.is_empty()), std::env::var("HUDSON_FLEET_NAT_FAKE").ok().filter(|s| !s.is_empty())) {
+                (Some(ip), _) => Nat { state: "manual".into(), ext_ip: Some(ip), checked_at: Some(now()), ..Default::default() },
+                (None, Some(f)) => public_fake(&f),
+                (None, None) => public_ip(),
+            };
+            *lock(&nat) = n;
         } else {
             let had = {
                 let n = lock(&nat);
@@ -572,6 +599,51 @@ fn nat_round(c: &GateConf, nat: &Arc<Mutex<Nat>>) {
         None => nat_upnp(c, prev.ext_port),
     };
     *lock(nat) = n;
+}
+
+/// 바깥 주소로 쓸 수 없는 이름·주소면 그 까닭 (0.0.0.0·127.x·192.168.x·10.x·.local 같은 안쪽 주소, 통신사 공유 대역)
+pub fn outside_host_problem(host: &str) -> Option<String> {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h.is_empty() {
+        return None;
+    }
+    let inside = h == "localhost" || h.ends_with(".local") || h.ends_with(".lan") || h.parse::<IpAddr>().is_ok_and(not_public);
+    inside.then(|| {
+        format!(
+            "{host} 는 안쪽 주소라 밖(카페 등)에서는 닿지 않아요. 바깥 주소에는 집 공유기의 공인 IP(예: 218.239.0.1)나 DDNS 이름(예: myhome.iptime.org)을 적어요. 비워 두면 앱이 이 집의 공인 IP 를 찾아 써요"
+        )
+    })
+}
+
+/// 직접 넣기일 때 이 집의 공인 IP 찾기: 공유기(UPnP)에 묻고(포트는 열지 않음), 답이 없으면 IP 를 되돌려 주는 곳(api.ipify.org·checkip.amazonaws.com)에 묻는다
+fn public_ip() -> Nat {
+    let base = Nat { state: "manual".into(), checked_at: Some(now()), ..Default::default() };
+    if let Ok(gw) = igd_next::search_gateway(search_opts())
+        && let Ok(ext) = gw.get_external_ip()
+    {
+        let lan_ip = lan_ip_toward(gw.addr.ip()).map(|ip| ip.to_string());
+        let n = Nat { router: Some(gw.addr.ip().to_string()), ext_ip: Some(ext.to_string()), lan_ip, ..base.clone() };
+        return if not_public(ext) { Nat { cgnat: true, error: Some(cgnat_msg(&ext.to_string())), ..n } } else { n };
+    }
+    for url in ["https://api.ipify.org", "https://checkip.amazonaws.com"] {
+        let Ok(o) = Command::new("/usr/bin/curl").args(["-s", "-m", "8", url]).stdin(Stdio::null()).output() else { continue };
+        if let Ok(ip) = String::from_utf8_lossy(&o.stdout).trim().parse::<IpAddr>()
+            && !not_public(ip)
+        {
+            return Nat { ext_ip: Some(ip.to_string()), ..base };
+        }
+    }
+    Nat { error: Some("이 집의 공인 IP 를 찾지 못했어요. 바깥 주소에 공유기 외부 IP 나 DDNS 이름을 적어 주세요".into()), ..base }
+}
+
+/// 시험용: 직접 넣기의 공인 IP 찾기 흉내 ("ok:<IP>:<포트>" 면 그 IP, "cgnat", 그 밖은 못 찾음)
+fn public_fake(f: &str) -> Nat {
+    let base = Nat { state: "manual".into(), checked_at: Some(now()), ..Default::default() };
+    match f.split(':').collect::<Vec<_>>().as_slice() {
+        ["ok", ip, _] => Nat { ext_ip: Some((*ip).into()), ..base },
+        ["cgnat"] => Nat { ext_ip: Some("100.64.3.4".into()), cgnat: true, error: Some(cgnat_msg("100.64.3.4")), ..base },
+        _ => Nat { error: Some("이 집의 공인 IP 를 찾지 못했어요".into()), ..base },
+    }
 }
 
 /// 시험용 공유기 흉내: "fail" · "cgnat" · "ok:<바깥 주소>:<포트>"
@@ -666,6 +738,18 @@ fn nat_remove(port: u16) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rejects_inside_addresses_as_outside() {
+        for bad in ["0.0.0.0", "127.0.0.1", "192.168.35.225", "10.0.0.5", "172.16.1.1", "100.64.3.4", "my-mac.local", "localhost", "[::1]", "169.254.1.2"] {
+            assert!(outside_host_problem(bad).is_some(), "{bad}");
+        }
+        for ok in ["", "218.239.226.112", "myhome.iptime.org", "203.0.113.7", "example.com"] {
+            assert!(outside_host_problem(ok).is_none(), "{ok}");
+        }
+        assert!(outside_host_problem("0.0.0.0").unwrap().contains("공인 IP"));
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -719,6 +803,7 @@ mod tests {
     fn routes_prefer_the_ddns_name_and_skip_shared_addresses() {
         let d = tmp("routes");
         let g = Gate::new(&d, 8770);
+        g.save(&GateConf { upnp: true, ..GateConf::default() }).unwrap();
         *lock(&g.nat) = Nat { state: "ok".into(), ext_ip: Some("203.0.113.7".into()), ext_port: Some(443), ..Default::default() };
         assert_eq!(g.routes()["wan"], "203.0.113.7:443");
         g.save(&GateConf { wan_host: Some("myhome.iptime.org".into()), ..GateConf::default() }).unwrap();
@@ -727,6 +812,14 @@ mod tests {
         *lock(&g.nat) = Nat { state: "fail".into(), ext_ip: Some("100.64.3.4".into()), cgnat: true, ..Default::default() };
         assert!(g.routes()["wan"].is_null());
         assert!(g.save_wan(false, "my home/../x", None).is_err());
+        // 직접 넣기(바깥 포트를 적음): 바깥 주소를 비워 두면 찾아 둔 공인 IP, 예전에 받아 둔 0.0.0.0 은 쓰지 않음
+        g.save(&GateConf { wan_port: Some(443), wan_host: Some("0.0.0.0".into()), ..GateConf::default() }).unwrap();
+        *lock(&g.nat) = Nat { state: "manual".into(), ext_ip: Some("218.239.226.112".into()), ..Default::default() };
+        assert_eq!(g.routes()["wan"], "218.239.226.112:443");
+        assert!(g.save_wan(false, "0.0.0.0", Some(443)).is_err(), "안쪽 주소는 받지 않는다");
+        // 밖에서도를 고르지 않았으면(바깥 포트 없음) 공인 IP 를 알아도 바깥 길을 내지 않는다
+        g.save(&GateConf::default()).unwrap();
+        assert!(g.routes()["wan"].is_null());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
