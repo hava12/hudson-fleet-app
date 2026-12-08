@@ -336,6 +336,10 @@ fn helper_ready(st: &AppState, t: &TermInfo, screen: &str) -> bool {
     if t.agent == "codex" {
         return ready(screen);
     }
+    if t.agent == "agy" {
+        // Antigravity: 맨 아래가 "? for shortcuts" (쉬는 중, 빈 입력창), 일하는 중·메뉴가 아님
+        return !fleet_core::agy::busy_on_screen(screen) && !menu_on_screen(screen) && screen.lines().rev().filter(|l| !l.trim().is_empty()).take(3).any(|l| l.contains("? for shortcuts"));
+    }
     term_group(st, t) == "idle" && !busy_on_screen(screen) && !menu_on_screen(screen) && claude_input_empty(screen)
 }
 
@@ -349,6 +353,9 @@ fn claude_input_empty(screen: &str) -> bool {
 
 /// 도우미가 일하는 중인가 (Codex 는 화면의 일하는 중 줄, Claude Code 는 그 줄이나 Claude Code 가 알려 준 상태)
 fn helper_busy(st: &AppState, t: &TermInfo, screen: &str) -> bool {
+    if t.agent == "agy" {
+        return fleet_core::agy::busy_on_screen(screen);
+    }
     busy_on_screen(screen) || (t.agent != "codex" && term_group(st, t) == "work")
 }
 
@@ -439,7 +446,11 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     if now() - sent < 4 || a.calm < 3 {
         return a;
     }
-    let found = if t.agent == "codex" { collect(st, &t, sent) } else { collect_claude(st, &t, &a.owner_title, sent) };
+    let found = match t.agent.as_str() {
+        "codex" => collect(st, &t, sent),
+        "agy" => collect_agy(st, &t, &a.owner_title, &a.message),
+        _ => collect_claude(st, &t, &a.owner_title, sent),
+    };
     match found {
         Some((answer, images)) => {
             a.answer = Some(answer);
@@ -463,6 +474,21 @@ fn collect_claude(st: &AppState, t: &TermInfo, owner_title: &str, sent: i64) -> 
     let after = |e: &fleet_core::events::Event| e.at.as_deref().is_none_or(|at| at.get(..19).unwrap_or(at) >= &since[..19]);
     let at = events.iter().rposition(|e| e.kind == "user" && e.text.contains(&prefix) && after(e))?;
     let texts: Vec<&str> = events[at + 1..].iter().filter(|e| e.kind == "text" || e.kind == "result").map(|e| e.text.trim()).filter(|t| !t.is_empty()).collect();
+    if texts.is_empty() {
+        return None;
+    }
+    Some((fleet_core::records::cut(&texts.join("\n\n"), 8000), Vec::new()))
+}
+
+/// Antigravity 도우미: 공식 통로(agy acp)로 그 대화를 다시 받아, 마지막 "[<부탁한 세션> 세션의 부탁] <이 부탁>" 말 뒤의 agy 답 → (답, 그림 없음)
+fn collect_agy(st: &AppState, t: &TermInfo, owner_title: &str, message: &str) -> Option<(String, Vec<String>)> {
+    let program = which("agy")?;
+    let conv = super::agy_thread(st, t)?;
+    let msgs = fleet_core::agy::read_messages(&program, &conv, &t.folder, std::time::Duration::from_secs(25)).ok()?;
+    let prefix = format!("[{owner_title} 세션의 부탁]");
+    let head: String = message.trim().chars().take(40).collect();
+    let at = msgs.iter().rposition(|(r, x)| r == "user" && x.contains(&prefix) && x.contains(head.trim()))?;
+    let texts: Vec<&str> = msgs[at + 1..].iter().filter(|(r, _)| r == "agent").map(|(_, x)| x.trim()).filter(|x| !x.is_empty()).collect();
     if texts.is_empty() {
         return None;
     }
@@ -539,6 +565,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
             let t = l.sid.as_deref().and_then(|s| terms.iter().find(|t| t.alive && t.sid.as_deref() == Some(s)));
             let title = match (t, l.sid.as_deref()) {
                 (Some(t), Some(s)) if t.agent == "codex" => super::codex_title(st, s, t),
+                (Some(t), Some(s)) if t.agent == "agy" => super::agy_title(st, s, t),
                 (_, Some(s)) => st.db.my_title(s).filter(|x| !x.is_empty()).unwrap_or_else(|| st.live.title_of(s)),
                 _ => String::new(),
             };

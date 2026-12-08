@@ -224,6 +224,80 @@ fn parse_usage(out: &str) -> Value {
     json!({ "ok": true, "limits": limits })
 }
 
+/// 대화를 공식 통로 ACP(`agy acp`, Agent Client Protocol)로 다시 받아 말 차례 [(user|agent, 글)] 로.
+/// session/load 가 지난 대화를 user_message_chunk·agent_message_chunk·tool_call 로 다시 보내 준다 (도구 호출 사이의 답은 따로 끊는다)
+pub fn read_messages(program: &str, conv: &str, cwd: &str, wait: Duration) -> Result<Vec<(String, String)>, String> {
+    use std::io::{BufRead, BufReader, Write};
+    if conv.is_empty() || conv.contains(['/', ' ']) {
+        return Err("대화 id 가 이상해요".into());
+    }
+    let mut child = Command::new(program)
+        .arg("acp")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("agy acp 를 띄우지 못했어요: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("agy acp 입력을 열지 못했어요")?;
+    let stdout = child.stdout.take().ok_or("agy acp 출력을 열지 못했어요")?;
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let send = |stdin: &mut std::process::ChildStdin, v: Value| writeln!(stdin, "{v}").and_then(|_| stdin.flush());
+    let deadline = Instant::now() + wait;
+    let result = (|| -> Result<Vec<(String, String)>, String> {
+        send(&mut stdin, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1, "clientCapabilities": {} } })).map_err(|e| e.to_string())?;
+        let mut loaded = false;
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut cut = false; // 도구 호출 뒤의 답은 새 말로
+        while Instant::now() < deadline {
+            let Ok(v) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+            if v["id"] == 1 && !loaded {
+                if v.get("error").is_some() {
+                    return Err(format!("agy acp 가 시작하지 못했어요: {}", v["error"]));
+                }
+                send(&mut stdin, json!({ "jsonrpc": "2.0", "id": 2, "method": "session/load", "params": { "sessionId": conv, "cwd": cwd, "mcpServers": [] } })).map_err(|e| e.to_string())?;
+                loaded = true;
+                continue;
+            }
+            if v["id"] == 2 {
+                if let Some(e) = v.get("error") {
+                    return Err(format!("대화를 불러오지 못했어요: {}", e["message"].as_str().unwrap_or("")));
+                }
+                return Ok(out);
+            }
+            let u = &v["params"]["update"];
+            let role = match u["sessionUpdate"].as_str() {
+                Some("user_message_chunk") => "user",
+                Some("agent_message_chunk") => "agent",
+                Some("tool_call") => {
+                    cut = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            let text = u["content"]["text"].as_str().unwrap_or("");
+            match out.last_mut() {
+                Some((r, t)) if r == role && !cut => t.push_str(text),
+                _ => out.push((role.to_string(), text.to_string())),
+            }
+            cut = false;
+        }
+        Err("agy acp 가 시간 안에 대화를 다 주지 않았어요".into())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
 /// 터미널 화면 아래쪽 상태 줄이 일하는 중("esc to cancel")인지
 pub fn busy_on_screen(screen: &str) -> bool {
     screen.lines().filter(|l| !l.trim().is_empty()).rev().take(3).any(|l| l.trim_start().to_lowercase().starts_with("esc to cancel"))

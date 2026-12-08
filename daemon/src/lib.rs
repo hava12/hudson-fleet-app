@@ -1471,7 +1471,7 @@ fn refresh_codex(st: &AppState) {
 }
 
 /// 앱 터미널의 Antigravity(agy) 가 지금 쓰는 대화 (presence/<id>.lock 을 잡은 것). 바뀌면 터미널 기록에도 적는다
-fn agy_thread(st: &AppState, t: &TermInfo) -> Option<String> {
+pub(crate) fn agy_thread(st: &AppState, t: &TermInfo) -> Option<String> {
     match fleet_core::agy::conversation_of(t.pid) {
         Some(th) => {
             if t.thread.as_deref() != Some(th.as_str()) {
@@ -1484,7 +1484,7 @@ fn agy_thread(st: &AppState, t: &TermInfo) -> Option<String> {
 }
 
 /// Antigravity 터미널의 제목: 사람이 붙인 이름 → agy 가 붙인 대화 이름 → "Antigravity · 폴더"
-fn agy_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
+pub(crate) fn agy_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
     st.db
         .my_title(sid)
         .filter(|x| !x.is_empty())

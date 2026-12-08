@@ -2459,9 +2459,8 @@ window.HFViews = (() => {
   async function linkHelper(owner, ownerAgent, l = null) {
     const AG = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
     const me = AG[ownerAgent] || 'Claude Code'
-    // 도우미가 될 수 있는 것은 Claude Code·Codex (Antigravity 의 답은 아직 읽지 못해 부르는 쪽만)
-    const presets = (await loadPresets()).filter((p) => p.agent !== 'agy')
-    const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner && x.agent !== 'agy' && x.agent !== 'shell')
+    const presets = await loadPresets()
+    const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner && x.agent !== 'shell')
     // 다른 에이전트를 먼저 (Claude → Codex, Codex → Claude 가 흔한 짝)
     const other = (x) => ((x.agent || 'claude') === (ownerAgent || 'claude') ? 1 : 0)
     open.sort((a, b) => other(a) - other(b))
