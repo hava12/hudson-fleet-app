@@ -643,6 +643,124 @@ window.HFViews = (() => {
     loadMap(pid)
   }
 
+  // ── HTML 로 저장: 시스템 구성도·데이터 구조·기능을 한 장의 문서로 코드 폴더의 docs/architecture.html 에 ──
+  // 그림은 화면과 같은 그림을 SVG 로 그대로 넣고, 그 그림에 쓰는 CSS 만 골라 넣어 파일 하나로 열린다
+  const escHtml = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+  const DOC_CSS = `
+:root { color-scheme: light; }
+body { margin: 0; background: #f4f5f7; color: #111214; font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+main { max-width: 1240px; margin: 0 auto; padding: 40px max(5vw, 16px) 64px; }
+header h1 { font-size: 34px; line-height: 1.15; letter-spacing: -.02em; margin: 0 0 8px; }
+header p { margin: 0; color: #4a4e55; }
+.meta { font-size: 13px; color: #5f636a; margin-top: 6px; }
+section { background: #fff; border: 1px solid #dcdfe3; border-radius: 14px; padding: 22px 24px; margin-top: 22px; }
+section h2 { font-size: 21px; margin: 0 0 6px; letter-spacing: -.01em; }
+section > p { margin: 4px 0 12px; color: #4a4e55; max-width: 75ch; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 14px; }
+.chips span { border: 1px solid #dcdfe3; border-radius: 999px; padding: 1px 10px; font-size: 13px; background: #f4f5f7; }
+.fig { overflow-x: auto; border: 1px solid #e3e5e8; border-radius: 12px; background: #fbfbfc; padding: 8px; }
+.fig svg { display: block; width: 100%; height: auto; margin: 0 auto; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: #4a4e55; margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.tbl { overflow-x: auto; margin-top: 14px; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th { text-align: left; font-weight: 600; color: #5f636a; border-bottom: 1px solid #dcdfe3; padding: 6px 8px; white-space: nowrap; }
+td { border-bottom: 1px solid #eceef1; padding: 6px 8px; vertical-align: top; }
+code { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; }
+details { margin-top: 8px; }
+details summary { cursor: pointer; font-weight: 600; }
+.cols { font: 12.5px ui-monospace, "SF Mono", Menlo, monospace; color: #4a4e55; }
+.feat h3 { font-size: 15.5px; margin: 14px 0 4px; }
+.feat ul { margin: 0; padding-left: 18px; }
+footer { margin-top: 28px; font-size: 12.5px; color: #5f636a; }
+`
+  function mapExportHtml(pid) {
+    const m = pst.maps[pid]
+    const mm = m.map
+    const ed = m.erd?.data
+    const name = m.project.name || '프로젝트'
+    const svgText = (draw) => {
+      const svg = draw.svg.cloneNode(true)
+      svg.removeAttribute('class')
+      svg.setAttribute('class', draw.svg.getAttribute('class'))
+      svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+      svg.setAttribute('width', draw.W)
+      svg.setAttribute('height', draw.H)
+      svg.setAttribute('style', `max-width:${draw.W}px`)
+      svg.querySelectorAll('[tabindex]').forEach((n) => { n.removeAttribute('tabindex'); n.setAttribute('role', 'group') })
+      svg.classList.remove('focus')
+      svg.querySelectorAll('.hl, .sel').forEach((n) => n.classList.remove('hl', 'sel'))
+      return new XMLSerializer().serializeToString(svg)
+    }
+    // 그림 CSS: 앱 스타일시트에서 그림에 쓰는 규칙만 (색 변수 포함)
+    const rules = [...document.styleSheets].flatMap((ss) => { try { return [...ss.cssRules] } catch { return [] } })
+    const css = rules.filter((r) => r.selectorText && (r.selectorText === ':root' || /svg\.(erd|sysd)|\.(erd|sysd)[ .]/.test(r.selectorText))).map((r) => r.cssText).join('\n')
+    const blank = { sel: null, erdKeys: false }
+    const sys = mm ? sysSvg(mm, blank, () => {}, null) : null
+    const erd = ed?.tables.length ? erdSvg(ed, blank, () => {}) : null
+    const legendHtml = (node) => node.outerHTML.replace(/class="elegend[^"]*"/, 'class="legend"')
+    const when = new Date()
+    const stamp = `${when.getFullYear()}-${pad2(when.getMonth() + 1)}-${pad2(when.getDate())} ${pad2(when.getHours())}:${pad2(when.getMinutes())}`
+    const parts = []
+    parts.push(`<header><h1>${escHtml(name)}</h1>${mm?.plan.summary ? `<p>${escHtml(mm.plan.summary)}</p>` : ''}<div class="meta">${escHtml(stamp)} 에 만듦${mm ? ` · 구조도 ${escHtml(mapModelName(mm.model))}` : ''}${ed ? ` · 데이터 구조 ${escHtml(mapModelName(ed.model))}` : ''}</div></header>`)
+    if (sys) {
+      const comps = mm.dev.layers.flatMap((l) => l.components.map((c) => ({ c, l })))
+      const zoneName = (id) => mm.dev.zones?.find((z) => z.id === id)?.name || ''
+      const nameOf = (id) => comps.find((x) => x.c.id === id)?.c.name || id
+      parts.push(`<section id="system"><h2>시스템 구성도</h2>${mm.dev.summary ? `<p>${escHtml(mm.dev.summary)}</p>` : ''}${mm.dev.stack?.length ? `<div class="chips">${mm.dev.stack.map((x) => `<span>${escHtml(x)}</span>`).join('')}</div>` : ''}
+<div class="fig">${svgText(sys)}</div>${legendHtml(sysLegend())}
+<div class="tbl"><table><thead><tr><th>구성요소</th><th>종류</th><th>기술</th><th>어디서</th><th>맡은 일</th><th>파일</th></tr></thead><tbody>${comps.map(({ c, l }) => `<tr><td><b>${escHtml(c.name)}</b></td><td>${escHtml(SYS_KIND[sysKind(c, l)] || '')}</td><td>${escHtml(c.tech)}</td><td>${escHtml(zoneName(c.zone) || l.name)}</td><td>${escHtml(c.desc)}</td><td>${c.files.map((f) => `<code>${escHtml(f)}</code>`).join('<br>')}</td></tr>`).join('')}</tbody></table></div>
+${mm.dev.links.length ? `<details><summary>연결 ${mm.dev.links.length}개</summary><div class="tbl"><table><thead><tr><th>부르는 쪽</th><th>불리는 쪽</th><th>잇는 방법</th></tr></thead><tbody>${mm.dev.links.map((k) => `<tr><td>${escHtml(nameOf(k.from))}</td><td>${escHtml(nameOf(k.to))}</td><td>${escHtml(k.label)}</td></tr>`).join('')}</tbody></table></div></details>` : ''}</section>`)
+    }
+    if (erd) {
+      parts.push(`<section id="data"><h2>데이터 구조 (ERD)</h2>${ed.summary ? `<p>${escHtml(ed.summary)}</p>` : ''}<div class="meta">${escHtml([ed.db, `테이블 ${ed.tables.length}개`, `관계 ${erd.edges}개`].filter(Boolean).join(' · '))}</div>
+<div class="fig">${svgText(erd)}</div>
+<div class="legend"><span><b>‖</b> 꼭 하나</span><span><b>o|</b> 없거나 하나</span><span><b>o&lt;</b> 없거나 여럿</span><span>실선: DB 외래 키</span><span>점선: 코드로만 잇는 관계</span><span><code>name?</code> NULL 허용</span></div>
+<div class="tbl"><table><thead><tr><th>테이블</th><th>담는 것</th><th>컬럼</th></tr></thead><tbody>${ed.tables.map((t) => `<tr><td><b>${escHtml(t.name)}</b>${t.group ? `<br><span class="meta">${escHtml(t.group)}</span>` : ''}</td><td>${escHtml(t.desc)}</td><td class="cols">${t.columns.map((c) => `${[c.pk && 'PK', c.fk && 'FK'].filter(Boolean).map((k) => `<b>${k}</b> `).join('')}${escHtml(c.name)}${c.null ? '?' : ''} <span style="color:#8a8f97">${escHtml(c.type)}</span>${c.fk ? ` → ${escHtml(c.fk)}` : ''}`).join('<br>')}</td></tr>`).join('')}</tbody></table></div></section>`)
+    }
+    if (mm?.plan.groups.length) {
+      parts.push(`<section id="features" class="feat"><h2>기능</h2>${mm.plan.groups.map((g) => `<h3>${escHtml(g.name)}</h3>${g.desc ? `<p>${escHtml(g.desc)}</p>` : ''}<ul>${g.features.map((f) => `<li><b>${escHtml(f.name)}</b> — ${escHtml(f.desc)}</li>`).join('')}</ul>`).join('')}</section>`)
+    }
+    parts.push(`<footer>hudson-fleet 으로 만든 문서예요. 앱의 Projects → 구조도 → [HTML로 저장]을 다시 누르면 이 파일을 새로 써요.</footer>`)
+    return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="hudson-fleet">
+<title>${escHtml(name)} 시스템 구성도</title>
+<style>${DOC_CSS}
+${css}
+</style>
+</head>
+<body><main>
+${parts.join('\n')}
+</main></body>
+</html>
+`
+  }
+  pst.mapSaved = {}
+  async function exportMap(pid, force = false) {
+    let html
+    try { html = mapExportHtml(pid) } catch (e) { HF.toast(`문서를 만들지 못했어요: ${e.message}`); return }
+    try {
+      const r = await HF.api('/api/project-map/export', { id: pid, html, force: force || undefined })
+      pst.mapSaved[pid] = r.path
+      HF.toast(`HTML 로 저장했어요: ${HF.tilde(r.path)}`)
+      const host = pst.mapHost[pid]
+      if (host?.isConnected) host.replaceChildren(mapView(pid, pst.maps[pid]))
+    } catch (e) {
+      if (/이미 있어요/.test(e.message) && !force) {
+        if (await HF.ask({ title: 'docs/architecture.html 이 이미 있어요', body: '이 앱이 만든 문서가 아니에요 (직접 만든 파일 같아요). 덮어쓸까요?', ok: '덮어쓰기', danger: true })) exportMap(pid, true)
+        return
+      }
+      HF.toast(e.message)
+    }
+  }
+  async function openExport(pid) {
+    try { await HF.api('/api/project-map/export', { id: pid, open: true }) } catch (e) { HF.toast(e.message) }
+  }
+
   async function drawErd(pid) {
     try { await HF.api('/api/project-map', { id: pid, model: mapUi(pid).model, kind: 'erd' }) } catch (e) { HF.toast(e.message); return }
     loadMap(pid)
@@ -693,13 +811,17 @@ window.HFViews = (() => {
       ? h('button', { class: 'btn sm', type: 'button', disabled: !!sec.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => checkSecurity(pid) }, sec.running ? '점검하는 중…' : chk ? '다시 점검' : '보안 점검')
       : h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')
     const high = sevCount('high')
-    const tabs = [['plan', '기능 지도'], ['dev', '계층 구조도'], ['erd', ed?.tables.length ? `데이터 구조 ${ed.tables.length}` : '데이터 구조'], ['sec', chk?.findings.length ? `보안 점검 ${chk.findings.length}` : '보안 점검']]
+    const tabs = [['plan', '기능 지도'], ['dev', '시스템 구성도'], ['erd', ed?.tables.length ? `데이터 구조 ${ed.tables.length}` : '데이터 구조'], ['sec', chk?.findings.length ? `보안 점검 ${chk.findings.length}` : '보안 점검']]
     const rows = [
       h('div', { class: 'mrow' },
         h('span', { class: 'sub' }, '코드 폴더'),
         folder || eff ? h('code', {}, HF.tilde(folder || eff)) : h('span', {}, '정하지 않음'),
         !folder && eff ? h('span', { class: 'sub' }, '(작업한 세션의 폴더를 쓰는 중)') : null,
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => pickRoot(pid, folder || eff) }, folder ? '바꾸기' : '정하기')),
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => pickRoot(pid, folder || eff) }, folder ? '바꾸기' : '정하기'),
+        h('span', { class: 'grow' }),
+        pst.mapSaved?.[pid] ? h('span', { class: 'sub' }, '저장함: ', h('code', {}, HF.tilde(pst.mapSaved[pid]))) : null,
+        pst.mapSaved?.[pid] ? h('button', { class: 'btn ghost sm', type: 'button', title: '이 Mac 의 기본 브라우저로 열어요', onclick: () => openExport(pid) }, '열기') : null,
+        mm || ed?.tables.length ? h('button', { class: 'btn ghost sm', type: 'button', title: `시스템 구성도·데이터 구조·기능을 한 장의 HTML 로 ${HF.tilde(folder || eff || '')}/docs/architecture.html 에 저장해요`, onclick: () => exportMap(pid) }, 'HTML로 저장') : null),
       h('div', { class: 'mrow' },
         h('nav', { class: 'vtabs', role: 'tablist', 'aria-label': '구조도' }, tabs.map(([k, v]) =>
           h('button', { type: 'button', role: 'tab', class: `${ui.tab === k ? 'on' : ''}${k === 'sec' && high ? ' hot' : ''}`, 'aria-selected': ui.tab === k ? 'true' : 'false', onclick: () => { ui.tab = k; store.set('maptab', k); again() } }, v))),
@@ -728,7 +850,7 @@ window.HFViews = (() => {
       return h('div', { class: 'mapv' }, rows)
     }
     if (!mm) {
-      rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 계층 구조도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
+      rows.push(h('p', { class: 'sub mempty' }, '[구조도 그리기]를 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 이 프로젝트의 작업 기록과 함께 기능 지도와 시스템 구성도를 그려요. 그릴 때마다 Claude 를 한 번 써요.'))
       return h('div', { class: 'mapv' }, rows)
     }
     rows.push(ui.tab === 'plan' ? planView(mm, ui, pick) : devView(mm, ui, pick, chk))
@@ -755,7 +877,7 @@ window.HFViews = (() => {
             h('span', { class: `pill sevp sev-${f.severity}` }, SEV[f.severity] || f.severity),
             h('b', {}, f.title),
             f.category ? h('span', { class: 'sub' }, f.category) : null,
-            c ? h('button', { type: 'button', class: 'pill mjump', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : null),
+            c ? h('button', { type: 'button', class: 'pill mjump', title: '시스템 구성도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : null),
           f.why ? h('p', {}, f.why) : null,
           f.fix ? h('p', { class: 'sffix' }, h('b', {}, '고치는 법 '), f.fix) : null,
           h('div', { class: 'sfoot' },
@@ -1007,44 +1129,7 @@ window.HFViews = (() => {
       return h('div', { class: 'erdv' }, h('p', { class: 'msum' }, ed.summary || '데이터베이스를 찾지 못했어요.'), h('p', { class: 'sub' }, '이 코드 폴더에서 데이터베이스 스키마를 찾지 못했어요. 스키마가 다른 저장소에 있으면 코드 폴더를 그쪽으로 바꿔 다시 그려 주세요.'))
     }
     const draw = erdSvg(ed, ui, (id) => pick(id))
-    const wrap = h('div', { class: 'erdwrap', tabindex: -1 }, draw.svg)
-    const zoomLabel = h('span', { class: 'sub ezoom' })
-    const setZoom = (z) => {
-      ui.erdZoom = Math.max(0.3, Math.min(2, Math.round(z * 1000) / 1000))
-      draw.svg.setAttribute('width', Math.round(draw.W * ui.erdZoom))
-      draw.svg.setAttribute('height', Math.round(draw.H * ui.erdZoom))
-      zoomLabel.textContent = `${Math.round(ui.erdZoom * 100)}%`
-    }
-    const fit = () => setZoom(Math.max(0.5, Math.min(1, (wrap.clientWidth - 4) / draw.W)))
-    // 트랙패드 오므리기·⌘+휠로 확대 (가리킨 곳을 중심으로)
-    wrap.addEventListener('wheel', (e) => {
-      if (!e.ctrlKey && !e.metaKey) return
-      e.preventDefault()
-      const r = wrap.getBoundingClientRect()
-      const ox = e.clientX - r.left, oy = e.clientY - r.top
-      const before = ui.erdZoom
-      const px = (wrap.scrollLeft + ox) / before, py = (wrap.scrollTop + oy) / before
-      setZoom(before * Math.exp(-e.deltaY / 300))
-      wrap.scrollLeft = px * ui.erdZoom - ox
-      wrap.scrollTop = py * ui.erdZoom - oy
-    }, { passive: false })
-    // 다시 그려도(테이블을 고르면 다시 그린다) 보던 자리를 지킨다
-    if (ui.erdZoom) setZoom(ui.erdZoom)
-    else setZoom(1)
-    requestAnimationFrame(() => {
-      if (!wrap.isConnected) return
-      if (!ui.erdFit) { ui.erdFit = true; fit() }
-      if (ui.erdScroll) [wrap.scrollLeft, wrap.scrollTop] = ui.erdScroll
-    })
-    // 떼어 낸 옛 그림도 (0,0) 으로 scroll 이벤트를 내므로 붙어 있을 때만 적는다
-    wrap.addEventListener('scroll', () => { if (wrap.isConnected) ui.erdScroll = [wrap.scrollLeft, wrap.scrollTop] })
-    // 빈 곳을 끌어 옮기기
-    let drag = null
-    wrap.addEventListener('pointerdown', (e) => { if (e.button !== 0 || e.target.closest('.etable')) return; drag = { x: e.clientX, y: e.clientY, l: wrap.scrollLeft, t: wrap.scrollTop }; wrap.setPointerCapture(e.pointerId); wrap.classList.add('drag') })
-    wrap.addEventListener('pointermove', (e) => { if (!drag) return; wrap.scrollLeft = drag.l - (e.clientX - drag.x); wrap.scrollTop = drag.t - (e.clientY - drag.y) })
-    const stop = () => { drag = null; wrap.classList.remove('drag') }
-    wrap.addEventListener('pointerup', stop)
-    wrap.addEventListener('pointercancel', stop)
+    const pan = pannable(draw, ui, 'erdV')
     const copy = async (text, btn) => {
       try { await navigator.clipboard.writeText(text); const t = btn.textContent; btn.textContent = '복사했어요'; setTimeout(() => { btn.textContent = t }, 1200) } catch { HF.toast('복사하지 못했어요') }
     }
@@ -1059,18 +1144,352 @@ window.HFViews = (() => {
       ed.summary ? h('p', { class: 'msum' }, ed.summary) : null,
       h('div', { class: 'erdbar' },
         h('span', { class: 'sub grow' }, [ed.db, `테이블 ${ed.tables.length}개`, `관계 ${draw.edges}개`].filter(Boolean).join(' · ')),
-        h('label', { class: 'echk' }, h('input', { type: 'checkbox', id: 'erd-keys', checked: ui.erdKeys || null, onchange: (e) => { ui.erdKeys = e.target.checked; store.set('erdkeys', ui.erdKeys ? '1' : ''); ui.erdFit = false; ui.erdScroll = null; pick(null, null, { all: ui.all }) } }), '키만 보기'),
-        h('div', { class: 'ezoombox' },
-          h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '작게', onclick: () => setZoom(ui.erdZoom - 0.1) }, '−'),
-          zoomLabel,
-          h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '크게', onclick: () => setZoom(ui.erdZoom + 0.1) }, '+'),
-          h('button', { class: 'btn ghost sm', type: 'button', onclick: fit }, '맞춤')),
+        h('label', { class: 'echk' }, h('input', { type: 'checkbox', id: 'erd-keys', checked: ui.erdKeys || null, onchange: (e) => { ui.erdKeys = e.target.checked; store.set('erdkeys', ui.erdKeys ? '1' : ''); ui.erdV = null; pick(null, null, { all: ui.all }) } }), '키만 보기'),
+        pan.controls,
         h('button', { class: 'btn ghost sm', type: 'button', title: 'Mermaid erDiagram — GitHub·Notion 에 붙이면 그림이 돼요', onclick: (e) => copy(erdMermaid(ed), e.currentTarget) }, 'Mermaid 복사'),
         h('button', { class: 'btn ghost sm', type: 'button', title: 'DBML — dbdiagram.io 에 붙이면 그림이 돼요', onclick: (e) => copy(erdDbml(ed), e.currentTarget) }, 'DBML 복사')),
       ed.new?.length ? h('p', { class: 'sub' }, `지난번보다 새로 생긴 테이블: ${ed.new.join(', ')}`) : null,
       ed.gone?.length ? h('p', { class: 'sub' }, `지난번에서 빠진 테이블: ${ed.gone.join(', ')}`) : null,
-      wrap,
+      pan.wrap,
       legend)
+  }
+
+  // 큰 그림 보기: 폭에 맞춤(한 번), [−]·[+]·[맞춤], 트랙패드 오므리기·⌘+휠 확대(가리킨 곳 중심), 빈 곳 끌어 옮기기.
+  // 다시 그려도(상자를 고르면 다시 그린다) ui[key] 에 둔 배율·보던 자리를 지킨다
+  function pannable(draw, ui, key) {
+    const { h } = HF
+    const st = (ui[key] = ui[key] || { zoom: 0, fit: false, scroll: null })
+    const wrap = h('div', { class: 'erdwrap', tabindex: -1 }, draw.svg)
+    const label = h('span', { class: 'sub ezoom' })
+    const setZoom = (z) => {
+      st.zoom = Math.max(0.3, Math.min(2, Math.round(z * 1000) / 1000))
+      draw.svg.setAttribute('width', Math.round(draw.W * st.zoom))
+      draw.svg.setAttribute('height', Math.round(draw.H * st.zoom))
+      label.textContent = `${Math.round(st.zoom * 100)}%`
+    }
+    const fit = () => setZoom(Math.max(0.5, Math.min(1, (wrap.clientWidth - 4) / draw.W)))
+    setZoom(st.zoom || 1)
+    requestAnimationFrame(() => {
+      if (!wrap.isConnected) return
+      if (!st.fit) { st.fit = true; fit() }
+      if (st.scroll) [wrap.scrollLeft, wrap.scrollTop] = st.scroll
+    })
+    // 떼어 낸 옛 그림도 (0,0) 으로 scroll 이벤트를 내므로 붙어 있을 때만 적는다
+    wrap.addEventListener('scroll', () => { if (wrap.isConnected) st.scroll = [wrap.scrollLeft, wrap.scrollTop] })
+    wrap.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      const r = wrap.getBoundingClientRect()
+      const ox = e.clientX - r.left, oy = e.clientY - r.top
+      const before = st.zoom
+      const px = (wrap.scrollLeft + ox) / before, py = (wrap.scrollTop + oy) / before
+      setZoom(before * Math.exp(-e.deltaY / 300))
+      wrap.scrollLeft = px * st.zoom - ox
+      wrap.scrollTop = py * st.zoom - oy
+    }, { passive: false })
+    let drag = null
+    wrap.addEventListener('pointerdown', (e) => { if (e.button !== 0 || e.target.closest('.etable, .snode')) return; drag = { x: e.clientX, y: e.clientY, l: wrap.scrollLeft, t: wrap.scrollTop }; wrap.setPointerCapture(e.pointerId); wrap.classList.add('drag') })
+    wrap.addEventListener('pointermove', (e) => { if (!drag) return; wrap.scrollLeft = drag.l - (e.clientX - drag.x); wrap.scrollTop = drag.t - (e.clientY - drag.y) })
+    const stop = () => { drag = null; wrap.classList.remove('drag') }
+    wrap.addEventListener('pointerup', stop)
+    wrap.addEventListener('pointercancel', stop)
+    const controls = h('div', { class: 'ezoombox' },
+      h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '작게', onclick: () => setZoom(st.zoom - 0.1) }, '−'),
+      label,
+      h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '크게', onclick: () => setZoom(st.zoom + 0.1) }, '+'),
+      h('button', { class: 'btn ghost sm', type: 'button', onclick: fit }, '맞춤'))
+    return { wrap, controls }
+  }
+
+  // ── 시스템 구성도: 흔히 쓰는 C4 컨테이너 그림 모양 ──
+  // 배치 영역(점선 경계) 안에 구성요소 상자: 사람은 사람 모양, DB 는 원통, 바깥 시스템은 회색, 나머지는 파란 상자.
+  // 상자에는 이름 · [종류 · 기술] · 맡은 일. 화살표는 부르는 쪽 → 불리는 쪽, 선 위에 잇는 방법.
+  // 예전 그림(배치 영역이 없음)은 층을 영역처럼, 종류는 이름·기술로 짐작해 그린다
+  const SYSD = { w: 200, gapY: 22, padX: 18, head: 34, gapX: 110 }
+  const SYS_KIND = { person: '사람', client: '화면·앱', web: '웹 서버', api: 'API', service: '서비스', worker: '백그라운드', cli: '명령줄', db: '데이터베이스', cache: '캐시', queue: '큐', storage: '파일 저장소', external: '바깥 시스템' }
+  const ZONE_KIND = { user: '사용자 쪽', device: '기기', server: '서버', cloud: '클라우드', external: '바깥' }
+  function sysKind(c, layer) {
+    if (c.kind) return c.kind
+    const t = `${c.name} ${c.tech} ${c.desc}`.toLowerCase()
+    const ln = `${layer?.name || ''}`.toLowerCase()
+    if (/redis|memcache|캐시/.test(t)) return 'cache'
+    if (/sqlite|postgres|mysql|maria|mongo|dynamo|firestore|데이터베이스|database|db/.test(t)) return 'db'
+    if (/바깥|외부|external|third/.test(ln)) return 'external'
+    if (/파일|file|storage|s3|저장소/.test(t) && /저장|바깥|data|데이터/.test(ln)) return 'storage'
+    if (/화면|ui|web|웹|front|브라우저|browser/.test(ln) || /화면|브라우저|tauri|react|vue|svelte/.test(t)) return 'client'
+    if (/cli|명령/.test(t)) return 'cli'
+    return 'service'
+  }
+  const wrapLines = (str, font, maxW, maxLines) => {
+    const words = String(str || '').split(/\s+/).filter(Boolean)
+    const lines = []
+    let cur = ''
+    const push = (w) => {
+      const next = cur ? `${cur} ${w}` : w
+      if (erdText(next, font) <= maxW) { cur = next; return }
+      if (cur) lines.push(cur)
+      cur = ''
+      // 한 낱말이 너무 길면 글자 단위로 자른다
+      let piece = ''
+      for (const ch of w) { if (erdText(piece + ch, font) > maxW && piece) { lines.push(piece); piece = '' } piece += ch }
+      cur = piece
+    }
+    for (const w of words) push(w)
+    if (cur) lines.push(cur)
+    if (lines.length > maxLines) { const keep = lines.slice(0, maxLines); let last = keep[maxLines - 1]; while (last && erdText(`${last}…`, font) > maxW) last = last.slice(0, -1); keep[maxLines - 1] = `${last}…`; return keep }
+    return lines
+  }
+  const SYS_NAME = '600 13.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif'
+  const SYS_META = '11.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif'
+  const SYS_DESC = '12px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif'
+
+  function sysSvg(mm, ui, onPick, chk) {
+    const NS = 'http://www.w3.org/2000/svg'
+    const el = (tag, attrs = {}, text) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v); if (text != null) e.textContent = text; return e }
+    const items = mm.dev.layers.flatMap((l) => l.components.map((c) => ({ c, layer: l, kind: sysKind(c, l) })))
+    const legacy = !(mm.dev.zones || []).length
+    // 열: 사람(경계 없음) → 배치 영역들 (예전 그림은 층) → 영역이 없는 것
+    const cols = []
+    const people = items.filter((it) => it.kind === 'person' && (legacy || !it.c.zone))
+    if (people.length) cols.push({ zone: null, items: people })
+    if (legacy) for (const l of mm.dev.layers) { const its = items.filter((it) => it.layer === l && !people.includes(it)); if (its.length) cols.push({ zone: { id: l.id, name: l.name, kind: '' }, items: its }) }
+    else {
+      for (const z of mm.dev.zones) { const its = items.filter((it) => it.c.zone === z.id); if (its.length) cols.push({ zone: z, items: its }) }
+      const rest = items.filter((it) => !it.c.zone && !people.includes(it))
+      if (rest.length) cols.push({ zone: { id: '_etc', name: '그 밖', kind: '' }, items: rest })
+    }
+    // 상자 크기
+    const tw = SYSD.w - 24
+    for (const it of items) {
+      const c = it.c
+      it.name = wrapLines(c.name, SYS_NAME, tw, 2)
+      it.meta = `[${[SYS_KIND[it.kind] || '', c.tech].filter(Boolean).join(' · ')}]`
+      while (it.meta.length > 3 && erdText(it.meta, SYS_META) > tw) it.meta = `${it.meta.slice(0, -2)}…]`
+      it.desc = wrapLines(c.desc, SYS_DESC, tw, 3)
+      const top = it.kind === 'person' ? 34 : it.kind === 'db' || it.kind === 'cache' ? 10 : 0
+      it.top = top
+      it.w = SYSD.w
+      it.h = top + 12 + it.name.length * 17 + 3 + 15 + (it.desc.length ? 4 + it.desc.length * 15 : 0) + 12
+    }
+    const ids = new Map(items.map((it) => [it.c.id, it]))
+    const links = mm.dev.links.filter((k) => ids.has(k.from) && ids.has(k.to))
+    // 층(흐름 차례): 부르는 쪽이 왼쪽, 불리는 쪽이 오른쪽 (Graphviz·PlantUML 의 C4 그림처럼). 돌고 도는 연결은 끊고 가장 긴 길로
+    const out = new Map(items.map((it) => [it, []]))
+    for (const k of links) if (k.from !== k.to) out.get(ids.get(k.from)).push(ids.get(k.to))
+    const order = [...items].sort((p, q) => (p.kind === 'person' ? 0 : p.kind === 'client' ? 1 : 2) - (q.kind === 'person' ? 0 : q.kind === 'client' ? 1 : 2))
+    const back = new Set()
+    const state = new Map()
+    const dfs = (it) => {
+      state.set(it, 1)
+      for (const nx of out.get(it)) {
+        if (state.get(nx) === 1) back.add(`${it.c.id}>${nx.c.id}`)
+        else if (!state.get(nx)) dfs(nx)
+      }
+      state.set(it, 2)
+    }
+    for (const it of order) if (!state.get(it)) dfs(it)
+    const rank = new Map(items.map((it) => [it, 0]))
+    for (let i = 0; i < items.length; i++) {
+      let moved = false
+      for (const [a, list] of out) for (const b of list) if (!back.has(`${a.c.id}>${b.c.id}`) && rank.get(b) < rank.get(a) + 1) { rank.set(b, rank.get(a) + 1); moved = true }
+      if (!moved) break
+    }
+    // 영역마다 층별 줄기
+    for (const col of cols) {
+      const rs = [...new Set(col.items.map((it) => rank.get(it)))].sort((p, q) => p - q)
+      col.subs = rs.map((r) => col.items.filter((it) => rank.get(it) === r))
+    }
+    const seq = cols.flatMap((col) => col.subs)
+    seq.forEach((sub, ci) => sub.forEach((it) => { it.col = ci }))
+    // 줄기 안 차례: 이어진 상자의 평균 자리로 몇 번 맞춰 선이 덜 엇갈리게
+    const nb = new Map(items.map((it) => [it, []]))
+    for (const k of links) { nb.get(ids.get(k.from)).push(ids.get(k.to)); nb.get(ids.get(k.to)).push(ids.get(k.from)) }
+    const pos = new Map()
+    const index = () => seq.forEach((sub) => sub.forEach((it, i) => pos.set(it, sub.length > 1 ? i / (sub.length - 1) : 0.5)))
+    index()
+    for (let sweep = 0; sweep < 8; sweep++) {
+      for (const sub of sweep % 2 ? [...seq].reverse() : seq) {
+        const bc = (it) => { const o = nb.get(it).filter((x) => x.col !== it.col); return o.length ? o.reduce((a, x) => a + pos.get(x), 0) / o.length : pos.get(it) }
+        const sorted = sub.map((it) => [bc(it), it]).sort((p, q) => p[0] - q[0]).map((k) => k[1])
+        sub.splice(0, sub.length, ...sorted)
+        index()
+      }
+    }
+    seq.forEach((sub) => sub.forEach((it, i) => { it.row = i }))
+    // 자리: 영역은 위를 맞추고, 영역 안 줄기는 가운데를 맞춘다
+    const INNER = 76
+    let x = 24
+    const Y0 = 24
+    const zoneBoxes = []
+    for (const col of cols) {
+      const pad = col.zone ? SYSD.padX : 0
+      const top = Y0 + (col.zone ? SYSD.head + 6 : 0)
+      const hs = col.subs.map((sub) => sub.reduce((a, it) => a + it.h, 0) + SYSD.gapY * (sub.length - 1))
+      const tallest = Math.max(...hs)
+      col.subs.forEach((sub, k) => {
+        let y = top + (tallest - hs[k]) / 2
+        for (const it of sub) { it.x = x + pad + k * (SYSD.w + INNER); it.y = Math.round(y); y += it.h + SYSD.gapY }
+      })
+      col.x = x
+      col.w = col.subs.length * SYSD.w + (col.subs.length - 1) * INNER + pad * 2
+      col.h = top - Y0 + tallest + (col.zone ? 18 : 0)
+      if (col.zone) zoneBoxes.push(col)
+      x += col.w + SYSD.gapX
+    }
+    const H = Math.max(120, ...cols.map((c) => c.h)) + Y0 * 2 + 10
+    // 사람 열은 가운데로
+    for (const col of cols) if (!col.zone) { const off = (H - Y0 * 2 - 10 - col.h) / 2; for (const it of col.items) it.y += Math.max(0, off) }
+    const W = Math.max(360, x - SYSD.gapX + 24 + 60)
+    const svg = el('svg', { class: 'sysd', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `시스템 구성도: 구성요소 ${items.length}개, 연결 ${links.length}개` })
+    const defs = el('defs')
+    for (const [id, cls] of [['sysa', 'sah'], ['sysah', 'sah hl']]) {
+      const mk = el('marker', { id, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 8, markerHeight: 8, orient: 'auto-start-reverse' })
+      mk.append(el('path', { d: 'M0,0L10,5L0,10z', class: cls }))
+      defs.append(mk)
+    }
+    svg.append(defs)
+    for (const col of zoneBoxes) {
+      const z = col.zone
+      const g = el('g', { class: `szone${z.kind === 'external' ? ' ext' : ''}` })
+      g.append(el('rect', { x: col.x, y: Y0, width: col.w, height: col.h, rx: 12 }))
+      g.append(el('text', { class: 'szname', x: col.x + 14, y: Y0 + 22 }, z.name))
+      if (ZONE_KIND[z.kind]) g.append(el('text', { class: 'szkind', x: col.x + col.w - 12, y: Y0 + 22, 'text-anchor': 'end' }, `[${ZONE_KIND[z.kind]}]`))
+      svg.append(g)
+    }
+    // 선: 어느 옆으로 나가고 들어올지 정하고, 한 옆에 여럿이면 고르게 나눈다
+    // 왼쪽 줄기 → 오른쪽 줄기는 옆으로, 같은 줄기에서 바로 아래·위면 위아래로, 떨어져 있으면 오른쪽으로 돌아 (사이 상자를 가로지르지 않게)
+    const side = (a, b) => {
+      if (a.col < b.col) return ['r', 'l']
+      if (a.col > b.col) return ['l', 'r']
+      if (Math.abs(a.row - b.row) === 1) return b.row > a.row ? ['b', 't'] : ['t', 'b']
+      return ['r', 'r']
+    }
+    const ends = []
+    const plan = links.map((k) => { const a = ids.get(k.from), b = ids.get(k.to); const [sa, sb] = side(a, b); const e = { k, a, b, sa, sb }; ends.push({ e, it: a, s: sa, other: b, end: 'a' }, { e, it: b, s: sb, other: a, end: 'b' }); return e })
+    const groupsBy = new Map()
+    for (const en of ends) { const key = `${en.it.c.id}|${en.s}`; if (!groupsBy.has(key)) groupsBy.set(key, []); groupsBy.get(key).push(en) }
+    for (const list of groupsBy.values()) {
+      const vert = list[0].s === 'l' || list[0].s === 'r'
+      list.sort((p, q) => (vert ? (p.other.y + p.other.h / 2) - (q.other.y + q.other.h / 2) : (p.other.x + p.other.w / 2) - (q.other.x + q.other.w / 2)))
+      list.forEach((en, i) => {
+        const it = en.it
+        const f = (i + 1) / (list.length + 1)
+        const bodyTop = it.y + it.top
+        const pt = en.s === 'r' ? [it.x + it.w, bodyTop + (it.h - it.top) * f] : en.s === 'l' ? [it.x, bodyTop + (it.h - it.top) * f] : en.s === 'b' ? [it.x + it.w * f, it.y + it.h] : [it.x + it.w * f, it.y + (it.kind === 'person' ? 0 : it.top)]
+        en.e[en.end === 'a' ? 'pa' : 'pb'] = pt
+      })
+    }
+    const edgeLayer = el('g')
+    const nodeLayer = el('g')
+    const labelLayer = el('g')
+    svg.append(edgeLayer, nodeLayer, labelLayer)
+    const dir = { r: [1, 0], l: [-1, 0], b: [0, 1], t: [0, -1] }
+    const edgeEls = []
+    const placed = items.map((it) => ({ x: it.x, y: it.y, width: it.w, height: it.h }))
+    for (const e of plan) {
+      const [x1, y1] = e.pa, [x2, y2] = e.pb
+      const dist = Math.hypot(x2 - x1, y2 - y1)
+      const kk = Math.max(28, Math.min(120, dist / 2.4))
+      const c1 = [x1 + dir[e.sa][0] * kk, y1 + dir[e.sa][1] * kk], c2 = [x2 + dir[e.sb][0] * kk, y2 + dir[e.sb][1] * kk]
+      const g = el('g', { class: 'sedge', 'data-a': e.a.c.id, 'data-b': e.b.c.id })
+      g.append(el('title', {}, `${e.a.c.name} → ${e.b.c.name}${e.k.label ? `: ${e.k.label}` : ''}`))
+      g.append(el('path', { class: 'sline', d: `M${x1},${y1}C${c1[0]},${c1[1]} ${c2[0]},${c2[1]} ${x2},${y2}`, 'marker-end': 'url(#sysa)' }))
+      edgeLayer.append(g)
+      edgeEls.push(g)
+      if (e.k.label) {
+        const at = (t) => { const u = 1 - t; return [u * u * u * x1 + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * x2, u * u * u * y1 + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * y2] }
+        const lw = erdText(e.k.label, '11.5px sans-serif') + 10, lh = 17
+        const hit = (r) => placed.some((q) => r.x < q.x + q.width + 2 && q.x < r.x + r.width + 2 && r.y < q.y + q.height + 2 && q.y < r.y + r.height + 2)
+        const cand = []
+        for (const t of [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82]) for (const dy of [0, -12, 12, -24, 24]) { const [mx, my] = at(t); cand.push({ x: mx - lw / 2, y: my + dy - lh / 2, width: lw, height: lh }) }
+        // 빈자리가 없으면 상자와 덜 겹치는 자리 (상자 이름을 가리지 않게)
+        const over = (r) => placed.reduce((a, q) => a + Math.max(0, Math.min(r.x + r.width, q.x + q.width) - Math.max(r.x, q.x)) * Math.max(0, Math.min(r.y + r.height, q.y + q.height) - Math.max(r.y, q.y)), 0)
+        const sp = cand.find((r) => !hit(r)) || cand.reduce((best, r) => (over(r) < over(best) ? r : best), cand[0])
+        placed.push(sp)
+        const lg = el('g', { class: 'slab', 'data-a': e.a.c.id, 'data-b': e.b.c.id })
+        lg.append(el('rect', { x: sp.x, y: sp.y, width: sp.width, height: sp.height, rx: 4 }))
+        lg.append(el('text', { x: sp.x + sp.width / 2, y: sp.y + 12.5, 'text-anchor': 'middle' }, e.k.label))
+        labelLayer.append(lg)
+        edgeEls.push(lg)
+      }
+    }
+    const issues = (id) => (chk?.findings || []).filter((f) => f.comp === id)
+    const nodeEls = new Map()
+    for (const it of items) {
+      const c = it.c
+      const ext = it.kind === 'external'
+      const cls = `snode k-${it.kind}${ext ? ' ext' : ''}${ui.sel === c.id ? ' sel' : ''}`
+      const g = el('g', { class: cls, transform: `translate(${it.x},${it.y})`, tabindex: 0, role: 'button', 'aria-label': `${c.name} ${it.meta}${c.desc ? `: ${c.desc}` : ''}` })
+      const bw = it.w, bh = it.h
+      if (it.kind === 'person') {
+        g.append(el('circle', { class: 'sbody', cx: bw / 2, cy: 17, r: 17 }))
+        g.append(el('rect', { class: 'sbody', x: 0, y: it.top, width: bw, height: bh - it.top, rx: 22 }))
+      } else if (it.kind === 'db' || it.kind === 'cache') {
+        const ry = 9
+        g.append(el('path', { class: 'sbody', d: `M0,${ry}A${bw / 2},${ry} 0 0 1 ${bw},${ry}V${bh - ry}A${bw / 2},${ry} 0 0 1 0,${bh - ry}Z` }))
+        g.append(el('path', { class: 'srim', d: `M0,${ry}A${bw / 2},${ry} 0 0 0 ${bw},${ry}` }))
+      } else if (it.kind === 'storage') {
+        g.append(el('path', { class: 'sbody', d: `M0,8a6,6 0 0 1 6,-6H${bw * 0.38}l8,8H${bw - 6}a6,6 0 0 1 6,6V${bh - 6}a6,6 0 0 1 -6,6H6a6,6 0 0 1 -6,-6Z` }))
+      } else if (it.kind === 'queue') {
+        g.append(el('rect', { class: 'sbody', width: bw, height: bh, rx: bh / 2 > 26 ? 26 : bh / 2 }))
+      } else {
+        g.append(el('rect', { class: 'sbody', width: bw, height: bh, rx: it.kind === 'client' ? 4 : 10 }))
+        if (it.kind === 'client') g.append(el('path', { class: 'srim', d: `M0,14H${bw}` }))
+      }
+      let ty = it.top + 12 + 13
+      for (const line of it.name) { g.append(el('text', { class: 'sname', x: bw / 2, y: ty, 'text-anchor': 'middle' }, line)); ty += 17 }
+      g.append(el('text', { class: 'smeta', x: bw / 2, y: ty + 1, 'text-anchor': 'middle' }, it.meta))
+      ty += 15 + 4
+      for (const line of it.desc) { g.append(el('text', { class: 'sdesc', x: bw / 2, y: ty + 1, 'text-anchor': 'middle' }, line)); ty += 15 }
+      // 오른쪽 위: 작업 상태 점 · 보안 문제 수 · 새로 생김
+      let rx = bw - 10
+      const stt = mm.status?.[c.id]
+      if (stt && stt !== 'none') { g.append(el('circle', { class: `sdot s-${stt}`, cx: rx, cy: it.top + 10, r: 4.5 }, null)); g.lastChild.append(el('title', {}, MST[stt] || stt)); rx -= 14 }
+      const iss = issues(c.id)
+      if (iss.length) { const t = `보안 ${iss.length}`; const w = erdText(t, '700 10px sans-serif') + 10; g.append(el('rect', { class: `ssec${iss.some((f) => f.severity === 'high') ? ' high' : ''}`, x: rx - w + 4, y: it.top + 3, width: w, height: 14, rx: 7 })); g.append(el('text', { class: 'ssect', x: rx - w / 2 + 4, y: it.top + 13.5, 'text-anchor': 'middle' }, t)); rx -= w + 4 }
+      if (mm.new?.includes(c.id)) g.append(el('text', { class: 'snew', x: 10, y: it.top + 14 }, '새로'))
+      const hl = (on) => {
+        svg.classList.toggle('focus', on)
+        for (const ge of edgeEls) if (ge.dataset.a === c.id || ge.dataset.b === c.id) { ge.classList.toggle('hl', on); for (const id of [ge.dataset.a, ge.dataset.b]) nodeEls.get(id)?.classList.toggle('hl', on) }
+        g.classList.toggle('hl', on)
+      }
+      g.addEventListener('mouseenter', () => hl(true))
+      g.addEventListener('mouseleave', () => { hl(false); selHl() })
+      g.addEventListener('click', () => onPick(c.id))
+      g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onPick(c.id) } })
+      nodeLayer.append(g)
+      nodeEls.set(c.id, g)
+    }
+    const selHl = () => {
+      const id = ui.sel
+      if (!id) return
+      if (nodeEls.has(id)) {
+        svg.classList.add('focus')
+        nodeEls.get(id).classList.add('hl')
+        for (const ge of edgeEls) if (ge.dataset.a === id || ge.dataset.b === id) { ge.classList.add('hl'); for (const x of [ge.dataset.a, ge.dataset.b]) nodeEls.get(x)?.classList.add('hl') }
+        for (const ge of edgeEls) if (ge.tagName === 'g' && ge.classList.contains('sedge') && ge.classList.contains('hl')) ge.querySelector('.sline')?.setAttribute('marker-end', 'url(#sysah)')
+      } else {
+        // 기능을 고르면 그 기능을 맡은 구성요소를
+        const rel = items.filter((it) => it.c.features.includes(id))
+        if (rel.length) { svg.classList.add('focus'); for (const it of rel) nodeEls.get(it.c.id)?.classList.add('hl') }
+      }
+    }
+    selHl()
+    return { svg, W, H, items: items.length, links: links.length, legacy }
+  }
+
+  // 그림 아래 표기: 모양마다 무엇인지
+  function sysLegend() {
+    const { h } = HF
+    const NS = 'http://www.w3.org/2000/svg'
+    const mini = (draw) => { const s = document.createElementNS(NS, 'svg'); s.setAttribute('viewBox', '0 0 28 18'); s.setAttribute('width', '28'); s.setAttribute('height', '18'); s.innerHTML = draw; return s }
+    return h('div', { class: 'elegend slegend', 'aria-label': '표기' },
+      h('span', {}, mini('<circle cx="14" cy="5" r="4.5" fill="#0d3f7a"/><rect x="5" y="9" width="18" height="9" rx="4.5" fill="#0d3f7a"/>'), '사람'),
+      h('span', {}, mini('<rect x="1" y="2" width="26" height="14" rx="3" fill="#1f63c6"/>'), '이 시스템의 구성요소'),
+      h('span', {}, mini('<path d="M3,5A11,3 0 0 1 25,5V13A11,3 0 0 1 3,13Z" fill="#1f63c6"/><path d="M3,5A11,3 0 0 0 25,5" fill="none" stroke="#fff" stroke-opacity=".6"/>'), '데이터베이스'),
+      h('span', {}, mini('<rect x="1" y="2" width="26" height="14" rx="3" fill="#8b9099"/>'), '바깥 시스템'),
+      h('span', {}, mini('<rect x="1.5" y="2.5" width="25" height="13" rx="3" fill="none" stroke="#8a94a6" stroke-dasharray="3 2"/>'), '배치 영역(어디서 도는지)'),
+      h('span', {}, mini('<path d="M2,9H22" stroke="#5f6672" stroke-width="1.4"/><path d="M20,5L27,9L20,13z" fill="#5f6672"/>'), '부르는 쪽 → 불리는 쪽'))
   }
 
   function erdDetail(pid, mm, ui, pick) {
@@ -1099,7 +1518,7 @@ window.HFViews = (() => {
           h('td', {}, c.fk ? h('span', {}, `→ ${c.fk}${c.declared ? '' : ' (코드로 이음)'}`) : null, c.fk && c.note ? ' · ' : null, c.note || null)))))),
       out.length ? [h('h4', {}, '가리키는 테이블'), h('ul', { class: 'mtlist' }, out.map(({ c, other }) => h('li', {}, other ? jump(other) : null, h('span', { class: 'sub' }, ` ${c.name} → ${c.fk}`))))] : null,
       inn.length ? [h('h4', {}, '이 테이블을 가리키는 테이블'), h('ul', { class: 'mtlist' }, inn.map(({ c, other }) => h('li', {}, jump(other), h('span', { class: 'sub' }, ` ${other.name}.${c.name}`))))] : null,
-      uses.length ? [h('h4', {}, '읽고 쓰는 구성요소'), h('div', { class: 'chips' }, uses.map((c) => h('button', { type: 'button', class: 'pill mjump', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name)))] : null,
+      uses.length ? [h('h4', {}, '읽고 쓰는 구성요소'), h('div', { class: 'chips' }, uses.map((c) => h('button', { type: 'button', class: 'pill mjump', title: '시스템 구성도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name)))] : null,
       t.files.length ? [h('h4', {}, '정의한 곳'), h('div', { class: 'chips' }, t.files.map((x) => h('code', { class: 'mfile' }, x)))] : null)
   }
 
@@ -1114,7 +1533,7 @@ window.HFViews = (() => {
       const c = comp(st.comp)
       parts.push(h('div', { class: 'fc-row' },
         h('div', { class: 'fc-step' }, h('span', { class: 'fc-no' }, i + 1), h('div', {}, h('b', {}, st.title), st.detail ? h('span', { class: 'sub' }, st.detail) : null)),
-        c ? h('button', { type: 'button', class: 'pill mjump fc-comp', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : h('span', { class: 'fc-comp' })))
+        c ? h('button', { type: 'button', class: 'pill mjump fc-comp', title: '시스템 구성도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name) : h('span', { class: 'fc-comp' })))
       if (st.branch) {
         const [cond, then] = st.branch.split(/\s*(?:→|->)\s*/)
         parts.push(h('div', { class: 'fc-branch' }, h('span', { class: 'fc-dia', 'aria-hidden': 'true' }), h('span', {}, cond), then ? [h('span', { class: 'fc-to', 'aria-hidden': 'true' }, '→'), h('span', { class: 'fc-alt' }, then)] : null))
@@ -1230,28 +1649,17 @@ window.HFViews = (() => {
 
   function devView(mm, ui, pick, chk) {
     const { h } = HF
-    const issues = (id) => (chk?.findings || []).filter((f) => f.comp === id)
-    const compIds = new Set(mm.dev.layers.flatMap((l) => l.components.map((c) => c.id)))
-    const selComp = compIds.has(ui.sel) ? ui.sel : null
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-    svg.setAttribute('class', 'mlinks')
-    svg.setAttribute('aria-hidden', 'true')
-    const layers = h('div', { class: 'mlayers' }, mm.dev.layers.map((l) => h('section', { class: 'mlayer' },
-      h('div', { class: 'mlname' }, h('b', {}, l.name), mnew(mm, l.id), l.desc ? h('span', { class: 'sub' }, l.desc) : null),
-      h('div', { class: 'mcomps' }, l.components.map((c) => h('button', { type: 'button', class: `mcomp s-${mm.status[c.id] || 'none'}${ui.sel === c.id ? ' sel' : ''}${c.features.includes(ui.sel) ? ' rel' : ''}`, 'data-id': c.id, onclick: () => pick(c.id) },
-        h('span', { class: 'mcname' }, mdot(mm.status[c.id]), h('b', {}, c.name), mnew(mm, c.id),
-          issues(c.id).length ? h('span', { class: `msecb${issues(c.id).some((f) => f.severity === 'high') ? ' high' : ''}`, title: '보안 점검에서 찾은 문제' }, `보안 ${issues(c.id).length}`) : null),
-        c.tech ? h('span', { class: 'mtech' }, c.tech) : null,
-        c.desc ? h('span', { class: 'sub', title: c.desc }, c.desc) : null))))))
-    const wrap = h('div', { class: 'mdev' }, svg, layers)
-    const draw = () => drawLinks(wrap, svg, mm.dev.links, selComp)
-    requestAnimationFrame(draw)
-    if (window.ResizeObserver) new ResizeObserver(() => draw()).observe(wrap)
+    const draw = sysSvg(mm, ui, (id) => pick(id), chk)
+    const pan = pannable(draw, ui, 'sysV')
     return h('div', { class: 'mdevbox' },
       mm.dev.summary ? h('p', { class: 'msum' }, mm.dev.summary) : null,
-      mm.dev.stack?.length ? h('div', { class: 'chips' }, mm.dev.stack.map((s) => h('span', { class: 'pill' }, s))) : null,
-      wrap,
-      mm.dev.links.length > 8 && !selComp ? h('p', { class: 'sub' }, '상자를 누르면 그 상자의 연결 이름이 보여요.') : null)
+      h('div', { class: 'erdbar' },
+        mm.dev.stack?.length ? h('div', { class: 'chips grow' }, mm.dev.stack.map((s) => h('span', { class: 'pill' }, s))) : h('span', { class: 'grow' }),
+        h('span', { class: 'sub' }, `구성요소 ${draw.items}개 · 연결 ${draw.links}개`),
+        pan.controls),
+      draw.legacy ? h('p', { class: 'sub' }, '배치 영역(어디서 도는지)을 넣기 전에 그린 그림이라 층을 영역처럼 보여 줘요. [다시 그리기]를 누르면 실제 배치 영역과 사람·바깥 시스템까지 그려요.') : null,
+      pan.wrap,
+      sysLegend())
   }
 
   // 연결선: 아래층으로 가면 위 상자의 아래 가운데 → 아래 상자의 위 가운데, 같은 층이면 옆으로. 고른 상자의 선만 진하게·이름 표시

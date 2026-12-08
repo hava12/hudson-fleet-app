@@ -136,6 +136,42 @@ pub struct Dev {
     pub stack: Vec<String>,
     pub layers: Vec<Layer>,
     pub links: Vec<Link>,
+    /// 시스템 구성도의 배치 영역(경계): 실제로 어디서 도는지 (예: 사용자 Mac · 클라우드 서버 · 외부 서비스). 예전 그림에는 없음
+    #[serde(default)]
+    pub zones: Vec<Zone>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Zone {
+    pub id: String,
+    pub name: String,
+    /// user · device · server · cloud · external (모르면 빈 글)
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub desc: String,
+}
+
+/// 구성요소 종류 (시스템 구성도의 모양): 사람 · 화면/앱 · 웹 서버 · API · 서비스 · 백그라운드 · 명령줄 · DB · 캐시 · 큐 · 파일 저장소 · 바깥 시스템
+pub const COMP_KINDS: &[&str] = &["person", "client", "web", "api", "service", "worker", "cli", "db", "cache", "queue", "storage", "external"];
+const ZONE_KINDS: &[&str] = &["user", "device", "server", "cloud", "external"];
+
+/// 종류 글을 정해 둔 것 중 하나로 (비슷한 말도 받는다). 모르면 빈 글
+fn comp_kind(raw: &str) -> String {
+    let k = raw.trim().to_lowercase();
+    let k = match k.as_str() {
+        "user" | "actor" | "human" | "사람" | "사용자" => "person",
+        "app" | "ui" | "frontend" | "browser" | "mobile" | "desktop" | "spa" | "화면" | "앱" => "client",
+        "server" | "backend" | "daemon" | "서버" | "서비스" => "service",
+        "job" | "batch" | "cron" | "scheduler" | "background" => "worker",
+        "database" | "rdb" | "sql" | "데이터베이스" => "db",
+        "file" | "files" | "fs" | "bucket" | "s3" | "object-storage" | "파일" => "storage",
+        "mq" | "broker" | "pubsub" | "stream" => "queue",
+        "saas" | "third-party" | "3rd-party" | "외부" | "바깥" => "external",
+        "terminal" | "shell" | "command" => "cli",
+        other => other,
+    };
+    if COMP_KINDS.contains(&k) { k.to_string() } else { String::new() }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -156,6 +192,12 @@ pub struct Comp {
     pub tasks: Vec<i64>,
     /// 이 구성요소가 맡은 기능 (기능 지도의 기능 id)
     pub features: Vec<String>,
+    /// 시스템 구성도의 모양 (COMP_KINDS 중 하나, 예전 그림은 빈 글)
+    #[serde(default)]
+    pub kind: String,
+    /// 도는 배치 영역 id (없으면 빈 글)
+    #[serde(default)]
+    pub zone: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -236,6 +278,9 @@ pub struct Column {
     #[serde(default)]
     pub note: String,
 }
+
+/// 이 앱이 만든 구조도 문서 표시 (이 표시가 있는 파일만 묻지 않고 덮어쓴다)
+pub const EXPORT_MARK: &str = r#"<meta name="generator" content="hudson-fleet">"#;
 
 const MAX_TABLES: usize = 80;
 const MAX_COLUMNS: usize = 60;
@@ -443,7 +488,22 @@ pub fn normalize(raw: &Value, valid_tasks: &HashSet<i64>, root: &Path) -> Result
         stack: list(dev_raw, "stack").iter().filter_map(Value::as_str).map(|s| cut(s.trim(), 30)).filter(|s| !s.is_empty()).take(MAX_STACK).collect(),
         layers: Vec::new(),
         links: Vec::new(),
+        zones: Vec::new(),
     };
+    for z in list(dev_raw, "zones").iter().take(MAX_LAYERS + 2) {
+        let name = text(z, "name", 40);
+        if name.is_empty() {
+            continue;
+        }
+        let kind = text(z, "kind", 20).to_lowercase();
+        dev.zones.push(Zone {
+            id: unique_id(&text(z, "id", 60), "z", &mut used),
+            name,
+            kind: if ZONE_KINDS.contains(&kind.as_str()) { kind } else { String::new() },
+            desc: text(z, "desc", 120),
+        });
+    }
+    let zones: HashSet<String> = dev.zones.iter().map(|z| z.id.clone()).collect();
     for l in list(dev_raw, "layers").iter().take(MAX_LAYERS) {
         let name = text(l, "name", 40);
         if name.is_empty() {
@@ -471,6 +531,8 @@ pub fn normalize(raw: &Value, valid_tasks: &HashSet<i64>, root: &Path) -> Result
                 files: file_list(c, root),
                 tasks: task_list(c, valid_tasks),
                 features: fs,
+                kind: comp_kind(&text(c, "kind", 30)),
+                zone: Some(text(c, "zone", 60)).filter(|z| zones.contains(z)).unwrap_or_default(),
             });
         }
         dev.layers.push(Layer { id, name, desc: text(l, "desc", 120), components });
@@ -806,13 +868,18 @@ const SHAPE: &str = r#"{
   "dev": {
     "summary": "어떻게 만들었는지 한 줄",
     "stack": ["Rust", "axum", "SQLite"],
+    "zones": [
+      { "id": "z-mac", "name": "사용자 Mac", "kind": "device", "desc": "앱과 서버가 함께 도는 곳" },
+      { "id": "z-ext", "name": "외부 서비스", "kind": "external" }
+    ],
     "layers": [
       { "id": "l-ui", "name": "화면", "desc": "층 설명 한 줄",
         "components": [
-          { "id": "c-web", "name": "웹 화면", "tech": "HTML · JS", "desc": "앱 화면을 그림", "files": ["ui/app.js"], "tasks": [4], "features": ["f-overview"] }
+          { "id": "c-user", "name": "사용자", "kind": "person", "desc": "앱으로 세션을 보고 일을 맡김", "files": [], "tasks": [], "features": [] },
+          { "id": "c-web", "name": "웹 화면", "kind": "client", "zone": "z-mac", "tech": "HTML · JS", "desc": "앱 화면을 그림", "files": ["ui/app.js"], "tasks": [4], "features": ["f-overview"] }
         ] }
     ],
-    "links": [ { "from": "c-web", "to": "c-api", "label": "HTTP" } ]
+    "links": [ { "from": "c-user", "to": "c-web", "label": "사용" }, { "from": "c-web", "to": "c-api", "label": "HTTP·웹소켓" } ]
   }
 }"#;
 
@@ -836,11 +903,14 @@ pub fn prompt(history: &Value, prev: Option<&Map>) -> String {
          - 작업 기록에는 없지만 코드에 있는 기능도 넣고 (tasks 는 빈 배열), 아직 코드가 없고 남은 일로만 있는 기능도 넣어요\n\
          - files: 그 기능의 핵심 파일 1~3개 (이 폴더 기준 상대 경로, 있는 파일만)\n\
          - flow: 그 기능이 어떻게 도는지 플로우차트. trigger 는 무엇이 시작하나(사용자 동작·요청·일정), steps 는 실제로 도는 순서 2~7개(title 14자 안팎, detail 40자 안팎, 화면 → 서버 → 저장처럼), 조건에 따라 갈리면 그 단계의 branch 에 \"조건 → 처리\", comp 는 그 단계를 맡은 계층 구조도 구성요소 id, outputs 는 사용자가 보게 되는 결과 1~3개. 작업 기록의 흐름도가 있으면 모아 기능 하나의 흐름으로 정리하고 코드로 맞는지 확인해요. 쉬운 말로 쓰고 코드 이름은 꼭 필요할 때만 괄호로. 코드가 아직 없는 기능(남은 일뿐)은 flow 를 빼요\n\n\
-         ## 계층 구조도 (dev)\n\
+         ## 계층 구조도·시스템 구성도 (dev)\n\
          - layers: 위에서 아래로 3~5층. 사용자 쪽(화면)에서 시작해 저장소·바깥 서비스로 끝나요. 층 이름은 이 프로젝트에 맞게 (예: 화면 / 서버 / 핵심 로직 / 저장소·바깥)\n\
          - components: 층마다 1~6개. name 은 쉬운 이름, tech 는 기술 (예: \"Rust · axum\"), desc 는 맡은 일 한 줄, files 는 핵심 파일·폴더 1~3개, features 는 이 구성요소가 맡은 기능 id, tasks 는 이 구성요소를 만들거나 고친 작업 번호\n\
          - links: 구성요소 사이의 중요한 연결 4~15개. from 은 부르는 쪽, to 는 불리는 쪽, label 은 어떻게 잇는지 12자 안팎 (예: \"HTTP·웹소켓\", \"SQL\", \"claude -p 실행\")\n\
-         - stack: 주요 기술 3~8개\n\n\
+         - stack: 주요 기술 3~8개\n\
+         - 같은 구성요소로 흔히 쓰는 시스템 구성도(C4 컨테이너 그림처럼)도 그려요. zones 는 실제로 어디서 도는지 나눈 배치 영역 2~6개예요 (예: \"사용자 Mac\", \"브라우저\", \"클라우드 서버\", \"외부 서비스\"). 사용자 쪽 → 서버 → 저장소·바깥 차례로 써요. kind 는 user·device·server·cloud·external 중 하나\n\
+         - 구성요소마다 kind 와 zone 을 적어요. kind 는 person(사람·역할), client(앱·화면·브라우저), web(웹 서버), api, service(백엔드·로직), worker(백그라운드·일정), cli(명령줄 도구), db(데이터베이스), cache, queue, storage(파일·객체 저장소), external(바깥 서비스·API·다른 프로그램) 중 하나. zone 은 그 구성요소가 도는 zones 의 id (사람은 비워요)\n\
+         - 이 시스템을 쓰는 사람(사용자·관리자)과 이 시스템이 부르는 바깥 시스템(결제·AI API·다른 CLI 등)도 구성요소로 넣고, 사람 → 화면처럼 쓰는 연결도 links 에 넣어요\n\n\
          ## id\n\
          - 영어 소문자·숫자·- 로 써요 (예: g-sessions, f-overview, l-server, c-api). 그림 안에서 겹치지 않게 해요\n\
          - 지난 그림이 있으면 같은 것은 지난 그림의 id 를 그대로 써요. 앱이 id 로 새로 생긴 것과 빠진 것을 보여 줘요\n\n\
@@ -1186,6 +1256,35 @@ impl Maps {
         Ok(id)
     }
 
+    /// 구조도 문서를 코드 폴더의 `docs/architecture.html` 에 쓴다 → 쓴 경로. 이 앱이 만든 표시가 없는 같은 이름 파일은 force 없이 덮어쓰지 않는다
+    pub fn export_html(&self, project: i64, html: &str, force: bool) -> Result<String, String> {
+        let path = self.export_path(project)?;
+        if html.len() > 8 * 1024 * 1024 {
+            return Err("문서가 너무 커요 (8MB 넘음)".into());
+        }
+        if !html.contains(EXPORT_MARK) {
+            return Err("문서 모양이 맞지 않아요".into());
+        }
+        if let Ok(old) = std::fs::read_to_string(&path)
+            && !old.contains(EXPORT_MARK)
+            && !force
+        {
+            return Err(format!("EXISTS:{}", path.display()));
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("docs 폴더를 만들지 못했어요: {e}"))?;
+        }
+        std::fs::write(&path, html).map_err(|e| format!("파일을 쓰지 못했어요: {e}"))?;
+        Ok(path.display().to_string())
+    }
+
+    /// 내보낼 곳: 코드 폴더(정한 것, 없으면 작업한 세션의 폴더)/docs/architecture.html
+    pub fn export_path(&self, project: i64) -> Result<std::path::PathBuf, String> {
+        let p = rows_json(&self.db.conn(), "SELECT folder FROM projects WHERE id = ?1", params![project]).pop().ok_or("프로젝트를 찾지 못했어요")?;
+        let folder = self.db.code_folder(project, p["folder"].as_str()).filter(|f| Path::new(f).is_dir()).ok_or("코드 폴더를 먼저 정해 주세요")?;
+        Ok(Path::new(&folder).join("docs").join("architecture.html"))
+    }
+
     /// 화면에 보낼 것: 프로젝트 폴더, 마지막 그림과 상자마다 상태, 새로 생긴 것·빠진 것, 도는 중·실패, 그 뒤로 바뀐 작업 수.
     /// `cols` 는 작업 번호 → Tasks 칸(todo·doing·review·stopped·done) (열린 세션이 하는 일까지 반영한 지금 상태)
     pub fn view(&self, project: i64, cols: &HashMap<i64, String>) -> Result<Value, String> {
@@ -1323,9 +1422,9 @@ mod tests {
                 ] },
                 { "name": "", "features": [] }
             ] },
-            "dev": { "stack": ["Rust", ""], "layers": [
-                { "id": "l-ui", "name": "화면", "components": [ { "id": "c-ui", "name": "웹", "features": ["f-a", "f-없음"], "files": ["src"] } ] },
-                { "id": "l-core", "name": "핵심", "components": [ { "id": "c-core", "name": "로직", "tasks": [1] } ] }
+            "dev": { "stack": ["Rust", ""], "zones": [ { "id": "z-mac", "name": "사용자 Mac", "kind": "device" }, { "name": "" }, { "id": "z-mac", "name": "겹친 id", "kind": "우주" } ], "layers": [
+                { "id": "l-ui", "name": "화면", "components": [ { "id": "c-ui", "name": "웹", "kind": "Frontend", "zone": "z-mac", "features": ["f-a", "f-없음"], "files": ["src"] } ] },
+                { "id": "l-core", "name": "핵심", "components": [ { "id": "c-core", "name": "로직", "kind": "로봇", "zone": "z-없음", "tasks": [1] } ] }
             ], "links": [
                 { "from": "c-ui", "to": "c-core", "label": "부름" }, { "from": "c-ui", "to": "c-core", "label": "또" },
                 { "from": "c-ui", "to": "c-x" }, { "from": "c-ui", "to": "c-ui" }
@@ -1359,6 +1458,11 @@ mod tests {
         assert_eq!(m.dev.layers[0].components[0].features, vec!["f-a".to_string()], "없는 기능 id 는 뺀다");
         assert_eq!(m.dev.layers[0].components[0].files, vec!["src".to_string()]);
         assert_eq!(m.dev.links.len(), 1, "겹친 연결·없는 상자·자기 자신은 뺀다");
+        assert_eq!(m.dev.zones.len(), 2, "이름 없는 영역은 뺀다");
+        assert_eq!((m.dev.zones[0].id.as_str(), m.dev.zones[0].kind.as_str()), ("z-mac", "device"));
+        assert!(m.dev.zones[1].id.starts_with("z-") && m.dev.zones[1].id != "z-mac" && m.dev.zones[1].kind.is_empty(), "겹친 id 는 새로, 모르는 종류는 비운다");
+        assert_eq!((m.dev.layers[0].components[0].kind.as_str(), m.dev.layers[0].components[0].zone.as_str()), ("client", "z-mac"), "비슷한 말(frontend)도 종류로");
+        assert_eq!((m.dev.layers[1].components[0].kind.as_str(), m.dev.layers[1].components[0].zone.as_str()), ("", ""), "모르는 종류·없는 영역은 비운다");
         assert!(extract("JSON 없음").is_err());
         assert!(normalize(&json!({ "plan": { "groups": [] }, "dev": {} }), &valid, &root).is_err(), "빈 그림은 오류");
         let _ = std::fs::remove_dir_all(&root);

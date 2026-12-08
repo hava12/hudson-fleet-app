@@ -1548,3 +1548,40 @@ svg.erd { display: block; }
 .ecols td { padding: 4px 6px; border-bottom: 1px solid var(--line2); vertical-align: top; }
 .ecols td:first-child { font: 700 10.5px var(--mono); color: #a3620a; white-space: nowrap; }
 .ecols code { font-size: 12px; }
+/* 시스템 구성도 (C4 컨테이너 그림 모양) */
+.sysd .szone rect { fill: rgba(31, 94, 255, .035); stroke: #8a94a6; stroke-width: 1.2; stroke-dasharray: 6 4; }
+.sysd .szone.ext rect { fill: rgba(17, 18, 20, .025); }
+.sysd .szname { font: 600 13px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: #2b2f36; }
+.sysd .szkind { font: 11.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: #6a6f77; }
+.sysd .snode { cursor: pointer; transition: opacity .12s; }
+.sysd .snode:focus { outline: none; }
+.sysd .sbody { fill: #1f63c6; stroke: #174fa3; stroke-width: 1; }
+.sysd .k-person .sbody { fill: #0d3f7a; stroke: #0a3263; }
+.sysd .snode.ext .sbody { fill: #8b9099; stroke: #757a83; }
+.sysd .srim { fill: none; stroke: rgba(255, 255, 255, .55); stroke-width: 1.2; }
+.sysd .sname { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: #fff; }
+.sysd .smeta { font: 11.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: rgba(255, 255, 255, .82); }
+.sysd .sdesc { font: 12px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: rgba(255, 255, 255, .95); }
+.sysd .snode.sel .sbody, .sysd .snode:focus-visible .sbody { stroke: var(--orange); stroke-width: 3; }
+.sysd .snode.hl .sbody { stroke: var(--orange); stroke-width: 2; }
+.sysd .sdot { stroke: #fff; stroke-width: 1.5; fill: #a9aeb5; }
+.sysd .sdot.s-done { fill: #2ea043; }
+.sysd .sdot.s-doing { fill: #ffd33d; }
+.sysd .sdot.s-todo { fill: #fff; stroke: #c7ccd3; }
+.sysd .sdot.s-stopped { fill: #f85149; }
+.sysd .ssec { fill: #fff3f2; }
+.sysd .ssec.high { fill: #ffd8d4; }
+.sysd .ssect { font: 700 10px -apple-system, sans-serif; fill: #b3261e; }
+.sysd .snew { font: 700 10.5px -apple-system, sans-serif; fill: #ffcf9e; }
+.sysd .sline { fill: none; stroke: #5f6672; stroke-width: 1.4; }
+.sysd .sah { fill: #5f6672; }
+.sysd .sah.hl { fill: var(--orange); }
+.sysd .sedge, .sysd .slab { transition: opacity .12s; }
+.sysd .sedge.hl .sline { stroke: var(--orange); stroke-width: 2.2; }
+.sysd .slab rect { fill: #fff; stroke: #e3e5e8; }
+.sysd .slab text { font: 11.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; fill: #3b4048; }
+.sysd .slab.hl rect { stroke: var(--orange); }
+.sysd.focus .sedge:not(.hl), .sysd.focus .slab:not(.hl) { opacity: .12; }
+.sysd.focus .snode:not(.hl) { opacity: .35; }
+svg.sysd { display: block; }
+.slegend svg { flex: none; }

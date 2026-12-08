@@ -519,6 +519,7 @@ impl Server {
             .route("/api/project-flow", get(project_flow))
             .route("/api/project-map", get(project_map).post(project_map_draw))
             .route("/api/project-map/task", post(project_map_task))
+            .route("/api/project-map/export", post(project_map_export))
             .route("/api/usage", get(usage))
             .route("/api/fonts", get(fonts))
             .route("/api/search", get(search))
@@ -4478,6 +4479,44 @@ async fn project_map_task(State(st): S, Json(b): Json<MapTask>) -> Response {
     blocking(move || match st.maps.finding_task(b.id, b.check, &b.finding) {
         Ok(t) => Json(json!({ "task": t })).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct MapExport {
+    id: i64,
+    /// 화면이 만든 문서 (없으면 쓰지 않고 open 만)
+    html: Option<String>,
+    #[serde(default)]
+    force: bool,
+    /// 쓴(또는 이미 있는) 문서를 이 Mac 의 기본 브라우저로 연다
+    #[serde(default)]
+    open: bool,
+}
+
+/// 구조도 문서를 코드 폴더의 docs/architecture.html 로 → {path}. 직접 만든 같은 이름 파일이 있으면 409 {error, exists}
+async fn project_map_export(State(st): S, Json(b): Json<MapExport>) -> Response {
+    blocking(move || {
+        let path = match &b.html {
+            Some(html) => match st.maps.export_html(b.id, html, b.force) {
+                Ok(p) => p,
+                Err(e) if e.starts_with("EXISTS:") => {
+                    let p = e.trim_start_matches("EXISTS:").to_string();
+                    return (StatusCode::CONFLICT, Json(json!({ "error": "같은 이름의 파일이 이미 있어요 (이 앱이 만든 문서가 아니에요)", "exists": p }))).into_response();
+                }
+                Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
+            },
+            None => match st.maps.export_path(b.id) {
+                Ok(p) if p.is_file() => p.display().to_string(),
+                Ok(_) => return (StatusCode::NOT_FOUND, Json(json!({ "error": "아직 HTML 로 저장하지 않았어요" }))).into_response(),
+                Err(e) => return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
+            },
+        };
+        if b.open {
+            let _ = std::process::Command::new("open").arg(&path).status();
+        }
+        Json(json!({ "path": path })).into_response()
     })
     .await
 }
