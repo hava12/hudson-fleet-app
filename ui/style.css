@@ -2380,3 +2380,4 @@ html.embedhead .wb .main { padding: 0 !important; }
 html.embedhead .sess, html.embedhead .sstage, html.embedhead .schat, html.embedhead .sstage .schat { height: auto !important; min-height: 0 !important; }
 html.embedhead .schat { border: 0; border-radius: 0; box-shadow: none; }
 html.embedhead #toast { display: none !important; }
+html.embedhead .chead { padding-right: 40px; } /* 오른쪽 위 접기 단추 자리 (앱이 그림) */

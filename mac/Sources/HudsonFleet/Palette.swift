@@ -35,6 +35,7 @@ struct PaletteView: View {
             ("칸 하나로 합치기", "명령", "rectangle", { [wb] in wb.joinAll() }),
             ("다음 칸으로 초점", "명령 · ⌃⌘→", "arrow.right.square", { [wb] in wb.focusGroup(1) }),
             ("탐색 보이기/숨기기", "명령 · ⌘B", "sidebar.left", { [wb] in wb.showExplorer.toggle(); wb.save() }),
+            ("세션 머리줄 한 줄/펼치기", "명령", "rectangle.compress.vertical", { [wb] in wb.headCompact.toggle(); wb.save() }),
             ("아래 패널 접기/펴기", "명령 · ⌃`", "rectangle.bottomthird.inset.filled", { [wb] in wb.showPanel.toggle(); wb.save() }),
             ("테마: 밝게", "명령", "sun.max", { [wb] in wb.setTheme("light") }),
             ("테마: 어둡게", "명령", "moon", { [wb] in wb.setTheme("dark") }),

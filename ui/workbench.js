@@ -45,7 +45,8 @@ window.HFWB = (() => {
   }
   const nextTheme = () => { const i = THEMES.findIndex((x) => x[0] === store.get('hftheme', 'light')); applyTheme(THEMES[(i + 1) % THEMES.length][0]) }
   applyTheme(store.get('hftheme', 'light'))
-  if (solo) return { side: { open: () => false, close() {}, has: () => false } }
+  // 혼자 띄운 창·네이티브 앱 칸 안에는 옆 묶음이 없다: side 를 주지 않아 바뀐 내용 같은 것은 창(dialog)으로 연다
+  if (solo) return { sideHas: () => false }
   // 네이티브 앱의 칸 안 (?embed=1): 틀은 앱이 그린다. 세션·다른 화면으로 가는 길은 앱에 넘겨 앱의 탭으로 연다
   if (document.documentElement.classList.contains('embed')) {
     document.body.classList.add('embed')
@@ -63,13 +64,19 @@ window.HFWB = (() => {
     // 세션 탭 머리줄(?head): 높이를 앱에 알리고, 창(dialog)이 뜨면 칸 전체를 덮게 하고, 알림 글은 앱이 보인다
     if (native && document.documentElement.classList.contains('embedhead')) {
       const chat = $('sess-chat')
-      let lastH = -1
-      // 칸은 창 높이만큼 늘어나므로 칸이 아니라 안의 내용(머리줄·도우미 줄)의 아래 끝을 잰다
+      let last = ''
+      // 칸은 창 높이만큼 늘어나므로 칸이 아니라 안의 내용(머리줄·도우미 줄)의 아래 끝을 잰다.
+      // 앱의 한 줄 머리줄에 쓰는 것도 함께: 고친 파일 수·안 본 수, 도우미 연결 수, 진행 중인 부탁 수
       const report = () => {
         const kids = chat ? [...chat.children].filter((c) => c.getClientRects().length) : []
-        const hgt = kids.length ? Math.ceil(Math.max(...kids.map((c) => c.getBoundingClientRect().bottom))) + 1 : 0
-        if (hgt !== lastH) { lastH = hgt; native.postMessage({ height: hgt }) }
+        const height = kids.length ? Math.ceil(Math.max(...kids.map((c) => c.getBoundingClientRect().bottom))) + 1 : 0
+        const f = chat?.querySelector('[data-act=files]')
+        const info = { height, files: f ? Number(f.dataset.total) || 0 : 0, unseen: f ? Number(f.dataset.unseen) || 0 : 0, links: chat ? chat.querySelectorAll('.shchip').length : 0, asks: chat ? chat.querySelectorAll('.shask:not(.s-done):not(.s-failed):not(.s-cancelled)').length : 0, acts: chat ? [...chat.querySelectorAll('[data-act]')].map((b) => b.dataset.act) : [] }
+        const sig = JSON.stringify(info)
+        if (sig !== last) { last = sig; native.postMessage(info) }
       }
+      // 앱의 한 줄 머리줄 단추가 부르는 것: 숨은 머리줄의 같은 단추를 누른다
+      window.hfAct = (a) => { const b = chat?.querySelector(`[data-act="${a}"]`); if (b) { b.click(); return true } return false }
       if (chat) {
         const ro = new ResizeObserver(report)
         const watch = () => { ro.disconnect(); for (const c of chat.children) ro.observe(c); report() }
@@ -84,7 +91,7 @@ window.HFWB = (() => {
       const t = $('toast')
       if (t) new MutationObserver(() => { if (!t.hidden && t.textContent) native.postMessage({ toast: t.textContent }) }).observe(t, { attributes: true, childList: true, characterData: true, subtree: true })
     }
-    return { side: { open: () => false, close() {}, has: () => false }, sideHas: () => false, embed: true }
+    return { sideHas: () => false, embed: true }
   }
 
   // ── 데이터: 세션은 3초마다, 나머지는 15초마다 ──

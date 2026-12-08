@@ -3024,10 +3024,10 @@ ${parts.join('\n')}
         gpill2(d.live ? (d.group === 'work' && x.waiting_on ? 'inner' : d.group) : 'closed'),
         d.live ? innerText(x).map((t) => h('span', { class: 'sub' }, t)) : null,
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
-        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }, d.agent === 'shell') }, '이름 바꾸기'),
+        h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'rename', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }, d.agent === 'shell') }, '이름 바꾸기'),
         d.agent === 'shell' ? null : filesBtn(sst.sid, 'btn quiet sm hfiles'),
         d.workspace ? h('span', { class: 'wschip', title: `원래 폴더: ${d.workspace.origin}\n복사본: ${d.workspace.dir}` }, '작업 공간') : null,
-        d.folder || d.cwd || termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요', onclick: () => openDiff(sst.sid, d.title || x.title || '') }, '바뀐 내용') : null,
+        d.folder || d.cwd || termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'diff', title: '이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요', onclick: () => openDiff(sst.sid, d.title || x.title || '') }, '바뀐 내용') : null,
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
@@ -3038,11 +3038,11 @@ ${parts.join('\n')}
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId && !HEAD ? lookCtl() : null,
-        termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
+        termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-close', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : agy ? '터미널 창을 닫을 때처럼 Antigravity 를 끝내요. 대화는 Antigravity 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
-        termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
+        termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-move', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
     // 네이티브 앱의 머리줄: 머리줄·도우미 줄만
@@ -3118,7 +3118,7 @@ ${parts.join('\n')}
       if (auto.length) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel', title: '이 세션을 띄운 프리셋의 하위 프리셋. 필요할 때 세션을 띄워 일을 맡겨요' }, `하위${auto[0].level ? ` (${auto[0].level + 1}단계)` : ''}`), ...auto.map(chip)))
       if (hp.parent) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '위'), h('a', { href: `#session-${hp.parent.sid}` }, '부탁한 세션 보기'), h('span', { class: 'sub' }, `이 세션은 "${hp.parent.role}" 하위 · ${hp.parent.level}단계`)))
       rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...manual.map(chip),
-        h('button', { class: 'btn ghost sm', type: 'button', onclick: () => linkHelper(d.sid, d.agent) }, '+ 도우미 연결'),
+        h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'helper-link', onclick: () => linkHelper(d.sid, d.agent) }, '+ 도우미 연결'),
         hp.can_call === false && links.length ? h('span', { class: 'sherr' }, '이 Codex 세션은 도우미 도구 없이 띄워졌어요. 터미널을 닫았다 다시 열면(앱을 다시 켜면) 부탁할 수 있어요') : null))
     }
     for (const a of asks) {
@@ -3288,7 +3288,7 @@ ${parts.join('\n')}
     const c = fileCounts[sid]
     if (!c?.total) return null
     const label = c.unseen ? `확인하지 않은 파일 ${c.unseen}개 (전체 ${c.total}개) — 눌러서 보기` : `이 세션이 만들거나 고친 파일 ${c.total}개 (모두 확인함)`
-    return HF.h('button', { class: `${cls}${c.unseen ? ' has-unseen' : ''}`, type: 'button', title: label, 'aria-label': label, onclick: () => openFiles(sid) },
+    return HF.h('button', { class: `${cls}${c.unseen ? ' has-unseen' : ''}`, type: 'button', title: label, 'aria-label': label, 'data-act': 'files', 'data-total': c.total, 'data-unseen': c.unseen || 0, onclick: () => openFiles(sid) },
       c.unseen ? HF.h('span', { class: 'fdot-red', 'aria-hidden': 'true' }) : null,
       '파일',
       c.unseen ? HF.h('span', { class: 'fbadge' }, String(c.unseen)) : null)

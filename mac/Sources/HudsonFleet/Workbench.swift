@@ -4,6 +4,9 @@ import SwiftUI
 
 /// 앱 설정 저장소 (시험은 HF_PREFS 로 따로 두어, 쓰고 있는 앱의 탭·크기를 건드리지 않는다)
 let prefs: UserDefaults = ProcessInfo.processInfo.environment["HF_PREFS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
+/// 읽기: 시험(HF_PREFS)은 그 저장소에 적힌 것만 (UserDefaults(suiteName:) 는 앱 기본 저장소까지 읽어 쓰고 있는 앱의 탭이 섞인다)
+private let testDomain: [String: Any]? = ProcessInfo.processInfo.environment["HF_PREFS"].map { UserDefaults.standard.persistentDomain(forName: $0) ?? [:] }
+func pref(_ k: String) -> Any? { testDomain.map { $0[k] } ?? UserDefaults.standard.object(forKey: k) }
 
 // ── 탭 ──
 
@@ -55,6 +58,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var panelHeight: CGFloat = 200
     /// 테마: "light" 밝게(처음) · "dark" 어둡게 · "" 시스템 (웹 화면의 테마 설정과 같은 값)
     @Published var theme = "light"
+    /// 세션 탭 머리줄: 한 줄(처음) / 펼침
+    @Published var headCompact = true
     static let maxGroups = 4
     private var appearanceWatch: NSKeyValueObservation?
     private var terms: [String: TermLink] = [:]
@@ -64,22 +69,22 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     weak var store: Store?
 
     init() {
-        let d = prefs
-        if let data = d.data(forKey: "hf.tabs"), let t = try? JSONDecoder().decode([WTab].self, from: data) { tabs = t }
-        if let data = d.data(forKey: "hf.groups"), let g = try? JSONDecoder().decode([TabGroupModel].self, from: data), !g.isEmpty {
+        if let data = pref("hf.tabs") as? Data, let t = try? JSONDecoder().decode([WTab].self, from: data) { tabs = t }
+        if let data = pref("hf.groups") as? Data, let g = try? JSONDecoder().decode([TabGroupModel].self, from: data), !g.isEmpty {
             groups = g
-            focused = min(max(d.integer(forKey: "hf.focused"), 0), g.count - 1)
+            focused = min(max(pref("hf.focused") as? Int ?? 0, 0), g.count - 1)
         } else {
             // 예전 저장(탭 한 줄 + 오른쪽 나란히 하나)에서
-            let side = d.string(forKey: "hf.side")
-            groups = [TabGroupModel(tabs: tabs.map(\.id).filter { $0 != side }, active: d.string(forKey: "hf.active"))]
+            let side = pref("hf.side") as? String
+            groups = [TabGroupModel(tabs: tabs.map(\.id).filter { $0 != side }, active: pref("hf.active") as? String)]
             if let side, tabs.contains(where: { $0.id == side }) { groups.append(TabGroupModel(tabs: [side], active: side)) }
         }
-        showExplorer = d.object(forKey: "hf.explorer") as? Bool ?? true
-        showPanel = d.object(forKey: "hf.panel") as? Bool ?? true
-        if let w = d.object(forKey: "hf.explorerWidth") as? Double { explorerWidth = w }
-        if let h = d.object(forKey: "hf.panelHeight") as? Double { panelHeight = h }
-        theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? d.string(forKey: "hf.theme") ?? "light"
+        showExplorer = pref("hf.explorer") as? Bool ?? true
+        showPanel = pref("hf.panel") as? Bool ?? true
+        if let w = pref("hf.explorerWidth") as? Double { explorerWidth = w }
+        if let h = pref("hf.panelHeight") as? Double { panelHeight = h }
+        theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? pref("hf.theme") as? String ?? "light"
+        headCompact = pref("hf.headCompact") as? Bool ?? true
         tidy()
         if tabs.isEmpty {
             tabs = [WTab(id: "web:live", kind: .web("#live"), title: "현황")]
@@ -95,6 +100,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         d.set(focused, forKey: "hf.focused")
         d.set(showExplorer, forKey: "hf.explorer")
         d.set(showPanel, forKey: "hf.panel")
+        d.set(headCompact, forKey: "hf.headCompact")
         d.set(Double(explorerWidth), forKey: "hf.explorerWidth")
         d.set(Double(panelHeight), forKey: "hf.panelHeight")
     }
@@ -739,24 +745,28 @@ struct SessionTerminal: View {
     let visible: Bool
     let focus: Bool
     var body: some View {
-        SessionBody(head: wb.headLink(sid), link: wb.termLink(sid, term: term), visible: visible, focus: focus) { wb.reconnect(sid) }
+        SessionBody(sid: sid, head: wb.headLink(sid), link: wb.termLink(sid, term: term), visible: visible, focus: focus) { wb.reconnect(sid) }
     }
 }
 
 /// 세션 탭: 위에 세션 머리줄(웹: 이름 바꾸기·바뀐 내용·도우미·닫기), 아래 네이티브 터미널.
 /// 머리줄에서 창이 뜨면 머리줄이 칸 전체를 덮었다가 창을 닫으면 돌아온다
 struct SessionBody: View {
+    @EnvironmentObject var wb: WB
+    let sid: String
     @ObservedObject var head: WebLink
     @ObservedObject var link: TermLink
     let visible: Bool
     let focus: Bool
     let retry: () -> Void
     var body: some View {
-        let h = min(max(head.height, 0), 360)
+        // 한 줄이면 네이티브 머리줄(30)만 보이고 웹 머리줄은 숨겨 둔다 (창을 띄울 때만 칸 전체로)
+        let compact = wb.headCompact
+        let h = compact ? 0 : min(max(head.height, 0), 360)
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                Color.clear.frame(height: h)
-                if h > 0 { Divider() }
+                if compact { SessionHeadBar(sid: sid, head: head) } else { Color.clear.frame(height: h) }
+                if compact || h > 0 { Divider() }
                 ZStack(alignment: .top) {
                     TerminalPane(link: link, visible: visible && !head.cover, focus: focus && !head.cover)
                     TermBanner(link: link, retry: retry)
@@ -766,6 +776,19 @@ struct SessionBody: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: head.cover ? nil : max(h, 1))
                 .frame(maxHeight: head.cover ? .infinity : nil, alignment: .top)
+                .opacity(compact && !head.cover ? 0 : 1)
+                .allowsHitTesting(!compact || head.cover)
+            // 펼친 머리줄: 오른쪽 위에 접기 단추
+            if !compact && !head.cover && h > 0 {
+                HStack {
+                    Spacer()
+                    Button { wb.headCompact = true; wb.save() } label: { Image(systemName: "chevron.up").font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 22) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                        .help("머리줄을 한 줄로 접기")
+                }
+                .padding(.trailing, 6).padding(.top, 4)
+            }
             if let t = head.toast {
                 VStack {
                     Spacer()
@@ -793,6 +816,93 @@ struct TermBanner: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
             .padding(10)
         }
+    }
+}
+
+/// 세션 탭의 한 줄 머리줄: 이름 · 상태 · 모델 · 폴더 · 단추(이름 바꾸기·바뀐 내용·파일·도우미·더 보기) · 펼치기.
+/// 단추는 숨은 웹 머리줄의 같은 단추를 눌러 같은 창을 띄운다
+struct SessionHeadBar: View {
+    @EnvironmentObject var wb: WB
+    @EnvironmentObject var store: Store
+    let sid: String
+    @ObservedObject var head: WebLink
+
+    var body: some View {
+        let s = store.session(sid)
+        HStack(spacing: 8) {
+            Circle().fill(Color.agent(s?.agent)).frame(width: 7, height: 7)
+            Text(s?.label ?? "세션").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(2)
+            if let g = s?.group { stateChip(s?.waiting_on != nil && g == "work" ? "inner" : g) }
+            if let m = s?.model_name, !m.isEmpty { Text(m).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
+            if let c = s?.cwd { Text(c.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.system(size: 11.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).help(c) }
+            if s?.workspace != nil { Text("작업 공간").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor) }
+            Spacer(minLength: 6)
+            if head.acts.contains("rename") { icon("pencil", "이름 바꾸기") { head.act("rename") } }
+            if head.acts.contains("diff") { icon("plus.forwardslash.minus", "바뀐 내용 — 줄 단위로 보고 메모를 달아 세션에 보내요") { head.act("diff") } }
+            if head.files > 0 {
+                Button { head.act("files") } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "doc.on.doc").font(.system(size: 11))
+                        Text(head.unseen > 0 ? "\(head.unseen)" : "\(head.files)").font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7).frame(height: 22)
+                    .foregroundStyle(head.unseen > 0 ? Color.white : Color.secondary)
+                    .background(head.unseen > 0 ? Color.red.opacity(0.85) : Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(head.unseen > 0 ? "확인하지 않은 파일 \(head.unseen)개 (전체 \(head.files)개)" : "이 세션이 만들거나 고친 파일 \(head.files)개")
+            }
+            if head.acts.contains("helper-link") {
+                Button { if head.links > 0 || head.asks > 0 { wb.headCompact = false; wb.save() } else { head.act("helper-link") } } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.2").font(.system(size: 11))
+                        if head.links > 0 { Text("\(head.links)").font(.system(size: 11, weight: .semibold)) }
+                        if head.asks > 0 { Circle().fill(Color.accentColor).frame(width: 6, height: 6) }
+                    }
+                    .padding(.horizontal, 7).frame(height: 22).foregroundStyle(.secondary)
+                    .background(Color.primary.opacity(head.links > 0 ? 0.06 : 0), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(head.links > 0 ? "도우미 \(head.links)개\(head.asks > 0 ? " · 진행 중인 부탁 \(head.asks)개" : "") — 눌러서 펼쳐 보기" : "도우미 연결")
+            }
+            Menu {
+                if head.acts.contains("helper-link") { Button("도우미 연결…") { head.act("helper-link") } }
+                if head.acts.contains("term-move") { Button("밖의 터미널로 옮기기") { head.act("term-move") } }
+                if let c = s?.cwd {
+                    Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: c)]) }
+                    Button("폴더 경로 복사") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) }
+                }
+                if head.acts.contains("term-close") { Divider(); Button("터미널 닫기…") { head.act("term-close") } }
+            } label: { Image(systemName: "ellipsis").font(.system(size: 12)) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(.secondary)
+                .help("더 보기")
+            icon("chevron.down", "머리줄 펼치기 (도우미·부탁까지 자세히)") { wb.headCompact = false; wb.save() }
+        }
+        .padding(.leading, 12).padding(.trailing, 8)
+        .frame(height: 30)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    func icon(_ name: String, _ tip: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) { Image(systemName: name).font(.system(size: 11.5)).frame(width: 24, height: 22).contentShape(Rectangle()) }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help(tip)
+    }
+
+    @ViewBuilder func stateChip(_ g: String) -> some View {
+        let (label, color): (String, Color) = switch g {
+        case "work": ("일하는 중", .accentColor)
+        case "inner": ("안에서 일하는 중", .accentColor)
+        case "wait": ("답을 기다림", .hfOrange)
+        default: ("쉬는 중", .secondary)
+        }
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label).font(.system(size: 11))
+        }
+        .padding(.horizontal, 7).padding(.vertical, 2)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .foregroundStyle(.secondary)
+        .fixedSize()
     }
 }
 

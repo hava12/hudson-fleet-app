@@ -13,6 +13,12 @@ import WebKit
     @Published var height: CGFloat = 0
     @Published var cover = false
     @Published var toast: String?
+    // 한 줄 머리줄에 쓰는 것: 고친 파일 수·안 본 수, 도우미 연결 수, 진행 중인 부탁 수, 머리줄에 있는 단추
+    @Published var files = 0
+    @Published var unseen = 0
+    @Published var links = 0
+    @Published var asks = 0
+    @Published var acts: [String] = []
     private var toastClear: DispatchWorkItem?
 
     init(hash: String, theme: String, head: Bool = false) {
@@ -40,6 +46,11 @@ import WebKit
         if let to = v["open"] as? String { onOpen?(to) }
         if v["focus"] != nil { onFocus?() }
         if let h = v["height"] as? Double { height = CGFloat(h) }
+        if let n = v["files"] as? Int, n != files { files = n }
+        if let n = v["unseen"] as? Int, n != unseen { unseen = n }
+        if let n = v["links"] as? Int, n != links { links = n }
+        if let n = v["asks"] as? Int, n != asks { asks = n }
+        if let a = v["acts"] as? [String], a != acts { acts = a }
         if let c = v["cover"] as? Bool { cover = c }
         if let t = v["toast"] as? String, !t.isEmpty {
             toast = t
@@ -62,6 +73,8 @@ import WebKit
     }
 
     func reload() { view.reload() }
+    /// 숨은 웹 머리줄의 단추를 누른다 (이름 바꾸기·바뀐 내용·파일·도우미 연결·터미널 닫기·옮기기)
+    func act(_ a: String) { view.evaluateJavaScript("window.hfAct && window.hfAct('\(a)')") }
 
     static func themeJS(_ t: String) -> String {
         let v = t.replacingOccurrences(of: "'", with: "")
