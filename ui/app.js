@@ -196,6 +196,30 @@
     })
   }
 
+  // ⌘+Enter (Ctrl+Enter): 떠 있는 창(모달)의 확인 버튼을 누른다. 글 칸 안에서도 된다 (여러 줄 칸은 Enter 가 줄바꿈이라)
+  // 확인 버튼: data-primary → 폼의 제출 버튼(확인 창·새 세션) → 아래 줄의 꽉 찬 버튼(안내 창의 다음·완료, 목록 창의 닫기)
+  function primaryOf(dlg) {
+    const vis = (b) => !!b && !b.disabled && b.offsetParent !== null
+    const mark = dlg.querySelector('[data-primary]')
+    if (vis(mark)) return mark
+    const submit = [...dlg.querySelectorAll('button[type=submit]')].find(vis)
+    if (submit) return submit
+    const foot = [...dlg.querySelectorAll('.rwizf, .ask-acts')].reverse().find((f) => f.offsetParent !== null)
+    const list = foot ? [...foot.querySelectorAll('button.btn')].filter((b) => vis(b) && !b.matches('.ghost, .quiet')) : []
+    return list[list.length - 1] || null
+  }
+  const isModal = (d) => { try { return d.matches(':modal') } catch { return true } }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229) return
+    const dlg = [...document.querySelectorAll('dialog[open]')].reverse().find(isModal)
+    const btn = dlg && primaryOf(dlg)
+    if (!btn) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (btn.type === 'submit' && btn.form) btn.form.requestSubmit(btn)
+    else btn.click()
+  }, true)
+
   async function copy(text, btn) {
     try {
       await navigator.clipboard.writeText(text)

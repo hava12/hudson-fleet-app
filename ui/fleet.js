@@ -1986,7 +1986,7 @@ window.HFViews = (() => {
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
     const textIn = h('textarea', { id: 'nsp-text', rows: 3, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' })
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
-    const startBtn = h('button', { class: 'btn', type: 'submit' }, '시작')
+    const startBtn = h('button', { class: 'btn', type: 'submit', title: '⌘+Enter' }, '시작')
     const textField = h('label', { class: 'ask-field', for: 'nsp-text' }, h('span', {}, '첫 마디 (선택)'), textIn)
     const drawSum = () => {
       const shell = pick === SHELL
@@ -4207,7 +4207,7 @@ window.HFViews = (() => {
       const out = steps[ctx.i].view(ctx)
       const stepper = ctx.data.way && vis.length > 2 ? h('ol', { class: 'rsteps' }, vis.map((idx, n) => h('li', { class: n < k ? 'done' : n === k ? 'now' : '' },
         h('span', { class: 'rnum', 'aria-hidden': 'true' }, n < k ? '✓' : String(n + 1)), h('span', {}, steps[idx].label)))) : null
-      const primary = out.primary ? h('button', { class: `btn${out.primary.danger ? ' danger' : ''}`, type: 'button', disabled: ctx.busy || !!out.primary.disabled, onclick: () => ctx.run(out.primary.run) },
+      const primary = out.primary ? h('button', { class: `btn${out.primary.danger ? ' danger' : ''}`, type: 'button', title: '⌘+Enter', disabled: ctx.busy || !!out.primary.disabled, onclick: () => ctx.run(out.primary.run) },
         ctx.busy ? (out.primary.busy || '하는 중…') : out.primary.label) : null
       const back = k > 0 && !out.noBack ? h('button', { class: 'btn quiet', type: 'button', disabled: ctx.busy, onclick: () => ctx.go(vis[k - 1]) }, '이전') : null
       HF.fill(dlg,
