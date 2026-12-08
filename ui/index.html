@@ -41,6 +41,8 @@
   try { const t = localStorage.getItem('hftheme'); if (t !== '') document.documentElement.dataset.theme = t || 'light' } catch { document.documentElement.dataset.theme = 'light' }
   // Mac 앱 창: 맨 위 줄이 창 제목 막대를 대신한다 (신호등 단추 옆). 브라우저에서는 그 줄 없이
   if (window.__TAURI__) document.documentElement.classList.add('tauri')
+  // 네이티브 앱의 칸 안에 넣은 웹 화면 (?embed=1): 틀 없이 화면만
+  if (new URLSearchParams(location.search).has('embed')) document.documentElement.classList.add('embed')
 </script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">

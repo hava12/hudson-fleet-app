@@ -46,6 +46,22 @@ window.HFWB = (() => {
   const nextTheme = () => { const i = THEMES.findIndex((x) => x[0] === store.get('hftheme', 'light')); applyTheme(THEMES[(i + 1) % THEMES.length][0]) }
   applyTheme(store.get('hftheme', 'light'))
   if (solo) return { side: { open: () => false, close() {}, has: () => false } }
+  // 네이티브 앱의 칸 안 (?embed=1): 틀은 앱이 그린다. 세션·다른 화면으로 가는 길은 앱에 넘겨 앱의 탭으로 연다
+  if (document.documentElement.classList.contains('embed')) {
+    document.body.classList.add('embed')
+    const native = window.webkit?.messageHandlers?.hf
+    const base = location.hash
+    window.addEventListener('hashchange', (e) => {
+      const to = location.hash
+      const kind = (x) => (x.match(/^#(sessions?-|session-|para|tasks?|flows?|flow-|wf-|jobs?|job-|run-|settings|live)/)?.[1] || '').replace(/-$/, '').replace(/s$/, '')
+      const toSession = /^#sessions?-[0-9a-f-]{36}$/.test(to)
+      if (native && (toSession || kind(to) !== kind(base))) {
+        native.postMessage({ open: to })
+        history.replaceState(null, '', e.oldURL.slice(e.oldURL.indexOf('#')) || base)
+      }
+    })
+    return { side: { open: () => false, close() {}, has: () => false }, sideHas: () => false, embed: true }
+  }
 
   // ── 데이터: 세션은 3초마다, 나머지는 15초마다 ──
   const data = { sessions: [], projects: [], flows: [], jobs: [], runs: [], usage: null }

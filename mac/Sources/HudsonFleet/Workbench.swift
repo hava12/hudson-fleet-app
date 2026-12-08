@@ -1,0 +1,734 @@
+// 작업대 틀: 아이콘 줄 · 탐색 · 탭(+ 오른쪽 나란히) · 아래 패널 · 상태 줄. 칸 경계는 끌어서 크기 조절 (HSplitView·VSplitView)
+import AppKit
+import SwiftUI
+
+/// 앱 설정 저장소 (시험은 HF_PREFS 로 따로 두어, 쓰고 있는 앱의 탭·크기를 건드리지 않는다)
+let prefs: UserDefaults = ProcessInfo.processInfo.environment["HF_PREFS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
+
+// ── 탭 ──
+
+enum TabKind: Codable, Hashable { case session(String), web(String) }
+struct WTab: Identifiable, Codable, Hashable {
+    var id: String
+    var kind: TabKind
+    var title: String
+}
+
+/// 웹 주소 → 탭 열쇠 (웹 작업대와 같은 규칙: Tasks·현황·Projects·설정은 하나, 프로젝트·실행·Job·워크플로우는 하나씩)
+func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
+    func m(_ p: String) -> String? { hash.range(of: p, options: .regularExpression).map { String(hash[$0]) } }
+    if hash.isEmpty || hash == "#live" || hash.hasPrefix("#assign-") { return ("web:live", "현황", "square.grid.2x2") }
+    if m("^#tasks?(-\\d+)?$") != nil { return ("web:tasks", "Tasks", "checklist") }
+    if let id = m("^#para-\\d+$") { return ("web:\(id)", "프로젝트 \(id.dropFirst(6))", "folder") }
+    if hash == "#para" { return ("web:para", "Projects", "folder") }
+    if let id = m("^#run-\\d+$") { return ("web:\(id)", "실행 \(id.dropFirst(5))", "play.rectangle") }
+    if hash == "#jobs" || hash.hasPrefix("#job-") { return ("web:\(hash)", hash == "#jobs" ? "Job" : "Job · \(hash.dropFirst(5))", "play.rectangle") }
+    if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
+    if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
+    if hash.hasPrefix("#session-") { return ("web:\(hash)", "대화", "bubble.left.and.bubble.right") }
+    return ("web:\(hash)", hash, "doc")
+}
+
+@MainActor final class WB: ObservableObject {
+    @Published var tabs: [WTab] = []
+    @Published var active: String?
+    @Published var side: String?
+    @Published var showExplorer = true
+    @Published var showPanel = true
+    @Published var newSession = false
+    @Published var showClosed = false
+    @Published var answering: String?
+    // 칸 크기 (끌어서 바꾸고 기억)
+    @Published var explorerWidth: CGFloat = 260
+    @Published var panelHeight: CGFloat = 200
+    @Published var sideWidth: CGFloat = 520
+    /// 테마: "light" 밝게(처음) · "dark" 어둡게 · "" 시스템 (웹 화면의 테마 설정과 같은 값)
+    @Published var theme = "light"
+    private var appearanceWatch: NSKeyValueObservation?
+    private var terms: [String: TermLink] = [:]
+    private var webs: [String: WebLink] = [:]
+    weak var store: Store?
+
+    init() {
+        let d = prefs
+        if let data = d.data(forKey: "hf.tabs"), let t = try? JSONDecoder().decode([WTab].self, from: data) { tabs = t }
+        active = d.string(forKey: "hf.active") ?? tabs.first?.id
+        showExplorer = d.object(forKey: "hf.explorer") as? Bool ?? true
+        showPanel = d.object(forKey: "hf.panel") as? Bool ?? true
+        if let w = d.object(forKey: "hf.explorerWidth") as? Double { explorerWidth = w }
+        if let h = d.object(forKey: "hf.panelHeight") as? Double { panelHeight = h }
+        if let w = d.object(forKey: "hf.sideWidth") as? Double { sideWidth = w }
+        theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? d.string(forKey: "hf.theme") ?? "light"
+        if tabs.isEmpty { tabs = [WTab(id: "web:live", kind: .web("#live"), title: "현황")]; active = "web:live" }
+    }
+
+    func save() {
+        let d = prefs
+        d.set(try? JSONEncoder().encode(tabs), forKey: "hf.tabs")
+        d.set(active, forKey: "hf.active")
+        d.set(showExplorer, forKey: "hf.explorer")
+        d.set(showPanel, forKey: "hf.panel")
+        d.set(Double(explorerWidth), forKey: "hf.explorerWidth")
+        d.set(Double(panelHeight), forKey: "hf.panelHeight")
+        d.set(Double(sideWidth), forKey: "hf.sideWidth")
+    }
+
+    private func put(_ t: WTab, side toSide: Bool = false) {
+        if let i = tabs.firstIndex(where: { $0.id == t.id }) { tabs[i].title = t.title } else {
+            let at = (tabs.firstIndex { $0.id == active } ?? (tabs.count - 1)) + 1
+            tabs.insert(t, at: min(at, tabs.count))
+        }
+        if toSide { side = t.id; if active == t.id { active = tabs.first { $0.id != t.id }?.id } } else {
+            if side == t.id { side = nil }
+            active = t.id
+        }
+        save()
+    }
+
+    func openSession(_ sid: String, title: String? = nil, side: Bool = false) {
+        let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
+        put(WTab(id: "session:\(sid)", kind: .session(sid), title: name), side: side)
+    }
+
+    func openWeb(_ hash: String, side: Bool = false) {
+        let k = webKey(hash)
+        if let i = tabs.firstIndex(where: { $0.id == k.id }), case .web(let old) = tabs[i].kind, old != hash {
+            tabs[i].kind = .web(hash)
+            webs[k.id] = nil
+        }
+        put(WTab(id: k.id, kind: .web(hash), title: k.title), side: side)
+    }
+
+    /// 웹 화면이 알려 준 주소를 탭으로
+    func open(_ hash: String) {
+        if let r = hash.range(of: "[0-9a-f-]{36}$", options: .regularExpression), hash.hasPrefix("#session") { openSession(String(hash[r])) } else { openWeb(hash) }
+    }
+
+    func close(_ id: String) {
+        guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let t = tabs.remove(at: i)
+        if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil }
+        webs[t.id] = nil
+        if side == id { side = nil }
+        if active == id { active = tabs.isEmpty ? nil : tabs[max(0, min(i, tabs.count - 1))].id }
+        if active == side { active = tabs.first { $0.id != side }?.id }
+        save()
+    }
+
+    func closeActive() { if let a = active { close(a) } }
+
+    var mainTabs: [WTab] { tabs.filter { $0.id != side } }
+    func step(_ n: Int) {
+        let list = mainTabs
+        guard !list.isEmpty else { return }
+        let i = list.firstIndex { $0.id == active } ?? 0
+        active = list[(i + n + list.count) % list.count].id
+        save()
+    }
+    func goTab(_ n: Int) {
+        let list = mainTabs
+        guard !list.isEmpty else { return }
+        active = (n == 9 ? list.last : (n - 1 < list.count ? list[n - 1] : nil))?.id ?? active
+        save()
+    }
+
+    func termLink(_ sid: String, term: String) -> TermLink {
+        if let t = terms[sid], t.termId == term { return t }
+        terms[sid]?.close()
+        let t = TermLink(termId: term, light: isLight)
+        terms[sid] = t
+        return t
+    }
+
+    /// 다시 잇기: 터미널을 새로 만들어 지난 출력부터 다시 받는다
+    func reconnect(_ sid: String) {
+        terms[sid]?.close()
+        terms[sid] = nil
+        objectWillChange.send()
+    }
+
+    // ── 테마 ──
+    static let themes: [(String, String)] = [("light", "밝게"), ("dark", "어둡게"), ("", "시스템")]
+    var themeName: String { Self.themes.first { $0.0 == theme }?.1 ?? "시스템" }
+    var isLight: Bool {
+        if theme == "light" { return true }
+        if theme == "dark" { return false }
+        return NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != .darkAqua
+    }
+    func setTheme(_ t: String) {
+        theme = t
+        prefs.set(t, forKey: "hf.theme")
+        applyTheme()
+    }
+    func nextTheme() {
+        let i = Self.themes.firstIndex { $0.0 == theme } ?? 0
+        setTheme(Self.themes[(i + 1) % Self.themes.count].0)
+    }
+    func applyTheme() {
+        NSApp.appearance = theme == "light" ? NSAppearance(named: .aqua) : theme == "dark" ? NSAppearance(named: .darkAqua) : nil
+        for w in webs.values { w.setTheme(theme) }
+        let light = isLight
+        for t in terms.values { t.setLight(light) }
+        if appearanceWatch == nil {
+            // 시스템 테마일 때 macOS 가 밝게·어둡게를 바꾸면 터미널도 따라간다
+            appearanceWatch = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+                DispatchQueue.main.async { guard let self, self.theme.isEmpty else { return }; let l = self.isLight; for t in self.terms.values { t.setLight(l) } }
+            }
+        }
+    }
+
+    /// 시험: 지금 탭의 웹 화면에서 JS 실행
+    func runJS(_ js: String) { if let a = active { webs[a]?.view.evaluateJavaScript(js) } }
+
+    func webLink(_ tab: WTab, hash: String) -> WebLink {
+        if let w = webs[tab.id] { return w }
+        let w = WebLink(hash: hash, theme: theme)
+        w.onOpen = { [weak self] to in
+            if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
+            self?.open(to)
+        }
+        webs[tab.id] = w
+        return w
+    }
+}
+
+// ── 색 ──
+
+extension Color {
+    static let agClaude = Color(red: 0.85, green: 0.47, blue: 0.34)
+    static let agCodex = Color(red: 0.06, green: 0.64, blue: 0.50)
+    static let agAgy = Color(red: 0.26, green: 0.52, blue: 0.96)
+    static let hfOrange = Color(red: 1, green: 0.31, blue: 0)
+    static func agent(_ a: String?) -> Color {
+        switch a { case "codex": return .agCodex; case "agy": return .agAgy; case "shell": return .gray; default: return .agClaude }
+    }
+}
+
+// ── 전체 ──
+
+struct Workbench: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ActivityBar()
+                if wb.showExplorer {
+                    Explorer().frame(width: wb.explorerWidth)
+                    Sash(axis: .vertical, value: $wb.explorerWidth, range: 180...560, defaultValue: 260, grows: 1) { wb.save() }
+                }
+                VStack(spacing: 0) {
+                    EditorArea()
+                    if wb.showPanel {
+                        Sash(axis: .horizontal, value: $wb.panelHeight, range: 90...640, defaultValue: 200, grows: -1) { wb.save() }
+                        BottomPanel().frame(height: wb.panelHeight)
+                    }
+                }
+                .frame(minWidth: 420)
+            }
+            StatusBar()
+        }
+        .sheet(isPresented: $wb.newSession) { NewSessionSheet().environmentObject(store).environmentObject(wb) }
+    }
+}
+
+// ── 창 끌기: 제목 줄을 숨겼으니 탭 줄·탐색 머리의 빈 곳을 끌면 창이 움직이고, 두 번 누르면 창 크기 키우기 ──
+
+final class DragView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with e: NSEvent) {
+        if e.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: e) }
+    }
+}
+struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { DragView() }
+    func updateNSView(_ v: NSView, context: Context) {}
+}
+
+/// 창 왼쪽 위의 신호등 단추 자리
+let titleInset: CGFloat = 30
+
+// ── 칸 경계: 끌어서 크기 바꾸기, 두 번 누르면 처음 크기 ──
+
+struct Sash: View {
+    enum Axis { case vertical, horizontal }
+    let axis: Axis
+    @Binding var value: CGFloat
+    let range: ClosedRange<CGFloat>
+    let defaultValue: CGFloat
+    /// 끄는 쪽과 값이 커지는 쪽: 1 = 오른쪽·아래로 끌면 커짐, -1 = 반대
+    let grows: CGFloat
+    var done: () -> Void
+    @GestureState private var start: CGFloat? = nil
+
+    var body: some View {
+        let vertical = axis == .vertical
+        ZStack {
+            Rectangle().fill(Color(nsColor: .windowBackgroundColor))
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: vertical ? 1 : nil, height: vertical ? nil : 1)
+        }
+        .frame(width: vertical ? 5 : nil, height: vertical ? nil : 5)
+        .contentShape(Rectangle())
+        .onHover { inside in if inside { (vertical ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() } }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($start) { _, st, _ in if st == nil { st = value } }
+                .onChanged { g in
+                    let base = start ?? value
+                    let d = (vertical ? g.translation.width : g.translation.height) * grows
+                    value = min(range.upperBound, max(range.lowerBound, base + d))
+                }
+                .onEnded { _ in done() }
+        )
+        .onTapGesture(count: 2) { value = defaultValue; done() }
+        .help("끌어서 크기 바꾸기 · 두 번 누르면 처음 크기")
+    }
+}
+
+// ── 아이콘 줄 ──
+
+struct ActivityBar: View {
+    @EnvironmentObject var wb: WB
+    var body: some View {
+        VStack(spacing: 4) {
+            item("square.grid.2x2", "현황", on: wb.active == "web:live") { wb.openWeb("#live") }
+            item("checklist", "Tasks", on: wb.active == "web:tasks") { wb.openWeb("#tasks") }
+            item("terminal", "Sessions", on: wb.active?.hasPrefix("session:") == true) {
+                if let s = wb.tabs.last(where: { $0.id.hasPrefix("session:") }) { wb.active = s.id } else { wb.newSession = true }
+            }
+            item("point.3.connected.trianglepath.dotted", "Workflows", on: wb.active?.hasPrefix("web:#flow") == true || wb.active?.hasPrefix("web:#wf") == true) { wb.openWeb("#flows") }
+            item("folder", "Projects", on: wb.active?.hasPrefix("web:para") == true || wb.active?.hasPrefix("web:#para") == true) { wb.openWeb("#para") }
+            Spacer()
+            item("sidebar.left", "탐색", on: false) { withAnimation(.easeOut(duration: 0.15)) { wb.showExplorer.toggle() }; wb.save() }
+            item("gearshape", "설정", on: wb.active == "web:settings") { wb.openWeb("#settings") }
+        }
+        .padding(.top, titleInset + 4).padding(.bottom, 8)
+        .frame(width: 64)
+        .background(ZStack(alignment: .top) { Color(red: 0.08, green: 0.08, blue: 0.09); WindowDragArea().frame(height: titleInset) })
+    }
+
+    func item(_ icon: String, _ label: String, on: Bool, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 17, weight: .regular))
+                Text(label).font(.system(size: 10))
+            }
+            .frame(width: 56, height: 48)
+            .foregroundStyle(on ? Color.white : Color(white: 0.66))
+            .background(on ? Color.white.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+    }
+}
+
+// ── 탐색 ──
+
+struct Explorer: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("탐색").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
+                Spacer()
+                Button { wb.newSession = true } label: { Label("새 세션", systemImage: "plus") }
+                    .controlSize(.small).help("새 세션 (⌘N)")
+            }
+            .padding(.horizontal, 12).frame(height: 38)
+            .background(WindowDragArea())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 1) {
+                    section("열린 세션", count: store.liveTree().count)
+                    ForEach(store.liveTree(), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) }
+                    section("최근 끝난 세션", count: closed.count, toggle: $wb.showClosed)
+                    if wb.showClosed { ForEach(closed) { s in sessionRow(s, depth: 0) } }
+                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count)
+                    ForEach(store.projects.filter { $0.status != "archived" }) { p in
+                        row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
+                            .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
+                    }
+                }
+                .padding(.horizontal, 8).padding(.bottom, 16)
+            }
+        }
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    var closed: [Session] { Array(store.sessions.filter { !$0.isLive && $0.kind != "auto" }.prefix(12)) }
+
+    func section(_ title: String, count: Int, toggle: Binding<Bool>? = nil) -> some View {
+        HStack(spacing: 6) {
+            if let toggle { Image(systemName: toggle.wrappedValue ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)) }
+            Text(title).font(.system(size: 11.5, weight: .medium))
+            Spacer()
+            Text("\(count)").font(.system(size: 11)).padding(.horizontal, 6).background(Color.primary.opacity(0.06), in: Capsule())
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 6).padding(.top, 10).padding(.bottom, 3)
+        .contentShape(Rectangle())
+        .onTapGesture { toggle?.wrappedValue.toggle() }
+    }
+
+    func sessionRow(_ s: Session, depth: Int) -> some View {
+        let meta: String? = s.helper_of.map { ($0.auto ?? false) ? "\($0.level ?? 2)단계 · \($0.role ?? "")" : "도우미 · \($0.role ?? "")" }
+            ?? s.model_name ?? (s.agent == "shell" ? "터미널" : nil)
+        return row(icon: nil, color: Color.agent(s.agent), title: s.label, meta: meta, on: wb.active == "session:\(s.sid)", depth: depth, state: s.isLive ? (s.waiting_on != nil ? "work" : s.group) : nil, dim: !s.isLive) {
+            wb.openSession(s.sid, title: s.label)
+        }
+        .contextMenu {
+            Button("열기") { wb.openSession(s.sid, title: s.label) }
+            Button("오른쪽에 나란히 열기") { wb.openSession(s.sid, title: s.label, side: true) }
+            if let cwd = s.cwd { Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cwd)]) } }
+        }
+        .help([s.label, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }, s.workspace != nil ? "작업 공간" : nil].compactMap { $0 }.joined(separator: "\n"))
+    }
+
+    func row(icon: String?, color: Color, title: String, meta: String?, on: Bool, depth: Int = 0, state: String? = nil, dim: Bool = false, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            HStack(spacing: 7) {
+                if depth > 0 { Text("└").font(.system(size: 11)).foregroundStyle(.tertiary) }
+                if let icon { Image(systemName: icon).font(.system(size: 12)).foregroundStyle(color) } else { Circle().fill(color.opacity(dim ? 0.45 : 1)).frame(width: 8, height: 8) }
+                Text(title).font(.system(size: 13)).lineLimit(1).truncationMode(.tail).foregroundStyle(dim ? .secondary : .primary)
+                Spacer(minLength: 4)
+                if let meta { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+                if let state { stateDot(state) }
+            }
+            .padding(.leading, 6 + CGFloat(depth) * 16).padding(.trailing, 8)
+            .frame(height: 28)
+            .background(on ? Color.accentColor.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder func stateDot(_ g: String) -> some View {
+        switch g {
+        case "work": Circle().fill(Color.accentColor).frame(width: 7, height: 7).help("일하는 중")
+        case "wait": Circle().fill(Color.hfOrange).frame(width: 7, height: 7).help("답을 기다림")
+        default: Circle().strokeBorder(Color.secondary, lineWidth: 1.5).frame(width: 7, height: 7).help("쉬는 중")
+        }
+    }
+}
+
+// ── 탭 묶음 ──
+
+struct EditorArea: View {
+    @EnvironmentObject var wb: WB
+    var body: some View {
+        HStack(spacing: 0) {
+            TabGroup(ids: wb.mainTabs.map(\.id), selected: wb.active, isSide: false).frame(minWidth: 320)
+            if let side = wb.side, wb.tabs.contains(where: { $0.id == side }) {
+                Sash(axis: .vertical, value: $wb.sideWidth, range: 260...1200, defaultValue: 520, grows: -1) { wb.save() }
+                TabGroup(ids: [side], selected: side, isSide: true).frame(width: wb.sideWidth)
+            }
+        }
+    }
+}
+
+struct TabGroup: View {
+    @EnvironmentObject var wb: WB
+    @EnvironmentObject var store: Store
+    let ids: [String]
+    let selected: String?
+    let isSide: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 탭이 많으면 좁아진다 (이름은 말줄임). 남는 빈 곳은 창 끌기
+            HStack(spacing: 0) {
+                if !wb.showExplorer && !isSide { Color.clear.frame(width: 12) }
+                ForEach(wb.tabs.filter { ids.contains($0.id) }) { t in tabButton(t).frame(minWidth: 70, maxWidth: 230) }
+                WindowDragArea().frame(minWidth: 24, maxWidth: .infinity)
+            }
+            .frame(height: 38)
+            .background(Color(nsColor: .windowBackgroundColor))
+            Divider()
+            ZStack {
+                ForEach(wb.tabs.filter { ids.contains($0.id) }) { t in
+                    content(t)
+                        .opacity(t.id == selected ? 1 : 0)
+                        .allowsHitTesting(t.id == selected)
+                }
+                if ids.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("왼쪽 탐색에서 세션을 누르면 여기에 탭으로 열려요").foregroundStyle(.secondary)
+                        Button("새 세션 (⌘N)") { wb.newSession = true }
+                    }
+                }
+            }
+        }
+    }
+
+    func tabButton(_ t: WTab) -> some View {
+        let on = t.id == selected
+        return HStack(spacing: 6) {
+            switch t.kind {
+            case .session(let sid): Circle().fill(Color.agent(store.session(sid)?.agent)).frame(width: 7, height: 7)
+            case .web(let h): Image(systemName: webKey(h).icon).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Text(tabTitle(t)).font(.system(size: 12.5)).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 0)
+            Button { wb.close(t.id) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)) }
+                .buttonStyle(.plain).foregroundStyle(.secondary).opacity(on ? 1 : 0.6).help("닫기 (⌘W)")
+        }
+        .padding(.horizontal, 12).frame(height: 38)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(on ? Color(nsColor: .textBackgroundColor) : Color.clear)
+        .overlay(alignment: .top) { if on { Rectangle().fill(Color.accentColor).frame(height: 2) } }
+        .overlay(alignment: .trailing) { Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1) }
+        .contentShape(Rectangle())
+        .onTapGesture { if isSide { return }; wb.active = t.id; wb.save() }
+        .contextMenu {
+            if isSide { Button("가운데로 옮기기") { wb.side = nil; wb.active = t.id; wb.save() } } else { Button("오른쪽에 나란히") { wb.side = t.id; if wb.active == t.id { wb.active = wb.mainTabs.first?.id }; wb.save() } }
+            Button("닫기") { wb.close(t.id) }
+        }
+        .help(tabTitle(t))
+    }
+
+    func tabTitle(_ t: WTab) -> String {
+        if case .session(let sid) = t.kind, let s = store.session(sid) { return s.label }
+        if case .web(let h) = t.kind, h.hasPrefix("#para-"), let id = Int(h.dropFirst(6)), let p = store.projects.first(where: { $0.id == id }) { return p.name }
+        return t.title
+    }
+
+    @ViewBuilder func content(_ t: WTab) -> some View {
+        switch t.kind {
+        case .session(let sid):
+            if let s = store.session(sid), let term = s.term, s.isLive {
+                SessionTerminal(sid: sid, term: term, active: t.id == selected)
+            } else if store.session(sid) != nil {
+                // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 웹의 대화 보기로
+                WebPane(link: wb.webLink(t, hash: "#session-\(sid)"))
+            } else {
+                Text("세션을 찾는 중…").foregroundStyle(.secondary)
+            }
+        case .web(let h):
+            WebPane(link: wb.webLink(t, hash: h))
+        }
+    }
+}
+
+struct SessionTerminal: View {
+    @EnvironmentObject var wb: WB
+    let sid: String
+    let term: String
+    let active: Bool
+    var body: some View {
+        let link = wb.termLink(sid, term: term)
+        ZStack(alignment: .top) {
+            TerminalPane(link: link, active: active)
+            TermBanner(link: link) { wb.reconnect(sid) }
+        }
+    }
+}
+
+struct TermBanner: View {
+    @ObservedObject var link: TermLink
+    let retry: () -> Void
+    var body: some View {
+        if link.ended {
+            HStack(spacing: 10) {
+                Text("터미널 연결이 끊겼어요")
+                Button("다시 잇기", action: retry)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .padding(10)
+        }
+    }
+}
+
+// ── 아래 패널: 나를 기다리는 일 ──
+
+struct BottomPanel: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("나를 기다리는 일").font(.system(size: 12.5, weight: .semibold))
+                if !store.waiting.isEmpty {
+                    Text("\(store.waiting.count)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                        .padding(.horizontal, 6).background(Color(red: 0.76, green: 0.25, blue: 0.05), in: Capsule())
+                }
+                Spacer()
+                Button("접기") { wb.showPanel = false; wb.save() }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12)).help("아래 패널 접기 (⌃`)")
+            }
+            .padding(.horizontal, 14).frame(height: 32)
+            Divider()
+            ScrollView {
+                if store.waiting.isEmpty { Text("없어요").foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity, alignment: .leading) }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 8)], spacing: 8) {
+                    ForEach(store.waiting) { w in card(w) }
+                }
+                .padding(10)
+            }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    func card(_ w: WaitSession) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(w.menu != nil ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
+                Text(w.menu != nil ? (w.menu?.question ?? "허락·답을 기다려요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                Spacer()
+                Button("열기") { wb.openSession(w.sid, title: w.title) }.controlSize(.small)
+            }
+            Text(w.title ?? String(w.sid.prefix(8))).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+            if let m = w.menu, let opts = m.options, !opts.isEmpty {
+                FlowButtons(options: opts.map(\.label), busy: wb.answering == w.sid) { i in answer(w, m, i) }
+            }
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+        .overlay(alignment: .leading) { if w.menu != nil { Rectangle().fill(Color.hfOrange).frame(width: 3).clipShape(RoundedRectangle(cornerRadius: 2)) } }
+    }
+
+    func answer(_ w: WaitSession, _ m: WaitMenu, _ i: Int) {
+        wb.answering = w.sid
+        Task {
+            _ = try? await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": i + 1])
+            wb.answering = nil
+            await store.fast()
+        }
+    }
+}
+
+struct FlowButtons: View {
+    let options: [String]
+    let busy: Bool
+    let pick: (Int) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(options.enumerated()), id: \.offset) { i, label in
+                Button { pick(i) } label: { Text("\(i + 1). \(label)").frame(maxWidth: .infinity, alignment: .leading) }
+                    .controlSize(.small).disabled(busy)
+            }
+        }
+    }
+}
+
+// ── 상태 줄 ──
+
+struct StatusBar: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+    var body: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 5) {
+                Circle().fill(store.serverOn ? Color.green : Color.gray).frame(width: 7, height: 7)
+                Text(store.serverOn ? "서버 켜짐" : "서버 꺼짐")
+                if !store.version.isEmpty { Text("v\(store.version)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(white: 0.65)) }
+            }
+            Text(usageText).help(usageHelp)
+            Spacer()
+            let subs = store.sessions.filter { $0.isLive && ($0.helper_of?.auto ?? false) }.count
+            if subs > 0 { Text("하위 세션 \(subs)") }
+            if !store.waiting.isEmpty {
+                Button { wb.showPanel = true; wb.save() } label: { HStack(spacing: 5) { Circle().fill(Color.hfOrange).frame(width: 7, height: 7); Text("기다리는 일 \(store.waiting.count)") } }
+                    .buttonStyle(.plain).foregroundStyle(Color(red: 1, green: 0.7, blue: 0.54))
+            }
+            Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 밝게 → 어둡게 → 시스템")
+            Text("베타").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(white: 0.6))
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(Color(white: 0.79))
+        .padding(.horizontal, 12)
+        .frame(height: 26)
+        .background(Color(red: 0.08, green: 0.08, blue: 0.09))
+    }
+
+    func week(_ a: AgentUsage?) -> Int? {
+        let l = a?.limits ?? []
+        return (l.first { $0.label == "이번 주" } ?? l.first).map { Int($0.used.rounded()) }
+    }
+    var usageText: String {
+        guard let u = store.usage else { return "" }
+        return [("Claude", week(u.claude)), ("Codex", week(u.codex)), ("Antigravity", week(u.antigravity))].compactMap { n, v in v.map { "\(n) \($0)%" } }.joined(separator: " · ")
+    }
+    var usageHelp: String {
+        guard let u = store.usage else { return "" }
+        func lines(_ name: String, _ a: AgentUsage?) -> [String] { (a?.limits ?? []).map { "\(name) \($0.label): \(Int($0.used))% 씀\($0.resets.map { " · \($0) 초기화" } ?? "")" } }
+        return (lines("Claude", u.claude) + lines("Codex", u.codex) + lines("Antigravity", u.antigravity)).joined(separator: "\n")
+    }
+}
+
+// ── 새 세션 ──
+
+final class SheetModel: ObservableObject {
+    @Published var text = ""
+    @Published var workspace = false
+    @Published var error: String?
+    @Published var busy = false
+}
+
+struct NewSessionSheet: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("hf.preset") private var presetId = ""
+    @AppStorage("hf.folder") private var folder = ""
+    @StateObject private var m = SheetModel()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("새 세션").font(.title2.bold())
+            Picker("프리셋", selection: $presetId) {
+                Text("터미널만 (zsh)").tag("__shell__")
+                ForEach(store.presets) { p in Text("\(p.name)\((p.subs ?? []).isEmpty ? "" : " · 하위 \(p.subs!.count)")").tag(p.id) }
+            }
+            HStack {
+                TextField("폴더", text: $folder, prompt: Text("~/dev/my-project"))
+                Button("고르기…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
+                    if panel.runModal() == .OK, let u = panel.url { folder = u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+                }
+            }
+            Toggle("새 작업 공간에서 (저장소 복사본, git 저장소만)", isOn: $m.workspace)
+            if presetId != "__shell__" {
+                TextField("첫 마디 (선택)", text: $m.text, axis: .vertical).lineLimit(2...4)
+            }
+            if let e = m.error { Text(e).foregroundStyle(.red).font(.callout) }
+            HStack {
+                Spacer()
+                Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
+        .onAppear { if presetId.isEmpty || (presetId != "__shell__" && !store.presets.contains { $0.id == presetId }) { presetId = store.presets.first?.id ?? "__shell__" } }
+    }
+
+    func start() {
+        m.busy = true; m.error = nil
+        var body: [String: Any] = ["folder": folder]
+        var title = "터미널"
+        if presetId == "__shell__" { body["agent"] = "shell" } else if let p = store.presets.first(where: { $0.id == presetId }) {
+            title = p.name
+            body["agent"] = p.agent ?? "claude"
+            body["preset"] = p.id
+            for (k, v) in [("model", p.model), ("effort", p.effort), ("mode", p.mode), ("sandbox", p.sandbox), ("approval", p.approval)] { if let v, !v.isEmpty { body[k] = v } }
+            if let t = p.tools, !t.isEmpty { body["tools"] = t }
+            if let d = p.deny, !d.isEmpty { body["deny"] = d }
+            if !m.text.trimmingCharacters(in: .whitespaces).isEmpty { body["text"] = m.text }
+        }
+        if m.workspace { body["workspace"] = true }
+        Task {
+            do {
+                let r = try await Server.shared.post("/api/term/start", body)
+                await store.fast()
+                if let sid = r["sid"] as? String { wb.openSession(sid, title: title) }
+                dismiss()
+            } catch { m.error = error.localizedDescription }
+            m.busy = false
+        }
+    }
+}

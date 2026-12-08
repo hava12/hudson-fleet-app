@@ -1,0 +1,179 @@
+// 세션 탭의 터미널: Ghostty 엔진의 네이티브 터미널 뷰를 칸 안에 그대로 둔다 (웹 위에 겹치지 않아 잘리거나 어긋나지 않는다).
+// 출력·입력·크기는 서버의 앱 터미널 웹소켓(/api/term/ws)으로 주고받는다:
+//   서버 → 앱: 바이너리 = 출력, 글 = {"t":"replay"} …(지난 출력) {"t":"live"} · {"t":"exit"} · {"t":"gone"} · {"t":"size"}
+//   앱 → 서버: {"t":"i","d":"키 입력"} · {"t":"r","c":열,"r":줄}
+import AppKit
+import GhosttyTerminal
+import SwiftUI
+
+final class TermView: AppTerminalView {
+    /// 앱 단축키는 터미널이 먹지 않고 메뉴로 (⌘W·⌘N·⌘1~9·⌘⇧[ ] 등)
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let m = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if m.contains(.command), let menu = NSApp.mainMenu, menu.performKeyEquivalent(with: event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate {
+    func terminalShouldHandleOpenURL(_ url: String, kind: TerminalOpenURLKind) -> Bool {
+        let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fixed = raw.lowercased().hasPrefix("www.") ? "https://" + raw : raw
+        if let u = URL(string: fixed), let s = u.scheme?.lowercased(), ["http", "https", "mailto"].contains(s) { NSWorkspace.shared.open(u) }
+        return true
+    }
+    func terminalDidChangeMouseShape(_ shape: TerminalMouseShape) {
+        switch shape {
+        case .pointer: NSCursor.pointingHand.set()
+        case .text: NSCursor.iBeam.set()
+        default: NSCursor.arrow.set()
+        }
+    }
+}
+
+func termConfig(light: Bool) -> TerminalConfiguration {
+    TerminalConfiguration { b in
+        b.withCustom("font-family", "")
+        b.withFontFamily(".AppleSystemUIFontMonospaced")
+        b.withCustom("font-family", "SF Mono")
+        b.withCustom("font-family", "Menlo")
+        b.withCustom("font-family", "Apple SD Gothic Neo")
+        b.withFontSize(14)
+        b.withBackground(light ? "#ffffff" : "#141517")
+        b.withForeground(light ? "#111214" : "#e9eaec")
+        b.withCursorStyleBlink(true)
+        b.withWindowPaddingX(10)
+        b.withWindowPaddingY(8)
+        // 앱 단축키는 앱이 받는다
+        for k in ["super+k", "super+comma", "super+n", "super+t", "super+w", "super+d", "super+shift+d", "super+f", "super+p", "super+shift+p", "super+b",
+                  "super+shift+bracket_left", "super+shift+bracket_right", "super+one", "super+two", "super+three", "super+four", "super+five",
+                  "super+six", "super+seven", "super+eight", "super+nine", "super+alt+left", "super+alt+right"] {
+            b.withCustom("keybind", "\(k)=unbind")
+        }
+        if light { b.withMinimumContrast(4.5) }
+    }
+}
+
+/// 터미널 하나와 그 웹소켓 (탭이 살아 있는 동안 붙들어 둔다)
+@MainActor final class TermLink: ObservableObject {
+    let termId: String
+    let session: InMemoryTerminalSession
+    let view: TermView
+    let controller: TerminalController
+    let links = TermLinks()
+    @Published var ended = false
+    private var socket: URLSessionWebSocketTask?
+    private var replaying = false
+    private var lastSize: (UInt16, UInt16)?
+    private var typed = false
+
+    init(termId: String, light: Bool) {
+        self.termId = termId
+        var sendRef: ((String) -> Void)?
+        var sizeRef: ((UInt16, UInt16) -> Void)?
+        session = InMemoryTerminalSession(
+            write: { data in let s = String(decoding: data, as: UTF8.self); DispatchQueue.main.async { sendRef?(s) } },
+            resize: { vp in let c = vp.columns, r = vp.rows; DispatchQueue.main.async { sizeRef?(c, r) } },
+            suppressesPixelOnlyResizes: true
+        )
+        controller = TerminalController(configuration: termConfig(light: light))
+        view = TermView(frame: .zero)
+        view.controller = controller
+        view.delegate = links
+        view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
+        view.autoresizingMask = [.width, .height]
+        sendRef = { [weak self] s in self?.sendJSON(["t": "i", "d": s]) }
+        sizeRef = { [weak self] c, r in self?.lastSize = (c, r); self?.sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
+        connect()
+    }
+
+    func connect() {
+        var req = URLRequest(url: Server.shared.termSocketURL(termId))
+        req.setValue(Server.shared.origin, forHTTPHeaderField: "Origin")
+        let ws = URLSession.shared.webSocketTask(with: req)
+        socket = ws
+        ws.resume()
+        receive()
+        if let (c, r) = lastSize { sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
+    }
+
+    private func receive() {
+        socket?.receive { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .failure:
+                    self.ended = true
+                case .success(let msg):
+                    switch msg {
+                    case .data(let d):
+                        if self.replaying { self.session.receiveReplay(d) } else { self.session.receive(d) }
+                    case .string(let s):
+                        if let v = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any], let t = v["t"] as? String {
+                            switch t {
+                            case "replay": self.replaying = true
+                            case "live": self.replaying = false; self.fit(); self.testType()
+                            case "exit", "gone": self.ended = true
+                            default: break
+                            }
+                        }
+                    @unknown default: break
+                    }
+                    self.receive()
+                }
+            }
+        }
+    }
+
+    private func sendJSON(_ v: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: v), let s = String(data: data, encoding: .utf8) else { return }
+        socket?.send(.string(s)) { _ in }
+    }
+
+    /// 시험: HF_TYPE 의 글자를 터미널에 친다 (사람이 친 것과 같은 길: Ghostty → 웹소켓 → 서버)
+    private func testType() {
+        guard !typed, let t = ProcessInfo.processInfo.environment["HF_TYPE"] else { return }
+        typed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.view.insertText(t, replacementRange: NSRange(location: NSNotFound, length: 0))
+            // 엔터는 키 누름으로 (글자 넣기는 붙여넣기로 들어가 줄바꿈이 실행되지 않는다)
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: self.view.window?.windowNumber ?? 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
+                    if type == .keyDown { self.view.keyDown(with: e) } else { self.view.keyUp(with: e) }
+                }
+            }
+        }
+    }
+
+    func setLight(_ light: Bool) { _ = controller.setTerminalConfiguration(termConfig(light: light)) }
+    func fit() { view.fitToSize() }
+    func focus() { view.window?.makeFirstResponder(view) }
+    func setVisible(_ on: Bool) { view.setSurfaceVisible(on) }
+    func close() { socket?.cancel(with: .goingAway, reason: nil); socket = nil; view.setSurfaceVisible(false) }
+}
+
+/// SwiftUI 칸에 터미널 뷰를 그대로 (칸 크기를 따라 늘고 준다)
+struct TerminalPane: NSViewRepresentable {
+    @ObservedObject var link: TermLink
+    var active: Bool
+
+    func makeNSView(context: Context) -> NSView {
+        let box = NSView(frame: .zero)
+        link.view.frame = box.bounds
+        link.view.autoresizingMask = [.width, .height]
+        box.addSubview(link.view)
+        return box
+    }
+
+    func updateNSView(_ box: NSView, context: Context) {
+        if link.view.superview !== box {
+            box.subviews.forEach { $0.removeFromSuperview() }
+            link.view.removeFromSuperview()
+            link.view.frame = box.bounds
+            box.addSubview(link.view)
+        }
+        link.setVisible(active)
+        if active { DispatchQueue.main.async { link.fit(); link.focus() } }
+    }
+}
