@@ -29,6 +29,7 @@ pub mod preset;
 pub mod records;
 pub mod retention;
 pub mod secret;
+pub mod workspace;
 pub mod worktree;
 pub mod runner;
 pub mod schedule;

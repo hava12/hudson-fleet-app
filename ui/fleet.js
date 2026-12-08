@@ -1696,7 +1696,7 @@ window.HFViews = (() => {
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
-      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.live ? whereTag(x) : null, x.live
+      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.workspace ? h('span', { class: 'tlabel', title: `원래 폴더: ${x.workspace.origin}` }, '작업 공간') : null, x.live ? whereTag(x) : null, x.live
         ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? `도우미 · ${x.helper_of.role}` : null, x.helpers ? `도우미 ${x.helpers}` : null, x.kind === 'app' ? '앱 세션' : outside(x) ? null : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
@@ -2007,6 +2007,8 @@ window.HFViews = (() => {
     } }, '고치기')
     const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents); if (id) await reload(id) } }, '+ 새 프리셋')
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
+    // 새 작업 공간: 그 저장소의 복사본(git worktree)에서 일하고, 끝나면 원래 폴더에 넣기·브랜치로 남기기·버리기
+    const wsIn = h('input', { type: 'checkbox', id: 'nsp-ws', checked: store.get('nspws', '') === '1' || null, onchange: () => store.set('nspws', wsIn.checked ? '1' : '') })
     const textIn = h('textarea', { id: 'nsp-text', rows: 3, placeholder: '예: 이 폴더의 README 를 읽고 무엇을 하는 프로젝트인지 알려 줘' })
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
     const startBtn = h('button', { class: 'btn', type: 'submit', title: '⌘+Enter' }, '시작')
@@ -2041,7 +2043,7 @@ window.HFViews = (() => {
         if (!folder) { folderIn.focus(); return fail('폴더를 골라 주세요') }
         startBtn.disabled = true
         try {
-          const q = await HF.api('/api/term/start', { agent: 'shell', folder })
+          const q = await HF.api('/api/term/start', { agent: 'shell', folder, workspace: wsIn.checked || undefined })
           store.set('spreset', SHELL)
           dlg.close()
           HF.go(`#session-${q.sid}`)
@@ -2053,7 +2055,7 @@ window.HFViews = (() => {
       const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : p.agent === 'agy' ? { mode: p.mode || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
       startBtn.disabled = true
       try {
-        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, ...perm })
+        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, workspace: wsIn.checked || undefined, ...perm })
         store.set('spreset', p.id)
         dlg.close()
         HF.go(`#session-${q.sid}`)
@@ -2064,6 +2066,7 @@ window.HFViews = (() => {
       h('label', { class: 'ask-field', for: 'nsp-preset' }, h('span', {}, '프리셋'), h('div', { class: 'ask-row nsp-prow' }, sel, editBtn, newBtn), sum),
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
         h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) })))),
+      h('label', { class: 'nsp-ws', for: 'nsp-ws' }, wsIn, h('span', {}, h('b', {}, '새 작업 공간에서'), ' — 원래 폴더는 그대로 두고 복사본(git worktree)에서 일해요. 끝나면 [바뀐 내용] 에서 원래 폴더에 넣거나 브랜치로 남기거나 버려요. git 저장소만')),
       textField,
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
@@ -2213,6 +2216,8 @@ window.HFViews = (() => {
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }, d.agent === 'shell') }, '이름 바꾸기'),
         d.agent === 'shell' ? null : filesBtn(sst.sid, 'btn quiet sm hfiles'),
+        d.workspace ? h('span', { class: 'wschip', title: `원래 폴더: ${d.workspace.origin}\n복사본: ${d.workspace.dir}` }, '작업 공간') : null,
+        d.folder || d.cwd || termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요', onclick: () => openDiff(sst.sid, d.title || x.title || '') }, '바뀐 내용') : null,
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
@@ -2337,6 +2342,112 @@ window.HFViews = (() => {
     }))
   }
   // [파일] 버튼: 확인하지 않은 파일 수만, 있으면 빨간 점과 숫자 (없으면 "파일" 만 조용히. 눌러서 전체를 볼 수 있다)
+  // ── 바뀐 내용: 세션이 바꾼 것을 줄 단위로 보고, 줄에 메모를 달아 세션에 보낸다. 작업 공간이면 넣기·브랜치·버리기 ──
+  // diff 를 파일 → 줄로: [{path, isNew, rows: [{t: hunk|add|del|ctx, s, n(새 줄 번호)}]}]
+  function parseDiff(text) {
+    const files = []
+    let f = null, n = 0
+    for (const line of String(text || '').split('\n')) {
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
+      if (m) { f = { path: m[2], isNew: false, rows: [] }; files.push(f); continue }
+      if (!f) continue
+      if (line.startsWith('new file mode')) { f.isNew = true; continue }
+      if (/^(index |--- |\+\+\+ |similarity |rename |old mode|new mode|deleted file)/.test(line)) continue
+      const hm = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/)
+      if (hm) { n = Number(hm[1]); f.rows.push({ t: 'hunk', s: line }); continue }
+      if (line.startsWith('+')) f.rows.push({ t: 'add', s: line.slice(1), n: n++ })
+      else if (line.startsWith('-')) f.rows.push({ t: 'del', s: line.slice(1) })
+      else if (line.startsWith(' ')) f.rows.push({ t: 'ctx', s: line.slice(1), n: n++ })
+      else if (line.startsWith('Binary')) f.rows.push({ t: 'hunk', s: '(바이너리 파일)' })
+    }
+    return files
+  }
+  const dst = { dlg: null, sid: null, title: '', notes: [], data: null }
+  async function openDiff(sid, title) {
+    const { h } = HF
+    if (!dst.dlg) {
+      dst.dlg = h('dialog', { class: 'ask wide ddlg', 'aria-labelledby': 'ddlg-title' })
+      document.body.append(dst.dlg)
+      dst.dlg.addEventListener('cancel', (e) => { if (document.getElementById('ask')?.open) e.preventDefault() })
+    }
+    if (dst.sid !== sid) dst.notes = []
+    Object.assign(dst, { sid, title })
+    dst.data = null
+    renderDiff()
+    if (!dst.dlg.open) dst.dlg.showModal()
+    try { dst.data = await HF.api(`/api/session/diff?sid=${encodeURIComponent(sid)}`, null, { timeout: 30000 }) } catch (e) { dst.data = { error: e.message } }
+    renderDiff()
+  }
+  function renderDiff() {
+    const { h } = HF
+    const d = dst.data
+    const ws = d?.workspace
+    const body = []
+    if (!d) body.push(h('p', { class: 'sub' }, '읽는 중…'))
+    else if (d.error) body.push(h('p', { class: 'rerr' }, d.error))
+    else if (!d.git) body.push(h('p', { class: 'sub' }, '이 세션의 폴더가 git 저장소가 아니라 바뀐 내용을 보여 줄 수 없어요.'))
+    else if (d.gone) body.push(h('p', { class: 'sub' }, '작업 공간이 이미 정리됐어요.'))
+    else {
+      const files = parseDiff(d.diff)
+      if (!files.length) body.push(h('p', { class: 'sempty' }, ws ? '아직 바뀐 것이 없어요.' : '마지막 커밋 뒤로 바뀐 것이 없어요.'))
+      if (d.truncated) body.push(h('p', { class: 'sub' }, '바뀐 내용이 많아 앞부분만 보여요.'))
+      for (const f of files) {
+        const fileNotes = dst.notes.filter((x) => x.file === f.path)
+        body.push(h('details', { class: 'dfile', open: files.length <= 8 || null },
+          h('summary', {}, h('code', {}, f.path), f.isNew ? h('span', { class: 'tlabel' }, '새 파일') : null,
+            h('span', { class: 'sub' }, `+${f.rows.filter((r) => r.t === 'add').length} −${f.rows.filter((r) => r.t === 'del').length}`),
+            fileNotes.length ? h('span', { class: 'tlabel warn' }, `메모 ${fileNotes.length}`) : null),
+          h('div', { class: 'dlines' }, f.rows.flatMap((r) => {
+            const note = r.n != null ? dst.notes.find((x) => x.file === f.path && x.line === r.n) : null
+            const row = h('div', { class: `dline d-${r.t}${r.n != null ? ' can' : ''}`, title: r.n != null ? '눌러서 이 줄에 메모 달기' : null, onclick: r.n == null ? null : () => noteLine(f.path, r.n, r.s) },
+              h('span', { class: 'dno' }, r.n ?? ''), h('span', { class: 'dsign' }, r.t === 'add' ? '+' : r.t === 'del' ? '−' : ''), h('span', { class: 'dtext' }, r.s || ' '))
+            return note ? [row, h('div', { class: 'dnote' }, h('b', {}, '메모'), h('span', {}, note.text), h('button', { class: 'btn quiet sm', type: 'button', onclick: () => { dst.notes = dst.notes.filter((x) => x !== note); renderDiff() } }, '빼기'))] : row
+          }))))
+      }
+    }
+    const notes = dst.notes.length
+    const wsAct = (label, action, confirm, cls = 'btn ghost') => h('button', { class: cls, type: 'button', onclick: async () => {
+      if (confirm && !(await HF.ask(confirm))) return
+      try {
+        const r = await HF.api('/api/session/workspace', { sid: dst.sid, action })
+        HF.toast(action === 'merge' ? (r.files?.length ? `원래 폴더에 넣었어요 (${r.files.length}개 파일, 커밋은 안 했어요)` : '넣을 바뀐 것이 없어요') : action === 'keep' ? `브랜치로 남겼어요: ${r.branch}` : '작업 공간을 버렸어요')
+        if (action === 'discard') { dst.dlg.close(); return }
+      } catch (e) { HF.toast(e.message) }
+    } }, label)
+    HF.fill(dst.dlg, h('div', { class: 'ask-form' },
+      h('div', { class: 'dhead' }, h('h2', { id: 'ddlg-title' }, `바뀐 내용${dst.title ? ` — ${short(dst.title, 40)}` : ''}`),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: () => openDiff(dst.sid, dst.title) }, '새로 읽기')),
+      h('p', { class: 'sub' }, ws ? `작업 공간에서 바꾼 것 (만들 때 모습과 비교). 원래 폴더: ${HF.tilde(ws.origin)}` : d?.top ? `${HF.tilde(d.top)} · 마지막 커밋과 지금의 차이` : ''),
+      h('div', { class: 'dbody' }, body),
+      h('div', { class: 'ask-acts dacts' },
+        ws ? wsAct('버리기', 'discard', { title: '작업 공간을 버릴까요?', body: '터미널을 닫고 복사본을 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요.', ok: '버리기', danger: true }, 'btn quiet danger-text') : null,
+        ws ? wsAct('브랜치로 남기기', 'keep', null) : null,
+        ws ? wsAct('원래 폴더에 넣기', 'merge', { title: '바뀐 내용을 원래 폴더에 넣을까요?', body: `${HF.tilde(ws.origin)} 에 그대로 적용해요 (커밋은 하지 않아요). 그사이 원래 폴더에서 같은 곳이 바뀌었으면 아무것도 넣지 않고 알려 줘요.`, ok: '넣기' }) : null,
+        h('span', { class: 'grow' }),
+        h('button', { class: 'btn ghost', type: 'button', onclick: () => dst.dlg.close() }, '닫기'),
+        h('button', { class: 'btn', type: 'button', disabled: !notes || null, 'data-primary': notes ? '1' : null, onclick: sendNotes }, notes ? `메모 ${notes}개를 세션에 보내기` : '줄을 눌러 메모 달기'))))
+  }
+  async function noteLine(file, line, text) {
+    const cur = dst.notes.find((x) => x.file === file && x.line === line)
+    const r = await HF.ask({ title: `${file}:${line} 에 메모`, body: text ? `"${short(text.trim(), 80)}"` : '', ok: '달기', fields: [{ label: '메모', value: cur?.text || '', multiline: true, rows: 3, placeholder: '예: 여기 이름을 더 알기 쉽게 바꿔 줘' }] })
+    if (!r) return
+    const t = r[0].trim()
+    dst.notes = dst.notes.filter((x) => x !== cur)
+    if (t) dst.notes.push({ file, line, text: t, code: (text || '').trim() })
+    renderDiff()
+  }
+  async function sendNotes() {
+    if (!dst.notes.length) return
+    const lines = dst.notes.map((x) => `- ${x.file}:${x.line}${x.code ? ` (\`${short(x.code, 60)}\`)` : ''} — ${x.text}`)
+    const text = `바뀐 내용을 검토하고 남긴 메모예요. 각 줄에 맞게 고쳐 주세요:\n${lines.join('\n')}`
+    try {
+      await HF.api('/api/session/say', { sid: dst.sid, text })
+      HF.toast(`메모 ${dst.notes.length}개를 세션에 보냈어요`)
+      dst.notes = []
+      renderDiff()
+    } catch (e) { HF.toast(e.message) }
+  }
+
   function filesBtn(sid, cls) {
     const c = fileCounts[sid]
     if (!c?.total) return null

@@ -243,6 +243,39 @@ pub fn changes(c: &Copy, max: usize) -> Value {
     }
 }
 
+/// 복사본이 아닌 폴더에서 바뀐 것: 마지막 커밋(HEAD)과 지금 작업 폴더의 차이 (새 파일 포함, 실제 index 는 건드리지 않음). 모양은 changes 와 같다
+pub fn folder_changes(folder: &Path, max: usize) -> Value {
+    let Ok(top) = git(folder, &["rev-parse", "--show-toplevel"]) else {
+        return json!({ "git": false });
+    };
+    let top = PathBuf::from(top);
+    if !can_copy(&top) {
+        return json!({ "git": true, "copy": false, "error": "아직 커밋이 없는 저장소예요" });
+    }
+    let r = with_index(&top, |env| {
+        let stat = run(&top, &["diff", "--cached", "--stat", "--no-color", "HEAD"], env)?;
+        let diff = run(&top, &["diff", "--cached", "--no-ext-diff", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD"], env)?;
+        let added = run(&top, &["diff", "--cached", "--name-only", "--diff-filter=A", "-z", "HEAD"], env)?;
+        Ok((stat, diff, added))
+    });
+    match r {
+        Ok((stat, diff, added)) => {
+            let mut diff = String::from_utf8_lossy(&diff).into_owned();
+            let truncated = diff.len() > max;
+            if truncated {
+                let mut end = max;
+                while !diff.is_char_boundary(end) {
+                    end -= 1;
+                }
+                diff.truncate(end);
+            }
+            let new_files: Vec<String> = lines0(&added).take(50).collect();
+            json!({ "git": true, "copy": false, "top": top, "stat": String::from_utf8_lossy(&stat).trim_end(), "diff": diff, "truncated": truncated, "new_files": new_files })
+        }
+        Err(e) => json!({ "git": true, "copy": false, "error": e }),
+    }
+}
+
 /// 바뀐 내용을 원래 폴더에 넣는다 (커밋은 하지 않음) → 넣은 파일들. 하나라도 안 들어가면 아무것도 넣지 않는다
 pub fn bring_back(c: &Copy) -> Result<Vec<String>, Refused> {
     if !Path::new(&c.root).is_dir() {
@@ -282,6 +315,11 @@ fn conflicts(err: &str, files: &[String]) -> Vec<String> {
 
 /// 지금 복사본 모습을 맡길 때의 HEAD 위에 커밋해 `hudson/task-<번호>` 브랜치로 남긴다 → 브랜치 이름
 pub fn keep_branch(c: &Copy, task: i64, msg: &str) -> Result<String, String> {
+    keep_branch_as(c, &format!("hudson/task-{task}"), msg)
+}
+
+/// 지금 복사본 모습을 맡길 때의 HEAD 위에 커밋해 `<이름>` 브랜치로 남긴다 (있으면 -2, -3 …) → 브랜치 이름
+pub fn keep_branch_as(c: &Copy, base_name: &str, msg: &str) -> Result<String, String> {
     let root = Path::new(&c.root);
     if !root.is_dir() {
         return Err("복사본이 없어요 (이미 정리됐어요)".into());
@@ -291,13 +329,13 @@ pub fn keep_branch(c: &Copy, task: i64, msg: &str) -> Result<String, String> {
     let parent = c.head.clone().unwrap_or_else(|| c.start.clone());
     let commit = commit_tree(root, &tree, &parent, msg)?;
     let top = Path::new(&c.top);
-    let mut name = format!("hudson/task-{task}");
+    let mut name = base_name.to_string();
     let mut n = 2;
     while git(top, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).is_ok() {
         if n > 99 {
             return Err("남길 브랜치 이름을 정하지 못했어요".into());
         }
-        name = format!("hudson/task-{task}-{n}");
+        name = format!("{base_name}-{n}");
         n += 1;
     }
     git(top, &["branch", &name, &commit])?;

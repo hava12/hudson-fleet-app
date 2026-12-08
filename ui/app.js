@@ -211,7 +211,9 @@
   const isModal = (d) => { try { return d.matches(':modal') } catch { return true } }
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229) return
-    const dlg = [...document.querySelectorAll('dialog[open]')].reverse().find(isModal)
+    // 맨 위 창: 지금 초점이 있는 창 (창 위에 창이 뜨면 DOM 차례와 다르다), 없으면 마지막으로 열린 모달
+    const focused = document.activeElement?.closest?.('dialog[open]')
+    const dlg = focused && isModal(focused) ? focused : [...document.querySelectorAll('dialog[open]')].reverse().find(isModal)
     const btn = dlg && primaryOf(dlg)
     if (!btn) return
     e.preventDefault()

@@ -931,7 +931,7 @@ fn git(folder: &str, args: &[&str]) -> Option<String> {
 }
 
 /// 맡길 때의 git 상태: 커밋 안 된 변경까지 담은 커밋(`git stash create`, 저장소는 바꾸지 않음), 없으면 HEAD
-fn git_base(folder: &str) -> Option<String> {
+pub fn git_base(folder: &str) -> Option<String> {
     if git(folder, &["rev-parse", "--is-inside-work-tree"])?.trim() != "true" {
         return None;
     }

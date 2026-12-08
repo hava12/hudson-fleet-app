@@ -114,6 +114,8 @@ struct AppState {
     terms: Arc<Terms>,
     /// Codex 대화 기록 읽기 (codex app-server 통로)
     codex: fleet_core::codex::Codex,
+    /// 세션 작업 공간 (새 세션을 저장소 복사본에서)
+    workspaces: fleet_core::workspace::Workspaces,
     /// 세션 프리셋 (에이전트·모델·effort·권한, presets.json)
     presets: fleet_core::preset::Presets,
     /// 도우미: 세션에 연결한 다른 에이전트 세션과 그 부탁 (helpers.json + 메모리)
@@ -246,6 +248,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     engine.resume();
     let watcher = std::sync::Mutex::new(Watcher::new(&db));
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
+    let workspaces = fleet_core::workspace::Workspaces::open(&cfg.data_dir);
     let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
@@ -276,6 +279,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         host,
         terms,
         codex: Default::default(),
+        workspaces,
         presets,
         helpers,
         remote,
@@ -460,6 +464,8 @@ impl Server {
             .route("/api/live", get(live_graph))
             .route("/api/session", get(session_detail))
             .route("/api/session/activity", get(session_activity))
+            .route("/api/session/diff", get(session_diff))
+            .route("/api/session/workspace", post(session_workspace))
             .route("/api/session/files", get(session_files))
             .route("/api/session/file", get(session_file_raw))
             .route("/api/session/file/open", post(session_file_open))
@@ -2097,12 +2103,71 @@ struct ActivityQuery {
 }
 
 /// 세션 하나의 최근 활동과 지금 상태 {sid, title, live, status, group, app, bg_id, kind, cwd, events}
+/// 세션의 바뀐 내용: 작업 공간이면 복사본에서 바꾼 것(만들 때 모습과 비교), 아니면 그 폴더의 마지막 커밋과 지금의 차이
+async fn session_diff(State(st): S, axum::extract::Query(q): axum::extract::Query<ActivityQuery>) -> Json<Value> {
+    Json(
+        blocking(move || {
+            if let Some(w) = st.workspaces.get(&q.sid) {
+                let mut v = fleet_core::worktree::changes(&w.copy, 600_000);
+                v["workspace"] = json!({ "origin": w.origin, "dir": w.copy.dir });
+                return v;
+            }
+            let folder = st
+                .terms
+                .by_sid(&q.sid)
+                .map(|t| t.folder)
+                .or_else(|| st.live.cwd_of(&q.sid))
+                .filter(|f| !f.is_empty());
+            match folder {
+                Some(f) => fleet_core::worktree::folder_changes(std::path::Path::new(&f), 600_000),
+                None => json!({ "git": false, "error": "이 세션의 폴더를 모르겠어요" }),
+            }
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct WorkspaceOp {
+    sid: String,
+    /// merge(원래 폴더에 넣기) · keep(브랜치로 남기기) · discard(터미널을 닫고 복사본 지우기)
+    action: String,
+}
+
+/// 작업 공간 끝내기: 원래 폴더에 넣기 · 브랜치로 남기기 · 버리기
+async fn session_workspace(State(st): S, Json(b): Json<WorkspaceOp>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            match b.action.as_str() {
+                "merge" => st.workspaces.merge(&b.sid).map(|files| json!({ "files": files })),
+                "keep" => {
+                    let title = session_title(&st, &b.sid);
+                    st.workspaces.keep(&b.sid, &format!("hudson-fleet 세션: {}", if title.is_empty() { b.sid.clone() } else { title })).map(|branch| json!({ "branch": branch }))
+                }
+                "discard" => {
+                    if let Some(t) = st.terms.by_sid(&b.sid).filter(|t| t.alive) {
+                        let _ = st.terms.close(&t.id);
+                    }
+                    st.workspaces.discard(&b.sid);
+                    Ok(json!({ "ok": true }))
+                }
+                _ => Err("merge · keep · discard 중 하나예요".into()),
+            }
+        })
+        .await,
+    )
+}
+
 async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::Query<ActivityQuery>) -> Json<Value> {
     // 도우미: 이 세션의 연결·한 부탁·받은 부탁
     let (hst, hsid) = (st.clone(), q.sid.clone());
     let helpers = blocking(move || helper::view(&hst, &hsid)).await;
+    let ws = st.workspaces.get(&q.sid);
     let mut v = session_activity_inner(st, q).await;
     v["helpers"] = helpers;
+    if let Some(w) = ws {
+        v["workspace"] = json!({ "origin": w.origin, "dir": w.copy.dir, "created": w.created });
+    }
     Json(v)
 }
 
@@ -2297,6 +2362,9 @@ async fn sessions_list(State(st): S) -> Json<Value> {
             let links = st.helpers.links();
             for x in out.iter_mut() {
                 let sid = x["sid"].as_str().unwrap_or("").to_string();
+                if let Some(w) = st.workspaces.get(&sid) {
+                    x["workspace"] = json!({ "origin": w.origin });
+                }
                 // 지금 도는 서브에이전트 (열린 Claude Code 세션만)
                 if x["live"] == true && x["agent"] != "codex" && x["agent"] != "agy" && x["agent"] != "shell" {
                     let subs = st.live.running_subagents(&sid);
@@ -2460,7 +2528,7 @@ async fn terms_list(State(st): S) -> Json<Value> {
     Json(json!(st.terms.list()))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct TermStartBody {
     /// 새 세션을 열 폴더
     #[serde(default)]
@@ -2493,6 +2561,9 @@ struct TermStartBody {
     sandbox: Option<String>,
     #[serde(default)]
     approval: Option<String>,
+    /// 새 작업 공간(저장소 복사본)에서 띄우기
+    #[serde(default)]
+    workspace: bool,
 }
 
 impl TermStartBody {
@@ -2629,6 +2700,31 @@ fn open_agy(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 }
 
 fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    // 새 작업 공간: 저장소 복사본을 만들어 그 안에서 띄우고, 세션 번호에 원래 폴더·복사본을 적는다
+    if b.workspace && b.resume.as_deref().is_none_or(|r| r.trim().is_empty()) {
+        let f = b.folder.as_deref().map(str::trim).unwrap_or("");
+        if f.is_empty() {
+            return Err("폴더를 골라 주세요".into());
+        }
+        let origin = expand(f).to_string_lossy().into_owned();
+        let copy = st.workspaces.create(&origin)?;
+        let mut b2 = b.clone();
+        b2.folder = Some(copy.dir.clone());
+        b2.workspace = false;
+        return match open_term(st, &b2) {
+            Ok(mut v) => {
+                if let Some(sid) = v["sid"].as_str() {
+                    st.workspaces.attach(sid, &origin, copy.clone());
+                }
+                v["workspace"] = json!({ "origin": origin, "dir": copy.dir });
+                Ok(v)
+            }
+            Err(e) => {
+                st.workspaces.drop_copy(&copy);
+                Err(e)
+            }
+        };
+    }
     if b.agent.as_deref() == Some("codex") {
         return open_codex(st, b);
     }
