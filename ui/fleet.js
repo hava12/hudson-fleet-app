@@ -3004,7 +3004,7 @@ ${parts.join('\n')}
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!d) { termDetach(); logDetach(); box.classList.remove('chatterm'); if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
+    if (!d) { termDetach(); logDetach(); box.classList.remove('chatterm'); if (HEAD) box.replaceChildren(el.head); else if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
     // 앱 안 터미널에서 도는 세션은 늘 터미널 화면 그대로, 나머지는 대화(말풍선)와 입력창
@@ -3037,13 +3037,22 @@ ${parts.join('\n')}
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
-        termId ? lookCtl() : null,
+        termId && !HEAD ? lookCtl() : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : agy ? '터미널 창을 닫을 때처럼 Antigravity 를 끝내요. 대화는 Antigravity 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
+    }
+    // 네이티브 앱의 머리줄: 머리줄·도우미 줄만
+    if (HEAD) {
+      termDetach()
+      logDetach()
+      box.classList.remove('chatterm')
+      if (box.children.length !== 2 || box.firstChild !== el.head || box.lastChild !== el.help) box.replaceChildren(el.head, el.help)
+      renderHelpers(el.help, d)
+      return
     }
     // 앱 터미널 세션은 터미널, 나머지는 대화·입력창
     box.setAttribute('aria-live', termId ? 'off' : 'polite')
@@ -4410,7 +4419,10 @@ ${parts.join('\n')}
   const GAP = 8 // 칸 사이 (= 경계 손잡이 두께)
   const readJSON = (k, d) => { try { return JSON.parse(store.get(k, '')) ?? d } catch { return d } }
   // 세션 창(새 창, 주소에 ?solo): 한 칸으로만 보고, 큰 창의 배치·목록 기억은 건드리지 않는다
-  const SOLO = new URLSearchParams(location.search).has('solo')
+  // 네이티브 앱 칸 안(?embed)도 한 칸으로만: 새 창·여러 칸 없이, 큰 창의 배치 기억도 건드리지 않는다
+  const SOLO = new URLSearchParams(location.search).has('solo') || document.documentElement.classList.contains('embed')
+  // 네이티브 앱의 세션 탭 머리줄 (?head): 머리줄·도우미 줄만 그리고 터미널·대화는 그리지 않는다
+  const HEAD = document.documentElement.classList.contains('embedhead')
   const lay = {
     kind: SOLO ? '1' : LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
     panes: readJSON('spanes', []), // 칸마다 세션 id (빈 칸은 null)

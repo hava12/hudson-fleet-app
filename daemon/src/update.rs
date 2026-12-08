@@ -8,6 +8,10 @@
 //! 3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미가 앱을 정상 종료(`quit`)로 끈 뒤 바꿔 끼우고 다시 켠다.
 //!    앱 터미널은 터미널 지기가 들고 있어 끊기지 않는다. 앱이 꺼지지 않으면 바꾸지 않고 `update/state.json` 에 까닭을 남긴다
 //!
+//! 맥 네이티브 베타 앱(mac/, 번들 ID app.hudson-fleet.native)이 띄운 서버면 바꿀 앱은 베타 앱이다:
+//! 같은 릴리스의 `hudson-fleet-native-<버전>-mac-arm64.zip` 을 받아 같은 확인을 거쳐 바꿔 끼운다.
+//! 베타 앱은 업데이트 상태가 restarting 이 되면 스스로 꺼지고(그때 자기 서버도 끈다), 도우미가 바꿔 끼운 뒤 다시 켠다
+//!
 //! 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) ·
 //! `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄고 다시 켜지 않고 바로 바꿔 끼움)
 use serde_json::{Value, json};
@@ -39,6 +43,8 @@ struct Release {
     published: String,
     page: String,
     zip: Option<(String, String)>,
+    /// 맥 네이티브 베타 앱 zip (이름, 주소)
+    native_zip: Option<(String, String)>,
     sums: Option<String>,
 }
 
@@ -78,6 +84,24 @@ fn current() -> String {
 /// 바꿔 끼울 앱 묶음 (지금 돌고 있는 .app). 앱이 아니라 `hudson-fleet serve` 로 돌면 None
 /// 맥 네이티브 베타 앱(mac/)의 번들 ID — 그 앱 안의 서버는 스스로 업데이트하지 않는다
 const NATIVE_BETA_ID: &str = "app.hudson-fleet.native";
+/// 그 앱의 묶음 이름 (릴리스 zip 안)
+const NATIVE_BETA_APP: &str = "hudson-fleet 베타.app";
+
+/// 바꿀 앱이 맥 네이티브 베타 앱인지 (번들 ID 로, 한 번 보고 기억)
+fn is_native_beta(target: &Path) -> bool {
+    static SEEN: std::sync::OnceLock<Mutex<Option<(PathBuf, bool)>>> = std::sync::OnceLock::new();
+    let m = SEEN.get_or_init(|| Mutex::new(None));
+    let mut g = lock(m);
+    if let Some((p, v)) = g.as_ref()
+        && p == target
+    {
+        return *v;
+    }
+    // 시험용 묶음(app.hudson-fleet.native.test 등)도 베타로 친다
+    let v = plist(target, "CFBundleIdentifier").is_some_and(|id| id == NATIVE_BETA_ID || id.starts_with(&format!("{NATIVE_BETA_ID}.")));
+    *g = Some((target.to_path_buf(), v));
+    v
+}
 
 fn target_bundle() -> Option<PathBuf> {
     if let Some(t) = env("HUDSON_FLEET_UPDATE_TARGET") {
@@ -209,8 +233,10 @@ impl Updater {
             let assets = v["assets"].as_array().cloned().unwrap_or_default();
             let url_of = |name: &str| assets.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| a["browser_download_url"].as_str()).map(String::from);
             let zip_name = format!("hudson-fleet-{version}-mac-arm64.zip");
+            let native_name = format!("hudson-fleet-native-{version}-mac-arm64.zip");
             Ok(Release {
                 zip: url_of(&zip_name).map(|u| (zip_name, u)),
+                native_zip: url_of(&native_name).map(|u| (native_name, u)),
                 sums: url_of("SHA256SUMS"),
                 notes: v["body"].as_str().unwrap_or("").to_string(),
                 published: v["published_at"].as_str().unwrap_or("").to_string(),
@@ -250,15 +276,14 @@ impl Updater {
         let lost = env("HUDSON_FLEET_UPDATE_TARGET").is_none()
             && std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).is_some_and(|e| translocated(&e))
             && target.is_none();
-        // 맥 네이티브 베타 앱이 띄운 서버: 바꿀 앱이 베타 앱이라 여기서 기존 앱을 깔지 않는다 (베타는 mac/build.sh 로 다시 묶는다)
-        let native_beta = target.as_ref().is_some_and(|t| plist(t, "CFBundleIdentifier").as_deref() == Some(NATIVE_BETA_ID));
-        let blocked = if native_beta {
-            Some("맥 네이티브 베타 앱이 띄운 서버라 여기서는 업데이트하지 않아요. 기존 hudson-fleet 앱을 켜서 그 앱에서 업데이트해 주세요")
+        let native_beta = target.as_ref().is_some_and(|t| is_native_beta(t));
+        let blocked = if native_beta && s.latest.as_ref().is_some_and(|r| r.native_zip.is_none() || r.sums.is_none()) {
+            Some("이 릴리스에는 맥 네이티브 베타 앱 파일이 없어 이 화면에서 업데이트할 수 없어요")
         } else if lost {
             Some("받은 자리에서 그대로 연 앱이라 바꿀 곳을 찾지 못했어요. Finder 에서 hudson-fleet 을 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요")
         } else if target.is_none() {
             Some("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요")
-        } else if s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
+        } else if !native_beta && s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
             Some("이 릴리스에는 확인 값(SHA256SUMS)이 없어 이 화면에서 업데이트할 수 없어요. 릴리스 페이지에서 받아 주세요")
         } else {
             None
@@ -311,12 +336,11 @@ impl Updater {
 
     fn install(&self) -> Result<(), String> {
         let rel = lock(&self.state).latest.clone().ok_or("새 버전 정보가 없어요")?;
-        let (zip_name, zip_url) = rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")?;
-        let sums_url = rel.sums.clone().ok_or("이 릴리스에 확인 값(SHA256SUMS)이 없어요")?;
         let target = target_bundle().ok_or("바꿀 앱을 찾지 못했어요")?;
-        if plist(&target, "CFBundleIdentifier").as_deref() == Some(NATIVE_BETA_ID) {
-            return Err("맥 네이티브 베타 앱이 띄운 서버라 여기서는 업데이트하지 않아요. 기존 hudson-fleet 앱을 켜서 그 앱에서 업데이트해 주세요".into());
-        }
+        let native_beta = is_native_beta(&target);
+        let (zip_name, zip_url) = if native_beta { rel.native_zip.clone().ok_or("이 릴리스에 맥 네이티브 베타 앱 zip 이 없어요")? } else { rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")? };
+        let sums_url = rel.sums.clone().ok_or("이 릴리스에 확인 값(SHA256SUMS)이 없어요")?;
+        let app_name = if native_beta { NATIVE_BETA_APP } else { "hudson-fleet.app" };
         let work = self.dir().join(&rel.version);
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -342,9 +366,9 @@ impl Updater {
         }
         let x = work.join("x");
         run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&x)).map_err(|e| format!("zip 을 풀지 못했어요: {e}"))?;
-        let new_app = x.join("hudson-fleet.app");
+        let new_app = x.join(app_name);
         if !new_app.is_dir() {
-            return Err("zip 안에 hudson-fleet.app 이 없어요".into());
+            return Err(format!("zip 안에 {app_name} 이 없어요"));
         }
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app)).map_err(|e| format!("새 앱의 서명이 온전하지 않아 설치하지 않았어요: {e}"))?;
         let (want_id, got_id) = (plist(&target, "CFBundleIdentifier"), plist(&new_app, "CFBundleIdentifier"));
@@ -357,7 +381,7 @@ impl Updater {
         // 3. 지금 앱 옆에 놓기 (같은 폴더라 바꿔 끼우기가 한 번에 됨). 쓸 수 없는 폴더면 관리자 암호를 물어 지금 바꿔 끼운다
         self.set("installing", None);
         let parent = target.parent().ok_or("앱 폴더를 찾지 못했어요")?;
-        let stage = parent.join(".hudson-fleet.app.new");
+        let stage = parent.join(format!(".{}.new", target.file_name().and_then(|n| n.to_str()).unwrap_or("hudson-fleet.app")));
         let swapped = if writable(parent) {
             let _ = std::fs::remove_dir_all(&stage);
             run(Command::new("/usr/bin/ditto").arg(&new_app).arg(&stage)).map_err(|e| format!("{} 에 새 앱을 놓지 못했어요: {e}", parent.display()))?;
@@ -373,7 +397,7 @@ impl Updater {
         }
         if env("HUDSON_FLEET_UPDATE_NO_RESTART").is_some() {
             // 시험: 끄고 다시 켜지 않고 바로 바꿔 끼운다
-            let old = parent.join(".hudson-fleet.app.old");
+            let old = parent.join(format!(".{}.old", target.file_name().and_then(|n| n.to_str()).unwrap_or("hudson-fleet.app")));
             let _ = std::fs::remove_dir_all(&old);
             std::fs::rename(&target, &old).map_err(|e| e.to_string())?;
             if let Err(e) = std::fs::rename(&stage, &target) {
@@ -388,7 +412,8 @@ impl Updater {
         //    앱이 넣어 준 종료가 있으면 이 프로세스만 끈다 (같은 번들 ID 의 다른 앱을 끄지 않게). 없으면 osascript 로
         self.set("restarting", None);
         let quit = lock(&self.quit).clone();
-        let id = if quit.is_some() { String::new() } else { plist(&target, "CFBundleIdentifier").unwrap_or_default() };
+        // 베타 앱은 restarting 을 보고 스스로 꺼진다 (osascript 로 끄면 자동 제어 권한을 물을 수 있어서)
+        let id = if quit.is_some() || native_beta { String::new() } else { plist(&target, "CFBundleIdentifier").unwrap_or_default() };
         let script = r#"pid="$1"; app="$2"; stage="$3"; id="$4"; state="$5"
 sleep 1
 [ -n "$id" ] && osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1
@@ -401,7 +426,7 @@ if kill -0 "$pid" 2>/dev/null; then
 fi
 # 이미 바꿔 끼웠으면(관리자 암호로) 다시 켜기만
 if [ -n "$stage" ]; then
-  old="$(dirname "$app")/.hudson-fleet.app.old"
+  old="$(dirname "$app")/.$(basename "$app").old"
   rm -rf "$old"
   if mv "$app" "$old" && mv "$stage" "$app"; then rm -rf "$old"; else
     [ -d "$app" ] || mv "$old" "$app"

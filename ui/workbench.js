@@ -60,6 +60,30 @@ window.HFWB = (() => {
         history.replaceState(null, '', e.oldURL.slice(e.oldURL.indexOf('#')) || base)
       }
     })
+    // 세션 탭 머리줄(?head): 높이를 앱에 알리고, 창(dialog)이 뜨면 칸 전체를 덮게 하고, 알림 글은 앱이 보인다
+    if (native && document.documentElement.classList.contains('embedhead')) {
+      const chat = $('sess-chat')
+      let lastH = -1
+      // 칸은 창 높이만큼 늘어나므로 칸이 아니라 안의 내용(머리줄·도우미 줄)의 아래 끝을 잰다
+      const report = () => {
+        const kids = chat ? [...chat.children].filter((c) => c.getClientRects().length) : []
+        const hgt = kids.length ? Math.ceil(Math.max(...kids.map((c) => c.getBoundingClientRect().bottom))) + 1 : 0
+        if (hgt !== lastH) { lastH = hgt; native.postMessage({ height: hgt }) }
+      }
+      if (chat) {
+        const ro = new ResizeObserver(report)
+        const watch = () => { ro.disconnect(); for (const c of chat.children) ro.observe(c); report() }
+        new MutationObserver(watch).observe(chat, { childList: true })
+        watch()
+      }
+      setInterval(report, 1500)
+      const anyOpen = () => [...document.querySelectorAll('dialog')].some((d) => d.open)
+      const showModal = HTMLDialogElement.prototype.showModal
+      HTMLDialogElement.prototype.showModal = function () { native.postMessage({ cover: true }); return showModal.call(this) }
+      document.addEventListener('close', () => setTimeout(() => native.postMessage({ cover: anyOpen() }), 0), true)
+      const t = $('toast')
+      if (t) new MutationObserver(() => { if (!t.hidden && t.textContent) native.postMessage({ toast: t.textContent }) }).observe(t, { attributes: true, childList: true, characterData: true, subtree: true })
+    }
     return { side: { open: () => false, close() {}, has: () => false }, sideHas: () => false, embed: true }
   }
 

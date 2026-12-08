@@ -42,6 +42,7 @@ struct Limit: Decodable, Hashable { let label: String; let used: Double; let res
 struct AgentUsage: Decodable, Hashable { let limits: [Limit]?; let plan: String? }
 struct Usage: Decodable { let claude: AgentUsage?; let codex: AgentUsage?; let antigravity: AgentUsage? }
 struct Status: Decodable { let version: String? }
+struct UpdateState: Decodable { let phase: String? }
 struct Project: Decodable, Identifiable, Hashable { let id: Int; let name: String; let status: String? }
 struct Preset: Decodable, Identifiable, Hashable {
     let id: String
@@ -100,6 +101,14 @@ final class Store: ObservableObject {
             let now = Date().timeIntervalSince1970
             let list = (w.sessions ?? []).filter { $0.group == "wait" || ($0.group == "idle" && now - ($0.since ?? 0) < 12 * 3600) }
             if list != waiting { waiting = list }
+            // Dock 아이콘: 답을 기다리는 세션 수
+            let n = list.filter { $0.group == "wait" }.count
+            let label = n > 0 ? "\(n)" : nil
+            if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
+        }
+        // 업데이트: 이 앱이 띄운 서버가 새 앱을 받아 놓고 restarting 이 되면 이 앱이 꺼진다 (도우미가 바꿔 끼우고 다시 켬)
+        if s.owns, let u = try? await s.get("/api/update", as: UpdateState.self, timeout: 5), u.phase == "restarting" {
+            NSApp.terminate(nil)
         }
     }
 

@@ -43,6 +43,8 @@
   if (window.__TAURI__) document.documentElement.classList.add('tauri')
   // 네이티브 앱의 칸 안에 넣은 웹 화면 (?embed=1): 틀 없이 화면만
   if (new URLSearchParams(location.search).has('embed')) document.documentElement.classList.add('embed')
+  // 네이티브 앱의 세션 탭 머리줄 (?embed=1&head=1): 세션 머리줄·도우미 줄만 (터미널은 앱이 그린다)
+  if (new URLSearchParams(location.search).has('head')) document.documentElement.classList.add('embedhead')
 </script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">

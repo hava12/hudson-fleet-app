@@ -7,14 +7,22 @@ import WebKit
     let startHash: String
     let view: WKWebView
     var onOpen: ((String) -> Void)?
+    /// 웹 화면을 누르면: 그 칸에 초점을 옮긴다
+    var onFocus: (() -> Void)?
+    // 세션 머리줄(head) 화면이 알려 주는 것: 내용 높이 · 창(dialog)이 떠서 칸 전체가 필요함 · 알림 글
+    @Published var height: CGFloat = 0
+    @Published var cover = false
+    @Published var toast: String?
+    private var toastClear: DispatchWorkItem?
 
-    init(hash: String, theme: String) {
+    init(hash: String, theme: String, head: Bool = false) {
         self.startHash = hash
         let cfg = WKWebViewConfiguration()
         let uc = WKUserContentController()
         // 앱의 테마를 웹 화면의 테마 설정으로 (첫 그림 전에)
         uc.addUserScript(WKUserScript(source: WebLink.themeJS(theme), injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController = uc
+        uc.addUserScript(WKUserScript(source: "document.addEventListener('mousedown',()=>{try{window.webkit.messageHandlers.hf.postMessage({focus:1})}catch(e){}},true)", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil {
             uc.addUserScript(WKUserScript(source: "window.addEventListener('hashchange',e=>{try{window.webkit.messageHandlers.hf.postMessage({log:'hash '+e.oldURL.split('#')[1]+' -> '+location.hash+' embed='+document.documentElement.className})}catch(x){}});window.addEventListener('error',e=>{try{window.webkit.messageHandlers.hf.postMessage({log:'err '+e.message})}catch(x){}});setTimeout(()=>window.webkit.messageHandlers.hf.postMessage({log:'ping '+typeof window.HFWB+' '+JSON.stringify(window.HFWB&&window.HFWB.embed)}),2500)", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
@@ -23,12 +31,23 @@ import WebKit
         uc.add(self, name: "hf")
         view.navigationDelegate = self
         view.setValue(false, forKey: "drawsBackground")
-        view.load(URLRequest(url: Server.shared.webURL(hash)))
+        view.load(URLRequest(url: Server.shared.webURL(hash, head: head)))
     }
 
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
         dbg("msg \(message.name) \(message.body) onOpen=\(onOpen != nil)")
-        if let v = message.body as? [String: Any], let to = v["open"] as? String { onOpen?(to) }
+        guard let v = message.body as? [String: Any] else { return }
+        if let to = v["open"] as? String { onOpen?(to) }
+        if v["focus"] != nil { onFocus?() }
+        if let h = v["height"] as? Double { height = CGFloat(h) }
+        if let c = v["cover"] as? Bool { cover = c }
+        if let t = v["toast"] as? String, !t.isEmpty {
+            toast = t
+            toastClear?.cancel()
+            let w = DispatchWorkItem { [weak self] in self?.toast = nil }
+            toastClear = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: w)
+        }
     }
 
     // 바깥 주소는 기본 브라우저로
@@ -52,6 +71,7 @@ import WebKit
         let uc = view.configuration.userContentController
         uc.removeAllUserScripts()
         uc.addUserScript(WKUserScript(source: WebLink.themeJS(t), injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        uc.addUserScript(WKUserScript(source: "document.addEventListener('mousedown',()=>{try{window.webkit.messageHandlers.hf.postMessage({focus:1})}catch(e){}},true)", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         view.evaluateJavaScript(WebLink.themeJS(t))
     }
 }

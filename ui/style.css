@@ -2373,3 +2373,10 @@ html.tauri .wb-title .wb-brand b { font-size: 12.5px; }
 /* 네이티브 앱 칸 안의 웹 화면 (?embed=1): 틀 없이 화면만 */
 html.embed .wb-title, html.embed .wb-act, html.embed .wb-exp, html.embed .wb-sash, html.embed .wb-tabs, html.embed .wb-panel, html.embed .wb-status, html.embed #wb-g2 { display: none !important; }
 html.embed .wb .main { padding: 18px 22px 24px; }
+html.embed #sess-bar, html.embed #sess-side { display: none !important; }
+/* 네이티브 앱의 세션 탭 머리줄: 머리줄·도우미 줄만, 높이는 내용만큼 (앱이 그 높이로 칸을 잡는다) */
+html.embedhead, html.embedhead body { overflow: hidden; }
+html.embedhead .wb .main { padding: 0 !important; }
+html.embedhead .sess, html.embedhead .sstage, html.embedhead .schat, html.embedhead .sstage .schat { height: auto !important; min-height: 0 !important; }
+html.embedhead .schat { border: 0; border-radius: 0; box-shadow: none; }
+html.embedhead #toast { display: none !important; }

@@ -7,6 +7,13 @@ import GhosttyTerminal
 import SwiftUI
 
 final class TermView: AppTerminalView {
+    /// 이 터미널을 누르면(초점을 받으면): 그 칸에 초점을 옮긴다
+    var focusHook: (() -> Void)?
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { focusHook?() }
+        return ok
+    }
     /// 앱 단축키는 터미널이 먹지 않고 메뉴로 (⌘W·⌘N·⌘1~9·⌘⇧[ ] 등)
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let m = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -62,6 +69,7 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     let controller: TerminalController
     let links = TermLinks()
     @Published var ended = false
+    var onFocus: (() -> Void)? { didSet { view.focusHook = onFocus } }
     private var socket: URLSessionWebSocketTask?
     private var replaying = false
     private var lastSize: (UInt16, UInt16)?
@@ -156,7 +164,10 @@ func termConfig(light: Bool) -> TerminalConfiguration {
 /// SwiftUI 칸에 터미널 뷰를 그대로 (칸 크기를 따라 늘고 준다)
 struct TerminalPane: NSViewRepresentable {
     @ObservedObject var link: TermLink
-    var active: Bool
+    /// 칸에서 고른 탭이라 보임 (그리기)
+    var visible: Bool
+    /// 초점 칸의 고른 탭이라 키 입력을 받음
+    var focus: Bool
 
     func makeNSView(context: Context) -> NSView {
         let box = NSView(frame: .zero)
@@ -173,7 +184,7 @@ struct TerminalPane: NSViewRepresentable {
             link.view.frame = box.bounds
             box.addSubview(link.view)
         }
-        link.setVisible(active)
-        if active { DispatchQueue.main.async { link.fit(); link.focus() } }
+        link.setVisible(visible)
+        if visible { DispatchQueue.main.async { link.fit(); if focus { link.focus() } } }
     }
 }

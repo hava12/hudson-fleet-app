@@ -30,6 +30,7 @@ struct HudsonFleetApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("새 세션…") { wb.newSession = true }.keyboardShortcut("n")
+                Button("명령 팔레트…") { wb.palette.toggle() }.keyboardShortcut("p", modifiers: [.command, .shift])
             }
             CommandGroup(after: .sidebar) {
                 Button("탐색 보이기/숨기기") { wb.showExplorer.toggle(); wb.save() }.keyboardShortcut("b")
@@ -41,6 +42,11 @@ struct HudsonFleetApp: App {
             CommandMenu("탭") {
                 Button("다음 탭") { wb.step(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
                 Button("이전 탭") { wb.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+                Divider()
+                Button("오른쪽으로 나누기") { wb.splitActive() }.keyboardShortcut("\\", modifiers: .command)
+                Button("다음 칸으로 초점") { wb.focusGroup(1) }.keyboardShortcut(.rightArrow, modifiers: [.command, .control])
+                Button("이전 칸으로 초점") { wb.focusGroup(-1) }.keyboardShortcut(.leftArrow, modifiers: [.command, .control])
+                Button("칸 하나로 합치기") { wb.joinAll() }
                 Divider()
                 ForEach(1..<9) { n in Button("\(n)번째 탭") { wb.goTab(n) }.keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command) }
                 Button("마지막 탭") { wb.goTab(9) }.keyboardShortcut("9", modifiers: .command)
@@ -90,6 +96,8 @@ struct Root: View {
                     if s.hasPrefix("session:") { wb.openSession(String(s.dropFirst(8))) }
                     else if s.hasPrefix("side:") { wb.openWeb(String(s.dropFirst(5)), side: true) }
                     else if s.hasPrefix("web:") { wb.openWeb(String(s.dropFirst(4))) }
+                    else if s.hasPrefix("splitsession:") { wb.openSession(String(s.dropFirst(13)), side: true) }
+                    else if s == "palette" { wb.palette = true }
                 }
             }
         }
@@ -143,6 +151,8 @@ struct Root: View {
             case "w": wb.closeActive(); return nil
             case "b": wb.showExplorer.toggle(); wb.save(); return nil
             case "n": wb.newSession = true; return nil
+            case "k": wb.palette.toggle(); return nil
+            case "\\": wb.splitActive(); return nil
             case "1", "2", "3", "4", "5", "6", "7", "8", "9": wb.goTab(Int(ch)!); return nil
             default: break
             }
@@ -150,7 +160,18 @@ struct Root: View {
         if m == [.command, .shift] {
             if e.keyCode == 30 { wb.step(1); return nil } // ]
             if e.keyCode == 33 { wb.step(-1); return nil } // [
+            if e.keyCode == 35 { wb.palette.toggle(); return nil } // P
         }
+        // ⌘⌥← → · ⌃Tab: 이전·다음 탭 (웹 작업대와 같게), ⌃⌘← →: 이웃 칸으로 초점
+        if m.contains(.command) && m.contains(.option) && !m.contains(.shift) && !m.contains(.control) {
+            if e.keyCode == 123 { wb.step(-1); return nil }
+            if e.keyCode == 124 { wb.step(1); return nil }
+        }
+        if m.contains(.command) && m.contains(.control) && !m.contains(.option) {
+            if e.keyCode == 123 { wb.focusGroup(-1); return nil }
+            if e.keyCode == 124 { wb.focusGroup(1); return nil }
+        }
+        if e.keyCode == 48 && m.subtracting([.shift, .numericPad, .function]) == .control { wb.step(m.contains(.shift) ? -1 : 1); return nil } // ⌃Tab
         if m == .control && e.keyCode == 50 { wb.showPanel.toggle(); wb.save(); return nil } // `
         return e
     }

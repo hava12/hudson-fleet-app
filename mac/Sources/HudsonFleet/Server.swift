@@ -38,9 +38,7 @@ final class Server: @unchecked Sendable {
         let p = Process()
         p.executableURL = bin
         p.arguments = ["serve", "--port", "\(port)", "--data-dir", dataDir.path]
-        var env = ProcessInfo.processInfo.environment
-        env["HUDSON_FLEET_UPDATE_NO_AUTO"] = env["HUDSON_FLEET_UPDATE_NO_AUTO"] ?? "1"
-        p.environment = env
+        p.environment = ProcessInfo.processInfo.environment
         let log = dataDir.appendingPathComponent("logs/native-server.log")
         try? FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: log.path, contents: nil)
@@ -53,6 +51,9 @@ final class Server: @unchecked Sendable {
         }
         return "서버가 켜지지 않았어요 (기록: \(log.path))"
     }
+
+    /// 이 앱이 띄운 서버에 붙어 있나 (업데이트 때 이 앱이 스스로 꺼져야 하는지)
+    var owns: Bool { child?.isRunning ?? false }
 
     /// 앱을 끝낼 때: 이 앱이 띄운 서버만 끈다 (앱 터미널은 터미널 지기가 들고 있어 그대로 남는다)
     func stopOwned() {
@@ -104,10 +105,10 @@ final class Server: @unchecked Sendable {
     }
 
     /// 웹 화면 주소 (칸 안에 넣는 화면: ?embed=1)
-    func webURL(_ hash: String) -> URL {
+    func webURL(_ hash: String, head: Bool = false) -> URL {
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         c.path = "/"
-        c.queryItems = [URLQueryItem(name: "k", value: secret), URLQueryItem(name: "embed", value: "1")]
+        c.queryItems = [URLQueryItem(name: "k", value: secret), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : [])
         c.fragment = hash.hasPrefix("#") ? String(hash.dropFirst()) : hash
         return c.url!
     }

@@ -1,4 +1,4 @@
-// 작업대 틀: 아이콘 줄 · 탐색 · 탭(+ 오른쪽 나란히) · 아래 패널 · 상태 줄. 칸 경계는 끌어서 크기 조절 (HSplitView·VSplitView)
+// 작업대 틀: 아이콘 줄 · 탐색 · 탭 칸(여러 개 나란히, 탭을 끌어 옮기고 나누기) · 아래 패널 · 상태 줄. 칸 경계는 끌어서 크기 조절
 import AppKit
 import SwiftUI
 
@@ -29,59 +29,164 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     return ("web:\(hash)", hash, "doc")
 }
 
+/// 탭 묶음(칸): 왼쪽부터 나란히. 칸마다 탭 목록·고른 탭·너비 비율
+struct TabGroupModel: Codable, Hashable, Identifiable {
+    var id: String = UUID().uuidString
+    var tabs: [String] = []
+    var active: String?
+    var weight: Double = 1
+}
+
 @MainActor final class WB: ObservableObject {
+    /// 열린 탭 전부 (어느 칸에 있든)
     @Published var tabs: [WTab] = []
-    @Published var active: String?
-    @Published var side: String?
+    /// 칸들 (적어도 하나, 많아야 maxGroups)
+    @Published var groups: [TabGroupModel] = [TabGroupModel()]
+    /// 초점이 있는 칸 (새 탭이 열리는 곳, 단축키가 다루는 곳)
+    @Published var focused = 0
     @Published var showExplorer = true
     @Published var showPanel = true
     @Published var newSession = false
+    @Published var palette = false
     @Published var showClosed = false
     @Published var answering: String?
     // 칸 크기 (끌어서 바꾸고 기억)
     @Published var explorerWidth: CGFloat = 260
     @Published var panelHeight: CGFloat = 200
-    @Published var sideWidth: CGFloat = 520
     /// 테마: "light" 밝게(처음) · "dark" 어둡게 · "" 시스템 (웹 화면의 테마 설정과 같은 값)
     @Published var theme = "light"
+    static let maxGroups = 4
     private var appearanceWatch: NSKeyValueObservation?
     private var terms: [String: TermLink] = [:]
     private var webs: [String: WebLink] = [:]
+    /// 세션 탭 머리줄 (세션마다 하나)
+    private var heads: [String: WebLink] = [:]
     weak var store: Store?
 
     init() {
         let d = prefs
         if let data = d.data(forKey: "hf.tabs"), let t = try? JSONDecoder().decode([WTab].self, from: data) { tabs = t }
-        active = d.string(forKey: "hf.active") ?? tabs.first?.id
+        if let data = d.data(forKey: "hf.groups"), let g = try? JSONDecoder().decode([TabGroupModel].self, from: data), !g.isEmpty {
+            groups = g
+            focused = min(max(d.integer(forKey: "hf.focused"), 0), g.count - 1)
+        } else {
+            // 예전 저장(탭 한 줄 + 오른쪽 나란히 하나)에서
+            let side = d.string(forKey: "hf.side")
+            groups = [TabGroupModel(tabs: tabs.map(\.id).filter { $0 != side }, active: d.string(forKey: "hf.active"))]
+            if let side, tabs.contains(where: { $0.id == side }) { groups.append(TabGroupModel(tabs: [side], active: side)) }
+        }
         showExplorer = d.object(forKey: "hf.explorer") as? Bool ?? true
         showPanel = d.object(forKey: "hf.panel") as? Bool ?? true
         if let w = d.object(forKey: "hf.explorerWidth") as? Double { explorerWidth = w }
         if let h = d.object(forKey: "hf.panelHeight") as? Double { panelHeight = h }
-        if let w = d.object(forKey: "hf.sideWidth") as? Double { sideWidth = w }
         theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? d.string(forKey: "hf.theme") ?? "light"
-        if tabs.isEmpty { tabs = [WTab(id: "web:live", kind: .web("#live"), title: "현황")]; active = "web:live" }
+        tidy()
+        if tabs.isEmpty {
+            tabs = [WTab(id: "web:live", kind: .web("#live"), title: "현황")]
+            groups = [TabGroupModel(tabs: ["web:live"], active: "web:live")]
+            focused = 0
+        }
     }
 
     func save() {
         let d = prefs
         d.set(try? JSONEncoder().encode(tabs), forKey: "hf.tabs")
-        d.set(active, forKey: "hf.active")
+        d.set(try? JSONEncoder().encode(groups), forKey: "hf.groups")
+        d.set(focused, forKey: "hf.focused")
         d.set(showExplorer, forKey: "hf.explorer")
         d.set(showPanel, forKey: "hf.panel")
         d.set(Double(explorerWidth), forKey: "hf.explorerWidth")
         d.set(Double(panelHeight), forKey: "hf.panelHeight")
-        d.set(Double(sideWidth), forKey: "hf.sideWidth")
     }
 
+    /// 칸 정리: 없는 탭은 빼고, 어느 칸에도 없는 탭은 첫 칸에, 빈 칸은 없앤다(하나는 남김), 고른 탭이 칸에 있게
+    private func tidy() {
+        let ids = Set(tabs.map(\.id))
+        var seen = Set<String>()
+        for i in groups.indices {
+            groups[i].tabs = groups[i].tabs.filter { ids.contains($0) && seen.insert($0).inserted }
+        }
+        let loose = tabs.map(\.id).filter { !seen.contains($0) }
+        if !loose.isEmpty { groups[0].tabs += loose }
+        if groups.count > 1 { groups.removeAll { $0.tabs.isEmpty } }
+        if groups.isEmpty { groups = [TabGroupModel()] }
+        for i in groups.indices where !(groups[i].active.map { groups[i].tabs.contains($0) } ?? false) {
+            groups[i].active = groups[i].tabs.first
+        }
+        focused = min(max(focused, 0), groups.count - 1)
+    }
+
+    /// 초점 칸의 고른 탭
+    var active: String? {
+        get { groups.indices.contains(focused) ? groups[focused].active : nil }
+        set {
+            guard let id = newValue else { return }
+            if let gi = group(of: id) { focused = gi; groups[gi].active = id }
+        }
+    }
+    func group(of id: String) -> Int? { groups.firstIndex { $0.tabs.contains(id) } }
+    func select(_ id: String) { active = id; save() }
+
+    /// 탭을 연다: 이미 있으면 그 칸에서 고르고, 없으면 초점 칸의 고른 탭 바로 뒤에. split 이면 오른쪽 새 칸에
     private func put(_ t: WTab, side toSide: Bool = false) {
-        if let i = tabs.firstIndex(where: { $0.id == t.id }) { tabs[i].title = t.title } else {
-            let at = (tabs.firstIndex { $0.id == active } ?? (tabs.count - 1)) + 1
-            tabs.insert(t, at: min(at, tabs.count))
+        if let i = tabs.firstIndex(where: { $0.id == t.id }) { tabs[i].title = t.title } else { tabs.append(t) }
+        if toSide {
+            split(t.id, from: group(of: t.id) ?? focused)
+        } else if let gi = group(of: t.id) {
+            focused = gi
+            groups[gi].active = t.id
+        } else {
+            var g = groups[focused]
+            let at = (g.active.flatMap { g.tabs.firstIndex(of: $0) } ?? (g.tabs.count - 1)) + 1
+            g.tabs.insert(t.id, at: min(max(at, 0), g.tabs.count))
+            g.active = t.id
+            groups[focused] = g
         }
-        if toSide { side = t.id; if active == t.id { active = tabs.first { $0.id != t.id }?.id } } else {
-            if side == t.id { side = nil }
-            active = t.id
+        save()
+    }
+
+    /// 탭을 오른쪽 새 칸으로 (칸이 다 찼으면 오른쪽 이웃 칸으로)
+    func split(_ id: String, from gi: Int) {
+        let from = group(of: id)
+        if let from { groups[from].tabs.removeAll { $0 == id } }
+        let base = min(max(from ?? gi, 0), groups.count - 1)
+        if groups.count < Self.maxGroups {
+            groups.insert(TabGroupModel(tabs: [id], active: id), at: base + 1)
+            focused = base + 1
+        } else {
+            let to = min(base + 1, groups.count - 1)
+            groups[to].tabs.append(id)
+            groups[to].active = id
+            focused = to
         }
+        let keep = groups[focused].id
+        tidy()
+        focused = groups.firstIndex { $0.id == keep } ?? focused
+        save()
+    }
+
+    /// 탭을 다른 칸으로 (끌어다 놓기). before 가 있으면 그 탭 앞에
+    func move(_ id: String, to gi: Int, before: String? = nil) {
+        guard tabs.contains(where: { $0.id == id }), groups.indices.contains(gi) else { return }
+        let keep = groups[gi].id
+        for i in groups.indices { groups[i].tabs.removeAll { $0 == id } }
+        guard let to = groups.firstIndex(where: { $0.id == keep }) else { return }
+        let at = before.flatMap { groups[to].tabs.firstIndex(of: $0) } ?? groups[to].tabs.count
+        groups[to].tabs.insert(id, at: at)
+        groups[to].active = id
+        focused = to
+        tidy()
+        focused = groups.firstIndex { $0.id == keep } ?? 0
+        save()
+    }
+
+    /// 칸 하나로 합치기
+    func joinAll() {
+        let all = groups.flatMap(\.tabs)
+        let act = active
+        groups = [TabGroupModel(tabs: all, active: act)]
+        focused = 0
+        tidy()
         save()
     }
 
@@ -107,17 +212,25 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     func close(_ id: String) {
         guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
         let t = tabs.remove(at: i)
-        if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil }
+        if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil; heads[sid] = nil }
         webs[t.id] = nil
-        if side == id { side = nil }
-        if active == id { active = tabs.isEmpty ? nil : tabs[max(0, min(i, tabs.count - 1))].id }
-        if active == side { active = tabs.first { $0.id != side }?.id }
+        if let gi = group(of: id) {
+            let g = groups[gi]
+            let j = g.tabs.firstIndex(of: id) ?? 0
+            groups[gi].tabs.remove(at: j)
+            if g.active == id { groups[gi].active = groups[gi].tabs.isEmpty ? nil : groups[gi].tabs[max(0, min(j, groups[gi].tabs.count - 1))] }
+            if groups[gi].tabs.isEmpty && groups.count > 1 {
+                groups.remove(at: gi)
+                focused = min(gi > 0 ? gi - 1 : 0, groups.count - 1)
+            }
+        }
+        tidy()
         save()
     }
 
     func closeActive() { if let a = active { close(a) } }
 
-    var mainTabs: [WTab] { tabs.filter { $0.id != side } }
+    var mainTabs: [WTab] { groups.indices.contains(focused) ? groups[focused].tabs.compactMap { id in tabs.first { $0.id == id } } : [] }
     func step(_ n: Int) {
         let list = mainTabs
         guard !list.isEmpty else { return }
@@ -128,14 +241,27 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     func goTab(_ n: Int) {
         let list = mainTabs
         guard !list.isEmpty else { return }
-        active = (n == 9 ? list.last : (n - 1 < list.count ? list[n - 1] : nil))?.id ?? active
+        if let t = (n == 9 ? list.last : (n - 1 < list.count ? list[n - 1] : nil)) { active = t.id }
         save()
     }
+    /// 이웃 칸으로 초점
+    func focusGroup(_ d: Int) {
+        guard groups.count > 1 else { return }
+        focused = (focused + d + groups.count) % groups.count
+        save()
+    }
+    /// 고른 탭을 오른쪽 칸으로 나누기
+    func splitActive() { if let a = active, groups[focused].tabs.count > 1 || groups.count == 1 { split(a, from: focused) } }
+
+    func tab(_ id: String) -> WTab? { tabs.first { $0.id == id } }
+    /// 탭 안을 눌렀을 때 그 탭의 칸으로 초점
+    func focusTab(_ id: String) { if let gi = group(of: id), gi != focused { focused = gi; save() } }
 
     func termLink(_ sid: String, term: String) -> TermLink {
         if let t = terms[sid], t.termId == term { return t }
         terms[sid]?.close()
         let t = TermLink(termId: term, light: isLight)
+        t.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         terms[sid] = t
         return t
     }
@@ -167,6 +293,7 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     func applyTheme() {
         NSApp.appearance = theme == "light" ? NSAppearance(named: .aqua) : theme == "dark" ? NSAppearance(named: .darkAqua) : nil
         for w in webs.values { w.setTheme(theme) }
+        for w in heads.values { w.setTheme(theme) }
         let light = isLight
         for t in terms.values { t.setLight(light) }
         if appearanceWatch == nil {
@@ -178,11 +305,25 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     }
 
     /// 시험: 지금 탭의 웹 화면에서 JS 실행
-    func runJS(_ js: String) { if let a = active { webs[a]?.view.evaluateJavaScript(js) } }
+    func runJS(_ js: String) {
+        guard let a = active else { return }
+        if a.hasPrefix("session:"), let h = heads[String(a.dropFirst(8))] { h.view.evaluateJavaScript(js) } else { webs[a]?.view.evaluateJavaScript(js) }
+    }
+
+    func headLink(_ sid: String) -> WebLink {
+        if let w = heads[sid] { return w }
+        let w = WebLink(hash: "#session-\(sid)", theme: theme, head: true)
+        w.onOpen = { [weak self] to in self?.open(to) }
+        w.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
+        heads[sid] = w
+        return w
+    }
 
     func webLink(_ tab: WTab, hash: String) -> WebLink {
         if let w = webs[tab.id] { return w }
         let w = WebLink(hash: hash, theme: theme)
+        let tid = tab.id
+        w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onOpen = { [weak self] to in
             if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
             self?.open(to)
@@ -229,6 +370,7 @@ struct Workbench: View {
             }
             StatusBar()
         }
+        .overlay { if wb.palette { PaletteView() } }
         .sheet(isPresented: $wb.newSession) { NewSessionSheet().environmentObject(store).environmentObject(wb) }
     }
 }
@@ -418,38 +560,93 @@ struct Explorer: View {
 
 struct EditorArea: View {
     @EnvironmentObject var wb: WB
+    /// 칸 경계를 끄는 동안: 시작할 때의 두 칸 비율
+    @GestureState private var dragStart: [Double]? = nil
+
     var body: some View {
-        HStack(spacing: 0) {
-            TabGroup(ids: wb.mainTabs.map(\.id), selected: wb.active, isSide: false).frame(minWidth: 320)
-            if let side = wb.side, wb.tabs.contains(where: { $0.id == side }) {
-                Sash(axis: .vertical, value: $wb.sideWidth, range: 260...1200, defaultValue: 520, grows: -1) { wb.save() }
-                TabGroup(ids: [side], selected: side, isSide: true).frame(width: wb.sideWidth)
+        GeometryReader { geo in
+            let n = wb.groups.count
+            let sashW: CGFloat = 5
+            let avail = max(geo.size.width - CGFloat(n - 1) * sashW, 1)
+            let total = wb.groups.reduce(0) { $0 + max($1.weight, 0.05) }
+            HStack(spacing: 0) {
+                ForEach(Array(wb.groups.enumerated()), id: \.element.id) { gi, g in
+                    if gi > 0 { groupSash(gi, avail: avail, total: total) }
+                    TabGroup(gi: gi).frame(width: avail * CGFloat(max(g.weight, 0.05) / total))
+                }
             }
         }
+    }
+
+    /// 칸 gi-1 과 gi 사이 경계: 끌면 두 칸의 비율만 바뀐다 (두 번 누르면 둘을 같게)
+    func groupSash(_ gi: Int, avail: CGFloat, total: Double) -> some View {
+        ZStack {
+            Rectangle().fill(Color(nsColor: .windowBackgroundColor))
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+        }
+        .frame(width: 5)
+        .contentShape(Rectangle())
+        .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($dragStart) { _, st, _ in if st == nil, wb.groups.indices.contains(gi) { st = [wb.groups[gi - 1].weight, wb.groups[gi].weight] } }
+                .onChanged { g in
+                    guard let st = dragStart ?? (wb.groups.indices.contains(gi) ? [wb.groups[gi - 1].weight, wb.groups[gi].weight] : nil) else { return }
+                    let pair = st[0] + st[1]
+                    let minW = 220 / Double(avail) * total
+                    let d = Double(g.translation.width) / Double(avail) * total
+                    let a = min(max(st[0] + d, minW), pair - minW)
+                    wb.groups[gi - 1].weight = a
+                    wb.groups[gi].weight = pair - a
+                }
+                .onEnded { _ in wb.save() }
+        )
+        .onTapGesture(count: 2) {
+            let pair = wb.groups[gi - 1].weight + wb.groups[gi].weight
+            wb.groups[gi - 1].weight = pair / 2; wb.groups[gi].weight = pair / 2; wb.save()
+        }
+        .help("끌어서 칸 너비 바꾸기 · 두 번 누르면 같은 너비")
     }
 }
 
 struct TabGroup: View {
     @EnvironmentObject var wb: WB
     @EnvironmentObject var store: Store
-    let ids: [String]
-    let selected: String?
-    let isSide: Bool
+    let gi: Int
+
+    var model: TabGroupModel { wb.groups.indices.contains(gi) ? wb.groups[gi] : TabGroupModel() }
+    var isFocused: Bool { wb.focused == gi }
 
     var body: some View {
+        let ids = model.tabs
+        let selected = model.active
+        let list = ids.compactMap { wb.tab($0) }
         VStack(spacing: 0) {
-            // 탭이 많으면 좁아진다 (이름은 말줄임). 남는 빈 곳은 창 끌기
+            // 탭이 많으면 좁아진다 (이름은 말줄임). 남는 빈 곳은 창 끌기. 탭을 끌어 다른 칸의 탭 줄에 놓으면 그 칸으로
             HStack(spacing: 0) {
-                if !wb.showExplorer && !isSide { Color.clear.frame(width: 12) }
-                ForEach(wb.tabs.filter { ids.contains($0.id) }) { t in tabButton(t).frame(minWidth: 70, maxWidth: 230) }
+                if !wb.showExplorer && gi == 0 { Color.clear.frame(width: 12) }
+                ForEach(list) { t in
+                    tabButton(t, selected: selected)
+                        .frame(minWidth: 70, maxWidth: 230)
+                        .draggable(t.id)
+                        .dropDestination(for: String.self) { items, _ in
+                            guard let id = items.first, id != t.id else { return false }
+                            wb.move(id, to: gi, before: t.id); return true
+                        }
+                }
                 WindowDragArea().frame(minWidth: 24, maxWidth: .infinity)
+                    .dropDestination(for: String.self) { items, _ in
+                        guard let id = items.first else { return false }
+                        wb.move(id, to: gi); return true
+                    }
+                splitButton(selected: selected)
             }
             .frame(height: 38)
             .background(Color(nsColor: .windowBackgroundColor))
             Divider()
             ZStack {
-                ForEach(wb.tabs.filter { ids.contains($0.id) }) { t in
-                    content(t)
+                ForEach(list) { t in
+                    content(t, selected: selected)
                         .opacity(t.id == selected ? 1 : 0)
                         .allowsHitTesting(t.id == selected)
                 }
@@ -460,10 +657,26 @@ struct TabGroup: View {
                     }
                 }
             }
+            // 칸 안을 누르면 그 칸에 초점 (새 탭·단축키가 이 칸으로)
         }
     }
 
-    func tabButton(_ t: WTab) -> some View {
+    /// 탭 줄 오른쪽 끝: 누르면 고른 탭을 오른쪽 칸으로, 탭을 끌어 놓으면 그 탭을 오른쪽 새 칸으로
+    func splitButton(selected: String?) -> some View {
+        Button { if let a = selected { wb.split(a, from: gi) } } label: {
+            Image(systemName: "rectangle.split.2x1").font(.system(size: 13)).frame(width: 34, height: 38).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .disabled(selected == nil || (model.tabs.count < 2 && wb.groups.count >= WB.maxGroups))
+        .dropDestination(for: String.self) { items, _ in
+            guard let id = items.first else { return false }
+            wb.split(id, from: gi); return true
+        }
+        .help("오른쪽으로 나누기 (⌘\\) · 탭을 여기에 끌어 놓아도 나뉘어요")
+    }
+
+    func tabButton(_ t: WTab, selected: String?) -> some View {
         let on = t.id == selected
         return HStack(spacing: 6) {
             switch t.kind {
@@ -478,12 +691,19 @@ struct TabGroup: View {
         .padding(.horizontal, 12).frame(height: 38)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(on ? Color(nsColor: .textBackgroundColor) : Color.clear)
-        .overlay(alignment: .top) { if on { Rectangle().fill(Color.accentColor).frame(height: 2) } }
+        .overlay(alignment: .top) { if on { Rectangle().fill(isFocused ? Color.accentColor : Color.secondary.opacity(0.5)).frame(height: 2) } }
         .overlay(alignment: .trailing) { Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1) }
         .contentShape(Rectangle())
-        .onTapGesture { if isSide { return }; wb.active = t.id; wb.save() }
+        .onTapGesture { wb.select(t.id) }
         .contextMenu {
-            if isSide { Button("가운데로 옮기기") { wb.side = nil; wb.active = t.id; wb.save() } } else { Button("오른쪽에 나란히") { wb.side = t.id; if wb.active == t.id { wb.active = wb.mainTabs.first?.id }; wb.save() } }
+            Button("오른쪽으로 나누기") { wb.split(t.id, from: gi) }
+            if wb.groups.count > 1 {
+                ForEach(Array(wb.groups.indices).filter { $0 != gi }, id: \.self) { to in
+                    Button("\(to + 1)번째 칸으로 옮기기") { wb.move(t.id, to: to) }
+                }
+                Button("칸 하나로 합치기") { wb.joinAll() }
+            }
+            Divider()
             Button("닫기") { wb.close(t.id) }
         }
         .help(tabTitle(t))
@@ -495,11 +715,11 @@ struct TabGroup: View {
         return t.title
     }
 
-    @ViewBuilder func content(_ t: WTab) -> some View {
+    @ViewBuilder func content(_ t: WTab, selected: String?) -> some View {
         switch t.kind {
         case .session(let sid):
             if let s = store.session(sid), let term = s.term, s.isLive {
-                SessionTerminal(sid: sid, term: term, active: t.id == selected)
+                SessionTerminal(sid: sid, term: term, visible: t.id == selected, focus: t.id == selected && isFocused)
             } else if store.session(sid) != nil {
                 // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 웹의 대화 보기로
                 WebPane(link: wb.webLink(t, hash: "#session-\(sid)"))
@@ -516,13 +736,47 @@ struct SessionTerminal: View {
     @EnvironmentObject var wb: WB
     let sid: String
     let term: String
-    let active: Bool
+    let visible: Bool
+    let focus: Bool
     var body: some View {
-        let link = wb.termLink(sid, term: term)
+        SessionBody(head: wb.headLink(sid), link: wb.termLink(sid, term: term), visible: visible, focus: focus) { wb.reconnect(sid) }
+    }
+}
+
+/// 세션 탭: 위에 세션 머리줄(웹: 이름 바꾸기·바뀐 내용·도우미·닫기), 아래 네이티브 터미널.
+/// 머리줄에서 창이 뜨면 머리줄이 칸 전체를 덮었다가 창을 닫으면 돌아온다
+struct SessionBody: View {
+    @ObservedObject var head: WebLink
+    @ObservedObject var link: TermLink
+    let visible: Bool
+    let focus: Bool
+    let retry: () -> Void
+    var body: some View {
+        let h = min(max(head.height, 0), 360)
         ZStack(alignment: .top) {
-            TerminalPane(link: link, active: active)
-            TermBanner(link: link) { wb.reconnect(sid) }
+            VStack(spacing: 0) {
+                Color.clear.frame(height: h)
+                if h > 0 { Divider() }
+                ZStack(alignment: .top) {
+                    TerminalPane(link: link, visible: visible && !head.cover, focus: focus && !head.cover)
+                    TermBanner(link: link, retry: retry)
+                }
+            }
+            WebPane(link: head)
+                .frame(maxWidth: .infinity)
+                .frame(height: head.cover ? nil : max(h, 1))
+                .frame(maxHeight: head.cover ? .infinity : nil, alignment: .top)
+            if let t = head.toast {
+                VStack {
+                    Spacer()
+                    Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.regularMaterial, in: Capsule()).padding(.bottom, 18)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
+        .animation(.easeOut(duration: 0.12), value: head.toast)
     }
 }
 
