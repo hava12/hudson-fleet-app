@@ -2249,8 +2249,7 @@ window.HFViews = (() => {
     const asks = (hp.asks || []).filter((a) => askActive(a) || (!dismissed.has(a.id) && nowS - (a.done || a.created) < 900)).slice(0, 4)
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
     // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
-    // Antigravity 는 아직 도우미 도구(MCP)를 붙이지 않아 도우미를 두지 않는다
-    const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && d.agent !== 'agy' && (d.live || links.length)
+    const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && (d.live || links.length)
     const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
     // 걸린 시간은 글자만 바꾼다 (통째로 다시 그리면 크게 본 그림이 작아진다)
     const times = () => { for (const t of box.querySelectorAll('[data-from]')) t.textContent = mmss((Number(t.dataset.to) || Date.now() / 1000) - Number(t.dataset.from)) }
@@ -2435,10 +2434,11 @@ window.HFViews = (() => {
   // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께.
   // 연결(l)을 주면 그 설정을 고친다 (✎)
   async function linkHelper(owner, ownerAgent, l = null) {
-    const AG = { claude: 'Claude Code', codex: 'Codex' }
+    const AG = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
     const me = AG[ownerAgent] || 'Claude Code'
-    const presets = await loadPresets()
-    const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner)
+    // 도우미가 될 수 있는 것은 Claude Code·Codex (Antigravity 의 답은 아직 읽지 못해 부르는 쪽만)
+    const presets = (await loadPresets()).filter((p) => p.agent !== 'agy')
+    const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner && x.agent !== 'agy' && x.agent !== 'shell')
     // 다른 에이전트를 먼저 (Claude → Codex, Codex → Claude 가 흔한 짝)
     const other = (x) => ((x.agent || 'claude') === (ownerAgent || 'claude') ? 1 : 0)
     open.sort((a, b) => other(a) - other(b))

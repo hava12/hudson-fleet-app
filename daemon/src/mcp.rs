@@ -7,8 +7,10 @@
 //!   앱이 켜지면 차례로 보낸다. task_start 는 임시 번호(음수)를 주고, 보낼 때 진짜 번호로 바꿔 둔다. 이 MCP 가 먼저 끝나면 앱이 켜질 때 넣는다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
-//! - 앱이 띄운 Codex 도 이 도구를 쓴다: 앱이 `-c mcp_servers.hudson-fleet.*` 로 넘기며 HUDSON_FLEET_MCP_AGENT=codex 와
-//!   그 세션 id(HUDSON_FLEET_MCP_SID)를 준다. 그때는 도우미 도구만 보인다 (작업 기록은 Claude Code 세션 기준이라).
+//! - 앱이 띄운 Codex·Antigravity 도 이 도구를 다 쓴다 (작업 기록·프로젝트·도우미). 세션 id 는 앱이 붙인 앱 터미널 세션 번호(HUDSON_FLEET_MCP_SID):
+//!   Codex 는 앱이 `-c mcp_servers.hudson-fleet.*` 로 넘기는 env 로, Antigravity 는 agy 전역 MCP 설정(~/.gemini/config/mcp_config.json)에
+//!   등록해 두고 앱이 agy 를 띄울 때 그 환경 변수를 주면 agy 가 MCP 서버에 그대로 넘긴다.
+//!   앱 밖에서 켠 agy 는 세션 번호가 없어 도구를 보이지 않는다.
 //! - 도우미 도구(helper_*)는 앱이 도우미 터미널에 입력해야 해서 앱 서버(127.0.0.1:포트)에 묻는다. 앱이 꺼져 있으면 쓸 수 없다.
 
 use crate::Config;
@@ -31,11 +33,25 @@ fn data_dir() -> PathBuf {
 
 const TOOLS: &str = include_str!("mcp_tools.json");
 
-/// 앱이 띄운 Codex 에 주는 규칙 (도우미 도구만)
-const CODEX_RULES: &str = "hudson-fleet 도우미 — 사용자가 hudson-fleet 앱에서 이 세션에 도우미(다른 에이전트 세션, 예: 코드 리뷰를 맡는 Claude Code)를 연결해 두었으면, \
-그 역할에 맞는 일은 helper_ask 로 맡기고 돌아온 답·파일 경로로 이어서 일한다. 어떤 도우미가 있는지는 helper_list 로 본다. \
-도우미에게 보내는 말은 그 세션이 이 대화를 모른다고 보고 필요한 것(무엇을, 형식, 저장할 곳 등)을 다 적는다. \
-오래 걸려 \"아직 일하는 중\" 이 오면 helper_wait 로 이어서 기다린다.";
+/// 앱 밖에서 켠 agy 에 주는 말 (도구 없음)
+const OUTSIDE_AGY: &str = "hudson-fleet 작업 기록 도구는 hudson-fleet 앱에서 연 Antigravity 세션에서만 써요. 이 세션에서는 쓸 도구가 없어요.";
+
+/// 이 MCP 를 띄운 프로세스가 Antigravity CLI(agy, 실행 파일 이름 antigravity·agy)인지
+fn parent_is_agy() -> bool {
+    #[cfg(unix)]
+    let ppid = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let ppid = 0u32;
+    let Ok(o) = Command::new("ps").args(["-o", "comm=", "-p", &ppid.to_string()]).output() else { return false };
+    let comm = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let name = comm.rsplit('/').next().unwrap_or("");
+    name == "antigravity" || name == "agy"
+}
+
+/// 세션을 못 찾았을 때의 말
+fn no_session() -> String {
+    if parent_is_agy() { "hudson-fleet 앱에서 연 Antigravity 세션에서만 작업을 기록해요".into() } else { "Claude Code 세션을 찾지 못했습니다".into() }
+}
 
 /// 표준 입력이 닫힐 때까지 요청에 답한다.
 pub fn run(cfg: &Config) -> ExitCode {
@@ -46,18 +62,10 @@ pub fn run(cfg: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // 앱이 띄운 Codex: 도우미 도구만, 규칙도 도우미 것만
-    let codex = std::env::var("HUDSON_FLEET_MCP_AGENT").is_ok_and(|a| a == "codex");
-    let tools: Value = if codex {
-        json!(spec["tools"].as_array().into_iter().flatten().filter(|t| t["name"].as_str().is_some_and(|n| n.starts_with("helper_"))).collect::<Vec<_>>())
-    } else {
-        spec["tools"].clone()
-    };
-    let instructions: Value = if codex {
-        json!(CODEX_RULES)
-    } else {
-        spec["instructions"].clone()
-    };
+    // 앱 밖에서 켠 Antigravity(agy): 전역 설정으로 이 MCP 가 뜨지만 앱 세션 번호가 없어 기록할 곳이 없다 → 도구를 보이지 않는다
+    let outside_agy = std::env::var_os("HUDSON_FLEET_MCP_SID").is_none() && parent_is_agy();
+    let tools: Value = if outside_agy { json!([]) } else { spec["tools"].clone() };
+    let instructions: Value = if outside_agy { json!(OUTSIDE_AGY) } else { spec["instructions"].clone() };
     // 이 세션에 연결된 도우미 (세션이 시작될 때 기준): 규칙 글과 helper_ask 설명에 덧붙여 Claude 가 helper_list 없이도 바로 알게 한다.
     // 앱이 꺼져 있거나 세션을 못 찾거나 도우미가 없으면 덧붙이지 않는다 (그 뒤에 연결한 것은 [도우미 알림] 훅이 말할 때마다 알린다)
     let note = my_session().and_then(|sid| helpers_note(cfg.port, &sid));
@@ -133,7 +141,7 @@ fn ok(id: &Value, result: Value) -> Value {
 /// 도우미 도구 하나 (따로 도는 스레드에서도 부른다)
 fn helper_entry(port: u16, p: &Value) -> (String, bool) {
     let Some(sid) = my_session() else {
-        return ("Claude Code 세션을 찾지 못했습니다".into(), true);
+        return (no_session(), true);
     };
     let name = p.get("name").and_then(Value::as_str).unwrap_or("");
     let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
@@ -241,12 +249,9 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
         return helper_entry(port, p);
     }
     let Some(sid) = my_session() else {
-        return ("Claude Code 세션을 찾지 못했습니다".into(), true);
+        return (no_session(), true);
     };
     let args = p.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
-    if std::env::var("HUDSON_FLEET_MCP_AGENT").is_ok_and(|a| a == "codex") {
-        return (format!("{name} 은 Claude Code 세션에서만 써요"), true);
-    }
     let (op, keys): (&str, &[&str]) = match name {
         "task_start" => ("start", &["text", "tag", "details", "project", "brief"]),
         "task_update" => ("update", &["id", "status", "note", "details", "project", "flow", "brief"]),

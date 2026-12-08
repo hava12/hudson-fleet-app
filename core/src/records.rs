@@ -917,6 +917,20 @@ impl Db {
         );
     }
 
+    /// 앱 터미널의 Codex·Antigravity 세션: 이름·폴더를 세션 표에 적는다 (Claude Code 세션 목록에 없어서 Tasks·대시보드가 이름을 찾게)
+    pub fn note_term_session(&self, sid: &str, title: &str, cwd: &str, app: &str) {
+        if !valid_sid(sid) {
+            return;
+        }
+        let t = now_iso();
+        let _ = self.conn().execute(
+            "INSERT INTO sessions (sid, name, title, cwd, kind, app, started_at, last_seen) VALUES (?1, ?2, ?2, ?3, 'interactive', ?4, ?5, ?5)
+             ON CONFLICT(sid) DO UPDATE SET name = excluded.name, title = excluded.title, cwd = coalesce(sessions.cwd, excluded.cwd),
+               app = excluded.app, last_seen = excluded.last_seen, ended_at = NULL, deleted_at = NULL",
+            params![sid, title, cwd, app, t],
+        );
+    }
+
     /// 끝난 세션을 닫는다. ended_at 은 대화 기록의 마지막 시각 (없으면 지금)
     #[allow(clippy::too_many_arguments)]
     pub fn close_session(&self, n: &Value, title: Option<&str>, first: Option<&str>, last: Option<&str>, reason: &str) {

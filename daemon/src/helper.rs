@@ -553,7 +553,12 @@ pub fn view(st: &AppState, sid: &str) -> Value {
     let (asks, incoming) = st.helpers.asks_of(sid);
     // 이 세션이 도우미 도구를 쓸 수 있나: Claude Code 는 작업 기록 도구 연결로, 앱이 띄운 Codex 는 실행 인자로 붙는다
     let me = terms.iter().find(|t| t.alive && t.sid.as_deref() == Some(sid));
-    let can_call = me.is_none_or(|t| t.agent != "codex" || t.cmd.iter().any(|c| c.starts_with("mcp_servers.hudson-fleet.")));
+    // Codex 는 앱이 MCP 를 붙여 띄웠을 때만, Antigravity 는 앱이 세션 번호를 주고 띄웠을 때만 도우미 도구를 쓴다
+    let can_call = me.is_none_or(|t| match t.agent.as_str() {
+        "codex" => t.cmd.iter().any(|c| c.starts_with("mcp_servers.hudson-fleet.")),
+        "agy" => t.cmd.iter().any(|c| c.starts_with("HUDSON_FLEET_MCP_SID=")),
+        _ => true,
+    });
     json!({ "links": links, "asks": asks, "incoming": incoming, "can_call": can_call })
 }
 

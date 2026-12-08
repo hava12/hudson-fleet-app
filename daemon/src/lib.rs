@@ -1386,6 +1386,8 @@ fn codex_mcp_args(st: &AppState, sid: &str) -> Vec<String> {
         "mcp_servers.hudson-fleet.args=[\"mcp\"]".to_string(),
         format!("mcp_servers.hudson-fleet.env={env}"),
         "mcp_servers.hudson-fleet.tool_timeout_sec=660".to_string(),
+        // 작업 기록·도우미 도구는 부를 때마다 묻지 않는다 (Codex 는 MCP 도구를 늘 승인받는다. 승인 안 함이면 막힘)
+        "mcp_servers.hudson-fleet.default_tools_approval_mode=\"approve\"".to_string(),
     ]
     .into_iter()
     .flat_map(|v| ["-c".to_string(), v])
@@ -1441,6 +1443,15 @@ fn codex_thread(st: &AppState, t: &TermInfo) -> Option<String> {
 fn refresh_codex(st: &AppState) {
     for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy") {
         agy_thread(st, &t);
+        if let Some(sid) = t.sid.clone() {
+            let t2 = st.terms.by_sid(&sid).unwrap_or(t.clone());
+            st.db.note_term_session(&sid, &agy_title(st, &sid, &t2), &t.folder, TERM_APP);
+        }
+    }
+    for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex") {
+        if let Some(sid) = t.sid.clone() {
+            st.db.note_term_session(&sid, &codex_title(st, &sid, &t), &t.folder, TERM_APP);
+        }
     }
     let terms: Vec<TermInfo> = st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").collect();
     if terms.is_empty() {
@@ -1475,6 +1486,54 @@ fn agy_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
         .or_else(|| t.thread.as_deref().and_then(fleet_core::agy::title).map(|n| fleet_core::records::cut(&n, 80)))
         .filter(|x| !x.trim().is_empty())
         .unwrap_or_else(|| format!("Antigravity · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or("")))
+}
+
+/// agy 전역 MCP 설정(~/.gemini/config/mcp_config.json)에 hudson-fleet 작업 기록 도구를 등록한다 (`agy mcp add`).
+/// 없거나 가리키는 실행 파일이 없으면 이 실행 파일로, /Applications 에 깐 앱이면 그 앱으로 바꾼다 (시험 빌드가 깐 앱 것을 덮지 않게).
+/// 앱 밖에서 켠 agy 도 이 MCP 를 띄우지만 세션 번호가 없어 도구를 보이지 않는다 (mcp.rs)
+fn ensure_agy_mcp(agy: &str) {
+    static DONE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
+    if *done {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe().map(|p| p.canonicalize().unwrap_or(p)) else { return };
+    let exe = exe.to_string_lossy().into_owned();
+    let cfg = fleet_core::job::home().join(".gemini").join("config").join("mcp_config.json");
+    let text = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let cur: Option<String> = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["mcpServers"]["hudson-fleet"]["command"].as_str().map(String::from));
+    let installed = exe.starts_with("/Applications/");
+    let need = match &cur {
+        // 주석이 있는 등 읽지 못하는 설정이면 이름이 없을 때만 더한다
+        None => !text.contains("\"hudson-fleet\""),
+        Some(c) => !std::path::Path::new(c).exists() || (installed && *c != exe),
+    };
+    if need {
+        match std::process::Command::new(agy).args(["mcp", "add", "hudson-fleet", &exe, "mcp"]).stdin(std::process::Stdio::null()).output() {
+            Ok(o) if o.status.success() => eprintln!("Antigravity 에 작업 기록 도구(MCP)를 등록함: {exe}"),
+            Ok(o) => eprintln!("Antigravity 에 MCP 를 등록하지 못함: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Err(e) => eprintln!("Antigravity 에 MCP 를 등록하지 못함: {e}"),
+        }
+    }
+    *done = true;
+}
+
+/// 앱 터미널에서 agy 를 띄울 프로그램·인자: `/usr/bin/env` 로 이 세션 번호·앱 포트·기록 폴더를 주고(agy 가 MCP 서버에 넘김, env 는 exec 라 pid 그대로),
+/// 이 실행에서만 hudson-fleet MCP 도구를 묻지 않고 쓰게 허락한다 (`--settings`, 저장 안 됨)
+fn agy_launch(st: &AppState, sid: &str, agy: &str, args: &[String]) -> (String, Vec<String>) {
+    ensure_agy_mcp(agy);
+    let mut out = vec![
+        format!("HUDSON_FLEET_MCP_SID={sid}"),
+        "HUDSON_FLEET_MCP_AGENT=agy".to_string(),
+        format!("HUDSON_FLEET_APP_PORT={}", st.port),
+        format!("HUDSON_FLEET_APP_DATA={}", st.data_dir.to_string_lossy()),
+        format!("HUDSON_FLEET_JOBS_DIR={}", st.jobs_dir.to_string_lossy()),
+        agy.to_string(),
+        "--settings".to_string(),
+        json!({ "permissions": { "allow": ["mcp(hudson-fleet/*)"] } }).to_string(),
+    ];
+    out.extend(args.iter().cloned());
+    ("/usr/bin/env".to_string(), out)
 }
 
 /// Antigravity 모델 이름 (`agy models` 의 이름, 모르면 id)
@@ -1655,7 +1714,8 @@ fn restore_terms(st: &AppState) {
                 None => Vec::new(),
             };
             args.extend(k.extra.iter().cloned());
-            let r = st.terms.start(TermStart { folder: &k.folder, program: &agy, args: &args, title: "Antigravity", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "agy" });
+            let (program, args) = agy_launch(st, &k.sid, &agy, &args);
+            let r = st.terms.start(TermStart { folder: &k.folder, program: &program, args: &args, title: "Antigravity", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "agy" });
             match r {
                 Ok(id) => {
                     st.terms.release(&k.sid);
@@ -2517,9 +2577,10 @@ fn open_agy(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         args.extend(["-i".to_string(), t.to_string()]);
     }
+    let (program, args) = agy_launch(st, &sid, &agy, &args);
     let id = st.terms.start(TermStart {
         folder: &folder,
-        program: &agy,
+        program: &program,
         args: &args,
         title: "Antigravity",
         sid: Some(&sid),
@@ -4081,8 +4142,10 @@ struct BoardQuery {
 /// Tasks 칸반 {days, since, tasks: [{…, col, live, asg_id, asg_state}]}
 async fn board(State(st): S, axum::extract::Query(q): axum::extract::Query<BoardQuery>) -> Json<Value> {
     blocking(move || {
-        let live: std::collections::HashSet<String> =
+        let mut live: std::collections::HashSet<String> =
             live_agents(&st.live).iter().filter_map(|s| s["sessionId"].as_str().map(String::from)).collect();
+        // 앱 터미널의 Codex·Antigravity 세션은 Claude Code 세션 목록에 없다
+        live.extend(st.terms.list().into_iter().filter(|t| t.alive && (t.agent == "codex" || t.agent == "agy")).filter_map(|t| t.sid));
         Json(st.db.board(q.days.unwrap_or(7), &|sid| live.contains(sid)))
     })
     .await
