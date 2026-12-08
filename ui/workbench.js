@@ -131,6 +131,7 @@ window.HFWB = (() => {
     if ((m = hash.match(/^#flow-(\d+)$/))) return `flowrun:${m[1]}`
     if (hash === '#flows') return 'flows'
     if (hash === '#settings') return 'settings'
+    if (/^#presets/.test(hash)) return 'presets'
     return hash.slice(1)
   }
   function tabInfo(t) {
@@ -154,6 +155,7 @@ window.HFWB = (() => {
       case 'flowrun': return { title: `워크플로우 실행 #${id}`, icon: 'flows' }
       case 'flows': return { title: 'Workflows', icon: 'flows' }
       case 'settings': return { title: '설정', icon: 'settings' }
+      case 'presets': return { title: '프리셋', icon: 'settings' }
       default: return { title: cut(t.hash, 24) }
     }
   }

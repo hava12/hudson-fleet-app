@@ -2388,3 +2388,15 @@ html.embedhead.hfcover dialog[open], html.embedhead.hfcover dialog[open] * { vis
 
 /* 선 아이콘 (HF.icon): 글자와 줄을 맞춘다 */
 .hfi { display: inline-block; vertical-align: -0.15em; flex: none; }
+
+/* 프리셋 나무 (#presets 화면 · 프리셋 창) */
+.ptree { display: flex; flex-direction: column; gap: 6px; }
+.ptree-acts { display: flex; gap: 8px; margin-bottom: 4px; }
+.ptree-row { position: relative; display: flex; align-items: center; gap: 8px; padding: 10px 12px; margin-left: calc(var(--d, 0) * 28px); border: 1px solid var(--line); border-radius: 10px; background: var(--kffffff); min-width: 0; }
+.ptree-row .grow { min-width: 0; }
+.ptree-row .grow > b { margin-right: 6px; }
+.ptree-row.sub::before { content: ''; position: absolute; left: -17px; top: -8px; width: 12px; height: calc(50% + 8px); border-left: 1.5px solid var(--line); border-bottom: 1.5px solid var(--line); border-bottom-left-radius: 7px; }
+.ptree-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--ag-claude); }
+.ptree-row.ag-codex .ptree-dot { background: var(--ag-codex); }
+.ptree-row.ag-agy .ptree-dot { background: var(--ag-agy); }
+.ptree-row.ag-shell .ptree-dot { background: var(--k8a8a8a, #8a8a8a); }

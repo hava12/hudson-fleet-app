@@ -446,6 +446,7 @@
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
     else if (hash === '#settings') Object.assign(sel, { view: 'settings' })
+    else if ((m = hash.match(/^#presets(?:-(new|sub|edit|run)(?:-(.+))?)?$/))) Object.assign(sel, { view: 'presets', presetAct: m[1] || null, presetId: m[2] ? decodeURIComponent(m[2]) : null })
     else if ((m = hash.match(/^#tasks?(?:-(\d+))?$/))) Object.assign(sel, { view: 'tasks', task: m[1] ? Number(m[1]) : null })
     else if ((m = hash.match(/^#sessions?(?:-([0-9a-f-]{36}))?$/))) Object.assign(sel, { view: 'sessions', session: m[1] || null })
     else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
@@ -460,7 +461,8 @@
     // 세션 화면: 지금 도는 차례가 늦어도 입력창이 바로 새 세션 것으로 바뀌게 (지난 세션에 보내지 않게)
     if (sel.view === 'sessions') window.HFViews?.sessions.select?.(sel.session)
     // 작업대 옆 묶음에 옮겨 둔 화면은 그쪽이 보이고 숨긴다 (HFWB.sideHas)
-    for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) { if (sel.view !== v && window.HFWB?.sideHas?.(v)) continue; $(`view-${v}`).hidden = sel.view !== v }
+    for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings', 'presets']) { if (sel.view !== v && window.HFWB?.sideHas?.(v)) continue; $(`view-${v}`).hidden = sel.view !== v }
+    if (sel.view === 'presets') window.HFViews?.presets?.show(sel.presetAct, sel.presetId)
     // 워크플로우 그래프 편집기: 열려 있으면 목록·실행 칸을 숨긴다
     const editing = sel.view === 'flows' && sel.edit !== null
     // 상세 보기: 열려 있으면 목록을 숨기고, 다른 것을 열면 지난 것을 바로 감춘다
@@ -1443,6 +1445,8 @@
         jobs.push(window.HFViews.para.tick(sel.paraProject))
       } else if (sel.view === 'settings') {
         jobs.push(window.HFViews.settings.tick())
+      } else if (sel.view === 'presets') {
+        jobs.push(window.HFViews.presets.tick(sel.presetAct, sel.presetId))
       }
       // MCP 연결 확인(claude mcp get)은 느릴 수 있어 이 차례를 붙잡지 않게 따로 돈다
       window.HFViews.mcpDot()

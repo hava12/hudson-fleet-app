@@ -99,7 +99,7 @@ final class Store: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.fast()
-                if n % 10 == 0 { await self.slow() }
+                if n % 10 == 0 { await self.slow() } else if n % 3 == 0 { await self.loadPresets() }
                 n += 1
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
@@ -146,11 +146,15 @@ final class Store: ObservableObject {
         let s = Server.shared
         if let st = try? await s.get("/api/status", as: Status.self) { version = st.version ?? "" }
         if let p = try? await s.get("/api/projects", as: [Project].self) { projects = p }
-        if let p = try? await s.get("/api/presets", as: [Preset].self) { presets = p }
+        await loadPresets()
         if let u = try? await s.get("/api/usage", as: Usage.self, timeout: 30) { usage = u }
     }
 
     func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } }
+
+    func loadPresets() async {
+        if let p = try? await Server.shared.get("/api/presets", as: [Preset].self), p != presets { presets = p }
+    }
 
     /// 세션을 본 것으로 (탭을 열었을 때, 앱이 앞에 있는 동안 보이는 세션 탭)
     func markSeen(_ sids: [String]) {

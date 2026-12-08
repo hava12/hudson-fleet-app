@@ -28,6 +28,7 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     if hash == "#jobs" || hash.hasPrefix("#job-") { return ("web:\(hash)", hash == "#jobs" ? "Job" : "Job · \(hash.dropFirst(5))", "play.rectangle") }
     if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
+    if hash.hasPrefix("#presets") { return ("web:presets", "프리셋", "square.stack.3d.up") }
     if hash.hasPrefix("#session-") { return ("web:\(hash)", "대화", "bubble.left.and.bubble.right") }
     return ("web:\(hash)", hash, "doc")
 }
@@ -52,6 +53,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var newSession = false
     @Published var palette = false
     @Published var showClosed = false
+    @Published var showPresets = true
     @Published var answering: String?
     // 칸 크기 (끌어서 바꾸고 기억)
     @Published var explorerWidth: CGFloat = 260
@@ -206,9 +208,32 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let k = webKey(hash)
         if let i = tabs.firstIndex(where: { $0.id == k.id }), case .web(let old) = tabs[i].kind, old != hash {
             tabs[i].kind = .web(hash)
-            webs[k.id] = nil
+            // 이미 열린 화면이면 다시 읽지 않고 그 안에서 주소만 바꾼다 (프리셋 화면의 #presets-sub-… 같은 동작도 그대로 받는다)
+            if let w = webs[k.id] { w.view.evaluateJavaScript("location.hash = \(Self.jsString(hash))") }
         }
         put(WTab(id: k.id, kind: .web(hash), title: k.title), side: side)
+    }
+
+    static func jsString(_ s: String) -> String {
+        let d = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data("[\"\"]".utf8)
+        return String(String(decoding: d, as: UTF8.self).dropFirst().dropLast())
+    }
+
+    /// 이 프리셋으로 새 세션 창 (프리셋을 골라 둔 채로)
+    func newSession(preset id: String?) {
+        if let id { UserDefaults.standard.set(id, forKey: "hf.preset") }
+        newSession = true
+    }
+
+    /// 프리셋 지우기 (묻고)
+    func deletePreset(_ p: Preset) {
+        let a = NSAlert()
+        a.messageText = "프리셋을 지울까요?"
+        a.informativeText = "\"\(p.name)\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요."
+        a.addButton(withTitle: "지우기").hasDestructiveAction = true
+        a.addButton(withTitle: "취소")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        Task { _ = try? await Server.shared.post("/api/preset/delete", ["id": p.id]); await store?.loadPresets() }
     }
 
     /// 웹 화면이 알려 준 주소를 탭으로
@@ -333,6 +358,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let w = WebLink(hash: hash, theme: theme)
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
+        w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
         w.onOpen = { [weak self] to in
             if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
             self?.open(to)
@@ -486,6 +512,8 @@ struct Explorer: View {
             HStack {
                 Text("탐색").font(.system(size: 12, weight: .bold)).foregroundStyle(.secondary)
                 Spacer()
+                Button { wb.openWeb("#presets") } label: { Label("프리셋", systemImage: "square.stack.3d.up") }
+                    .controlSize(.small).help("프리셋 — 하위 프리셋까지 나무로 만들고 고쳐요")
                 Button { wb.newSession = true } label: { Label("새 세션", systemImage: "plus") }
                     .controlSize(.small).help("새 세션 (⌘N)")
             }
@@ -502,11 +530,55 @@ struct Explorer: View {
                         row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
                             .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
                     }
+                    section("프리셋", count: store.presets.count, toggle: $wb.showPresets)
+                    if wb.showPresets {
+                        ForEach(presetTree(store.presets), id: \.key) { item in presetRow(item.preset, depth: item.depth) }
+                        if store.presets.isEmpty {
+                            Button { wb.openWeb("#presets-new") } label: { Label("새 프리셋", systemImage: "plus").font(.system(size: 12)) }
+                                .buttonStyle(.plain).foregroundStyle(.secondary).padding(.leading, 8).padding(.vertical, 4)
+                        }
+                    }
                 }
                 .padding(.horizontal, 8).padding(.bottom, 16)
+                .frame(maxWidth: .infinity, minHeight: 300, alignment: .topLeading)
+                .contentShape(Rectangle())
+                // 빈 곳 우클릭
+                .contextMenu {
+                    Button("새 세션…") { wb.newSession = true }
+                    Button("새 프리셋…") { wb.openWeb("#presets-new") }
+                    Button("프리셋 보기") { wb.openWeb("#presets") }
+                }
             }
         }
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    /// 프리셋 나무: 다른 프리셋의 하위가 아닌 것이 맨 위, 하위는 그 아래에 들여 쓴다 (4단계까지, 돌고 도는 것은 끊는다)
+    func presetTree(_ list: [Preset]) -> [(key: String, preset: Preset, depth: Int)] {
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let subIds = Set(list.flatMap { $0.subs ?? [] })
+        let roots = list.filter { !subIds.contains($0.id) }
+        var out: [(key: String, preset: Preset, depth: Int)] = []
+        func walk(_ p: Preset, _ depth: Int, _ path: [String]) {
+            out.append((key: path.joined(separator: "/"), preset: p, depth: depth))
+            guard depth < 3 else { return }
+            for id in p.subs ?? [] where !path.contains(id) { if let c = byId[id] { walk(c, depth + 1, path + [id]) } }
+        }
+        for r in (roots.isEmpty ? list : roots) { walk(r, 0, [r.id]) }
+        return out
+    }
+
+    func presetRow(_ p: Preset, depth: Int) -> some View {
+        let meta = [p.model?.isEmpty == false ? p.model : nil, depth > 0 ? "\(depth + 1)단계" : nil].compactMap { $0 }.joined(separator: " · ")
+        return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb("#presets-edit-\(p.id)") }
+            .contextMenu {
+                Button("이 프리셋으로 새 세션…") { wb.newSession(preset: p.id) }
+                if depth < 3 { Button("하위 프리셋 만들기…") { wb.openWeb("#presets-sub-\(p.id)") } }
+                Button("고치기…") { wb.openWeb("#presets-edit-\(p.id)") }
+                Divider()
+                Button("지우기…") { wb.deletePreset(p) }
+            }
+            .help([p.name, (p.subs ?? []).isEmpty ? nil : "하위 \((p.subs ?? []).count)개", "누르면 고치기 · 우클릭으로 하위 만들기·새 세션"].compactMap { $0 }.joined(separator: "\n"))
     }
 
     var closed: [Session] { Array(store.sessions.filter { !$0.isLive && $0.kind != "auto" }.prefix(12)) }
@@ -1146,6 +1218,7 @@ struct NewSessionSheet: View {
             }
             if let e = m.error { Text(e).foregroundStyle(.red).font(.callout) }
             HStack {
+                Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("하위 프리셋까지 나무로 만들고 고쳐요")
                 Spacer()
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty)

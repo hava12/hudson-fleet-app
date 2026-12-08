@@ -2714,6 +2714,97 @@ ${parts.join('\n')}
   }
 
   // [프리셋] : 목록 창 (고치기·지우기·새로)
+  // ── 프리셋 나무: 하위 프리셋을 그 아래에 들여 쓴다 (4단계까지). 줄마다 [+ 하위]·[새 세션]·[고치기]·[하위에서 빼기]·[지우기] ──
+  function drawPresetTree(box, agents, list, redraw) {
+    const { h } = HF
+    const o = agentOpts(agents)
+    const byId = Object.fromEntries(list.map((p) => [p.id, p]))
+    const subIds = new Set(list.flatMap((p) => p.subs || []))
+    const roots = list.filter((p) => !subIds.has(p.id))
+    const rows = []
+    const walk = (p, depth, path, parent) => {
+      rows.push({ p, depth, parent })
+      if (depth >= 3) return
+      for (const id of p.subs || []) { const c = byId[id]; if (c && !path.has(id)) walk(c, depth + 1, new Set([...path, id]), p) }
+    }
+    for (const r of roots.length ? roots : list) walk(r, 0, new Set([r.id]), null)
+    const row = ({ p, depth, parent }) => h('div', { class: `ptree-row ag-${p.agent}${depth ? ' sub' : ''}`, style: `--d:${depth}`, 'data-preset': p.id },
+      h('span', { class: 'ptree-dot', 'aria-hidden': 'true' }),
+      h('div', { class: 'grow' },
+        h('b', {}, p.name),
+        depth ? h('span', { class: 'tlabel' }, `${depth + 1}단계`) : null,
+        p.run === 'background' ? h('span', { class: 'tlabel' }, '하위로 불리면 뒤에서') : null,
+        p.workspace ? h('span', { class: 'tlabel' }, '작업 공간') : null,
+        h('div', { class: 'sub' }, presetLine(p, o)),
+        p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null),
+      depth < 3 ? h('button', { class: 'btn quiet sm', type: 'button', title: '이 프리셋 아래에 하위 프리셋을 새로 만들어 붙여요', onclick: async () => { if (await addSubPreset(p, agents, list)) redraw() } }, '+ 하위') : null,
+      h('button', { class: 'btn quiet sm', type: 'button', title: '이 프리셋으로 새 세션', onclick: () => startWithPreset(p.id) }, '새 세션'),
+      h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents, '', '저장', list)) redraw() } }, '고치기'),
+      parent ? h('button', { class: 'btn quiet sm', type: 'button', title: `"${parent.name}" 의 하위에서 빼요 (프리셋은 남아요)`, onclick: async () => { if (await detachSubPreset(parent, p)) redraw() } }, '하위에서 빼기') : null,
+      h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${p.name} 지우기`, onclick: async () => {
+        if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
+        try { await HF.api('/api/preset/delete', { id: p.id }); redraw() } catch (e) { HF.toast(e.message) }
+      } }, '지우기'))
+    box.replaceChildren(...(rows.length ? rows.map(row) : [h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.')]))
+  }
+  // 하위 프리셋 새로 만들어 붙이기: 만든 뒤 부모의 하위 목록에 더한다 (4단계를 넘으면 서버가 막고, 만든 프리셋은 맨 위에 남는다)
+  async function addSubPreset(parent, agents, list) {
+    const id = await editPreset({}, agents, `"${parent.name}" 의 하위 프리셋을 만들어요. 만들면 "${parent.name}" 으로 띄운 세션이 필요할 때 이 프리셋으로 하위 세션을 띄워 일을 맡겨요.`, '만들기', list)
+    if (!id) return false
+    const cur = (await loadPresets()).find((x) => x.id === parent.id)
+    if (cur && !(cur.subs || []).includes(id)) {
+      try { await HF.api('/api/preset/save', { preset: { ...cur, subs: [...(cur.subs || []), id] } }) } catch (e) { HF.toast(`하위로 붙이지 못했어요: ${e.message}`) }
+    }
+    return true
+  }
+  async function detachSubPreset(parent, p) {
+    const cur = (await loadPresets()).find((x) => x.id === parent.id)
+    if (!cur) return false
+    try { await HF.api('/api/preset/save', { preset: { ...cur, subs: (cur.subs || []).filter((x) => x !== p.id) } }); return true } catch (e) { HF.toast(e.message); return false }
+  }
+  // 이 프리셋으로 새 세션: 네이티브 앱 칸 안이면 앱의 새 세션 창으로, 아니면 이 화면의 새 세션 창으로
+  function startWithPreset(id) {
+    store.set('spreset', id)
+    const native = window.webkit?.messageHandlers?.hf
+    if (native && document.documentElement.classList.contains('embed')) native.postMessage({ newSession: id })
+    else newSession()
+  }
+
+  // ── 프리셋 화면 (#presets): 나무와 [+ 새 프리셋]. 주소 #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> 로 그 동작을 바로 연다 ──
+  const presets = {
+    busy: false,
+    shownAt: 0,
+    // 주기 새로 읽기: 처음 한 번(주소의 동작까지), 그 뒤로 15초마다 (창이 떠 있으면 건드리지 않는다)
+    async tick(act, id) {
+      if (!this.shownAt) return this.show(act, id)
+      if (Date.now() - this.shownAt > 15000 && !document.querySelector('dialog[open]')) return this.show()
+    },
+    async show(act, id) {
+      this.shownAt = Date.now()
+      const { h } = HF
+      const box = $('presets-tree')
+      if (!box) return
+      const agents = await loadAgents()
+      const redraw = async () => { const list = await loadPresets(); drawPresetTree(box, agents, list, redraw); return list }
+      if (!$('presets-new').dataset.on) {
+        $('presets-new').dataset.on = '1'
+        $('presets-new').addEventListener('click', async () => { if (await editPreset({}, agents, '', '저장', await loadPresets())) redraw() })
+      }
+      const list = await redraw()
+      if (!act || this.busy) return
+      this.busy = true
+      history.replaceState(null, '', '#presets')
+      try {
+        const p = list.find((x) => x.id === id)
+        if (act === 'new') { if (await editPreset({}, agents, '', '저장', list)) await redraw() }
+        else if (act === 'sub' && p) { if (await addSubPreset(p, agents, list)) await redraw() }
+        else if (act === 'edit' && p) { if (await editPreset(p, agents, '', '저장', list)) await redraw() }
+        else if (act === 'run' && p) startWithPreset(p.id)
+        void h
+      } finally { this.busy = false }
+    },
+  }
+
   async function managePresets() {
     const { h } = HF
     const agents = await loadAgents()
@@ -2739,10 +2830,13 @@ ${parts.join('\n')}
           if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
           try { await HF.api('/api/preset/delete', { id: p.id }); draw() } catch (e) { HF.toast(e.message) }
         } }, '지우기'))
+      const tree = h('div', { class: 'ptree pset-list' })
+      drawPresetTree(tree, agents, list, draw)
+      void row
       dlg.replaceChildren(h('div', { class: 'ask-form' },
         h('h2', { id: 'preset-title' }, '세션 프리셋'),
-        h('p', { class: 'sub' }, '에이전트·모델·effort·권한을 미리 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요.'),
-        h('div', { class: 'pset-list' }, list.length ? list.map(row) : h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.')),
+        h('p', { class: 'sub' }, '에이전트·모델·effort·권한을 미리 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요. 하위 프리셋은 그 아래에 들여 써요 (4단계까지).'),
+        tree,
         h('div', { class: 'ask-acts' },
           h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents, '', '저장', list)) draw() } }, '+ 새 프리셋'),
           h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, '닫기'))))
@@ -5813,5 +5907,5 @@ ${parts.join('\n')}
     }
   }, true)
 
-  return { live, para, tasks, sessions, settings, mcpDot, menu: showMenu, find: openFinder }
+  return { live, para, tasks, sessions, settings, presets, mcpDot, menu: showMenu, find: openFinder }
 })()

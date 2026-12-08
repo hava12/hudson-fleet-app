@@ -9,6 +9,8 @@ import WebKit
     var onOpen: ((String) -> Void)?
     /// 웹 화면을 누르면: 그 칸에 초점을 옮긴다
     var onFocus: (() -> Void)?
+    /// 웹 화면이 "이 프리셋으로 새 세션" 을 부탁할 때 (프리셋 id)
+    var onNewSession: ((String) -> Void)?
     // 세션 머리줄(head) 화면이 알려 주는 것: 내용 높이 · 창(dialog)이 떠서 칸 전체가 필요함 · 알림 글
     @Published var height: CGFloat = 0
     @Published var cover = false
@@ -45,6 +47,7 @@ import WebKit
         guard let v = message.body as? [String: Any] else { return }
         if let to = v["open"] as? String { onOpen?(to) }
         if v["focus"] != nil { onFocus?() }
+        if let id = v["newSession"] as? String { onNewSession?(id) }
         if let h = v["height"] as? Double { height = CGFloat(h) }
         if let n = v["files"] as? Int, n != files { files = n }
         if let n = v["unseen"] as? Int, n != unseen { unseen = n }
