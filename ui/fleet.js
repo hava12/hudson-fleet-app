@@ -772,7 +772,7 @@ window.HFViews = (() => {
     if (pid != null && pst.mapHost[pid]?.isConnected && pst.maps[pid]) pst.mapHost[pid].replaceChildren(mapView(pid, pst.maps[pid]))
   }
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && pst.mapSideFor != null && !$('map-detail')?.hidden && !document.getElementById('ask')?.open) closeMapSide()
+    if (e.key === 'Escape' && !e.defaultPrevented && pst.mapSideFor != null && !$('view-para').hidden && !$('map-detail')?.hidden && !document.getElementById('ask')?.open) closeMapSide()
   })
 
   const mdot = (st) => HF.h('span', { class: `mdot s-${st || 'none'}`, title: MST[st] || '' })
@@ -1596,7 +1596,8 @@ window.HFViews = (() => {
   }
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && bst.sel && !$('board-detail').hidden && !document.getElementById('ask')?.open) HF.go('#tasks')
+    // Tasks 화면이 보일 때만 (다른 화면에서 창·찾기를 닫는 Esc 가 Tasks 로 끌고 가지 않게)
+    if (e.key === 'Escape' && !e.defaultPrevented && bst.sel && !$('view-tasks').hidden && !$('board-detail').hidden && !document.getElementById('ask')?.open) HF.go('#tasks')
   })
 
   // ── Sessions: 세션 대화를 보고 이어서 말한다 ──

@@ -2442,6 +2442,7 @@ fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
 async fn peer_post(State(st): S, axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>, body: axum::body::Bytes) -> Response {
     let path = format!("/api/{rest}");
     match blocking(move || st.remote.peer_post(&id, &path, &body)).await {
+        Ok((401, _, _)) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": PEER_REFUSED }))).into_response(),
         Ok((status, ctype, body)) => {
             let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), body).into_response();
             if let Ok(v) = header::HeaderValue::from_str(&ctype) {
@@ -2543,9 +2544,13 @@ async fn update_op(State(st): S, Json(b): Json<Value>) -> Response {
 }
 
 /// 다른 기기 워크스페이스: 그 기기의 API 를 터널로 읽어 넘긴다 (GET 만, 화면이 기기를 고르면 /api/… 대신 부름)
+/// 그 기기가 이 기기의 값을 받지 않을 때 (연결을 거뒀거나, 그 Mac 에서 코드를 새로 만듦)
+const PEER_REFUSED: &str = "그 Mac 이 이 기기의 연결을 받지 않아요. 연결을 거뒀거나 코드가 바뀌었을 수 있어요. 그 Mac 에서 연결 코드를 새로 만들어 붙여 넣어 주세요";
+
 async fn peer_get(State(st): S, axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>, uri: axum::http::Uri) -> Response {
     let path = format!("/api/{rest}{}", uri.query().map(|q| format!("?{q}")).unwrap_or_default());
     match blocking(move || st.remote.peer_get(&id, &path)).await {
+        Ok((401, _, _)) => (StatusCode::UNAUTHORIZED, Json(json!({ "error": PEER_REFUSED, "offline": true }))).into_response(),
         Ok((status, ctype, body)) => {
             let mut res = (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), body).into_response();
             if let Ok(v) = header::HeaderValue::from_str(&ctype) {

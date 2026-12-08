@@ -614,16 +614,23 @@
   function fillAnswer(x) {
     if (!pop) return
     pop.sig = x.menu.sig
+    pop.answered = false
+    pop.expect = 0
     const card = menuCard(x, {
       local: true,
       onDone: (r) => {
         changed('waiting', null)
+        // 보냈으면 다음 질문으로 다시 그려도 된다 (보내는 중 표시가 남아도). 다음 질문이 뜨는 사이 메뉴가 잠깐 안 보여도 창을 닫지 않는다
+        if (pop && r) { pop.answered = true; if (r.next) pop.expect = Date.now() }
         // 다음 질문이 떴으면 이 창에서 이어서, 아니면 닫는다
         setTimeout(async () => { await refreshWaiting(true); if (pop && !r?.next) closeAnswer() }, 150)
       },
     })
+    // 숫자 키로 답해 다음 질문이 뜨면 새 카드로 초점을 옮긴다 (옛 카드가 빠지며 초점이 사라져 다음 숫자 키가 안 먹지 않게)
+    const had = pop.dlg.contains(document.activeElement) || document.activeElement === document.body
     pop.dlg.replaceChildren(card, h('p', { class: 'mpopfoot' }, `${x.menu.options.map((o) => o.n).slice(0, 3).join('·')} 고르기 · Esc 닫기`))
     placeAnswer()
+    if (had) card.focus()
   }
   window.addEventListener('resize', () => placeAnswer())
 
@@ -646,8 +653,8 @@
     badge.textContent = String(n)
     if (pop) {
       const cur = sessions.find((y) => y.sid === pop.sid && y.menu)
-      if (!cur) closeAnswer()
-      else if (cur.menu.sig !== pop.sig && !pop.dlg.querySelector('.mcard.busy') && !pop.dlg.contains(document.activeElement?.closest?.('input'))) fillAnswer(cur)
+      if (!cur) { if (!(pop.expect && Date.now() - pop.expect < 6000)) closeAnswer() }
+      else if (cur.menu.sig !== pop.sig && (pop.answered || !pop.dlg.querySelector('.mcard.busy')) && !pop.dlg.contains(document.activeElement?.closest?.('input'))) fillAnswer(cur)
     }
     const wbox = $('waiting')
     if (!force && handsOn(wbox)) return
@@ -1291,7 +1298,8 @@
     document.body.classList.toggle('ws-remote', !!device)
     if (!device) { bar.hidden = true; return }
     try {
-      await api(`/api/peer/${encodeURIComponent(device)}/status`, null, { local: true, timeout: 15000 })
+      // 값이 있어야 답하는 주소로 확인한다 (/api/status 는 값 없이도 답해서, 연결을 거둔 기기도 연결됨으로 보였다)
+      await api(`/api/peer/${encodeURIComponent(device)}/projects`, null, { local: true, timeout: 15000 })
       deviceState = ['on', '연결됨']
     } catch (e) { deviceState = ['off', `끊김 — ${e.message}`] }
     wsDot()
