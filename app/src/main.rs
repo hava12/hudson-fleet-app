@@ -218,12 +218,15 @@ fn main() {
             }
             let handle = app.handle().clone();
             let page = base.clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(base))
+            let main = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(base))
                 .title("hudson-fleet")
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 520.0)
-                .on_new_window(move |u, _features| open_from_page(&handle, u, &page))
-                .build()?;
+                .on_new_window(move |u, _features| open_from_page(&handle, u, &page));
+            // 화면의 맨 위 줄(검색·명령)이 창 제목 막대 자리에 들어간다: 줄 하나를 아낀다 (VS Code 처럼)
+            #[cfg(target_os = "macos")]
+            let main = main.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+            main.build()?;
             // 시험용: 처음 열 화면을 정해 띄웠으면 앞으로 가져온다 (뒤에 열린 창은 macOS 가 그리지 않는다)
             if std::env::var_os("HUDSON_FLEET_APP_START").is_some()
                 && let Some(w) = app.get_webview_window("main")
@@ -244,9 +247,22 @@ fn main() {
                 ])?;
                 let file = Submenu::with_items(app, "파일", true, &[
                     &m("hf:newSession", "새 세션…", Some("CmdOrCtrl+N"))?, &sep()?,
-                    &m("hf:close", "탭 닫기", Some("CmdOrCtrl+W"))?,
                     &m("win:close", "창 닫기", Some("CmdOrCtrl+Shift+W"))?,
                 ])?;
+                // 탭: 메뉴 단축키라 앱 안 네이티브 터미널에 커서가 있어도 먹는다
+                let tab_items: Vec<MenuItem<tauri::Wry>> = (1..=8).map(|n| m(&format!("hf:tab{n}"), &format!("{n}번째 탭"), Some(&format!("CmdOrCtrl+{n}")))).collect::<Result<_, _>>()?;
+                let mut tab_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = Vec::new();
+                let next = m("hf:next", "다음 탭", Some("CmdOrCtrl+Shift+BracketRight"))?;
+                let prev = m("hf:prev", "이전 탭", Some("CmdOrCtrl+Shift+BracketLeft"))?;
+                let last = m("hf:tab9", "마지막 탭", Some("CmdOrCtrl+9"))?;
+                let close_tab = m("hf:close", "탭 닫기", Some("CmdOrCtrl+W"))?;
+                let (s1, s2) = (sep()?, sep()?);
+                tab_refs.extend([&next as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &prev, &s1]);
+                for t in &tab_items {
+                    tab_refs.push(t);
+                }
+                tab_refs.extend([&last as &dyn tauri::menu::IsMenuItem<tauri::Wry>, &s2, &close_tab]);
+                let tabs = Submenu::with_items(app, "탭", true, &tab_refs)?;
                 let edit = Submenu::with_items(app, "편집", true, &[
                     &PredefinedMenuItem::undo(app, None)?, &PredefinedMenuItem::redo(app, None)?, &sep()?,
                     &PredefinedMenuItem::cut(app, None)?, &PredefinedMenuItem::copy(app, None)?, &PredefinedMenuItem::paste(app, None)?, &PredefinedMenuItem::select_all(app, None)?,
@@ -254,11 +270,10 @@ fn main() {
                 let view = Submenu::with_items(app, "보기", true, &[
                     &m("hf:palette", "명령 팔레트", Some("CmdOrCtrl+Shift+P"))?, &m("hf:open", "빠른 열기", Some("CmdOrCtrl+P"))?, &sep()?,
                     &m("hf:explorer", "탐색 보이기/숨기기", Some("CmdOrCtrl+B"))?, &m("hf:panel", "아래 패널 접기/펴기", Some("Ctrl+Backquote"))?, &sep()?,
-                    &m("hf:next", "다음 탭", Some("CmdOrCtrl+Alt+Right"))?, &m("hf:prev", "이전 탭", Some("CmdOrCtrl+Alt+Left"))?, &sep()?,
                     &m("hf:theme", "테마 바꾸기 (밝게 · 어둡게 · 시스템)", None)?, &PredefinedMenuItem::fullscreen(app, None)?,
                 ])?;
                 let window = Submenu::with_items(app, "창", true, &[&PredefinedMenuItem::minimize(app, None)?, &PredefinedMenuItem::maximize(app, None)?])?;
-                let bar = Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window])?;
+                let bar = Menu::with_items(app, &[&app_menu, &file, &edit, &view, &tabs, &window])?;
                 app.set_menu(bar)?;
             }
 

@@ -11,6 +11,8 @@ window.HFWB = (() => {
     set(k, v) { try { localStorage.setItem(k, v) } catch { /* 기억 못 해도 됨 */ } },
   }
   const solo = document.body.classList.contains('solo')
+  // Mac 앱 창 표시 (머리 스크립트에서 못 잡았을 때도): 맨 위 줄이 창 제목 막대 자리
+  if (window.__TAURI__) document.documentElement.classList.add('tauri')
   const cut = (s, n) => { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s }
   const AG = { claude: '#d97757', codex: '#10a37f', agy: '#4285f4', shell: '#8a8f97' }
 
@@ -37,12 +39,13 @@ window.HFWB = (() => {
     if (r?.runs) data.runs = r.runs
     drawAll()
   }
+  // 사용량은 느릴 수 있어 따로 (프로젝트 이름이 사용량을 기다리지 않게)
   async function loadSlow() {
-    const [p, f, j, u] = await Promise.all([get('/api/projects'), get('/api/flows'), get('/api/jobs'), get('/api/usage')])
+    get('/api/usage').then((u) => { if (u) { data.usage = u; drawStatus() } })
+    const [p, f, j] = await Promise.all([get('/api/projects'), get('/api/flows'), get('/api/jobs')])
     if (Array.isArray(p)) data.projects = p
     if (f?.flows) data.flows = f.flows
     if (j?.jobs) data.jobs = j.jobs
-    if (u) data.usage = u
     drawAll()
   }
 
@@ -96,6 +99,8 @@ window.HFWB = (() => {
   function onRoute() {
     const hash = location.hash || '#live'
     const key = keyOf(hash)
+    const vw = viewOf(hash).view
+    for (const d of side.docs.filter((x) => x.view && x.view === vw)) sideClose(d.key)
     let t = tabs.find((x) => x.key === key)
     if (t) t.hash = hash
     else {
@@ -121,6 +126,11 @@ window.HFWB = (() => {
       HF.go(next ? next.hash : '#live')
     } else drawTabs()
   }
+  // ⌘1~8 은 그 번째 탭, ⌘9 는 마지막 탭 (브라우저·IDE 처럼)
+  function goTab(n) {
+    const t = n === 9 ? tabs[tabs.length - 1] : tabs[n - 1]
+    if (t) HF.go(t.hash)
+  }
   function step(n) {
     if (!tabs.length) return
     const i = Math.max(0, tabs.findIndex((x) => x.key === active))
@@ -136,11 +146,11 @@ window.HFWB = (() => {
     bar.replaceChildren(...tabs.map((t) => {
       const info = tabInfo(t)
       const on = t.key === active
-      const el = h('div', { class: `wb-tab${on ? ' on' : ''}`, role: 'tab', 'aria-selected': on ? 'true' : 'false', tabindex: on ? '0' : '-1', title: info.title, draggable: 'true',
+      const el = h('div', { class: `wb-tab${on ? ' on' : ''}`, role: 'tab', 'aria-selected': on ? 'true' : 'false', tabindex: on ? '0' : '-1', 'data-hover': `tab:${t.key}`, draggable: 'true',
         onclick: (e) => { if (!e.target.closest('.wb-tx')) HF.go(t.hash) },
         onauxclick: (e) => { if (e.button === 1) { e.preventDefault(); closeTab(t.key) } },
         onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); HF.go(t.hash) } },
-        ondragstart: (e) => { dragKey = t.key; e.dataTransfer.effectAllowed = 'move'; if (t.key.startsWith('session:')) e.dataTransfer.setData('text/x-hf-sid', t.key.slice(8)) },
+        ondragstart: (e) => { dragKey = t.key; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/x-hf-hash', t.hash); if (t.key.startsWith('session:')) e.dataTransfer.setData('text/x-hf-sid', t.key.slice(8)); dropOn() },
         ondragover: (e) => { if (dragKey && dragKey !== t.key) { e.preventDefault(); el.classList.add('drop') } },
         ondragleave: () => el.classList.remove('drop'),
         ondrop: (e) => {
@@ -155,7 +165,7 @@ window.HFWB = (() => {
           bar.dataset.sig = ''
           drawTabs()
         },
-        ondragend: () => { dragKey = null } },
+        ondragend: () => { dragKey = null; dropOff() } },
         info.dot ? h('span', { class: `wb-tdot${info.live === false ? ' off' : ''}`, style: `--c:${info.dot}`, 'aria-hidden': 'true' }) : null,
         h('span', { class: 'wb-tt' }, info.title),
         info.sub ? h('span', { class: 'wb-tsub' }, info.sub) : null,
@@ -192,8 +202,8 @@ window.HFWB = (() => {
       seen.add(x.sid)
       const g = x.waiting_on ? 'inner' : x.group
       const meta = x.helper_of ? (x.helper_of.auto ? `${x.helper_of.level}단계 · ${x.helper_of.role}` : `도우미 · ${x.helper_of.role}`) : (x.model_name || (x.agent === 'codex' ? 'Codex' : x.agent === 'agy' ? 'Antigravity' : x.agent === 'shell' ? '터미널' : ''))
-      rows.push(h('a', { class: `wb-row${x.sid === curSid ? ' on' : ''}`, href: `#session-${x.sid}`, style: `--d:${depth}`, draggable: 'true', title: `${x.title || x.name || ''}${x.cwd ? `\n${HF.tilde(x.cwd)}` : ''}`,
-        ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
+      rows.push(h('a', { class: `wb-row${x.sid === curSid ? ' on' : ''}`, href: `#session-${x.sid}`, style: `--d:${depth}`, draggable: 'true', 'data-hover': `session:${x.sid}`,
+        ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.setData('text/x-hf-hash', `#session-${x.sid}`); e.dataTransfer.effectAllowed = 'move'; dropOn() }, ondragend: () => dropOff() },
         depth ? h('span', { class: 'wb-elbow', 'aria-hidden': 'true' }, '└') : null,
         h('span', { class: 'wb-agdot', style: `--c:${AG[x.agent || 'claude'] || AG.claude}`, 'aria-hidden': 'true' }),
         h('span', { class: 'wb-name' }, cut(x.title || x.name || x.sid.slice(0, 8), 40)),
@@ -217,7 +227,7 @@ window.HFWB = (() => {
     sec('closed', '최근 끝난 세션', closed.length, () => { for (const x of closed) rows.push(h('a', { class: `wb-row calm${x.sid === curSid ? ' on' : ''}`, href: `#session-${x.sid}` }, h('span', { class: 'wb-agdot off', style: `--c:${AG[x.agent || 'claude'] || AG.claude}`, 'aria-hidden': 'true' }), h('span', { class: 'wb-name' }, cut(x.title || x.name || x.sid.slice(0, 8), 40)))) }, false)
     sec('proj', '프로젝트', data.projects.filter((p) => p.status !== 'archived').length, () => {
       for (const p of data.projects.filter((p) => p.status !== 'archived')) {
-        rows.push(h('a', { class: `wb-row${active === `para:${p.id}` ? ' on' : ''}`, href: `#para-${p.id}` },
+        rows.push(h('a', { class: `wb-row${active === `para:${p.id}` ? ' on' : ''}`, href: `#para-${p.id}`, draggable: 'true', title: `${p.name} — 끌어서 화면 오른쪽에 놓으면 나란히 봐요`, ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-hash', `#para-${p.id}`); dropOn() }, ondragend: () => dropOff() },
           h('span', { class: 'wb-ic', 'aria-hidden': 'true' }, '▣'), h('span', { class: 'wb-name' }, p.name)))
       }
     })
@@ -227,8 +237,9 @@ window.HFWB = (() => {
       if (!data.flows.length && !data.jobs.length) rows.push(h('p', { class: 'wb-empty' }, '저장한 워크플로우·Job 이 없어요.'))
     })
     box.replaceChildren(h('div', { class: 'wb-exph' }, h('span', {}, '탐색'), h('span', { class: 'wb-exphb' },
-      h('button', { class: 'btn quiet sm', type: 'button', title: '세션 프리셋 (하위 프리셋 포함)', onclick: () => HFViews.sessions.presets?.() }, '프리셋'),
-      h('button', { class: 'btn ghost sm', type: 'button', onclick: () => HFViews.sessions.newSession?.() }, '+ 새 세션'))), h('div', { class: 'wb-tree' }, rows))
+      h('button', { class: 'btn quiet sm wb-find', type: 'button', title: '이름으로 열기 (⌘P)', 'aria-label': '이름으로 열기', onclick: () => HFViews.find() }, h('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'aria-hidden': 'true' }, h('circle', { cx: 11, cy: 11, r: 7 }), h('path', { d: 'M20 20l-4-4' }))),
+      h('button', { class: 'btn quiet sm wb-wide', type: 'button', title: '세션 프리셋 (하위 프리셋 포함)', onclick: () => HFViews.sessions.presets?.() }, '프리셋'),
+      h('button', { class: 'btn ghost sm', type: 'button', title: '새 세션 (⌘N)', onclick: () => HFViews.sessions.newSession?.() }, '+', h('span', { class: 'wb-wide' }, ' 새 세션')))), h('div', { class: 'wb-tree' }, rows))
   }
 
   // ── 옆 묶음: 오른쪽에 나란히 여는 문서 (바뀐 내용 등). doc = {key, title, render(host), onclose?} ──
@@ -237,11 +248,16 @@ window.HFWB = (() => {
     const g = $('wb-g2')
     if (!g) return
     g.hidden = !side.docs.length
+    const ss = $('wb-sash-side')
+    if (ss) ss.hidden = g.hidden
     document.body.classList.toggle('wb-split', !!side.docs.length)
-    $('wb-stabs').replaceChildren(...side.docs.map((d) => h('div', { class: `wb-tab${d.key === side.active ? ' on' : ''}`, role: 'tab', 'aria-selected': d.key === side.active ? 'true' : 'false', onclick: (e) => { if (!e.target.closest('.wb-tx')) { side.active = d.key; sideDraw(); d.render(sideHost(d)) } } },
+    $('wb-stabs').replaceChildren(...side.docs.map((d) => h('div', { class: `wb-tab${d.key === side.active ? ' on' : ''}`, role: 'tab', 'aria-selected': d.key === side.active ? 'true' : 'false', draggable: d.hash ? 'true' : null, title: d.hash ? '끌어서 가운데에 놓으면 가운데로 옮겨요' : null,
+      ondragstart: (e) => { if (d.hash) { e.dataTransfer.setData('text/x-hf-hash', d.hash); dropOn() } }, ondragend: () => dropOff(),
+      onclick: (e) => { if (!e.target.closest('.wb-tx')) { side.active = d.key; sideDraw(); d.render(sideHost(d)) } } },
       h('span', { class: 'wb-tt' }, d.title), h('button', { class: 'wb-tx', type: 'button', 'aria-label': `${d.title} 닫기`, onclick: () => sideClose(d.key) }, '×'))))
     const body = $('wb-sbody')
     for (const el of [...body.children]) el.hidden = el.dataset.key !== side.active
+    for (const d of side.docs) if (d.view && d.key !== side.active) d.onhide?.()
   }
   function sideHost(d) {
     const body = $('wb-sbody')
@@ -250,6 +266,7 @@ window.HFWB = (() => {
     return el
   }
   function sideOpen(d) {
+    if (!side.docs.length && !d.view) sideDir('right')
     const had = side.docs.find((x) => x.key === d.key)
     if (had) Object.assign(had, d)
     else side.docs.push(d)
@@ -270,6 +287,193 @@ window.HFWB = (() => {
     const cur = side.docs.find((x) => x.key === side.active)
     if (cur) cur.render(sideHost(cur))
   }
+
+  // ── 화면을 옆 묶음으로: 현황·Tasks·Projects·설정은 그 화면을 오른쪽으로 옮겨 나란히 본다 (화면은 하나뿐이라 옮김) ──
+  const SIDE_VIEWS = { live: 'live', tasks: 'tasks', para: 'para', settings: 'settings' }
+  function viewOf(hash) {
+    let m
+    if (!hash || hash === '#live' || /^#assign-/.test(hash)) return { view: 'live', param: (m = hash?.match(/^#assign-(\d+)$/)) ? Number(m[1]) : null }
+    if ((m = hash.match(/^#tasks?(?:-(\d+))?$/))) return { view: 'tasks', param: m[1] ? Number(m[1]) : null }
+    if ((m = hash.match(/^#para(?:-(\d+))?$/))) return { view: 'para', param: m[1] ? Number(m[1]) : null }
+    if (hash === '#settings') return { view: 'settings', param: null }
+    if ((m = hash.match(/^#sessions?-([0-9a-f-]{36})$/))) return { view: 'sessions', sid: m[1] }
+    if (/^#sessions?$/.test(hash)) return { view: 'sessions' }
+    return { view: 'other' }
+  }
+  const sideViewDoc = () => side.docs.find((d) => d.view && d.key === side.active)
+  function sideHas(view) { return side.docs.some((d) => d.view === view && d.key === side.active) }
+  function viewBack(view) {
+    const el = $(`view-${view}`)
+    const main = document.querySelector('#wb-g1 .main')
+    if (el && main && el.parentElement !== main) { main.append(el); el.hidden = keyOf(location.hash).split(':')[0] !== view && viewOf(location.hash).view !== view }
+  }
+  // 옆 묶음 자리: 오른쪽(기본) 또는 아래
+  function sideDir(dir) {
+    const sp = document.querySelector('.wb-split')
+    if (sp) sp.classList.toggle('down', dir === 'down')
+  }
+  function openViewSide(hash, dir = 'right') {
+    const v = viewOf(hash)
+    if (!SIDE_VIEWS[v.view]) return false
+    sideDir(dir)
+    const key = keyOf(hash)
+    // 지금 가운데에 보이는 화면이면 가운데는 앞 탭으로 비킨다
+    if (viewOf(location.hash).view === v.view) {
+      const i = tabs.findIndex((x) => x.key === active)
+      const next = tabs.filter((x) => viewOf(x.hash).view !== v.view)[0]
+      tabs = tabs.filter((x) => x.key !== key)
+      saveTabs()
+      active = null
+      HF.go(next ? next.hash : '#sessions')
+      void i
+    } else { tabs = tabs.filter((x) => x.key !== key); saveTabs(); drawTabs() }
+    for (const d of side.docs.filter((x) => x.view === v.view)) sideClose(d.key)
+    sideOpen({ key, view: v.view, hash, title: tabInfo({ key, hash }).title, render: (host) => {
+      const el = $(`view-${v.view}`)
+      if (el && el.parentElement !== host) host.append(el)
+      if (el) el.hidden = false
+      HFViews[v.view]?.tick?.(v.param)
+    }, onhide: () => viewBack(v.view), onclose: () => viewBack(v.view) })
+    return true
+  }
+  // 옆 묶음의 화면은 따로 새로 읽는다 (app.js 의 2초 읽기는 가운데 화면만)
+  setInterval(() => { const d = sideViewDoc(); if (d) HFViews[d.view]?.tick?.(viewOf(d.hash).param) }, 2500)
+
+  // ── 끌어서 나누기: 탭·탐색 줄을 끌면 가운데에 놓을 곳(오른쪽·아래·그 자리)이 보인다 ──
+  let drop = null
+  function dropOn() {
+    if (drop) return
+    const g1 = $('wb-g1')
+    if (!g1) return
+    // 여러 칸 보기에서는 칸마다 놓을 수 있으니(그 칸에 그 세션) 덮지 않는다
+    if (viewOf(location.hash).view === 'sessions' && HFViews.sessions.multi?.()) return
+    const zone = (k, label) => h('div', { class: `wb-dz wb-dz-${k}`, 'data-z': k }, h('span', {}, label))
+    drop = h('div', { class: 'wb-drop', 'aria-hidden': 'true' }, zone('center', '여기서 열기'), zone('right', '오른쪽에 나란히'), zone('down', '아래에 나란히'))
+    g1.append(drop)
+    const pick = (e) => {
+      const r = g1.getBoundingClientRect()
+      const x = (e.clientX - r.left) / r.width, y = (e.clientY - r.top) / r.height
+      return x > 0.62 ? 'right' : y > 0.62 ? 'down' : 'center'
+    }
+    drop.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; const z = pick(e); for (const el of drop.children) el.classList.toggle('on', el.dataset.z === z) })
+    drop.addEventListener('dragleave', (e) => { if (!drop.contains(e.relatedTarget)) for (const el of drop.children) el.classList.remove('on') })
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault()
+      const z = pick(e)
+      const hash = e.dataTransfer.getData('text/x-hf-hash')
+      const sid = e.dataTransfer.getData('text/x-hf-sid')
+      dropOff()
+      if (hash || sid) dropped(hash || `#session-${sid}`, z)
+    })
+    // 탭 줄 위에서는 순서 바꾸기가 먼저 (놓을 곳은 그 아래만)
+  }
+  function dropOff() { drop?.remove(); drop = null }
+  function dropped(hash, z) {
+    const v = viewOf(hash)
+    const here = viewOf(location.hash)
+    if (z === 'center') { HF.go(hash); return }
+    if (v.view === 'sessions' && v.sid) {
+      if (here.view === 'sessions' && here.sid) { HFViews.sessions.split(v.sid, z); return }
+      // 다른 화면을 보고 있으면 그 화면을 오른쪽에 두고 세션을 가운데에
+      if (SIDE_VIEWS[here.view]) { const cur = location.hash; HF.go(hash); setTimeout(() => openViewSide(cur, z), 50); return }
+      HF.go(hash)
+      return
+    }
+    if (!openViewSide(hash, z)) { HF.go(hash); HF.toast('이 화면은 아직 옆에 나란히 열 수 없어요. 여기에 열었어요') }
+  }
+
+  // ── 올리면 자세히: data-hover 는 자세히 카드, title 은 짧은 말풍선 (앱 창에서는 기본 말풍선이 늦거나 안 떠서 직접 그린다) ──
+  let tip = null, tipT = 0, tipFor = null
+  const when = (sec) => { if (!sec) return ''; const d = new Date(sec * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+  const ago = (sec) => { if (!sec) return ''; const m = Math.max(0, Math.round((Date.now() / 1000 - sec) / 60)); return m < 1 ? '방금' : m < 60 ? `${m}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : `${Math.round(m / 1440)}일 전` }
+  function hoverCard(key) {
+    const [kind, id] = key.split(/:(.*)/s)
+    const row = (k, v) => (v ? h('div', { class: 'hc-row' }, h('span', { class: 'hc-k' }, k), h('span', { class: 'hc-v' }, v)) : null)
+    if (kind === 'session' || (kind === 'tab' && id.startsWith('session:'))) {
+      const sid = kind === 'session' ? id : id.slice(8)
+      const x = data.sessions.find((s) => s.sid === sid)
+      if (!x) return null
+      const G2 = { work: '일하는 중', wait: '답을 기다림', idle: '쉬는 중', closed: '끝남' }
+      const agent = x.agent === 'codex' ? 'Codex' : x.agent === 'agy' ? 'Antigravity' : x.agent === 'shell' ? '터미널' : 'Claude Code'
+      return [h('div', { class: 'hc-title' }, h('span', { class: 'wb-agdot', style: `--c:${AG[x.agent || 'claude'] || AG.claude}` }), h('b', {}, x.title || x.name || sid.slice(0, 8))),
+        row('상태', [x.live ? (x.waiting_on ? `하위·도우미 답 기다림 (${x.waiting_on.role})` : G2[x.group] || x.group) : '끝남', x.serving ? ` · ${x.serving.owner} 의 부탁 처리 중` : ''].join('')),
+        row('에이전트', [agent, x.model_name].filter(Boolean).join(' · ')),
+        row('단계', x.helper_of ? (x.helper_of.auto ? `${x.helper_of.level}단계 하위 · ${x.helper_of.role}` : `도우미 · ${x.helper_of.role}`) : x.helpers ? `${x.helpers_auto ? '하위' : '도우미'} ${x.helpers}개를 둠` : ''),
+        row('작업 공간', x.workspace ? `복사본 (원래 ${HF.tilde(x.workspace.origin)})` : ''),
+        row('폴더', x.cwd ? HF.tilde(x.cwd) : ''),
+        row('어디서', x.live ? (x.term ? '앱 터미널' : x.app || (x.kind === 'background' ? '뒤에서' : '')) : ago(x.last)),
+        h('div', { class: 'hc-foot' }, '누르면 탭으로 · 끌어서 화면 오른쪽·아래에 놓으면 나란히')]
+    }
+    if (kind === 'tab') {
+      const t = tabs.find((x) => x.key === id)
+      if (!t) return null
+      const info = tabInfo(t)
+      return [h('div', { class: 'hc-title' }, h('b', {}, info.title)), row('주소', t.hash), h('div', { class: 'hc-foot' }, '⌘W 닫기 · ⌘⇧[ ⌘⇧] 넘기기 · 끌어서 오른쪽·아래에 놓으면 나란히')]
+    }
+    if (kind === 'run') {
+      const r = data.runs.find((x) => String(x.id) === id)
+      if (!r) return null
+      const label = { running: '도는 중', success: '성공', failed: '실패', stopped: '멈춤' }
+      return [h('div', { class: 'hc-title' }, h('b', {}, `#${r.id} ${r.job_name || r.job_id}`)),
+        row('상태', label[r.status] || r.status), row('시작', when(r.started_at)), row('끝', when(r.ended_at)),
+        row('걸린 시간', r.ended_at && r.started_at ? `${Math.max(1, Math.round((r.ended_at - r.started_at) / 60))}분` : ''),
+        row('비용', r.cost_usd ? `$${r.cost_usd.toFixed(2)}` : ''), row('폴더', r.folder ? HF.tilde(r.folder) : ''),
+        r.error ? h('div', { class: 'hc-err' }, cut(r.error, 160)) : r.result ? h('div', { class: 'hc-body' }, cut(r.result.replace(/\s+/g, ' '), 200)) : null]
+    }
+    if (kind === 'usage') {
+      const u = data.usage
+      if (!u) return null
+      const part = (name, a) => (a?.limits?.length ? [h('div', { class: 'hc-sub' }, `${name}${a.plan ? ` · ${a.plan}` : ''}`), ...a.limits.map((l) => row(l.label, `${Math.round(l.used)}% 씀${l.resets ? ` · ${l.resets} 초기화` : l.resets_at ? ` · ${when(l.resets_at)} 초기화` : ''}`))] : [])
+      return [h('div', { class: 'hc-title' }, h('b', {}, '남은 사용량')), ...part('Claude Code', u.claude), ...part('Codex', u.codex), ...part('Antigravity', u.antigravity), h('div', { class: 'hc-foot' }, '현황 탭에서 자세히')]
+    }
+    if (kind === 'jobs') {
+      const rs = data.runs.filter((r) => r.status === 'running')
+      return rs.length ? [h('div', { class: 'hc-title' }, h('b', {}, `도는 Job ${rs.length}`)), ...rs.map((r) => row(`#${r.id}`, `${r.job_name || r.job_id} · ${ago(r.started_at)} 시작`))] : null
+    }
+    if (kind === 'subs') {
+      const xs = data.sessions.filter((x) => x.live && x.helper_of?.auto)
+      return xs.length ? [h('div', { class: 'hc-title' }, h('b', {}, `하위 세션 ${xs.length}`)), ...xs.map((x) => row(`${x.helper_of.level}단계`, `${x.helper_of.role} — ${cut(x.title || x.name || '', 40)}`))] : null
+    }
+    return null
+  }
+  function tipShow(el, e) {
+    const key = el.dataset.hover
+    let body = null
+    if (key) body = hoverCard(key)
+    const text = !body ? (el.getAttribute('title') || el.dataset.tip || '') : ''
+    if (!body && !text) return
+    if (text && el.hasAttribute('title')) { el.dataset.tip = text; el.removeAttribute('title') }
+    tip?.remove()
+    tip = h('div', { class: `wb-tip${body ? ' card' : ''}`, role: 'tooltip' }, body || text)
+    document.body.append(tip)
+    const r = el.getBoundingClientRect()
+    const w = tip.offsetWidth, hh = tip.offsetHeight
+    let x = body ? r.right + 8 : (e?.clientX ?? r.left) - w / 2, y = body ? r.top : r.bottom + 6
+    if (body && x + w > window.innerWidth - 8) x = r.left - w - 8
+    if (!body && y + hh > window.innerHeight - 8) y = r.top - hh - 6
+    tip.style.left = `${Math.round(Math.max(8, Math.min(x, window.innerWidth - w - 8)))}px`
+    tip.style.top = `${Math.round(Math.max(8, Math.min(y, window.innerHeight - hh - 8)))}px`
+  }
+  function tipHide() {
+    clearTimeout(tipT)
+    if (tipFor && tipFor.dataset.tip && !tipFor.hasAttribute('title')) tipFor.setAttribute('title', tipFor.dataset.tip)
+    tipFor = null
+    tip?.remove()
+    tip = null
+  }
+  document.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return
+    const el = e.target.closest?.('[data-hover], [title]')
+    if (el === tipFor) return
+    tipHide()
+    if (!el || el.closest('dialog.wb-pal') || el.tagName === 'svg' || el.closest('svg.erd, svg.sysd')) return
+    tipFor = el
+    // 짧은 말풍선은 바로, 자세히 카드는 조금 기다렸다가
+    tipT = setTimeout(() => { if (tipFor === el && el.isConnected) tipShow(el, e) }, el.dataset.hover ? 450 : 350)
+  }, true)
+  document.addEventListener('pointerdown', tipHide, true)
+  document.addEventListener('keydown', tipHide, true)
+  document.addEventListener('scroll', tipHide, true)
 
   // ── 아래 패널: 나를 기다리는 일 · 실행 기록 · 알림 ──
   let pane = store.get('hfpanel', 'wait')
@@ -300,7 +504,7 @@ window.HFWB = (() => {
     box.dataset.sig = sig
     const label = { running: '도는 중', success: '성공', failed: '실패', stopped: '멈춤', waiting: '기다림' }
     const when = (s) => { if (!s) return ''; const d = new Date(s * 1000); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
-    box.replaceChildren(...(runs.length ? runs.map((r) => h('a', { class: `wb-run s-${r.status}`, href: `#run-${r.id}` },
+    box.replaceChildren(...(runs.length ? runs.map((r) => h('a', { class: `wb-run s-${r.status}`, href: `#run-${r.id}`, 'data-hover': `run:${r.id}` },
       h('span', { class: 'wb-rdot', 'aria-hidden': 'true' }),
       h('span', { class: 'wb-name' }, `#${r.id} ${r.job_name || r.job_id}`),
       h('span', { class: 'wb-meta' }, `${label[r.status] || r.status} · ${when(r.ended_at || r.started_at)}`))) : [h('p', { class: 'wb-empty' }, '아직 실행한 것이 없어요.')]))
@@ -331,13 +535,13 @@ window.HFWB = (() => {
     const pick = (a) => { const l = a?.limits || []; const w = l.find((x) => x.label === '이번 주') || l.find((x) => /주/.test(x.label)) || l[0]; return w ? Math.round(w.used) : null }
     const parts = u ? [['Claude', pick(u.claude)], ['Codex', pick(u.codex)], ['Antigravity', pick(u.antigravity)]].filter(([, v]) => v != null).map(([n, v]) => `${n} ${v}%`) : []
     const us = $('wbs-usage')
-    if (us) { us.textContent = parts.join(' · '); us.title = '이번 주 쓴 양 (현황에서 자세히)' }
+    if (us) { us.textContent = parts.join(' · '); us.dataset.hover = 'usage' }
     const running = data.runs.filter((r) => r.status === 'running').length
     const jobs = $('wbs-jobs')
-    if (jobs) { jobs.hidden = !running; jobs.textContent = `도는 Job ${running}` }
+    if (jobs) { jobs.hidden = !running; jobs.textContent = `도는 Job ${running}`; jobs.dataset.hover = 'jobs' }
     const subs = data.sessions.filter((x) => x.live && x.helper_of?.auto).length
     const sb = $('wbs-subs')
-    if (sb) { sb.hidden = !subs; sb.textContent = `하위 세션 ${subs}` }
+    if (sb) { sb.hidden = !subs; sb.textContent = `하위 세션 ${subs}`; sb.dataset.hover = 'subs' }
     const n = Number($('waiting-count')?.hidden ? 0 : $('waiting-count')?.textContent || 0)
     const wb = $('wbs-wait')
     if (wb) { wb.hidden = !n; wb.textContent = `기다리는 일 ${n}` }
@@ -359,8 +563,9 @@ window.HFWB = (() => {
       { label: '화면: 설정', keys: '⌘,', run: () => HF.go('#settings') },
       { label: '탭 닫기', keys: '⌘W', run: () => active && closeTab(active) },
       { label: '다른 탭 모두 닫기', run: () => { tabs = tabs.filter((t) => t.key === active); saveTabs(); drawTabs() } },
-      { label: '다음 탭', keys: '⌃Tab', run: () => step(1) },
-      { label: '이전 탭', keys: '⌃⇧Tab', run: () => step(-1) },
+      { label: '다음 탭', keys: '⌘⇧]  ⌃Tab', run: () => step(1) },
+      { label: '이전 탭', keys: '⌘⇧[  ⌃⇧Tab', run: () => step(-1) },
+      { label: '마지막 탭', keys: '⌘9', run: () => goTab(9) },
       { label: '탐색 보이기/숨기기', keys: '⌘B', run: toggleExplorer },
       { label: '아래 패널 접기/펴기', keys: '⌃`', run: panelToggle },
       { label: '아래 패널: 나를 기다리는 일', run: () => panelShow('wait') },
@@ -434,13 +639,68 @@ window.HFWB = (() => {
     if (mod && !e.shiftKey && k === 'p') { e.preventDefault(); HFViews.find(); return }
     if (e.ctrlKey && (e.key === '`' || e.code === 'Backquote')) { e.preventDefault(); panelToggle(); return }
     if (e.ctrlKey && e.key === 'Tab') { e.preventDefault(); step(e.shiftKey ? -1 : 1); return }
+    if (e.metaKey && e.shiftKey && (e.code === 'BracketRight' || e.code === 'BracketLeft')) { e.preventDefault(); step(e.code === 'BracketRight' ? 1 : -1); return }
+    if (e.metaKey && e.altKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { e.preventDefault(); step(e.key === 'ArrowRight' ? 1 : -1); return }
+    if (e.metaKey && !e.shiftKey && !e.altKey && /^Digit[1-9]$/.test(e.code)) { e.preventDefault(); goTab(Number(e.code.slice(5))); return }
     if (document.querySelector('dialog[open]')) return
     if (e.metaKey && !e.shiftKey && k === 'b' && !typing(e)) { e.preventDefault(); toggleExplorer(); return }
     if (e.metaKey && !e.shiftKey && k === 'w') { e.preventDefault(); if (active) closeTab(active); return }
     if (e.metaKey && !e.shiftKey && k === 'n' && !typing(e)) { e.preventDefault(); HFViews.sessions.newSession?.(); return }
     if (e.metaKey && e.key === ',') { e.preventDefault(); HF.go('#settings'); return }
-    if (e.metaKey && /^[1-9]$/.test(e.key) && !typing(e)) { e.preventDefault(); const t = tabs[Number(e.key) - 1]; if (t) HF.go(t.hash) }
+
   }, true)
+
+  // ── 칸 크기 조절: 탐색 폭 · 옆 묶음 · 아래 패널. 끌기, 두 번 누르면 처음 크기, 화살표 키. 이 브라우저에 기억 ──
+  const SZ = { exp: [268, 180, 560, 'px'], panel: [220, 110, 640, 'px'], side: [46, 18, 80, '%'] }
+  function setSize(k, v, save = true) {
+    const [d, lo, hi, unit] = SZ[k]
+    v = Math.round(Math.max(lo, Math.min(hi, Number.isFinite(v) ? v : d)))
+    document.documentElement.style.setProperty(`--wb-${k}`, `${v}${unit}`)
+    if (save) store.set(`hfsz-${k}`, String(v))
+    return v
+  }
+  for (const k of Object.keys(SZ)) setSize(k, Number(store.get(`hfsz-${k}`, '')) || SZ[k][0], false)
+  const cur = (k) => Number(getComputedStyle(document.documentElement).getPropertyValue(`--wb-${k}`).replace(/[^\d.]/g, '')) || SZ[k][0]
+  function sash(k, el, vertical, measure, label) {
+    Object.assign(el, { tabIndex: 0, title: `${label} — 끌어서 크기 바꾸기, 두 번 누르면 처음 크기` })
+    el.setAttribute('role', 'separator')
+    el.setAttribute('aria-label', label)
+    el.setAttribute('aria-orientation', vertical ? 'vertical' : 'horizontal')
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      el.setPointerCapture(e.pointerId)
+      document.body.classList.add('wb-resizing', vertical ? 'rx' : 'ry')
+      const move = (ev) => setSize(k, measure(ev))
+      const up = () => {
+        el.removeEventListener('pointermove', move)
+        el.removeEventListener('pointerup', up)
+        el.removeEventListener('pointercancel', up)
+        document.body.classList.remove('wb-resizing', 'rx', 'ry')
+        window.dispatchEvent(new Event('resize'))
+      }
+      el.addEventListener('pointermove', move)
+      el.addEventListener('pointerup', up)
+      el.addEventListener('pointercancel', up)
+    })
+    el.addEventListener('dblclick', () => { setSize(k, SZ[k][0]); window.dispatchEvent(new Event('resize')) })
+    el.addEventListener('keydown', (e) => {
+      const step = SZ[k][3] === '%' ? 2 : 16
+      const grow = { exp: ['ArrowRight', 'ArrowLeft'], panel: ['ArrowUp', 'ArrowDown'], side: document.querySelector('.wb-split.down') ? ['ArrowUp', 'ArrowDown'] : ['ArrowLeft', 'ArrowRight'] }[k]
+      if (e.key === grow[0]) { e.preventDefault(); setSize(k, cur(k) + step) }
+      else if (e.key === grow[1]) { e.preventDefault(); setSize(k, cur(k) - step) }
+    })
+    return el
+  }
+  {
+    const exp = $('wb-exp'), split = document.querySelector('.wb-split'), panel = $('wb-panel'), g2 = $('wb-g2')
+    if (exp) exp.after(sash('exp', h('div', { class: 'wb-sash v wb-sash-exp' }), true, (ev) => ev.clientX - exp.getBoundingClientRect().left, '탐색 폭'))
+    if (split && g2) g2.before(sash('side', h('div', { class: 'wb-sash wb-sash-side', id: 'wb-sash-side', hidden: true }), true, (ev) => {
+      const r = split.getBoundingClientRect()
+      return split.classList.contains('down') ? (r.bottom - ev.clientY) / r.height * 100 : (r.right - ev.clientX) / r.width * 100
+    }, '옆 묶음 크기'))
+    if (panel) panel.prepend(sash('panel', h('div', { class: 'wb-sash h wb-sash-panel' }), false, (ev) => panel.getBoundingClientRect().bottom - ev.clientY, '아래 패널 높이'))
+  }
 
   // ── 묶기 ──
   function drawAll() { drawTabs(); drawExplorer(); drawRuns(); drawStatus() }
@@ -467,11 +727,13 @@ window.HFWB = (() => {
 
   // Mac 앱 메뉴 막대가 부른다 (app/src/main.rs 의 메뉴 → 이 이름들)
   return {
-    side: { open: sideOpen, close: sideClose, has: (key) => side.docs.some((d) => d.key === key) },
+    sideHas,
+    side: { open: sideOpen, close: sideClose, has: (key) => side.docs.some((d) => d.key === key), view: openViewSide },
     palette: openPalette, panel: panelShow, theme: applyTheme,
     menu(id) {
       const run = { palette: openPalette, open: () => HFViews.find(), explorer: toggleExplorer, panel: panelToggle, theme: nextTheme, close: () => active && closeTab(active), newSession: () => HFViews.sessions.newSession?.(), settings: () => HF.go('#settings'), next: () => step(1), prev: () => step(-1) }[id]
       if (run) run()
+      else if (/^tab[1-9]$/.test(id)) goTab(Number(id.slice(3)))
     },
   }
 })()

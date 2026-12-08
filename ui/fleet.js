@@ -4885,8 +4885,29 @@ ${parts.join('\n')}
     if (sid) { renderChat(); sst.el.ta.value = sst.drafts[sid] || ''; sst.el.model.value = ''; sst.el.effort.value = '' } else renderChatEmpty()
   }
 
+  // 작업대에서 세션을 끌어 화면 오른쪽·아래에 놓으면: 지금 세션 옆에 칸을 하나 더 (한 칸 → 두 칸, 좌우 두 칸 → 세 칸, 그 밖엔 마지막 칸에)
+  function splitWith(sid, dir) {
+    if (!sid) return
+    const cur = sst.sid
+    if (!multi()) {
+      if (!cur || cur === sid) { HF.go(`#session-${sid}`); return }
+      lay.panes = [cur, sid]
+      setLayout(dir === 'down' ? '2r' : '2c')
+      return
+    }
+    if (lay.panes.includes(sid)) { activatePane(lay.panes.indexOf(sid)); return }
+    if (lay.kind === '2c' && dir !== 'down') {
+      lay.panes = [...lay.panes.filter(Boolean), sid]
+      setLayout('3c')
+      return
+    }
+    assignPane(layInfo().names.length - 1, sid)
+  }
+
   const sessions = {
     newSession: () => newSession(),
+    split: (sid, dir) => splitWith(sid, dir),
+    multi: () => multi(),
     presets: () => managePresets(),
     diff: (sid) => openDiff(sid, sst.list.find((x) => x.sid === sid)?.title || ''),
     // 주소가 바뀌자마자 (읽는 중인 차례를 기다리지 않고) 보는 세션을 바꾼다: 입력창이 지난 세션에 보내지 않게

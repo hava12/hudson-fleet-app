@@ -12,6 +12,7 @@
   },
   "permissions": [
     "core:default",
-    "allow-native-term"
+    "allow-native-term",
+    "core:window:allow-start-dragging"
   ]
 }

@@ -2290,3 +2290,72 @@ button.wbs:hover, a.wbs:hover { color: #ffffff; }
 .dside .dhead h2 { font-size: 16px; }
 .dside { gap: 10px; }
 .dside .dacts { position: sticky; bottom: 0; padding-top: 10px; background: var(--panel); }
+/* 끌어서 나누기: 놓을 곳 */
+.wb-group { position: relative; }
+.wb-drop { position: absolute; inset: 36px 0 0 0; z-index: 20; display: grid; grid-template-columns: 62% 38%; grid-template-rows: 62% 38%; grid-template-areas: "c r" "d r"; gap: 6px; padding: 6px; pointer-events: auto; }
+.wb-dz { display: grid; place-items: center; border-radius: 10px; border: 2px dashed transparent; color: transparent; font-size: 13px; font-weight: 600; transition: background-color .1s, border-color .1s; }
+.wb-dz-center { grid-area: c; } .wb-dz-right { grid-area: r; } .wb-dz-down { grid-area: d; }
+.wb-dz.on { background: rgba(31, 94, 255, .12); border-color: var(--blue); color: var(--blue); }
+.wb-sdoc > .view { padding: 0; }
+.wb-side .main, .wb-sdoc .view { min-width: 0; }
+/* 올리면 자세히 */
+.wb-tip { position: fixed; z-index: 90; max-width: 320px; padding: 5px 9px; border-radius: 7px; background: #1d1f23; color: #eceef1; font-size: 12.5px; line-height: 1.4; box-shadow: 0 6px 18px rgba(17, 18, 20, .25); pointer-events: none; white-space: pre-line; }
+.wb-tip.card { max-width: 380px; padding: 12px 14px; border-radius: 10px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 14px 36px rgba(17, 18, 20, .2); display: flex; flex-direction: column; gap: 5px; white-space: normal; }
+.hc-title { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-bottom: 2px; }
+.hc-row { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; font-size: 12.5px; }
+.hc-k { color: var(--ink3); }
+.hc-v { overflow-wrap: anywhere; }
+.hc-sub { margin-top: 4px; font-size: 12px; font-weight: 600; color: var(--ink2); }
+.hc-body { margin-top: 4px; font-size: 12.5px; color: var(--ink2); }
+.hc-err { margin-top: 4px; font-size: 12.5px; color: var(--fail); }
+.hc-foot { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line2); font-size: 11.5px; color: var(--ink3); }
+/* 옆 묶음을 아래에 */
+.wb-split.down { flex-direction: column; }
+.wb-split.down .wb-side { flex: 0 0 45%; border-left: 0; border-top: 1px solid var(--line); }
+/* 칸 크기 (끌어서 조절, 값은 workbench.js 가 --wb-* 로) */
+.wb-exp { width: var(--wb-exp, 268px); }
+.wb-panel { height: var(--wb-panel, 220px); position: relative; }
+.wb-side { flex: 0 0 var(--wb-side, 46%); min-width: 0; min-height: 0; }
+.wb-split.down .wb-side { flex: 0 0 var(--wb-side, 46%); }
+.wb-group { min-height: 0; }
+.wb-sash { flex: none; position: relative; z-index: 15; background: transparent; touch-action: none; }
+.wb-sash::after { content: ''; position: absolute; background: transparent; transition: background-color .12s .05s; }
+.wb-sash:hover::after, .wb-sash:focus-visible::after, body.wb-resizing .wb-sash::after { background: var(--blue); }
+.wb-sash:focus-visible { outline: none; }
+.wb-sash-exp { width: 6px; margin: 0 -3px; cursor: col-resize; }
+.wb-sash-exp::after { top: 0; bottom: 0; left: 2px; width: 2px; }
+body.noside .wb-sash-exp { display: none; }
+.wb-sash-side { width: 6px; margin: 0 -3px; cursor: col-resize; }
+.wb-sash-side::after { top: 0; bottom: 0; left: 2px; width: 2px; }
+.wb-split.down .wb-sash-side { width: auto; height: 6px; margin: -3px 0; cursor: row-resize; }
+.wb-split.down .wb-sash-side::after { left: 0; right: 0; top: 2px; height: 2px; width: auto; bottom: auto; }
+.wb-sash-panel { position: absolute; left: 0; right: 0; top: -3px; height: 6px; cursor: row-resize; }
+.wb-sash-panel::after { left: 0; right: 0; top: 2px; height: 2px; }
+body.nopanel .wb-sash-panel { display: none; }
+body.wb-resizing, body.wb-resizing * { user-select: none !important; -webkit-user-select: none !important; }
+body.wb-resizing.rx, body.wb-resizing.rx * { cursor: col-resize !important; }
+body.wb-resizing.ry, body.wb-resizing.ry * { cursor: row-resize !important; }
+body.wb-resizing .xterm, body.wb-resizing iframe { pointer-events: none; }
+/* 아이콘 줄: 아이콘을 칸 가운데에 (옛 메뉴의 양끝 맞춤·여백을 지운다) */
+.wb-act .item { justify-content: center; align-content: center; min-height: 40px; padding: 0; font-weight: 400; }
+.wb-act .item.on { font-weight: 400; }
+.wb-act .item svg { display: block; }
+.wb-act .menu, .wb-act .menu.side-bottom { align-items: center; width: 100%; padding: 0; margin: 0; }
+/* 탐색: 줄 글자를 칸 이름 글자 줄에 맞춘다 (펼침 표시 10 + 틈 6 + 여백 6 = 22) */
+.wb-sech { padding: 0 6px; }
+.wb-cnt { margin-left: auto; min-width: 18px; padding: 0 6px; border-radius: 9px; background: var(--c-hover); font-size: 11px; text-align: center; }
+.wb-row { padding: 0 8px 0 calc(22px + var(--d, 0) * 16px); }
+.wb-tree .wb-empty { margin-left: 22px; }
+.wb-find { width: 28px; padding: 0; display: inline-grid; place-items: center; }
+/* 맨 위 줄: Mac 앱에서는 창 제목 막대 자리(신호등 단추 옆), 브라우저에서는 없음 */
+html:not(.tauri) .wb-title { display: none; }
+html.tauri .wb-title { height: 38px; padding-left: 82px; }
+html.tauri .wb-title .wb-brand b { font-size: 12.5px; }
+/* 상태 줄의 기기 고르기 */
+.wb-status .ws { display: inline-flex; align-items: center; gap: 6px; padding: 0; background: none; border: 0; }
+.wb-status .ws select { height: 20px; padding: 0 6px; border-radius: 5px; border: 1px solid #3a3d44; background: #1d1f23; color: #e9eaec; font: inherit; font-size: 12px; }
+.wb-status .wslabel { color: #a6aab1; font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }
+/* 탐색 머리: 좁으면 [프리셋]·'새 세션' 글자를 숨긴다 (명령 팔레트에 있음) */
+.wb-exp { container-type: inline-size; }
+.wb-exph > span:first-child { white-space: nowrap; }
+@container (max-width: 250px) { .wb-exph .wb-wide { display: none; } }

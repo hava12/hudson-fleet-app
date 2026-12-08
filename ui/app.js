@@ -439,7 +439,8 @@
     if (sel.view === 'jobs' && sel.run !== shownRun?.id) { shownRun = null; $('detail').hidden = true; changed('run', null) }
     // 세션 화면: 지금 도는 차례가 늦어도 입력창이 바로 새 세션 것으로 바뀌게 (지난 세션에 보내지 않게)
     if (sel.view === 'sessions') window.HFViews?.sessions.select?.(sel.session)
-    for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) $(`view-${v}`).hidden = sel.view !== v
+    // 작업대 옆 묶음에 옮겨 둔 화면은 그쪽이 보이고 숨긴다 (HFWB.sideHas)
+    for (const v of ['live', 'tasks', 'sessions', 'flows', 'jobs', 'para', 'settings']) { if (sel.view !== v && window.HFWB?.sideHas?.(v)) continue; $(`view-${v}`).hidden = sel.view !== v }
     // 워크플로우 그래프 편집기: 열려 있으면 목록·실행 칸을 숨긴다
     const editing = sel.view === 'flows' && sel.edit !== null
     // 상세 보기: 열려 있으면 목록을 숨기고, 다른 것을 열면 지난 것을 바로 감춘다

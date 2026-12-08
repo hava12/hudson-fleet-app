@@ -39,6 +39,8 @@
 <script>
   // 테마를 그리기 전에 (깜빡이지 않게): 시스템 · 밝게(light) · 어둡게(dark)
   try { const t = localStorage.getItem('hftheme'); if (t !== '') document.documentElement.dataset.theme = t || 'light' } catch { document.documentElement.dataset.theme = 'light' }
+  // Mac 앱 창: 맨 위 줄이 창 제목 막대를 대신한다 (신호등 단추 옆). 브라우저에서는 그 줄 없이
+  if (window.__TAURI__) document.documentElement.classList.add('tauri')
 </script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">
@@ -47,7 +49,6 @@
 <div class="wb" id="wb">
   <header class="wb-title" data-tauri-drag-region>
     <span class="wb-brand" data-tauri-drag-region><span class="mark" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="4.5" cy="10" r="2"/><circle cx="15.5" cy="5" r="2"/><circle cx="15.5" cy="15" r="2"/><path d="M6.5 10 H10 V5 H13.5 M10 10 V15 H13.5"/></svg></span><b>hudson-fleet</b></span>
-    <div id="ws" class="ws" hidden></div>
     <span class="grow" data-tauri-drag-region></span>
     <button id="wb-open" class="wb-quick" type="button" title="세션·작업·프로젝트를 이름으로 열기 (⌘P)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><span class="grow">세션·작업·프로젝트 열기</span><kbd>⌘P</kbd></button>
     <span class="grow" data-tauri-drag-region></span>
@@ -207,6 +208,7 @@
     </div>
   </div>
   <footer id="wb-status" class="wb-status">
+    <div id="ws" class="ws" hidden></div>
     <span class="wbs"><span id="dot" class="dot" aria-hidden="true"></span><span id="state">확인 중</span><span id="version" class="mono"></span></span>
     <span id="wbs-usage" class="wbs"></span>
     <span class="grow"></span>
