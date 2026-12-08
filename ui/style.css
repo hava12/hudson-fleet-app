@@ -2401,3 +2401,111 @@ html.embedhead.hfcover dialog[open], html.embedhead.hfcover dialog[open] * { vis
 .ptree-row.ag-agy .ptree-dot { background: var(--ag-agy); }
 .ptree-row.ag-shell .ptree-dot { background: var(--k8a8a8a, #8a8a8a); }
 .tlabel.once { background: var(--kfff4e5, #fff4e5); color: var(--kb35c00, #b35c00); }
+
+/* ── 현황 · Tasks: 화면 머리 띠(영역 색)와 상태 색 다섯 가지 — 이 두 화면에만 ── */
+:root {
+  --st-wait: #ea580c; --st-wait-bg: #fff1e6; --st-wait-ink: #c2410c; --st-wait-line: rgba(234, 88, 12, .35);
+  --st-work: #0284c7; --st-work-bg: #e6f4fb; --st-work-ink: #0369a1;
+  --st-idle: #a1a1aa; --st-idle-bg: #f4f4f5; --st-idle-ink: #52525b;
+  --st-fail: #dc2626; --st-fail-bg: #feecec; --st-fail-ink: #b91c1c;
+  --st-done: #16a34a; --st-done-bg: #e9f7ee; --st-done-ink: #15803d;
+  --area-live: #4f46e5; --area-live-bg: #eef2ff; --area-live-line: #e0e7ff; --area-live-ink: #3730a3;
+  --area-tasks: #0f766e; --area-tasks-bg: #e6f6f4; --area-tasks-line: #ccede8; --area-tasks-ink: #115e59;
+  --area-proj: #b45309;
+}
+:root[data-theme="dark"] {
+  --st-wait-bg: rgba(234, 88, 12, .16); --st-wait-ink: #fdba74; --st-wait-line: rgba(234, 88, 12, .45);
+  --st-work-bg: rgba(2, 132, 199, .18); --st-work-ink: #7dd3fc;
+  --st-idle-bg: rgba(161, 161, 170, .14); --st-idle-ink: #d4d4d8;
+  --st-fail-bg: rgba(220, 38, 38, .16); --st-fail-ink: #fca5a5;
+  --st-done-bg: rgba(22, 163, 74, .16); --st-done-ink: #86efac;
+  --area-live-bg: rgba(79, 70, 229, .16); --area-live-line: rgba(129, 140, 248, .3); --area-live-ink: #c7d2fe;
+  --area-tasks-bg: rgba(15, 118, 110, .2); --area-tasks-line: rgba(45, 212, 191, .28); --area-tasks-ink: #99f6e4;
+  --area-proj: #f59e0b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --st-wait-bg: rgba(234, 88, 12, .16); --st-wait-ink: #fdba74; --st-wait-line: rgba(234, 88, 12, .45);
+    --st-work-bg: rgba(2, 132, 199, .18); --st-work-ink: #7dd3fc;
+    --st-idle-bg: rgba(161, 161, 170, .14); --st-idle-ink: #d4d4d8;
+    --st-fail-bg: rgba(220, 38, 38, .16); --st-fail-ink: #fca5a5;
+    --st-done-bg: rgba(22, 163, 74, .16); --st-done-ink: #86efac;
+    --area-live-bg: rgba(79, 70, 229, .16); --area-live-line: rgba(129, 140, 248, .3); --area-live-ink: #c7d2fe;
+    --area-tasks-bg: rgba(15, 118, 110, .2); --area-tasks-line: rgba(45, 212, 191, .28); --area-tasks-ink: #99f6e4;
+    --area-proj: #f59e0b;
+  }
+}
+/* 화면 머리 띠: 큰 제목·긴 설명 대신 한 줄 (아이콘 · 제목 · 요약 · 할 일) */
+.head.band { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; border-radius: 12px; background: var(--band-bg); border: 1px solid var(--band-line); }
+.head.band h1 { margin: 0; font-size: 18px; line-height: 1.3; color: var(--band-ink); }
+.head.band .lead { margin: 0; font-size: 13px; color: var(--band-ink); flex: 1 1 240px; min-width: 0; }
+.band-ic { flex: none; width: 30px; height: 30px; border-radius: 9px; background: var(--band-color); color: #fff; display: inline-flex; align-items: center; justify-content: center; }
+.band.b-live { --band-bg: var(--area-live-bg); --band-line: var(--area-live-line); --band-ink: var(--area-live-ink); --band-color: var(--area-live); }
+.band.b-tasks { --band-bg: var(--area-tasks-bg); --band-line: var(--area-tasks-line); --band-ink: var(--area-tasks-ink); --band-color: var(--area-tasks); }
+.band .bbar { margin-left: auto; flex: 0 1 auto; }
+.band .bbar input { flex: 0 1 240px; }
+.band .bbar select { flex: none; }
+@media (min-width: 900px) { .band .bbar { flex-wrap: nowrap; } }
+.band .bbar select, .band .bbar input { min-height: 32px; font-size: 13px; border-color: var(--band-line); }
+
+/* 현황 숫자 칸 */
+#live-tiles.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.ltile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.lt-name { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; color: var(--lt-ink, var(--ink2)); }
+.lt-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--lt-dot, var(--st-idle)); }
+.ltile > b { font-size: 30px; line-height: 1.1; font-weight: 700; color: var(--lt-ink, var(--ink)); font-variant-numeric: tabular-nums; }
+.lt-sub { font-size: 12px; color: var(--ink2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ltile.t-wait { --lt-dot: var(--st-wait); --lt-ink: var(--st-wait-ink); }
+.ltile.t-wait.hot { background: var(--st-wait-bg); border-color: var(--st-wait-line); }
+.ltile.t-work { --lt-dot: var(--st-work); --lt-ink: var(--st-work-ink); }
+.ltile.t-todo { --lt-dot: var(--area-tasks); --lt-ink: var(--area-tasks-ink); }
+.ltile.t-todo .lt-dot { border-radius: 2px; }
+
+/* 현황 세션 카드: 테두리 색은 없애고 상태는 이름표 하나로, 에이전트는 제목 앞 점으로 */
+#view-live .scard, #view-live .scard.g-wait, #view-live .scard.ag-claude, #view-live .scard.ag-codex, #view-live .scard.ag-agy { border: 1px solid var(--line); }
+#view-live .scard .stitle::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; vertical-align: 2px; background: var(--ag-claude); }
+#view-live .scard.ag-codex .stitle::before { background: var(--ag-codex); }
+#view-live .scard.ag-agy .stitle::before { background: var(--ag-agy); }
+#view-live .pill.g-wait { background: var(--st-wait-bg); color: var(--st-wait-ink); font-weight: 700; }
+#view-live .pill.g-wait .pdot { background: var(--st-wait); }
+#view-live .pill.g-work { background: var(--st-work-bg); color: var(--st-work-ink); font-weight: 600; }
+#view-live .pill.g-work .pdot { background: var(--st-work); }
+#view-live .pill.g-idle { background: var(--st-idle-bg); color: var(--st-idle-ink); }
+#view-live .snow.s-todo { background: var(--st-work-bg); }
+#view-live .snow.s-todo .snl { color: var(--st-work-ink); }
+#view-live .stask { font-size: 14.5px; color: var(--ink); }
+
+/* 현황 남은 작업: 한 줄 표처럼 (번호 · 글 · 종류 · 세션 · 상태) */
+#todo-head h2 { display: flex; align-items: center; gap: 7px; }
+#todo-head h2::before { content: ''; width: 9px; height: 9px; border-radius: 2px; background: var(--area-tasks); }
+#todo-list .tgroup2 h3::before { content: ''; width: 8px; height: 8px; border-radius: 2px; background: var(--area-proj); }
+#todo-list .trow2 { grid-template-columns: 58px minmax(0, 1fr) auto minmax(0, 190px) auto; align-items: center; column-gap: 12px; padding: 9px 10px; }
+#todo-list .trow2 > * { grid-column: auto; grid-row: auto; }
+#todo-list .ttext2 { overflow-wrap: normal; }
+#todo-list .tid { font-family: var(--mono); font-size: 12px; font-weight: 600; color: var(--area-tasks); }
+#todo-list .ttext2 { font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#todo-list .ttag { font-size: 11.5px; padding: 2px 7px; border-radius: 6px; background: var(--kf1f2f4); color: var(--ink2); white-space: nowrap; }
+#todo-list .tsess { font-size: 12px; color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 760px) { #todo-list .trow2 { grid-template-columns: 50px minmax(0, 1fr) auto; } #todo-list .ttag, #todo-list .tsess { display: none; } }
+
+/* Tasks 칸: 머리에 상태 색 바탕과 개수, 빈 칸은 작게 */
+.bcol.c-todo { --col-bg: var(--st-idle-bg); --col-ink: var(--st-idle-ink); --col-dot: var(--st-idle); }
+.bcol.c-doing { --col-bg: var(--st-work-bg); --col-ink: var(--st-work-ink); --col-dot: var(--st-work); }
+.bcol.c-review { --col-bg: var(--st-wait-bg); --col-ink: var(--st-wait-ink); --col-dot: var(--st-wait); }
+.bcol.c-stopped { --col-bg: var(--st-fail-bg); --col-ink: var(--st-fail-ink); --col-dot: var(--st-fail); }
+.bcol.c-done { --col-bg: var(--st-done-bg); --col-ink: var(--st-done-ink); --col-dot: var(--st-done); }
+#view-tasks .bcol { padding: 0; gap: 0; }
+#view-tasks .bhead { padding: 10px 12px 2px; background: var(--col-bg); }
+#view-tasks .bhead h2 { display: flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 700; color: var(--col-ink); }
+#view-tasks .bhead h2::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--col-dot); }
+#view-tasks .bcount { background: var(--panel); color: var(--col-ink); font-weight: 700; }
+#view-tasks .bcount.hot { background: var(--st-wait); color: #fff; }
+#view-tasks .bhint { margin: 0; padding: 0 12px 10px; background: var(--col-bg); border-bottom: 1px solid var(--line); }
+#view-tasks .bcards { margin: 0; padding: 10px; }
+#view-tasks .bmorebar { padding: 0 10px 10px; }
+#view-tasks .bempty { text-align: left; padding: 2px 2px; font-size: 12.5px; }
+#view-tasks .bid { color: var(--area-tasks); font-weight: 600; }
+#view-tasks .bcard.c-review { border: 1px solid var(--st-wait-line); }
+#view-tasks .pill.g-work { background: var(--st-work-bg); color: var(--st-work-ink); }
+#view-tasks .pill.g-work .pdot { background: var(--st-work); }
+#view-tasks .pill.asg-review { background: var(--st-wait-bg); color: var(--st-wait-ink); }

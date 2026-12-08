@@ -84,9 +84,10 @@
     <div id="ws-bar" class="wsbar" role="status" hidden></div>
 
     <div id="view-live" class="view">
-      <header class="head">
+      <header class="head band b-live">
+        <span class="band-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>
         <h1>현황</h1>
-        <p class="lead">지금 열려 있는 Claude Code 세션과 남은 작업</p>
+        <p class="lead" id="live-sum">지금 열려 있는 세션과 남은 작업</p>
       </header>
       <div id="live-tiles" class="tiles"></div>
       <div id="live-usage" class="usage" aria-label="남은 사용량"></div>
@@ -97,11 +98,12 @@
     </div>
 
     <div id="view-tasks" class="view" hidden>
-      <header class="head">
+      <header class="head band b-tasks">
+        <span class="band-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6h10M10 12h10M10 18h10"/><path d="M3.5 6l1.6 1.6L8 4.8"/><path d="M3.5 12l1.6 1.6L8 10.8"/><path d="M3.5 18l1.6 1.6L8 16.8"/></svg></span>
         <h1>Tasks</h1>
-        <p class="lead">모든 세션의 작업을 상태별로 봐요. 카드를 끌어 다른 칸에 놓으면 상태가 바뀌고, 하는 중에 놓으면 세션에 요청하거나 맡겨요. 카드를 누르면 자세한 내용을 보고 고칠 수 있어요.</p>
+        <p class="lead" id="tasks-sum" title="카드를 끌어 다른 칸에 놓으면 상태가 바뀌고, 하는 중에 놓으면 세션에 요청하거나 맡겨요. 카드를 누르면 자세한 내용을 보고 고칠 수 있어요.">모든 세션의 작업을 상태별로 봐요</p>
+        <div id="board-bar" class="bbar"></div>
       </header>
-      <div id="board-bar" class="bbar"></div>
       <div class="board-wrap"><div id="board" class="board"></div></div>
       <aside id="board-detail" class="bdetail" aria-label="고른 작업" hidden></aside>
     </div>

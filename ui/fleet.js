@@ -359,9 +359,18 @@ window.HFViews = (() => {
     for (const n of g.nodes) if (n.type === 'agent' && n.status !== 'done') agents[n.sid] = (agents[n.sid] || 0) + 1
     const count = (k) => sessions.filter((n) => grp(n.status) === k).length
     const subs = Object.values(agents).reduce((a, b) => a + b, 0)
+    // 숫자 칸: 나를 기다리는 일(답·승인·확인·실패) · 일하는 중 · 남은 작업. 상태 색은 점과 숫자에만
+    const w = st.waitInfo || { ask: 0, approve: 0, review: 0, fail: 0 }
+    const waitN = count('wait') + w.approve + w.review + w.fail
+    const working = sessions.filter((n) => grp(n.status) === 'work').map((n) => n.title || n.label || n.sessionId.slice(0, 8))
+    const tile = (cls, name, n, sub) => h('div', { class: `ltile ${cls}` }, h('span', { class: 'lt-name' }, h('span', { class: 'lt-dot', 'aria-hidden': 'true' }), name), h('b', {}, String(n)), h('span', { class: 'lt-sub', title: sub }, sub))
+    const waitSub = [count('wait') ? `답 기다림 ${count('wait')}` : '', w.approve ? `승인 ${w.approve}` : '', w.review ? `맡긴 일 확인 ${w.review}` : '', w.fail ? `실패 ${w.fail}` : ''].filter(Boolean).join(' · ') || '없어요'
     $('live-tiles').replaceChildren(
-      ...['wait', 'work', 'idle'].map((k) => h('span', { class: `chip g-${k}${k === 'wait' && count(k) ? ' hot' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), G[k], h('b', {}, String(count(k))))),
-      h('span', { class: 'chip' }, '서브에이전트', h('b', {}, String(subs))))
+      tile(`t-wait${waitN ? ' hot' : ''}`, '나를 기다리는 일', waitN, waitSub),
+      tile('t-work', '일하는 중', working.length, working.length ? working.slice(0, 2).join(' · ') + (working.length > 2 ? ` 외 ${working.length - 2}` : '') : '일하는 세션이 없어요'),
+      tile('t-todo', '남은 작업', st.todoN ?? '–', st.todoN ? `${st.todoProjects || 0}개 프로젝트${subs ? ` · 서브에이전트 ${subs}` : ''}` : (subs ? `서브에이전트 ${subs}` : '남은 일이 없어요')))
+    const sum = $('live-sum')
+    if (sum) sum.textContent = [`열린 세션 ${sessions.length}`, count('wait') ? `답 기다림 ${count('wait')}` : '', `일하는 중 ${count('work')}`, st.todoN != null ? `남은 작업 ${st.todoN}` : ''].filter(Boolean).join(' · ')
     const order = { wait: 0, work: 1, idle: 2 }
     sessions.sort((a, b) => order[grp(a.status)] - order[grp(b.status)])
     $('live-cards').replaceChildren(
@@ -383,6 +392,12 @@ window.HFViews = (() => {
       counts[0] ? h('option', { value: '0', selected: st.todoProject === '0' }, `프로젝트 없음 ${counts[0]}`) : null,
       Object.keys(counts).filter((k) => k !== '0' && names[k]).map((k) => h('option', { value: k, selected: st.todoProject === k }, `${names[k]} ${counts[k]}`)))
     const shown = rows.filter((r) => st.todoProject === '' || String(r.project_id || 0) === st.todoProject)
+    if (st.todoN !== rows.length || st.todoProjects !== Object.keys(counts).filter((k) => k !== '0').length) {
+      st.todoN = rows.length
+      st.todoProjects = Object.keys(counts).filter((k) => k !== '0').length
+      HF.changed('live', null)
+      renderLive()
+    }
     // 프로젝트별로 묶어 한 줄씩: 할 일 글이 먼저 보이고, 번호·종류·세션은 아래 작은 줄. 누르면 Tasks 옆 칸에서 맡기기·요청·닫기
     const groups = new Map()
     for (const r of shown) {
@@ -395,8 +410,10 @@ window.HFViews = (() => {
       const a = st.asg[r.id]
       const sess = `${short(r.title || r.name || r.sid.slice(0, 8), 28)}${isLive(r.sid) ? ' (열림)' : ''}`
       return h('a', { class: 'trow2', href: `#task-${r.id}`, title: 'Tasks 에서 열기' },
-        h('span', { class: 'ttext2' }, r.text),
-        h('span', { class: 'tmeta2' }, [`#${r.id}`, r.tag, `세션 ${sess}`].filter(Boolean).join(' · ')),
+        h('span', { class: 'tid' }, `#${r.id}`),
+        h('span', { class: 'ttext2', title: r.text }, r.text),
+        r.tag ? h('span', { class: 'ttag' }, r.tag) : h('span', {}),
+        h('span', { class: 'tsess', title: `세션 ${sess}` }, sess),
         a ? h('span', { class: `pill asg-${a.state}${asgQs(a).length ? ' asg-ask' : ''}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), asgText(a)) : h('span', { class: 'topen', 'aria-hidden': 'true' }, '열기 ›'))
     }
     $('todo-head').replaceChildren(h('div', {}, h('h2', {}, `남은 작업 ${shown.length}`), h('p', { class: 'sub' }, '누르면 Tasks 에서 자세히 보고 세션에 요청하거나 맡길 수 있어요.')), pick)
@@ -496,7 +513,7 @@ window.HFViews = (() => {
   const live = {
     async tick(assignId) {
       refreshUsage()
-      await Promise.all([loadProjects(), loadAssignments()])
+      await Promise.all([loadProjects(), loadAssignments(), HF.api('/api/waiting').then((d) => { st.waitInfo = { approve: (d.waiting || []).length, review: (d.reviews || []).length, fail: (d.failures || []).length } }).catch(() => {})])
       let g
       try { g = await HF.api('/api/live') } catch { return }
       st.graph = g
@@ -2204,6 +2221,8 @@ ${parts.join('\n')}
     const by = Object.fromEntries(COLS.map((c) => [c.k, []]))
     for (const t of shown) by[t.col]?.push(t)
     const daysText = bst.days === 1 ? '오늘' : `최근 ${bst.days}일`
+    const tsum = $('tasks-sum')
+    if (tsum) tsum.textContent = COLS.filter((c) => c.k !== 'done').map((c) => `${c.name} ${by[c.k].length}`).join(' · ') + ` · ${daysText} 끝남 ${by.done.length}`
     $('board').replaceChildren(...COLS.map((c) => {
       const list = by[c.k]
       const cut2 = c.k === 'done' ? list.slice(0, DONE_MAX) : list
