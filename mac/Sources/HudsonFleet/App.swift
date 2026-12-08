@@ -80,6 +80,7 @@ struct Root: View {
         }
         .onAppear {
             wb.store = store
+            store.visibleSessions = { [weak wb] in wb?.visibleSessionIds ?? [] }
             wb.applyTheme()
             installKeys(wb)
             store.connect()
@@ -112,8 +113,10 @@ struct Root: View {
                     let xy = c.split(separator: ",").compactMap { Double($0) }
                     guard xy.count == 2 else { return }
                     let pt = NSPoint(x: xy[0], y: w.frame.height - xy[1])
-                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                        if let e = NSEvent.mouseEvent(with: type, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { w.sendEvent(e) }
+                    // 사람처럼: 누르고 0.08초 뒤에 뗀다 (큐로 보내 앱이 실제 입력처럼 받게)
+                    if let e = NSEvent.mouseEvent(with: .leftMouseDown, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { NSApp.postEvent(e, atStart: false) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        if let e = NSEvent.mouseEvent(with: .leftMouseUp, location: pt, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0) { NSApp.postEvent(e, atStart: false) }
                     }
                 }
             }

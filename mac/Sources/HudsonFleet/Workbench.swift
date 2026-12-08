@@ -197,6 +197,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     }
 
     func openSession(_ sid: String, title: String? = nil, side: Bool = false) {
+        store?.markSeen([sid])
         let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
         put(WTab(id: "session:\(sid)", kind: .session(sid), title: name), side: side)
     }
@@ -260,6 +261,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func splitActive() { if let a = active, groups[focused].tabs.count > 1 || groups.count == 1 { split(a, from: focused) } }
 
     func tab(_ id: String) -> WTab? { tabs.first { $0.id == id } }
+    /// 칸마다 보이고 있는 세션 탭의 세션
+    var visibleSessionIds: [String] { groups.compactMap { g in g.active.flatMap { $0.hasPrefix("session:") ? String($0.dropFirst(8)) : nil } } }
     /// 탭 안을 눌렀을 때 그 탭의 칸으로 초점
     func focusTab(_ id: String) { if let gi = group(of: id), gi != focused { focused = gi; save() } }
 
@@ -948,11 +951,12 @@ struct BottomPanel: View {
     @EnvironmentObject var wb: WB
 
     var body: some View {
+        let n = store.waiting.count + store.waitOthers.count
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text("나를 기다리는 일").font(.system(size: 12.5, weight: .semibold))
-                if !store.waiting.isEmpty {
-                    Text("\(store.waiting.count)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                if n > 0 {
+                    Text("\(n)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
                         .padding(.horizontal, 6).background(Color(red: 0.76, green: 0.25, blue: 0.05), in: Capsule())
                 }
                 Spacer()
@@ -961,9 +965,21 @@ struct BottomPanel: View {
             .padding(.horizontal, 14).frame(height: 32)
             Divider()
             ScrollView {
-                if store.waiting.isEmpty { Text("없어요").foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity, alignment: .leading) }
+                if n == 0 { Text("없어요").foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity, alignment: .leading) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 8)], spacing: 8) {
                     ForEach(store.waiting) { w in card(w) }
+                    ForEach(store.waitOthers) { it in
+                        WaitCard(accent: false, open: { wb.openWeb(it.hash) }) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Circle().fill(Color.hfOrange).frame(width: 8, height: 8)
+                                    Text(it.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                                }
+                                Text(it.sub).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        .help("눌러서 열기")
+                    }
                 }
                 .padding(10)
             }
@@ -972,21 +988,21 @@ struct BottomPanel: View {
     }
 
     func card(_ w: WaitSession) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(w.menu != nil ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
-                Text(w.menu != nil ? (w.menu?.question ?? "허락·답을 기다려요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-                Spacer()
-                Button("열기") { wb.openSession(w.sid, title: w.title) }.controlSize(.small)
+        // 카드 어디를 눌러도 그 세션을 연다 (메뉴 답 단추는 그 자리에서 답한다)
+        WaitCard(accent: w.menu != nil, open: { store.markSeen([w.sid]); wb.openSession(w.sid, title: w.title) }, content: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Circle().fill(w.menu != nil || w.group == "wait" ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
+                    Text(w.menu != nil ? (w.menu?.question ?? "허락·답을 기다려요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                }
+                Text(w.title ?? String(w.sid.prefix(8))).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
-            Text(w.title ?? String(w.sid.prefix(8))).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+        }, extra: {
             if let m = w.menu, let opts = m.options, !opts.isEmpty {
                 FlowButtons(options: opts.map(\.label), busy: wb.answering == w.sid) { i in answer(w, m, i) }
             }
-        }
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(alignment: .leading) { if w.menu != nil { Rectangle().fill(Color.hfOrange).frame(width: 3).clipShape(RoundedRectangle(cornerRadius: 2)) } }
+        })
+        .help("눌러서 세션 열기")
     }
 
     func answer(_ w: WaitSession, _ m: WaitMenu, _ i: Int) {
@@ -996,6 +1012,41 @@ struct BottomPanel: View {
             wb.answering = nil
             await store.fast()
         }
+    }
+}
+
+/// 기다리는 일 카드 한 장: 카드 바탕이 통째로 단추다 (글자는 누름을 바탕으로 넘기고, 답 단추만 따로 받는다)
+struct WaitCard<Content: View, Extra: View>: View {
+    let accent: Bool
+    let open: () -> Void
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder var extra: () -> Extra
+
+    var body: some View {
+        HoverBox { hover in
+            VStack(alignment: .leading, spacing: 8) {
+                content().allowsHitTesting(false)
+                extra()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background {
+                Button(action: open) {
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(hover ? 0.05 : 0)))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(hover ? 0.18 : 0.08)))
+                }
+                .buttonStyle(.plain)
+            }
+            .overlay(alignment: .leading) { if accent { Rectangle().fill(Color.hfOrange).frame(width: 3).clipShape(RoundedRectangle(cornerRadius: 2)).allowsHitTesting(false) } }
+            .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+        }
+    }
+}
+extension WaitCard where Extra == EmptyView {
+    init(accent: Bool, open: @escaping () -> Void, @ViewBuilder content: @escaping () -> Content) {
+        self.init(accent: accent, open: open, content: content, extra: { EmptyView() })
     }
 }
 
@@ -1029,8 +1080,8 @@ struct StatusBar: View {
             Spacer()
             let subs = store.sessions.filter { $0.isLive && ($0.helper_of?.auto ?? false) }.count
             if subs > 0 { Text("하위 세션 \(subs)") }
-            if !store.waiting.isEmpty {
-                Button { wb.showPanel = true; wb.save() } label: { HStack(spacing: 5) { Circle().fill(Color.hfOrange).frame(width: 7, height: 7); Text("기다리는 일 \(store.waiting.count)") } }
+            if !store.waiting.isEmpty || !store.waitOthers.isEmpty {
+                Button { wb.showPanel = true; wb.save() } label: { HStack(spacing: 5) { Circle().fill(Color.hfOrange).frame(width: 7, height: 7); Text("기다리는 일 \(store.waiting.count + store.waitOthers.count)") } }
                     .buttonStyle(.plain).foregroundStyle(Color(red: 1, green: 0.7, blue: 0.54))
             }
             Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 밝게 → 어둡게 → 시스템")

@@ -37,6 +37,8 @@ struct WaitSession: Decodable, Identifiable, Hashable {
     var id: String { sid }
 }
 struct Waiting: Decodable { let sessions: [WaitSession]? }
+/// 세션 말고 기다리는 일: 워크플로우 승인 · 맡긴 일 확인 · 예약·연계 실행 실패 (누르면 그 화면을 연다)
+struct WaitItem: Identifiable, Hashable { let id: String; let title: String; let sub: String; let hash: String }
 
 struct Limit: Decodable, Hashable { let label: String; let used: Double; let resets: String?; let resets_at: Double? }
 struct AgentUsage: Decodable, Hashable { let limits: [Limit]?; let plan: String? }
@@ -64,6 +66,13 @@ final class Store: ObservableObject {
     @Published var error: String?
     @Published var sessions: [Session] = []
     @Published var waiting: [WaitSession] = []
+    @Published var waitOthers: [WaitItem] = []
+    /// 이 앱에서 본 세션 (세션 → 본 때). 일을 마친 뒤 이미 본 세션은 기다리는 일에서 뺀다 (웹 화면과 같은 규칙)
+    private var seen: [String: Double] = (pref("hf.seen") as? [String: Double]) ?? [:]
+    private var lastSeenSave = 0.0
+    private var rawWaiting: [WaitSession] = []
+    /// 지금 보이는 세션 탭들 (앱이 앞에 있을 때 본 것으로 친다)
+    var visibleSessions: () -> [String] = { [] }
     @Published var usage: Usage?
     @Published var version = ""
     @Published var projects: [Project] = []
@@ -113,10 +122,15 @@ final class Store: ObservableObject {
                 reviving = false
             }
         }
-        if let w = try? await s.get("/api/waiting", as: Waiting.self) {
-            let now = Date().timeIntervalSince1970
-            let list = (w.sessions ?? []).filter { $0.group == "wait" || ($0.group == "idle" && now - ($0.since ?? 0) < 12 * 3600) }
-            if list != waiting { waiting = list }
+        if NSApp.isActive { markSeen(visibleSessions()) }
+        if let data = try? await s.raw("/api/waiting"), let w = try? JSONDecoder().decode(Waiting.self, from: data) {
+            rawWaiting = w.sessions ?? []
+            // 시험: HF_FAKE_WAIT="sid:제목" 이면 일을 마친 세션 하나를 더한다
+            if let f = ProcessInfo.processInfo.environment["HF_FAKE_WAIT"], let fake = try? JSONDecoder().decode(WaitSession.self, from: Data("{\"sid\":\"\(f.split(separator: ":")[0])\",\"title\":\"\(f.split(separator: ":").dropFirst().joined())\",\"group\":\"idle\",\"since\":\(Date().timeIntervalSince1970 - 60)}".utf8)) { rawWaiting.append(fake) }
+            refilter()
+            let others = Self.otherItems(data)
+            if others != waitOthers { waitOthers = others }
+            let list = waiting
             // Dock 아이콘: 답을 기다리는 세션 수
             let n = list.filter { $0.group == "wait" }.count
             let label = n > 0 ? "\(n)" : nil
@@ -137,6 +151,48 @@ final class Store: ObservableObject {
     }
 
     func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } }
+
+    /// 세션을 본 것으로 (탭을 열었을 때, 앱이 앞에 있는 동안 보이는 세션 탭)
+    func markSeen(_ sids: [String]) {
+        guard !sids.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        var changed = false
+        for sid in sids where now - (seen[sid] ?? 0) > 5 { seen[sid] = now; changed = true }
+        guard changed else { return }
+        refilter()
+        if now - lastSeenSave > 20 || sids.count == 1 {
+            seen = seen.filter { now - $0.value < 2 * 86400 }
+            prefs.set(seen, forKey: "hf.seen")
+            lastSeenSave = now
+        }
+    }
+
+    /// 기다리는 세션: 답을 기다리면 늘, 일을 마쳤으면 그 뒤로 이 앱에서 아직 안 봤을 때만 (12시간 안)
+    private func refilter() {
+        let now = Date().timeIntervalSince1970
+        let list = rawWaiting
+            .filter { $0.group == "wait" || ($0.group == "idle" && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
+            .sorted { ($0.group == "wait" ? 0 : 1, -($0.since ?? 0)) < ($1.group == "wait" ? 0 : 1, -($1.since ?? 0)) }
+        if list != waiting { waiting = list }
+    }
+
+    static func otherItems(_ data: Data) -> [WaitItem] {
+        guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        func str(_ v: Any?) -> String { if let s = v as? String { return s }; if let n = v as? NSNumber { return n.stringValue }; return "" }
+        var out: [WaitItem] = []
+        for a in d["reviews"] as? [[String: Any]] ?? [] {
+            let qs = (try? JSONSerialization.jsonObject(with: Data(str(a["questions"]).utf8)) as? [Any])?.count ?? 0
+            out.append(WaitItem(id: "r\(str(a["id"]))", title: qs > 0 ? "맡긴 일이 답을 기다려요" : "맡긴 일 확인", sub: str(a["text"]), hash: "#assign-\(str(a["id"]))"))
+        }
+        for f in d["failures"] as? [[String: Any]] ?? [] {
+            out.append(WaitItem(id: "f\(str(f["id"]))", title: "\(str(f["trigger_label"]) == "예약" ? "예약" : "연계") 실행 \(str(f["status"]) == "stopped" ? "멈춤" : "실패")", sub: str(f["flow_name"]), hash: "#flow-\(str(f["id"]))"))
+        }
+        for w in d["waiting"] as? [[String: Any]] ?? [] {
+            let m = str(w["message"])
+            out.append(WaitItem(id: "w\(str(w["flow_run_id"]))", title: str(w["flow_name"]), sub: m.isEmpty ? "승인" : m, hash: "#flow-\(str(w["flow_run_id"]))"))
+        }
+        return out
+    }
 
     /// 열린 세션을 나무 차례로: (세션, 깊이). 하위·도우미는 부탁한 세션 바로 아래에
     func liveTree() -> [(Session, Int)] {

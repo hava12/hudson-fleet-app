@@ -89,6 +89,12 @@ final class Server: @unchecked Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    func raw(_ path: String, timeout: TimeInterval = 20) async throws -> Data {
+        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout))
+        try check(resp, data)
+        return data
+    }
+
     @discardableResult
     func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60) async throws -> [String: Any] {
         let (data, resp) = try await URLSession.shared.data(for: request(path, method: "POST", body: body, timeout: timeout))
