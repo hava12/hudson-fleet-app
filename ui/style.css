@@ -36,6 +36,7 @@
   /* 에이전트 색: 테두리 선에만 쓴다 (바탕을 칠하지 않는다. 진한 주황 점 = 나를 기다림 과 헷갈리지 않게) */
   --ag-claude: #d97757;
   --ag-codex: #10a37f;
+  --ag-agy: #4285f4;
 }
 * { box-sizing: border-box; min-width: 0; }
 [hidden] { display: none !important; }
@@ -756,6 +757,7 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .pset-list { display: flex; flex-direction: column; gap: 6px; max-height: 55vh; overflow: auto; }
 .pset-row { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-left: 3px solid var(--ag-claude); border-radius: 10px; background: #fff; }
 .pset-row.ag-codex { border-left-color: var(--ag-codex); }
+.pset-row.ag-agy { border-left-color: var(--ag-agy); }
 .pset-row .grow { flex: 1; min-width: 0; }
 .pset-row .sub { font-size: 12.5px; overflow-wrap: anywhere; }
 .sfrow .spreset { flex: none; }
@@ -849,10 +851,13 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .sitem.ag-codex { box-shadow: inset 0 0 0 1.5px rgba(16, 163, 127, .65); }
 .sitem.ag-claude.sel { box-shadow: inset 0 0 0 2.5px var(--ag-claude); }
 .sitem.ag-codex.sel { box-shadow: inset 0 0 0 2.5px var(--ag-codex); }
+.sitem.ag-agy { box-shadow: inset 0 0 0 1.5px rgba(66, 133, 244, .65); }
+.sitem.ag-agy.sel { box-shadow: inset 0 0 0 2.5px var(--ag-agy); }
 .sitem { margin-bottom: 4px; }
 .spane.drop { box-shadow: 0 0 0 2px var(--blue), 0 0 0 6px rgba(31, 94, 255, .25); }
 .scard.ag-claude { border: 2px solid rgba(217, 119, 87, .7); }
 .scard.ag-codex { border: 2px solid var(--ag-codex); }
+.scard.ag-agy { border: 2px solid var(--ag-agy); }
 .scard.g-wait { border: 2px solid var(--orange); }
 .agchip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 500; color: var(--ink2); border: 1px solid var(--c-line); white-space: nowrap; }
 .agchip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; }
@@ -861,6 +866,8 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .agchip.ag-claude::before { background: var(--ag-claude); }
 .agchip.ag-codex { border-color: rgba(16, 163, 127, .6); }
 .agchip.ag-codex::before { background: var(--ag-codex); }
+.agchip.ag-agy { border-color: rgba(66, 133, 244, .6); }
+.agchip.ag-agy::before { background: var(--ag-agy); }
 
 /* 도우미: 연결한 도우미와 부탁 카드 (세션 위쪽) */
 .shelp { display: flex; flex-direction: column; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: #fbfbfc; }
@@ -929,6 +936,8 @@ body.sfocus[data-view="sessions"] .chead { padding: 8px 14px; }
 .stag.ag-claude::before { background: var(--ag-claude); }
 .stag.ag-codex { border-color: rgba(16, 163, 127, .6); }
 .stag.ag-codex::before { background: var(--ag-codex); }
+.stag.ag-agy { border-color: rgba(66, 133, 244, .6); }
+.stag.ag-agy::before { background: var(--ag-agy); }
 .stag.ag-shell { border-color: #c4c8cd; }
 .stag.ag-shell::before { background: #8d9299; }
 /* 앱 밖의 터미널에서 열린 세션 (세션 목록) */

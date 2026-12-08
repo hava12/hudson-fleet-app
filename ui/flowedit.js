@@ -29,7 +29,7 @@ window.HFEdit = (() => {
     const suggest = folders.map((f) => ({ value: tilde(f, home) }))
     // 부를 세션: 열린 세션과 대화 기록이 남은 최근 세션 (Job 은 Claude Code 로 돌아서 Codex 세션은 뺀다)
     let sessions = []
-    try { sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.kind !== 'auto') } catch { /* 목록 없이 */ }
+    try { sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.agent !== 'agy' && x.kind !== 'auto') } catch { /* 목록 없이 */ }
     // 새로 시작할 때 모델·effort: Claude Code 에이전트의 목록 (없으면 기본 목록)
     let claude = null
     try { claude = (await api('/api/agents')).find((a) => a.id === 'claude') } catch { /* 기본 목록 */ }
@@ -177,7 +177,7 @@ window.HFEdit = (() => {
     try { ed.jobs = (await api('/api/jobs')).jobs.map((x) => x.job) } catch { /* 그대로 */ }
     try { ed.flows = (await api("/api/flows")).flows.map((x) => ({ id: x.flow.id, name: x.flow.name, after: x.flow.after })) } catch { /* 그대로 */ }
     // 단계에서 부를 세션 (Codex 세션은 빼고) 과 새로 시작할 때 고를 모델·effort
-    try { ed.sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.kind !== 'auto') } catch { /* 그대로 */ }
+    try { ed.sessions = (await api('/api/sessions')).filter((x) => x.agent !== 'codex' && x.agent !== 'agy' && x.kind !== 'auto') } catch { /* 그대로 */ }
     try { ed.claude = (await api('/api/agents')).find((a) => a.id === 'claude') || null } catch { /* 기본 목록 */ }
   }
 

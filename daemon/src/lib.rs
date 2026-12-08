@@ -1204,6 +1204,21 @@ async fn waiting(State(st): S) -> Json<Value> {
                     }
                     Some(v)
                 }))
+                .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy").filter_map(|t| {
+                    let sid = t.sid.clone()?;
+                    let group = screen_group(&st, &t, "idle");
+                    if group == "work" {
+                        return None;
+                    }
+                    let since = t.thread.as_deref().and_then(fleet_core::agy::updated_at).unwrap_or(t.started_at);
+                    let mut v = json!({ "sid": sid, "title": agy_title(&st, &sid, &t), "group": group, "since": since, "agent": "agy" });
+                    if group == "wait"
+                        && let Some(m) = fleet_core::menu::parse(&st.terms.screen_text(&t.id))
+                    {
+                        v["menu"] = json!(m);
+                    }
+                    Some(v)
+                }))
                 .collect::<Vec<Value>>()
         })
         .await
@@ -1316,7 +1331,11 @@ fn menu_on_screen(screen: &str) -> bool {
     // Claude Code: "Enter to select · Esc to cancel", Codex: "Press enter to confirm or esc to cancel", Codex 폴더 믿기: "enter continue · esc back"
     bottom.iter().any(|l| {
         let l = l.to_lowercase();
-        ["enter to select", "enter to confirm", "esc to cancel", "to navigate", "enter continue"].iter().any(|k| l.contains(k))
+        // Antigravity(agy) 의 맨 아래 상태 줄 "esc to cancel      auto · Gemini …" 은 일하는 중에도 떠서 메뉴가 아니다
+        if l.trim_start().starts_with("esc to cancel") && l.contains("   ") {
+            return false;
+        }
+        ["enter to select", "enter to confirm", "esc to cancel", "to navigate", "↑/↓ navigate", "enter continue"].iter().any(|k| l.contains(k))
     })
 }
 
@@ -1342,7 +1361,7 @@ fn screen_group(st: &AppState, t: &TermInfo, base: &'static str) -> &'static str
     let screen = st.terms.screen_text(&t.id);
     if menu_on_screen(&screen) {
         "wait"
-    } else if t.agent == "codex" && busy_on_screen(&screen) {
+    } else if (t.agent == "codex" && busy_on_screen(&screen)) || (t.agent == "agy" && fleet_core::agy::busy_on_screen(&screen)) {
         "work"
     } else {
         "idle"
@@ -1375,7 +1394,7 @@ fn codex_mcp_args(st: &AppState, sid: &str) -> Vec<String> {
 
 /// 앱 터미널 세션의 칸 (화면 포함): Claude Code 는 Claude Code 가 알려 준 상태, Codex 는 화면으로
 fn term_group(st: &AppState, t: &TermInfo) -> &'static str {
-    let base = if t.agent == "codex" {
+    let base = if t.agent == "codex" || t.agent == "agy" {
         "idle"
     } else {
         let a = live_agents(&st.live).into_iter().find(|a| a["pid"].as_i64() == Some(i64::from(t.pid)));
@@ -1389,6 +1408,9 @@ fn term_group(st: &AppState, t: &TermInfo) -> &'static str {
 fn session_title(st: &AppState, sid: &str) -> String {
     if let Some(t) = st.terms.by_sid(sid).filter(|t| t.alive && t.agent == "codex") {
         return codex_title(st, sid, &t);
+    }
+    if let Some(t) = st.terms.by_sid(sid).filter(|t| t.alive && t.agent == "agy") {
+        return agy_title(st, sid, &t);
     }
     st.db.my_title(sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(sid))
 }
@@ -1417,6 +1439,9 @@ fn codex_thread(st: &AppState, t: &TermInfo) -> Option<String> {
 
 /// 5초마다: 살아 있는 Codex 터미널의 대화와 그 정보(이름·모델)를 읽어 둔다
 fn refresh_codex(st: &AppState) {
+    for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy") {
+        agy_thread(st, &t);
+    }
     let terms: Vec<TermInfo> = st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").collect();
     if terms.is_empty() {
         return;
@@ -1427,6 +1452,58 @@ fn refresh_codex(st: &AppState) {
             st.codex.info(&program, &th);
         }
     }
+}
+
+/// 앱 터미널의 Antigravity(agy) 가 지금 쓰는 대화 (presence/<id>.lock 을 잡은 것). 바뀌면 터미널 기록에도 적는다
+fn agy_thread(st: &AppState, t: &TermInfo) -> Option<String> {
+    match fleet_core::agy::conversation_of(t.pid) {
+        Some(th) => {
+            if t.thread.as_deref() != Some(th.as_str()) {
+                st.terms.set_thread(&t.id, &th);
+            }
+            Some(th)
+        }
+        None => t.thread.clone(),
+    }
+}
+
+/// Antigravity 터미널의 제목: 사람이 붙인 이름 → agy 가 붙인 대화 이름 → "Antigravity · 폴더"
+fn agy_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
+    st.db
+        .my_title(sid)
+        .filter(|x| !x.is_empty())
+        .or_else(|| t.thread.as_deref().and_then(fleet_core::agy::title).map(|n| fleet_core::records::cut(&n, 80)))
+        .filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| format!("Antigravity · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or("")))
+}
+
+/// Antigravity 모델 이름 (`agy models` 의 이름, 모르면 id)
+fn agy_model_name(model: &str) -> Value {
+    which("agy").map(|p| fleet_core::agy::models(&p)).unwrap_or_default().into_iter().find(|x| x["id"] == model).map(|x| x["name"].clone()).unwrap_or_else(|| json!(model))
+}
+
+/// 터미널을 띄울 때 넘긴 --model 값 (이어 열 인자에 적어 둔 것)
+fn agy_model_of(st: &AppState, t: &TermInfo) -> Option<String> {
+    let k = st.terms.keep_of(&t.id)?;
+    k.extra.iter().position(|a| a == "--model").and_then(|i| k.extra.get(i + 1).cloned())
+}
+
+/// Antigravity 터미널 세션 보기: 대화 기록은 아직 읽지 않고 터미널만 (칸·제목·모델)
+fn agy_activity(st: &AppState, t: &TermInfo, sid: &str) -> Value {
+    let thread = agy_thread(st, t);
+    let group = screen_group(st, t, "idle");
+    let model = agy_model_of(st, t);
+    json!({
+        "sid": sid, "live": true,
+        "status": match group { "wait" => "waiting", "work" => "busy", _ => "idle" },
+        "group": group, "term": t.id, "agent": "agy",
+        "bg_id": null, "app": TERM_APP, "kind": "interactive",
+        "cwd": t.folder, "folder": t.folder,
+        "title": agy_title(st, sid, t),
+        "model": model, "model_name": model.as_deref().map(agy_model_name), "effort": null,
+        "thread": thread,
+        "events": [],
+    })
 }
 
 /// Codex 터미널의 제목: 사람이 붙인 이름 → 도우미면 "<역할> 도우미" → Codex 가 붙인 대화 이름 → "Codex · 폴더"
@@ -1563,6 +1640,28 @@ fn restore_terms(st: &AppState) {
                     eprintln!("앱 터미널 다시 엶 (Codex): {} → {id}", k.folder)
                 }
                 Err(e) => eprintln!("Codex 를 다시 열지 못함 {}: {e}", k.folder),
+            }
+            continue;
+        }
+        if k.agent == "agy" {
+            // Antigravity: 적어 둔 대화로 (`agy --conversation <id>`), 아직 한 마디도 안 했으면 새로
+            let Some(agy) = which("agy") else { continue };
+            if st.terms.by_sid(&k.sid).is_some_and(|t| t.alive) {
+                st.terms.release(&k.sid);
+                continue;
+            }
+            let mut args = match &k.thread {
+                Some(th) => vec!["--conversation".to_string(), th.clone()],
+                None => Vec::new(),
+            };
+            args.extend(k.extra.iter().cloned());
+            let r = st.terms.start(TermStart { folder: &k.folder, program: &agy, args: &args, title: "Antigravity", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "agy" });
+            match r {
+                Ok(id) => {
+                    st.terms.release(&k.sid);
+                    eprintln!("앱 터미널 다시 엶 (Antigravity): {} → {id}", k.folder)
+                }
+                Err(e) => eprintln!("Antigravity 를 다시 열지 못함 {}: {e}", k.folder),
             }
             continue;
         }
@@ -1781,6 +1880,11 @@ async fn agents_list(State(st): S) -> Json<Value> {
     let claude = st.runner.claude_bin().to_string();
     let codex_ok = which("codex").is_some();
     let codex_models = if codex_ok { blocking(codex_models).await } else { Vec::new() };
+    let agy = which("agy");
+    let agy_models = match agy.clone() {
+        Some(p) => blocking(move || fleet_core::agy::models(&p)).await,
+        None => Vec::new(),
+    };
     Json(json!([
         {
             "id": "claude", "name": "Claude Code", "ok": true, "path": claude,
@@ -1794,6 +1898,14 @@ async fn agents_list(State(st): S) -> Json<Value> {
             "id": "codex", "name": "Codex", "ok": codex_ok, "path": which("codex"), "install": "brew install codex",
             "models": codex_models,
             "efforts": ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+            "id": "agy", "name": "Antigravity", "ok": agy.is_some(), "path": agy,
+            "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            // 모델 이름에 생각 깊이가 들어 있어(High·Low …) effort 는 따로 고르지 않는다
+            "models": agy_models,
+            "efforts": [],
+            "modes": fleet_core::preset::AGY_MODES,
         },
     ]))
 }
@@ -1922,6 +2034,9 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
             if let Some(t) = term.as_ref().filter(|t| t.agent == "codex") {
                 return codex_activity(&st, t, &q.sid, q.max.unwrap_or(40).clamp(1, 300));
             }
+            if let Some(t) = term.as_ref().filter(|t| t.agent == "agy") {
+                return agy_activity(&st, t, &q.sid);
+            }
             // 셸 터미널: 대화 기록 없이 터미널만 (셸 안에서 실행한 Claude 는 아래에서 Claude 대화와 그 터미널로)
             if let Some(t) = term.as_ref().filter(|t| t.agent == "shell" && t.sid.as_deref() == Some(q.sid.as_str())) {
                 return json!({
@@ -2019,6 +2134,8 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     shell_title(&st, &sid, &t)
                 } else if t.agent == "codex" {
                     codex_title(&st, &sid, &t)
+                } else if t.agent == "agy" {
+                    agy_title(&st, &sid, &t)
                 } else {
                     let title = st.db.my_title(&sid).filter(|t| !t.is_empty()).unwrap_or_else(|| st.live.title_of(&sid));
                     if title.is_empty() { a.and_then(|a| a["name"].as_str()).filter(|n| !n.is_empty()).unwrap_or("새 터미널 세션").to_string() } else { title }
@@ -2032,6 +2149,9 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     let info = t.thread.as_deref().and_then(|th| st.codex.cached(th)).unwrap_or(Value::Null);
                     let name = info["model"].as_str().and_then(|m| codex_models().into_iter().find(|x| x["id"] == m)).map(|x| x["name"].clone());
                     (info["model"].clone(), name.unwrap_or(Value::Null), info["reasoningEffort"].clone())
+                } else if t.agent == "agy" {
+                    let m = agy_model_of(&st, &t);
+                    (json!(m), m.as_deref().map(agy_model_name).unwrap_or(Value::Null), Value::Null)
                 } else {
                     let m = st.live.model_of(&sid).unwrap_or(Value::Null);
                     (m["model"].clone(), Value::Null, m["effort"].clone())
@@ -2082,7 +2202,7 @@ async fn sessions_list(State(st): S) -> Json<Value> {
             for x in out.iter_mut() {
                 let sid = x["sid"].as_str().unwrap_or("").to_string();
                 // 지금 도는 서브에이전트 (열린 Claude Code 세션만)
-                if x["live"] == true && x["agent"] != "codex" && x["agent"] != "shell" {
+                if x["live"] == true && x["agent"] != "codex" && x["agent"] != "agy" && x["agent"] != "shell" {
                     let subs = st.live.running_subagents(&sid);
                     if !subs.is_empty() {
                         x["subagents"] = json!(subs);
@@ -2368,9 +2488,55 @@ fn open_shell(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     Ok(json!({ "id": id, "sid": sid }))
 }
 
+/// 앱 터미널에서 Antigravity 띄우기: 폴더에서 `agy [--model 모델] [--mode 권한] [-i 첫 마디]`.
+/// 앱이 다시 켜지면 그 터미널이 쓰던 대화로 이어 연다 (`agy --conversation <대화 id>`)
+fn open_agy(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
+    let agy = which("agy").ok_or("Antigravity(agy) 가 없어요. 터미널에서 curl -fsSL https://antigravity.google/cli/install.sh | bash 로 설치해요")?;
+    if b.resume.as_deref().is_some_and(|r| !r.trim().is_empty()) {
+        return Err("끝난 Antigravity 세션을 이어 열기는 아직 못 해요".into());
+    }
+    let f = b.folder.as_deref().map(str::trim).unwrap_or("");
+    if f.is_empty() {
+        return Err("폴더를 골라 주세요".into());
+    }
+    let p = expand(f);
+    if !p.is_dir() {
+        return Err(format!("폴더가 없어요: {f}"));
+    }
+    let folder = p.to_string_lossy().into_owned();
+    let mut extra = Vec::new();
+    if let Some(m) = b.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        if m.starts_with('-') || m.contains(char::is_whitespace) {
+            return Err(format!("모델 이름 \"{m}\" 은 쓸 수 없어요"));
+        }
+        extra.extend(["--model".to_string(), m.to_string()]);
+    }
+    extra.extend(b.perm_args("agy")?);
+    let sid = fleet_core::host::new_sid();
+    let mut args = extra.clone();
+    if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        args.extend(["-i".to_string(), t.to_string()]);
+    }
+    let id = st.terms.start(TermStart {
+        folder: &folder,
+        program: &agy,
+        args: &args,
+        title: "Antigravity",
+        sid: Some(&sid),
+        cols: b.cols.unwrap_or(100),
+        rows: b.rows.unwrap_or(30),
+        keep: Some(TermKeep { sid: sid.clone(), folder: folder.clone(), extra, agent: "agy".into(), thread: None }),
+        agent: "agy",
+    })?;
+    Ok(json!({ "id": id, "sid": sid }))
+}
+
 fn open_term(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     if b.agent.as_deref() == Some("codex") {
         return open_codex(st, b);
+    }
+    if b.agent.as_deref() == Some("agy") {
+        return open_agy(st, b);
     }
     if b.agent.as_deref() == Some("shell") {
         return open_shell(st, b);
@@ -2799,6 +2965,14 @@ fn to_terminal(st: &AppState, id: &str, app: &str) -> Result<Value, String> {
         // Codex 대화 id 가 있으면 그 대화로, 아직 한 마디도 안 했으면 새 대화로
         if let Some(th) = info.thread.clone().or_else(|| keep.as_ref().and_then(|k| k.thread.clone())) {
             cmd.extend(["resume".to_string(), th]);
+        }
+        cmd.extend(extra);
+        (cmd, info.sid.clone().unwrap_or_default())
+    } else if info.agent == "agy" {
+        let agy = which("agy").ok_or("Antigravity(agy) 를 찾지 못했어요")?;
+        let mut cmd = vec![agy];
+        if let Some(th) = info.thread.clone().or_else(|| keep.as_ref().and_then(|k| k.thread.clone())) {
+            cmd.extend(["--conversation".to_string(), th]);
         }
         cmd.extend(extra);
         (cmd, info.sid.clone().unwrap_or_default())
@@ -3465,18 +3639,18 @@ async fn live_graph(State(st): S) -> Json<Value> {
             let agents = live_agents(&st.live);
             // Codex 앱 터미널은 Claude Code 세션 목록에 없으므로 따로 더한다 (폴더 칸과 함께)
             if let Some(nodes) = g["nodes"].as_array_mut() {
-                for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex") {
+                for t in st.terms.list().into_iter().filter(|t| t.alive && (t.agent == "codex" || t.agent == "agy")) {
                     let pkey = format!("p:{}", t.folder);
                     if !nodes.iter().any(|n| n["id"] == pkey.as_str()) {
                         let label = std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or(&t.folder).to_string();
                         nodes.push(json!({ "type": "project", "label": label, "bgId": null, "id": pkey }));
                     }
                     let sid = t.sid.clone().unwrap_or_default();
-                    let title = codex_title(&st, &sid, &t);
+                    let title = if t.agent == "agy" { agy_title(&st, &sid, &t) } else { codex_title(&st, &sid, &t) };
                     let status = match screen_group(&st, &t, "idle") { "wait" => "waiting", "work" => "busy", _ => "idle" };
                     nodes.push(json!({
                         "type": "session", "id": format!("s:{sid}"), "sessionId": t.sid, "kind": "interactive",
-                        "status": status, "cwd": t.folder, "app": TERM_APP, "title": title, "label": title, "agent": "codex",
+                        "status": status, "cwd": t.folder, "app": TERM_APP, "title": title, "label": title, "agent": t.agent,
                     }));
                 }
             }
@@ -4060,8 +4234,12 @@ async fn usage(State(st): S, axum::extract::Query(q): axum::extract::Query<Usage
             },
             None => Value::Null,
         };
+        let antigravity = match which("agy") {
+            Some(p) => fleet_core::agy::usage(&p),
+            None => Value::Null,
+        };
         let claude = claude.join().unwrap_or_else(|_| json!({ "ok": false, "note": "Claude Code 사용량을 읽지 못했어요" }));
-        let v = json!({ "claude": claude, "codex": codex, "at": fleet_core::now() });
+        let v = json!({ "claude": claude, "codex": codex, "antigravity": antigravity, "at": fleet_core::now() });
         *st.usage.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v.clone()));
         Json(v)
     })

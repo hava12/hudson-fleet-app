@@ -10,6 +10,7 @@
 //! - `records`: 작업 기록과 PARA (기존 hudson-fleet 에서 옮김)
 //! - `live`: 현황 — 지금 살아 있는 Claude Code 세션
 
+pub mod agy;
 pub mod artifact;
 pub mod assign;
 pub mod codex;

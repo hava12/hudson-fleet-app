@@ -482,18 +482,18 @@
     }
     return l
   }
-  const HEAD_KO = { 'bash command': '명령을 실행해도 될까요?', 'create file': '파일을 만들어도 될까요?', 'edit file': '파일을 고쳐도 될까요?', 'read file': '파일을 읽어도 될까요?', fetch: '웹 페이지를 열어도 될까요?', 'web fetch': '웹 페이지를 열어도 될까요?', 'web search': '웹을 찾아봐도 될까요?' }
+  const HEAD_KO = { 'bash command': '명령을 실행해도 될까요?', command: '명령을 실행해도 될까요?', 'create file': '파일을 만들어도 될까요?', 'edit file': '파일을 고쳐도 될까요?', 'read file': '파일을 읽어도 될까요?', fetch: '웹 페이지를 열어도 될까요?', 'web fetch': '웹 페이지를 열어도 될까요?', 'web search': '웹을 찾아봐도 될까요?' }
   function menuTitle(m, agent) {
-    const who = agent === 'codex' ? 'Codex' : 'Claude'
+    const who = agent === 'codex' ? 'Codex' : agent === 'agy' ? 'Antigravity' : 'Claude'
     if (m.kind === 'question') return /^review your answers/i.test(m.question) ? '고른 답을 확인해 주세요' : `${who} 가 묻고 있어요`
     if (m.kind === 'trust') return '이 폴더를 믿을지 묻고 있어요'
-    if (m.kind === 'permission') return HEAD_KO[(m.head || '').toLowerCase()] || (/run the following command/i.test(m.question) ? '명령을 실행해도 될까요?' : `${who} 가 허락을 기다려요`)
+    if (m.kind === 'permission') return HEAD_KO[(m.head || '').toLowerCase()] || (/run the following command|run this command/i.test(m.question) ? '명령을 실행해도 될까요?' : `${who} 가 허락을 기다려요`)
     return `${who} 가 고르기를 기다려요`
   }
   // x: {sid, title, agent, menu}. onDone(결과): 보낸 뒤 (다시 그리기)
   function menuCard(x, { onDone, head = true, local = false } = {}) {
     const m = x.menu
-    const agentName = x.agent === 'codex' ? 'GPT' : 'Claude'
+    const agentName = x.agent === 'codex' ? 'GPT' : x.agent === 'agy' ? 'Gemini' : 'Claude'
     const status = h('p', { class: 'mstatus', role: 'status' })
     const box = h('div', { class: `mcard k-${m.kind}`, tabindex: '0', 'aria-label': `${menuTitle(m, x.agent)}: ${x.title || ''}` })
     let busy = false
@@ -668,7 +668,7 @@
               return h('div', { class: `wait wask${on ? ' on' : ''}`, 'data-ask': x.sid, role: 'button', tabindex: '0', 'aria-label': `${menuTitle(x.menu, x.agent)}: ${x.title || ''} 에 답하기`,
                 onclick: () => openAnswer(x), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openAnswer(x) } } },
                 h('span', { class: 'wdot', 'aria-hidden': 'true' }),
-                h('span', { class: 'wgrow' }, h('b', {}, menuTitle(x.menu, x.agent)), h('span', { class: 'wsub' }, `${cut(x.title || x.sid.slice(0, 8), 30)} · ${x.agent === 'codex' ? 'GPT' : 'Claude'}`)),
+                h('span', { class: 'wgrow' }, h('b', {}, menuTitle(x.menu, x.agent)), h('span', { class: 'wsub' }, `${cut(x.title || x.sid.slice(0, 8), 30)} · ${x.agent === 'codex' ? 'GPT' : x.agent === 'agy' ? 'Gemini' : 'Claude'}`)),
                 h('span', { class: 'mtoggle' }, on ? '답하는 중' : '답하기'))
             }
             return h('a', { class: `wait${x.group === 'idle' ? ' calm' : ''}`, href: `#session-${x.sid}` },

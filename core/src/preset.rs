@@ -10,13 +10,15 @@ pub const MODES: [&str; 4] = ["auto", "acceptEdits", "plan", "bypassPermissions"
 pub const SANDBOXES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 /// Codex 승인 (-a)
 pub const APPROVALS: [&str; 2] = ["on-request", "never"];
+/// Antigravity(agy) 권한 모드 (--mode). 비우면 agy 기본
+pub const AGY_MODES: [&str; 3] = ["accept-edits", "auto", "plan"];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Preset {
     #[serde(default)]
     pub id: String,
     pub name: String,
-    /// claude · codex
+    /// claude · codex · agy (Antigravity)
     #[serde(default = "claude")]
     pub agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -136,18 +138,33 @@ fn tidy(p: &mut Preset) -> Result<(), String> {
             p.tools.clear();
             p.deny.clear();
         }
-        a => return Err(format!("에이전트 \"{a}\" 은 몰라요 (claude, codex)")),
+        "agy" => {
+            p.effort = None;
+            p.tools.clear();
+            p.deny.clear();
+            p.sandbox = None;
+            p.approval = None;
+        }
+        a => return Err(format!("에이전트 \"{a}\" 은 몰라요 (claude, codex, agy)")),
     }
     Ok(())
 }
 
 /// 권한 값 → 그 에이전트의 인자. Claude Code: --permission-mode, --allowedTools=…, --disallowedTools=…
-/// (여러 값을 받는 옵션이라 = 로 한 덩이로 넘겨 뒤의 첫 마디를 삼키지 않게). Codex: -s, -a
+/// (여러 값을 받는 옵션이라 = 로 한 덩이로 넘겨 뒤의 첫 마디를 삼키지 않게). Codex: -s, -a. Antigravity: --mode
 pub fn perm_args(agent: &str, mode: Option<&str>, tools: &[String], deny: &[String], sandbox: Option<&str>, approval: Option<&str>) -> Result<Vec<String>, String> {
     let some = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let tool_ok = |t: &str| !t.is_empty() && t.len() <= 200 && !t.contains(['\n', '\r', ',']) && !t.starts_with('-');
     let mut out = Vec::new();
     match agent {
+        "agy" => {
+            if let Some(m) = some(mode) {
+                if !AGY_MODES.contains(&m.as_str()) {
+                    return Err(format!("Antigravity 권한 모드는 {} 중 하나예요", AGY_MODES.join(", ")));
+                }
+                out.extend(["--mode".to_string(), m]);
+            }
+        }
         "codex" => {
             if let Some(s) = some(sandbox) {
                 if !SANDBOXES.contains(&s.as_str()) {

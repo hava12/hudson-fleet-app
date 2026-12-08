@@ -47,7 +47,11 @@ pub struct Menu {
 /// 메뉴 안내 줄인지 (아래쪽 몇 줄에서 찾는다)
 fn is_hint(l: &str) -> bool {
     let l = l.to_lowercase();
-    ["enter to select", "enter to confirm", "esc to cancel", "to navigate", "enter continue", "press enter"].iter().any(|k| l.contains(k))
+    // Antigravity(agy) 의 맨 아래 상태 줄 "esc to cancel      auto · Gemini …" 은 일하는 중에도 떠서 안내 줄이 아니다
+    if l.trim_start().starts_with("esc to cancel") && l.contains("   ") {
+        return false;
+    }
+    ["enter to select", "enter to confirm", "esc to cancel", "to navigate", "↑/↓ navigate", "enter continue", "press enter"].iter().any(|k| l.contains(k))
 }
 
 /// 가로줄인지 (─ 실선, ╌ 점선, ━·▔ 등)
@@ -183,7 +187,7 @@ pub fn parse(screen: &str) -> Option<Menu> {
                 marks.push(m);
                 extra.push(Vec::new());
                 col = c;
-            } else if l.trim().is_empty() || is_rule(l) {
+            } else if l.trim().is_empty() || is_rule(l) || is_hint(l) {
                 continue;
             } else if indent(l) >= col.saturating_sub(1)
                 && let Some(e) = extra.last_mut()
@@ -193,9 +197,10 @@ pub fn parse(screen: &str) -> Option<Menu> {
         }
     } else {
         // 번호 없는 보기 (폴더 믿기): 고른 표시 줄과, 그 위아래로 글 시작 칸이 같은 줄들
+        let agy = footer.contains("↑/↓ navigate");
         let m = (lo..f).rev().find(|i| {
             let t = lines[*i].trim_start();
-            (t.starts_with("❯ ") || t.starts_with("› ")) && t.chars().count() > 2
+            (t.starts_with("❯ ") || t.starts_with("› ") || (agy && t.starts_with("> "))) && t.chars().count() > 2
         })?;
         let col = indent(lines[m]) + 2;
         let sib = |i: usize| -> bool {
@@ -213,7 +218,7 @@ pub fn parse(screen: &str) -> Option<Menu> {
         top_of_options = a;
         for (k, i) in (a..=b).enumerate() {
             let t = lines[i].trim_start();
-            let label = t.trim_start_matches(['❯', '›']).trim().to_string();
+            let label = t.trim_start_matches(['❯', '›', '>']).trim().to_string();
             options.push(Opt { n: k + 1, label, desc: String::new(), kind: String::new() });
             marks.push(i == m);
             extra.push(Vec::new());
@@ -224,10 +229,18 @@ pub fn parse(screen: &str) -> Option<Menu> {
     }
     // 3. 보기 위: 위쪽 실선(─)까지, 길어야 16줄
     let mut top = top_of_options.saturating_sub(16);
+    let mut above_rule = String::new();
     for i in (top..top_of_options).rev() {
         let l = lines[i];
         if is_rule(l) && !is_dashed(l) {
             top = i + 1;
+            // agy: 실선 바로 위의 짧은 머리 줄 ("Command", "Edit file" …)
+            if let Some(h) = lines[..i].iter().rev().find(|x| !x.trim().is_empty()) {
+                let t = h.trim();
+                if t.chars().count() <= 30 && !t.starts_with(['>', '●', '❯', '⏺', '└']) && !is_rule(t) {
+                    above_rule = t.to_string();
+                }
+            }
             break;
         }
         let t = l.trim_start();
@@ -240,10 +253,25 @@ pub fn parse(screen: &str) -> Option<Menu> {
     let mut block: Vec<String> = Vec::new();
     let mut code: Vec<String> = Vec::new();
     let mut fenced = false;
+    let mut agy_code = false;
     for l in &lines[top..top_of_options] {
         if is_dashed(l) {
             fenced = !fenced;
             continue;
+        }
+        // agy 허락: "Requesting permission for:" 아래 들여 쓴 줄들이 명령·파일
+        if l.trim() == "Requesting permission for:" {
+            agy_code = true;
+            continue;
+        }
+        if agy_code {
+            if l.starts_with("  ") && !l.trim().is_empty() {
+                code.push(l.trim().to_string());
+                continue;
+            }
+            if !l.trim().is_empty() {
+                agy_code = false;
+            }
         }
         if l.trim().is_empty() || is_rule(l) {
             continue;
@@ -282,7 +310,9 @@ pub fn parse(screen: &str) -> Option<Menu> {
         "choice"
     };
     // 허락의 머리(`Bash command` 등)는 질문 위의 첫 줄. Codex 처럼 질문이 맨 위면 머리가 없다
-    if head.is_empty() && kind == "permission" && qi.is_some_and(|i| i > 0) && !block.is_empty() {
+    if head.is_empty() && kind == "permission" && !above_rule.is_empty() && footer.contains("↑/↓ navigate") {
+        head = above_rule.clone();
+    } else if head.is_empty() && kind == "permission" && qi.is_some_and(|i| i > 0) && !block.is_empty() {
         head = block.remove(0);
     }
     // 보기 아래 줄: 보기 질문은 설명, 그 밖은 넘어간 보기 글
@@ -311,6 +341,87 @@ pub fn parse(screen: &str) -> Option<Menu> {
 
 #[cfg(test)]
 mod tests {
+
+    // Antigravity CLI 1.5.25 (agy) 에서 실제로 뜬 화면
+    const AGY_PERM: &str = "\
+────────────────────────────────────────────────────────────
+> Use the shell to run exactly this command: rm nothing.txt
+
+● Ran (rm nothing.txt) (ctrl+o to expand)
+
+Command
+────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   rm nothing.txt
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'rm nothing.txt'
+  3. Yes, and always allow for commands that start with 'rm nothing.txt' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                 accept-edits · Gemini 4 Hydrogen · low
+";
+    const AGY_TRUST: &str = "\
+Accessing workspace:
+
+/private/tmp/work
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                                             Gemini 4 Hydrogen · low
+";
+    const AGY_WORKING: &str = "\
+  Antigravity CLI 1.5.25
+  Gemini 4 Hydrogen (Low)
+────────────────────────────────────────────────────────────
+> Reply with exactly the word PONG.
+⣾  Generating...
+└ Tip: Use /context to see what files are in the conversation.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                         auto · Gemini 4 Hydrogen · low
+";
+    const AGY_IDLE: &str = "\
+> Reply with exactly the word PONG.
+
+  PONG
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                       auto · Gemini 4 Hydrogen · low
+";
+
+    #[test]
+    fn reads_agy_menus() {
+        let m = parse(AGY_PERM).expect("허락 메뉴");
+        assert_eq!(m.kind, "permission");
+        assert_eq!(m.head, "Command");
+        assert_eq!(m.question, "Run this command?");
+        assert_eq!(m.code, ["rm nothing.txt"]);
+        assert_eq!(m.options.len(), 4);
+        assert_eq!(m.options[0].label, "Yes, run command");
+        assert_eq!(m.options[3].label, "No, cancel");
+        assert_eq!(m.options[3].kind, "no");
+        assert_eq!(m.selected, 0);
+        let t = parse(AGY_TRUST).expect("폴더 믿기");
+        assert_eq!(t.kind, "trust");
+        assert_eq!(t.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes, I trust this folder", "No, exit"]);
+        assert_eq!(t.question, "Do you trust the contents of this project?");
+        assert!(parse(AGY_WORKING).is_none(), "일하는 중의 '> 내 말'·'esc to cancel' 은 메뉴가 아니다");
+        assert!(parse(AGY_IDLE).is_none());
+    }
+
     use super::*;
 
     // Claude Code 2.1.333 전체 화면 모드에서 실제로 뜬 화면 (앞뒤 줄은 줄임)

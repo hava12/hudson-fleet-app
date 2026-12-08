@@ -489,6 +489,7 @@ window.HFViews = (() => {
     box.replaceChildren(
       row('Claude Code', d.claude, planName(d.claude?.plan)),
       row('Codex', d.codex, planName(d.codex?.plan)),
+      row('Antigravity', d.antigravity, null),
       h('button', { class: 'btn quiet sm ure', type: 'button', title: '지금 다시 읽기', disabled: ust.busy, onclick: () => refreshUsage(true) }, ust.busy ? '읽는 중…' : '새로 읽기'))
   }
 
@@ -1638,11 +1639,13 @@ window.HFViews = (() => {
     x?.live && x.serving ? `부탁 처리 중 (${short(x.serving.owner || '', 20)})` : null,
   ].filter(Boolean)
   // 왼쪽 세션 목록의 LLM 표시: "Claude Opus 5.5" / "Codex GPT-5.5"
-  // 세션 목록의 에이전트 표시: Claude · GPT 만 (모델 이름은 마우스를 올리면)
+  // 에이전트 이름: 긴 이름(머리 칩·안내)과 짧은 이름표(목록)
+  const AGENT = { claude: { name: 'Claude Code', tag: 'Claude' }, codex: { name: 'Codex', tag: 'GPT' }, agy: { name: 'Antigravity', tag: 'Gemini' } }
+  // 세션 목록의 에이전트 표시: Claude · GPT · Gemini 만 (모델 이름은 마우스를 올리면)
   const agentTag = (x) => {
     if (x?.agent === 'shell') return HF.h('span', { class: 'stag ag-shell', title: '셸만 연 앱 터미널 (Claude Code 없이)' }, '터미널')
-    const codex = x?.agent === 'codex'
-    return HF.h('span', { class: `stag ag-${codex ? 'codex' : 'claude'}`, title: `${codex ? 'Codex' : 'Claude Code'}${x?.model ? ` · ${modelLine(x)}` : ''}` }, codex ? 'GPT' : 'Claude')
+    const a = AGENT[x?.agent] || AGENT.claude
+    return HF.h('span', { class: `stag ag-${x?.agent in AGENT ? x.agent : 'claude'}`, title: `${a.name}${x?.model ? ` · ${modelLine(x)}` : ''}` }, a.tag)
   }
   // 앱 밖의 터미널(Ghostty·Terminal 등)에서 열린 세션: 목록에 따로 표시 (앱 터미널·앱 세션·뒤에서 도는 세션은 아님)
   const outside = (x) => !!(x?.live && !x.term && x.kind !== 'app' && x.kind !== 'background' && x.app && x.app !== '앱 터미널')
@@ -1865,6 +1868,8 @@ window.HFViews = (() => {
 
   // ── 세션 프리셋: 에이전트·모델·effort·권한을 미리 정해 두고 새 세션·Job 을 만들 때 골라 쓴다 (고를 때 값을 복사) ──
   const MODE_OPTS = [['', '기본값 (그때그때 물어봄)'], ['auto', 'auto — 위험한 것만 묻고 알아서 진행'], ['acceptEdits', 'acceptEdits — 파일 고치기는 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음'], ['bypassPermissions', 'bypassPermissions — 아무것도 묻지 않음 (위험)']]
+  const AGY_MODE_OPTS = [['', '기본값'], ['accept-edits', 'accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄'], ['auto', 'auto — 파일 고치기·안전한 명령은 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음']]
+  const modeOpts = (agent) => (agent === 'agy' ? AGY_MODE_OPTS : MODE_OPTS).map(([value, label]) => ({ value, label }))
   const SANDBOX_OPTS = [['', '기본값'], ['read-only', 'read-only — 읽기만'], ['workspace-write', 'workspace-write — 그 폴더 안에서만 쓰기'], ['danger-full-access', 'danger-full-access — 제한 없음 (위험)']]
   const APPROVAL_OPTS = [['', '기본값'], ['on-request', 'on-request — 필요할 때 물어봄'], ['never', 'never — 묻지 않음']]
   const splitTools = (t) => String(t || '').split(/[,\n]/).map((x) => x.trim()).filter(Boolean)
@@ -1873,6 +1878,7 @@ window.HFViews = (() => {
   function presetLine(p, o) {
     const perm = p.agent === 'codex'
       ? [p.sandbox && `샌드박스 ${p.sandbox}`, p.approval && `승인 ${p.approval}`]
+      : p.agent === 'agy' ? [p.mode && `권한 ${p.mode}`]
       : [p.mode && `권한 ${p.mode}`, p.tools?.length && `허용 ${short(p.tools.join(', '), 40)}`, p.deny?.length && `막음 ${short(p.deny.join(', '), 30)}`]
     return [o.ag[p.agent]?.name || p.agent, p.model ? o.modelName(p.agent, p.model) : '기본 모델', p.effort, ...perm].filter(Boolean).join(' · ')
   }
@@ -1880,7 +1886,8 @@ window.HFViews = (() => {
   async function editPreset(p, agents, intro = '', ok = '저장') {
     const o = agentOpts(agents)
     p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', ...p }
-    const perms = (f, agent) => { for (const j of [4, 5, 6]) f.show(j, agent !== 'codex'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
+    // Claude Code: 권한 모드·도구, Codex: 샌드박스·승인, Antigravity: 권한 모드만 (effort 는 모델 이름에 들어 있음)
+    const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); for (const j of [5, 6]) f.show(j, agent === 'claude'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
     let error = ''
     for (;;) {
       const r = await HF.ask({
@@ -1890,10 +1897,10 @@ window.HFViews = (() => {
         fields: [
           { label: '이름', value: p.name, placeholder: '예: 검토용 (읽기만), 빠른 수정' },
           { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: p.agent,
-            onchange: (v, f) => { f.options(2, o.modelOpts(v), ''); f.options(3, o.effortOpts(v, ''), ''); perms(f, v) } },
+            onchange: (v, f) => { f.options(2, o.modelOpts(v), ''); f.options(3, o.effortOpts(v, ''), ''); f.options(4, modeOpts(v), ''); perms(f, v) } },
           { label: '모델', options: o.modelOpts(p.agent), value: p.model || '', onchange: (v, f) => f.options(3, o.effortOpts(f.value(1), v), f.value(3)) },
           { label: 'effort', options: o.effortOpts(p.agent, p.model), value: p.effort || '' },
-          { label: '권한 모드 (Claude Code)', options: MODE_OPTS.map(([value, label]) => ({ value, label })), value: p.mode || '' },
+          { label: '권한 모드', options: modeOpts(p.agent), value: p.mode || '' },
           { label: '묻지 않고 쓸 도구 (쉼표로)', value: (p.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
           { label: '막을 도구 (쉼표로)', value: (p.deny || []).join(', '), placeholder: '예: Bash(git push:*)', note: '세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.' },
           { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
@@ -2020,7 +2027,7 @@ window.HFViews = (() => {
       }
       if (!p) return fail('프리셋을 골라 주세요')
       if (!folder) { folderIn.focus(); return fail('폴더를 골라 주세요') }
-      const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
+      const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : p.agent === 'agy' ? { mode: p.mode || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
       startBtn.disabled = true
       try {
         const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, ...perm })
@@ -2051,7 +2058,7 @@ window.HFViews = (() => {
     if (c.cmdsFor === sid && c.cmds?.commands?.length) return
     try { c.cmds = await HF.api(`/api/host/commands?sid=${encodeURIComponent(sid)}`); c.cmdsFor = sid } catch { /* 다음에 */ }
   }
-  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && d.agent !== 'codex' && (d.kind === 'app' || !d.live) }
+  function acCan(c) { const d = c.data; return !!d && d.kind !== 'auto' && d.agent !== 'codex' && d.agent !== 'agy' && (d.kind === 'app' || !d.live) }
   function updateAc(c) {
     const el = c.el
     if (!el) return
@@ -2168,14 +2175,16 @@ window.HFViews = (() => {
     const termId = d.term || null
     // Codex 도 대화 보기가 된다 (서버가 Codex 대화 기록을 같은 모양으로 준다)
     const codex = d.agent === 'codex'
+    const agy = d.agent === 'agy'
     box.classList.toggle('ag-codex', codex)
-    box.classList.toggle('ag-claude', !codex)
+    box.classList.toggle('ag-agy', agy)
+    box.classList.toggle('ag-claude', !codex && !agy)
     const where = app ? '앱 세션' : termId ? '앱 터미널에서 도는 세션' : d.kind === 'background' ? '뒤에서 도는 세션' : d.live ? `${d.app || '터미널'}에 열린 세션` : '끝난 세션'
     if (SOLO) document.title = `${short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)} — hudson-fleet`
     if (HF.changed('sess-head', [d.title, d.live, d.group, d.app, d.kind, d.folder, x.name, x.closable, d.model, d.effort, termId, d.agent, x.waiting_on, x.serving, fileCounts[sst.sid]])) {
       HF.fill(el.head,
         h('h2', {}, short(d.title || x.title || x.name || sst.sid.slice(0, 8), 60)),
-        d.agent === 'shell' ? h('span', { class: 'agchip ag-shell' }, '터미널') : h('span', { class: `agchip ag-${codex ? 'codex' : 'claude'}` }, codex ? 'Codex' : 'Claude Code'),
+        d.agent === 'shell' ? h('span', { class: 'agchip ag-shell' }, '터미널') : h('span', { class: `agchip ag-${codex ? 'codex' : agy ? 'agy' : 'claude'}` }, codex ? 'Codex' : agy ? 'Antigravity' : 'Claude Code'),
         gpill2(d.live ? (d.group === 'work' && x.waiting_on ? 'inner' : d.group) : 'closed'),
         d.live ? innerText(x).map((t) => h('span', { class: 'sub' }, t)) : null,
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
@@ -2192,7 +2201,7 @@ window.HFViews = (() => {
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId ? lookCtl() : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
-          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
+          if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : agy ? '터미널 창을 닫을 때처럼 Antigravity 를 끝내요. 대화는 Antigravity 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
@@ -2240,7 +2249,8 @@ window.HFViews = (() => {
     const asks = (hp.asks || []).filter((a) => askActive(a) || (!dismissed.has(a.id) && nowS - (a.done || a.created) < 900)).slice(0, 4)
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
     // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
-    const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && (d.live || links.length)
+    // Antigravity 는 아직 도우미 도구(MCP)를 붙이지 않아 도우미를 두지 않는다
+    const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && d.agent !== 'agy' && (d.live || links.length)
     const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
     // 걸린 시간은 글자만 바꾼다 (통째로 다시 그리면 크게 본 그림이 작아진다)
     const times = () => { for (const t of box.querySelectorAll('[data-from]')) t.textContent = mmss((Number(t.dataset.to) || Date.now() / 1000) - Number(t.dataset.from)) }
@@ -2483,7 +2493,7 @@ window.HFViews = (() => {
         const row = [...msgs.children].find((r) => r.dataset.k && r.getBoundingClientRect().bottom > top)
         if (row) anchor = { k: row.dataset.k, off: row.getBoundingClientRect().top - top }
       }
-      msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
+      msgs.replaceChildren(...(d.events.length || pend.length ? msgRows(d.events, pend, app, d.agent === 'codex' ? 'Codex' : d.agent === 'agy' ? 'Antigravity' : 'Claude') : [h('p', { class: 'sempty' }, app ? '앱 세션이 준비됐어요. 아래에 말이나 / 명령을 적어 보세요.' : d.codex_error ? `Codex 대화 기록을 읽지 못했어요: ${d.codex_error}` : '아직 대화가 없어요.')]))
       for (const x of msgs.querySelectorAll('details[data-k]')) if (x.dataset.k in open) x.open = open[x.dataset.k]
       if (stick) msgs.scrollTop = msgs.scrollHeight
       else if (anchor) {
@@ -3667,9 +3677,11 @@ window.HFViews = (() => {
     // 이 칸에 보일 것: 앱 터미널 세션은 터미널, 나머지는 대화
     const termId = x?.live && x.term ? x.term : null
     const codex = x?.agent === 'codex'
+    const agy = x?.agent === 'agy'
     const mode = !sid || !x || x.kind === 'auto' ? 'none' : termId ? 'term' : 'chat'
     p.root.classList.toggle('ag-codex', !!x && codex)
-    p.root.classList.toggle('ag-claude', !!x && !codex)
+    p.root.classList.toggle('ag-agy', !!x && agy)
+    p.root.classList.toggle('ag-claude', !!x && !codex && !agy)
     const barSig = JSON.stringify([sid, x?.title, x?.name, x?.group, x?.live, x?.kind, x?.app, x?.cwd, opts.sig, zoomed, termId, mode, x?.agent, x?.model, x?.model_name, x?.waiting_on, x?.serving, sid ? fileCounts[sid] : null])
     if (barSig !== p.barSig) {
       p.barSig = barSig
