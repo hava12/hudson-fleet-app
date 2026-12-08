@@ -61,6 +61,8 @@ The Mac app also needs Swift 6.2 or later (Xcode or the Command Line Tools: `xco
 
 Server only (Linux or development): `cargo run -p hudson-fleet -- serve`, then open http://127.0.0.1:8770.
 
+Native Mac app (beta, SwiftUI): `mac/build.sh` → `mac/build/hudson-fleet 베타.app`. It uses the server already running on 127.0.0.1:8770 (for example the one the Tauri app started) or starts the bundled one. Session tabs are native Ghostty terminals; the other screens are the web screens shown inside the window (`?embed=1`) until each is rebuilt natively.
+
 ## How it works
 
 - One Rust binary (axum) runs the server; Tauri wraps it as a Mac app. The UI is plain HTML and JavaScript embedded in the binary, with no build step.
