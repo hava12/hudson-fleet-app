@@ -73,6 +73,8 @@ async fn main() -> ExitCode {
     };
     // 이 서버를 띄운 Claude Code 세션의 표시를 지운다 (앱과 같게)
     hudson_fleet::forget_session_env();
+    // Finder·Dock 에서 연 네이티브 앱이 띄운 서버도 claude·npm 같은 명령을 찾도록 로그인 셸의 PATH 를 쓴다 (앱과 같게)
+    hudson_fleet::adopt_login_path();
     let cfg = Config { port, jobs_dir: expand(&jobs_dir), data_dir: expand(&data_dir) };
     let url = cfg.url();
     match hudson_fleet::bind(cfg, hudson_fleet::osascript_hooks()).await {

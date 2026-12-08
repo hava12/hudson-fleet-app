@@ -819,7 +819,8 @@ struct TermBanner: View {
     }
 }
 
-/// 세션 탭의 한 줄 머리줄: 이름 · 상태 · 모델 · 폴더 · 단추(이름 바꾸기·바뀐 내용·파일·도우미·더 보기) · 펼치기.
+/// 세션 탭의 한 줄 머리줄: 이름 · 상태 · 모델 · 폴더 · 단추(이름 바꾸기·바뀐 내용·파일·도우미·더 보기).
+/// 펼친 머리줄(도우미·부탁 카드)은 도우미 단추(연결이 있을 때)나 명령 팔레트로 연다.
 /// 단추는 숨은 웹 머리줄의 같은 단추를 눌러 같은 창을 띄운다
 struct SessionHeadBar: View {
     @EnvironmentObject var wb: WB
@@ -831,39 +832,36 @@ struct SessionHeadBar: View {
         let s = store.session(sid)
         HStack(spacing: 8) {
             Circle().fill(Color.agent(s?.agent)).frame(width: 7, height: 7)
-            Text(s?.label ?? "세션").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(2)
+            Text(s?.label ?? "세션").font(.system(size: 12.5, weight: .semibold)).lineLimit(1).truncationMode(.tail).layoutPriority(2).help(s?.label ?? "")
             if let g = s?.group { stateChip(s?.waiting_on != nil && g == "work" ? "inner" : g) }
             if let m = s?.model_name, !m.isEmpty { Text(m).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
             if let c = s?.cwd { Text(c.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.system(size: 11.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).help(c) }
             if s?.workspace != nil { Text("작업 공간").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor) }
             Spacer(minLength: 6)
-            if head.acts.contains("rename") { icon("pencil", "이름 바꾸기") { head.act("rename") } }
-            if head.acts.contains("diff") { icon("plus.forwardslash.minus", "바뀐 내용 — 줄 단위로 보고 메모를 달아 세션에 보내요") { head.act("diff") } }
+            // 단추: 자리가 있으면 아이콘 + 글자, 좁으면 아이콘만 (어느 쪽이든 올리면 설명)
+            ViewThatFits(in: .horizontal) {
+                actions(s, labels: true)
+                actions(s, labels: false)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.leading, 12).padding(.trailing, 8)
+        .frame(height: 30)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder func actions(_ s: Session?, labels: Bool) -> some View {
+        HStack(spacing: labels ? 2 : 0) {
+            if head.acts.contains("rename") { act("pencil", "이름 바꾸기", "이 세션의 이름 바꾸기", labels) { head.act("rename") } }
+            if head.acts.contains("diff") { act("plus.forwardslash.minus", "바뀐 내용", "이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요", labels) { head.act("diff") } }
             if head.files > 0 {
-                Button { head.act("files") } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "doc.on.doc").font(.system(size: 11))
-                        Text(head.unseen > 0 ? "\(head.unseen)" : "\(head.files)").font(.system(size: 11, weight: .semibold))
-                    }
-                    .padding(.horizontal, 7).frame(height: 22)
-                    .foregroundStyle(head.unseen > 0 ? Color.white : Color.secondary)
-                    .background(head.unseen > 0 ? Color.red.opacity(0.85) : Color.primary.opacity(0.06), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(head.unseen > 0 ? "확인하지 않은 파일 \(head.unseen)개 (전체 \(head.files)개)" : "이 세션이 만들거나 고친 파일 \(head.files)개")
+                act("doc.on.doc", "파일 \(head.files)", head.unseen > 0 ? "이 세션이 만들거나 고친 파일 \(head.files)개 (확인하지 않은 것 \(head.unseen)개)" : "이 세션이 만들거나 고친 파일 \(head.files)개", labels, short: "\(head.files)") { head.act("files") }
             }
             if head.acts.contains("helper-link") {
-                Button { if head.links > 0 || head.asks > 0 { wb.headCompact = false; wb.save() } else { head.act("helper-link") } } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "person.2").font(.system(size: 11))
-                        if head.links > 0 { Text("\(head.links)").font(.system(size: 11, weight: .semibold)) }
-                        if head.asks > 0 { Circle().fill(Color.accentColor).frame(width: 6, height: 6) }
-                    }
-                    .padding(.horizontal, 7).frame(height: 22).foregroundStyle(.secondary)
-                    .background(Color.primary.opacity(head.links > 0 ? 0.06 : 0), in: Capsule())
+                let n = head.links
+                act("person.2", n > 0 ? "도우미 \(n)" : "도우미", n > 0 ? "연결된 도우미 \(n)개\(head.asks > 0 ? " · 진행 중인 부탁 \(head.asks)개" : "") — 눌러서 머리줄을 펼쳐 봐요" : "다른 에이전트 세션을 도우미로 연결해 일을 맡겨요", labels, short: n > 0 ? "\(n)" : nil) {
+                    if n > 0 || head.asks > 0 { wb.headCompact = false; wb.save() } else { head.act("helper-link") }
                 }
-                .buttonStyle(.plain)
-                .help(head.links > 0 ? "도우미 \(head.links)개\(head.asks > 0 ? " · 진행 중인 부탁 \(head.asks)개" : "") — 눌러서 펼쳐 보기" : "도우미 연결")
             }
             Menu {
                 if head.acts.contains("helper-link") { Button("도우미 연결…") { head.act("helper-link") } }
@@ -873,19 +871,31 @@ struct SessionHeadBar: View {
                     Button("폴더 경로 복사") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) }
                 }
                 if head.acts.contains("term-close") { Divider(); Button("터미널 닫기…") { head.act("term-close") } }
-            } label: { Image(systemName: "ellipsis").font(.system(size: 12)) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(.secondary)
-                .help("더 보기")
-            icon("chevron.down", "머리줄 펼치기 (도우미·부탁까지 자세히)") { wb.headCompact = false; wb.save() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "ellipsis").font(.system(size: 11.5))
+                    if labels { Text("더 보기").font(.system(size: 11.5)) }
+                }
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(.secondary)
+            .padding(.horizontal, labels ? 6 : 4)
+            .help("밖의 터미널로 옮기기 · Finder 에서 폴더 보기 · 경로 복사 · 터미널 닫기")
         }
-        .padding(.leading, 12).padding(.trailing, 8)
-        .frame(height: 30)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .fixedSize()
     }
 
-    func icon(_ name: String, _ tip: String, _ run: @escaping () -> Void) -> some View {
-        Button(action: run) { Image(systemName: name).font(.system(size: 11.5)).frame(width: 24, height: 22).contentShape(Rectangle()) }
-            .buttonStyle(.plain).foregroundStyle(.secondary).help(tip)
+    /// 단추 하나: 아이콘 (+ 글자). short 는 아이콘만일 때 옆에 붙일 숫자
+    func act(_ icon: String, _ label: String, _ tip: String, _ labels: Bool, short: String? = nil, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 11.5))
+                if labels { Text(label).font(.system(size: 11.5)).lineLimit(1) } else if let short { Text(short).font(.system(size: 11)) }
+            }
+            .padding(.horizontal, labels ? 7 : 5).frame(height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HeadButtonStyle())
+        .help(tip)
     }
 
     @ViewBuilder func stateChip(_ g: String) -> some View {
@@ -904,6 +914,31 @@ struct SessionHeadBar: View {
         .foregroundStyle(.secondary)
         .fixedSize()
     }
+}
+
+/// 머리줄 단추: 평소엔 글자색만, 올리거나 누르면 옅은 바탕
+struct HeadButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { HeadButtonBody(configuration: configuration) }
+}
+private struct HeadButtonBody: View {
+    let configuration: ButtonStyle.Configuration
+    @Environment(\.isEnabled) private var enabled
+    var body: some View {
+        HoverBox { hover in
+            configuration.label
+                .foregroundStyle(Color.secondary)
+                .background(Color.primary.opacity(configuration.isPressed ? 0.12 : hover ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .opacity(enabled ? 1 : 0.45)
+    }
+}
+/// 마우스가 올라와 있는지 (@State 없이: 명령줄 도구만으로 빌드해 SwiftUI 의 @State 매크로를 못 쓴다)
+final class HoverModel: ObservableObject { @Published var on = false }
+struct HoverBox<Content: View>: View {
+    @StateObject private var m = HoverModel()
+    let content: (Bool) -> Content
+    init(@ViewBuilder _ content: @escaping (Bool) -> Content) { self.content = content }
+    var body: some View { content(m.on).onHover { m.on = $0 } }
 }
 
 // ── 아래 패널: 나를 기다리는 일 ──
