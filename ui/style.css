@@ -2400,3 +2400,4 @@ html.embedhead.hfcover dialog[open], html.embedhead.hfcover dialog[open] * { vis
 .ptree-row.ag-codex .ptree-dot { background: var(--ag-codex); }
 .ptree-row.ag-agy .ptree-dot { background: var(--ag-agy); }
 .ptree-row.ag-shell .ptree-dot { background: var(--k8a8a8a, #8a8a8a); }
+.tlabel.once { background: var(--kfff4e5, #fff4e5); color: var(--kb35c00, #b35c00); }

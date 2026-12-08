@@ -55,6 +55,10 @@ pub struct Preset {
     /// 하위로 불릴 때 저장소 복사본(작업 공간)에서 (보이는 세션일 때)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace: bool,
+    /// 일회성: 하위로 불려 부탁 하나를 마치면 바로 닫는다. 끄면(지속) 부탁한 세션이 끝날 때까지 남아 맥락을 이어 쓴다.
+    /// 뒤에서(background)는 늘 부탁마다 새로 돈다
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 impl Preset {

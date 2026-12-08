@@ -30,8 +30,16 @@ const ASK_TIMEOUT: i64 = 30 * 60;
 /// 띄운 도우미가 입력을 받을 때까지 길어야 (초)
 const START_TIMEOUT: i64 = 120;
 /// 계층으로 띄운 하위 세션이 할 일 없이 이만큼 쉬면 닫는다 (초). 시험은 HUDSON_FLEET_TREE_IDLE 로 줄인다
+/// 지속 하위 세션도 오래 쉬면 닫을지 (HUDSON_FLEET_TREE_IDLE 를 적었을 때만 — 시험·자원을 아끼고 싶을 때)
+fn keep_idle() -> bool {
+    std::env::var("HUDSON_FLEET_TREE_IDLE").is_ok()
+}
 fn idle_close() -> i64 {
     std::env::var("HUDSON_FLEET_TREE_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(10 * 60)
+}
+/// 일회성 하위 세션: 부탁을 마치고 이만큼 쉬면 닫는다 (마지막 답을 화면에서 볼 틈). 시험은 HUDSON_FLEET_TREE_ONCE 로 줄인다
+fn once_close() -> i64 {
+    std::env::var("HUDSON_FLEET_TREE_ONCE").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
 }
 /// 앱이 켜진 뒤 이만큼은 계층 정리를 하지 않는다 (터미널이 다시 열리는 중). 시험은 HUDSON_FLEET_TREE_GRACE 로 줄인다
 fn tree_grace() -> i64 {
@@ -690,8 +698,11 @@ pub fn tree_tick(st: &AppState) {
     let asks: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
     let live: Vec<String> = super::live_agents(&st.live).iter().filter_map(|x| x["sessionId"].as_str().map(String::from)).collect();
     let alive = |sid: &str| st.terms.by_sid(sid).is_some_and(|t| t.alive) || live.iter().any(|x| x == sid);
+    let presets = st.presets.list();
     let mut seen = lock(&st.helpers.active_at);
     for l in links {
+        // 일회성이면 부탁을 마치고 잠깐 뒤 닫고, 지속이면 부탁한 세션이 끝날 때까지 둔다 (예전 프리셋은 10분 쉬면 닫던 그대로 일회성이 아니면 지속)
+        let once = l.preset.as_deref().and_then(|id| presets.iter().find(|p| p.id == id)).is_some_and(|p| p.once);
         let child = l.sid.clone().unwrap_or_default();
         let Some(t) = st.terms.by_sid(&child).filter(|t| t.alive) else {
             seen.remove(&child);
@@ -706,7 +717,10 @@ pub fn tree_tick(st: &AppState) {
         let at = seen.entry(child.clone()).or_insert_with(now);
         if busy {
             *at = now();
-        } else if now() - *at > idle_close() {
+        } else if once && now() - *at > once_close() {
+            let _ = st.terms.close(&t.id);
+            seen.remove(&child);
+        } else if !once && keep_idle() && now() - *at > idle_close() {
             let _ = st.terms.close(&t.id);
             seen.remove(&child);
         }
@@ -766,7 +780,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 "preset_name": pr.map(|x| x.name.clone()),
                 "alive": t.is_some(), "title": title, "group": group, "agent": t.map(|t| t.agent.clone()).or_else(|| pr.map(|x| x.agent.clone())),
                 "auto": l.auto, "level": l.level, "desc": pr.map(|x| x.desc.clone()).unwrap_or_default(),
-                "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace),
+                "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace), "once": pr.is_some_and(|x| x.once),
                 "subs": pr.map(|x| x.subs.len()).unwrap_or(0),
             })
         })

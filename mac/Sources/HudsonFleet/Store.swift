@@ -58,6 +58,12 @@ struct Preset: Decodable, Identifiable, Hashable {
     let sandbox: String?
     let approval: String?
     let subs: [String]?
+    let run: String?
+    let once: Bool?
+    let workspace: Bool?
+    let desc: String?
+    /// 하위로 불릴 때: 뒤에서 · 일회성 · 지속
+    var life: String { run == "background" ? "뒤에서" : (once ?? false) ? "일회성" : "지속" }
 }
 
 @MainActor

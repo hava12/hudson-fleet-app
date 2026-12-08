@@ -2674,10 +2674,10 @@ ${parts.join('\n')}
     return [o.ag[p.agent]?.name || p.agent, p.model ? o.modelName(p.agent, p.model) : '기본 모델', p.effort, ...perm].filter(Boolean).join(' · ')
   }
 
-  const RUN_OPTS = [['', '보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요. 일 끝나고 10분 쉬면 닫혀요'], ['background', '뒤에서 — 화면 없이 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)']]
+  const RUN_OPTS = [['', '보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요'], ['background', '뒤에서 — 화면 없이 부탁마다 새로 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)']]
   async function editPreset(p, agents, intro = '', ok = '저장', all = null) {
     const o = agentOpts(agents)
-    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', subs: [], run: '', workspace: false, ...p }
+    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', subs: [], run: '', workspace: false, once: false, ...p }
     const others = (all || (await loadPresets())).filter((x) => x.id !== p.id)
     // Claude Code: 권한 모드·도구, Codex: 샌드박스·승인, Antigravity: 권한 모드만 (effort 는 모델 이름에 들어 있음)
     const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); for (const j of [5, 6]) f.show(j, agent === 'claude'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
@@ -2701,14 +2701,15 @@ ${parts.join('\n')}
           { label: '맡는 일', value: p.desc || '', placeholder: '예: 코드를 고치고 테스트까지 돌림', note: '다른 프리셋이 이 프리셋을 하위로 부를 때 보는 설명이에요. 무엇을 맡기면 좋은지 한 줄로.' },
           { label: '하위 프리셋', checks: others.map((x) => ({ value: x.id, label: x.name, note: [x.desc, x.run === 'background' ? '뒤에서' : '보이는 세션', x.workspace ? '작업 공간' : '', x.subs?.length ? `하위 ${x.subs.length}` : ''].filter(Boolean).join(' · ') })), value: p.subs || [],
             empty: '다른 프리셋이 아직 없어요. 하위로 쓸 프리셋을 먼저 만들어요.', note: '이 프리셋으로 띄운 세션이 필요할 때 이 프리셋들로 하위 세션을 띄워 일을 맡겨요 (도우미 도구 helper_ask). 하위의 하위까지 4단계.' },
-          { label: '하위로 불릴 때', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: p.run || '' },
+          { label: '하위로 불릴 때', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: p.run || '', onchange: (v, f) => { f.show(12, v !== 'background'); f.show(13, v !== 'background') } },
           { label: '하위로 불릴 때 작업 공간(저장소 복사본)에서 일하기', check: true, value: !!p.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
+          { label: '일회성 — 부탁 하나를 마치면 바로 닫기', check: true, value: !!p.once, note: '끄면 지속: 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요. 켜면 부탁마다 새 세션이 떴다가 답을 돌려주고 닫혀요.' },
         ],
-        onopen: (f) => perms(f, p.agent),
+        onopen: (f) => { perms(f, p.agent); f.show(12, p.run !== 'background'); f.show(13, p.run !== 'background') },
       })
       if (!r) return null
-      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc, subs, run, workspace] = r
-      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, subs, run, workspace }
+      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc, subs, run, workspace, once] = r
+      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, subs, run, workspace: run === 'background' ? false : workspace, once: run === 'background' ? false : once }
       try { return (await HF.api('/api/preset/save', { preset: p })).id } catch (e) { error = e.message }
     }
   }
@@ -2733,7 +2734,7 @@ ${parts.join('\n')}
       h('div', { class: 'grow' },
         h('b', {}, p.name),
         depth ? h('span', { class: 'tlabel' }, `${depth + 1}단계`) : null,
-        p.run === 'background' ? h('span', { class: 'tlabel' }, '하위로 불리면 뒤에서') : null,
+        depth ? h('span', { class: `tlabel${p.run !== 'background' && p.once ? ' once' : ''}`, title: p.run === 'background' ? '화면 없이 부탁마다 새로 돌아요' : p.once ? '부탁 하나를 마치면 닫혀요' : '부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요' }, p.run === 'background' ? '뒤에서 · 일회성' : p.once ? '일회성' : '지속') : null,
         p.workspace ? h('span', { class: 'tlabel' }, '작업 공간') : null,
         h('div', { class: 'sub' }, presetLine(p, o)),
         p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null),

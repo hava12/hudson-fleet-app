@@ -569,7 +569,7 @@ struct Explorer: View {
     }
 
     func presetRow(_ p: Preset, depth: Int) -> some View {
-        let meta = [p.model?.isEmpty == false ? p.model : nil, depth > 0 ? "\(depth + 1)단계" : nil].compactMap { $0 }.joined(separator: " · ")
+        let meta = [depth > 0 ? "\(depth + 1)단계" : nil, depth > 0 ? p.life : nil].compactMap { $0 }.joined(separator: " · ")
         return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb("#presets-edit-\(p.id)") }
             .contextMenu {
                 Button("이 프리셋으로 새 세션…") { wb.newSession(preset: p.id) }

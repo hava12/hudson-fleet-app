@@ -390,7 +390,12 @@ fn helper_list_text(v: &Value) -> String {
             };
             if l["auto"].as_bool() == Some(true) {
                 // 하위 프리셋: 맡는 일과 띄우는 방식
-                let how = if l["run"] == "background" { "뒤에서 화면 없이 돌고 답만 돌려줌" } else if l["workspace"].as_bool() == Some(true) { "보이는 세션 · 저장소 복사본에서" } else { "보이는 세션" };
+                let how = if l["run"] == "background" {
+                    "뒤에서 화면 없이 돌고 답만 돌려줌 · 부탁마다 새로 (지난 부탁을 기억 못 함)".to_string()
+                } else {
+                    let life = if l["once"].as_bool() == Some(true) { "일회성: 부탁 하나를 마치면 닫힘, 다음 부탁은 새 세션" } else { "지속: 이 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 씀" };
+                    format!("보이는 세션{} · {life}", if l["workspace"].as_bool() == Some(true) { " · 저장소 복사본에서" } else { "" })
+                };
                 let state = if l["alive"].as_bool() == Some(true) { state } else { "부탁하면 띄움" };
                 let desc = l["desc"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — 맡는 일: {d}")).unwrap_or_default();
                 return format!("- role \"{}\": 하위 프리셋 ({}, {how}, {state}){desc}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("claude"));
