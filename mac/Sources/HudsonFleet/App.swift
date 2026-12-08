@@ -52,6 +52,7 @@ struct HudsonFleetApp: App {
                 Button("마지막 탭") { wb.goTab(9) }.keyboardShortcut("9", modifiers: .command)
                 Divider()
                 Button("탭 닫기") { wb.closeActive() }.keyboardShortcut("w")
+                Button("창 닫기") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut("w", modifiers: [.command, .shift])
             }
         }
     }
@@ -124,6 +125,18 @@ struct Root: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait + Double(i) * 1.5) { wb.runJS(js) }
             }
         }
+        // HF_KEY="13:ㅈ;…": ⌘+그 키(키 자리:글자)를 앱에 보낸다 (한글 입력 상태 흉내)
+        if let keys = env["HF_KEY"] {
+            let wait = Double(env["HF_CLICK_WAIT"] ?? "") ?? 5
+            for (i, item) in keys.split(separator: ";").enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait + Double(i) * 1.5) {
+                    let parts = item.split(separator: ":", maxSplits: 1).map(String.init)
+                    guard let code = UInt16(parts[0]), let w = NSApp.windows.first(where: { $0.isVisible }) else { return }
+                    let ch = parts.count > 1 ? parts[1] : ""
+                    if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: code) { NSApp.postEvent(e, atStart: false) }
+                }
+            }
+        }
         if let path = env["HF_SNAPSHOT"] {
             let wait = Double(env["HF_SNAPSHOT_WAIT"] ?? "") ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
@@ -139,40 +152,60 @@ struct Root: View {
     }
 }
 
-/// 단축키: 메뉴보다 먼저 받는다 (터미널·웹 화면에 초점이 있어도)
+/// 단축키: 메뉴보다 먼저 받는다 (터미널·웹 화면에 초점이 있어도).
+/// 글자가 아니라 키 자리(keyCode)로 본다 — 한글 입력 상태면 ⌘W 의 글자가 "ㅈ" 로 와서 글자로는 못 알아본다
 @MainActor func installKeys(_ wb: WB) {
     NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
         // 새 세션 창 같은 시트가 떠 있으면 그 창이 키를 받는다
         if let w = NSApp.keyWindow, w.isSheet || w.attachedSheet != nil { return e }
-        let m = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        let ch = e.charactersIgnoringModifiers ?? ""
+        let m = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        let k = e.keyCode
         if m == .command {
-            switch ch {
-            case "w": wb.closeActive(); return nil
-            case "b": wb.showExplorer.toggle(); wb.save(); return nil
-            case "n": wb.newSession = true; return nil
-            case "k": wb.palette.toggle(); return nil
-            case "\\": wb.splitActive(); return nil
-            case "1", "2", "3", "4", "5", "6", "7", "8", "9": wb.goTab(Int(ch)!); return nil
-            default: break
+            switch k {
+            case 13: if wb.palette { wb.palette = false } else { wb.closeActive() }; return nil // W: 지금 탭 닫기 (창은 ⌘⇧W)
+            case 11: wb.showExplorer.toggle(); wb.save(); return nil // B
+            case 45: wb.newSession = true; return nil // N
+            case 40: wb.palette.toggle(); return nil // K
+            case 42: wb.splitActive(); return nil // \
+            default:
+                // 1~9
+                if let n = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9][Int(k)] { wb.goTab(n); return nil }
             }
         }
         if m == [.command, .shift] {
-            if e.keyCode == 30 { wb.step(1); return nil } // ]
-            if e.keyCode == 33 { wb.step(-1); return nil } // [
-            if e.keyCode == 35 { wb.palette.toggle(); return nil } // P
+            if k == 13 { NSApp.keyWindow?.performClose(nil); return nil } // ⌘⇧W: 창 닫기
+            if k == 30 { wb.step(1); return nil } // ]
+            if k == 33 { wb.step(-1); return nil } // [
+            if k == 35 { wb.palette.toggle(); return nil } // P
         }
         // ⌘⌥← → · ⌃Tab: 이전·다음 탭 (웹 작업대와 같게), ⌃⌘← →: 이웃 칸으로 초점
-        if m.contains(.command) && m.contains(.option) && !m.contains(.shift) && !m.contains(.control) {
-            if e.keyCode == 123 { wb.step(-1); return nil }
-            if e.keyCode == 124 { wb.step(1); return nil }
+        if m == [.command, .option] {
+            if k == 123 { wb.step(-1); return nil }
+            if k == 124 { wb.step(1); return nil }
         }
-        if m.contains(.command) && m.contains(.control) && !m.contains(.option) {
-            if e.keyCode == 123 { wb.focusGroup(-1); return nil }
-            if e.keyCode == 124 { wb.focusGroup(1); return nil }
+        if m == [.command, .control] {
+            if k == 123 { wb.focusGroup(-1); return nil }
+            if k == 124 { wb.focusGroup(1); return nil }
         }
-        if e.keyCode == 48 && m.subtracting([.shift, .numericPad, .function]) == .control { wb.step(m.contains(.shift) ? -1 : 1); return nil } // ⌃Tab
-        if m == .control && e.keyCode == 50 { wb.showPanel.toggle(); wb.save(); return nil } // `
+        if k == 48 && m.subtracting(.shift) == .control { wb.step(m.contains(.shift) ? -1 : 1); return nil } // ⌃Tab
+        if m == .control && k == 50 { wb.showPanel.toggle(); wb.save(); return nil } // `
         return e
     }
+    // 파일 메뉴의 "닫기"(창 닫기)는 ⌘⇧W 로 (⌘W 는 탭 닫기). SwiftUI 가 메뉴를 다시 만들면 다시 고친다
+    fixCloseShortcut()
+    NotificationCenter.default.addObserver(forName: NSMenu.didAddItemNotification, object: nil, queue: .main) { _ in MainActor.assumeIsolated { fixCloseShortcut() } }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { fixCloseShortcut() }
+}
+
+@MainActor func fixCloseShortcut() {
+    func walk(_ menu: NSMenu) {
+        for it in menu.items {
+            if it.action == #selector(NSWindow.performClose(_:)), !(it.keyEquivalent == "w" && it.keyEquivalentModifierMask == [.command, .shift]) {
+                it.keyEquivalent = "w"
+                it.keyEquivalentModifierMask = [.command, .shift]
+            }
+            if let sub = it.submenu { walk(sub) }
+        }
+    }
+    if let m = NSApp.mainMenu { walk(m) }
 }
