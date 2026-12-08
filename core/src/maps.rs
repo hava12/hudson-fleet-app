@@ -5,6 +5,7 @@
 //! - 마지막 답의 JSON 을 검사해 고친 뒤(길이·개수 제한, 없는 작업 번호·파일·연결은 뺌, id 는 겹치지 않게) `project_maps` 에 남긴다.
 //! - 그림의 상태 색은 저장하지 않고 볼 때마다 연결된 작업의 지금 상태로 정한다 (다시 그리지 않아도 작업이 끝나면 색이 바뀐다).
 //! - 지난 그림과 id 를 견줘 새로 생긴 것과 빠진 것을 알려 준다.
+//! - 따로 도는 것 둘: 보안 점검(`security`)과 데이터 구조(`erd`, 스키마를 읽어 테이블·컬럼·키·관계를 까마귀발 ERD 로).
 
 use crate::{
     db::Db,
@@ -193,6 +194,51 @@ pub struct Finding {
 }
 
 const MAX_FINDINGS: usize = 20;
+
+/// 데이터 구조(ERD): 코드의 스키마(SQL·마이그레이션·ORM)에서 읽은 테이블. 관계는 컬럼의 fk 로 나타낸다
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Erd {
+    pub summary: String,
+    /// 데이터베이스 종류와 쓰는 방법 (예: "SQLite · rusqlite")
+    pub db: String,
+    pub tables: Vec<Table>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Table {
+    pub id: String,
+    pub name: String,
+    /// 테이블이 많을 때 주제 묶음 (없으면 빈 글)
+    #[serde(default)]
+    pub group: String,
+    pub desc: String,
+    /// 정의한 곳 "경로:줄"
+    pub files: Vec<String>,
+    /// 이 테이블을 읽고 쓰는 계층 구조도 구성요소 id
+    pub comps: Vec<String>,
+    pub columns: Vec<Column>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Column {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub pk: bool,
+    /// 가리키는 "테이블.컬럼" (실제 이름으로 맞춘 것, 없으면 빈 글)
+    #[serde(default)]
+    pub fk: String,
+    /// 스키마에 외래 키 제약이 있음 (false 면 코드가 값으로 잇기만 함)
+    #[serde(default)]
+    pub declared: bool,
+    pub null: bool,
+    pub unique: bool,
+    #[serde(default)]
+    pub note: String,
+}
+
+const MAX_TABLES: usize = 80;
+const MAX_COLUMNS: usize = 60;
 
 impl Map {
     /// 모든 상자의 (id, 이름): 기능 묶음·기능·층·구성요소
@@ -528,6 +574,145 @@ pub fn normalize_security(raw: &Value, comps: &HashSet<String>, root: &Path) -> 
     Ok(Security { summary: text(raw, "summary", 200), checked, findings })
 }
 
+/// Claude 가 낸 데이터 구조 JSON 을 고친다: 이름 겹침·빈 것은 빼고, fk 는 있는 테이블·컬럼으로 맞추고(컬럼이 없으면 그 테이블의 기본 키), 없는 구성요소는 지운다.
+/// 데이터베이스가 없는 프로젝트면 tables 가 빈 채로 돌려준다 (오류 아님)
+pub fn normalize_erd(raw: &Value, comps: &HashSet<String>, root: &Path) -> Result<Erd, String> {
+    if !raw.is_object() || !(raw["tables"].is_array() || raw["summary"].is_string()) {
+        return Err("데이터 구조 답의 모양이 맞지 않아요 (tables 가 없음)".into());
+    }
+    let mut used = HashSet::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut tables: Vec<Table> = Vec::new();
+    let mut raw_fks: Vec<Vec<(String, bool)>> = Vec::new();
+    for t in list(raw, "tables") {
+        if tables.len() >= MAX_TABLES {
+            break;
+        }
+        let name = text(t, "name", 60);
+        if name.is_empty() || !names.insert(name.to_lowercase()) {
+            continue;
+        }
+        let mut columns = Vec::new();
+        let mut fks = Vec::new();
+        let mut seen = HashSet::new();
+        for c in list(t, "columns") {
+            if columns.len() >= MAX_COLUMNS {
+                break;
+            }
+            let cname = text(c, "name", 60);
+            if cname.is_empty() || !seen.insert(cname.to_lowercase()) {
+                continue;
+            }
+            let b = |k: &str| match &c[k] {
+                Value::Bool(x) => *x,
+                Value::String(x) => matches!(x.trim().to_lowercase().as_str(), "true" | "yes" | "y" | "1"),
+                Value::Number(n) => n.as_i64() == Some(1),
+                _ => false,
+            };
+            let fk = match &c["fk"] {
+                Value::String(x) => x.trim().to_string(),
+                Value::Object(o) => format!("{}.{}", o.get("table").and_then(Value::as_str).unwrap_or(""), o.get("column").and_then(Value::as_str).unwrap_or("")),
+                _ => String::new(),
+            };
+            fks.push((fk, c["declared"].as_bool().unwrap_or(true)));
+            let pk = b("pk");
+            columns.push(Column { name: cname, ty: text(c, "type", 40), pk, fk: String::new(), declared: false, null: b("null") && !pk, unique: b("unique"), note: text(c, "note", 60) });
+        }
+        let rid = text(t, "id", 60);
+        let id = unique_id(if rid.is_empty() { &name } else { &rid }, "t", &mut used);
+        let mut cs: Vec<String> = Vec::new();
+        for x in list(t, "comps").iter().filter_map(Value::as_str) {
+            let x = x.trim().to_string();
+            if comps.contains(&x) && !cs.contains(&x) {
+                cs.push(x);
+            }
+        }
+        tables.push(Table { id, name, group: text(t, "group", 30), desc: text(t, "desc", 120), files: file_lines(t, root), comps: cs, columns });
+        raw_fks.push(fks);
+    }
+    // fk 를 실제 이름으로: "테이블.컬럼" · "스키마.테이블.컬럼" · "테이블(컬럼)" · "테이블" (→ 그 테이블의 기본 키)
+    let lookup: HashMap<String, usize> = tables.iter().enumerate().map(|(i, t)| (t.name.to_lowercase(), i)).collect();
+    for (ti, fks) in raw_fks.iter().enumerate() {
+        for (ci, (fk, declared)) in fks.iter().enumerate() {
+            let clean: String = fk.replace('(', ".").chars().filter(|c| !matches!(c, ')' | '"' | '`' | '[' | ']' | '\'')).collect();
+            let parts: Vec<&str> = clean.split('.').map(str::trim).filter(|x| !x.is_empty()).collect();
+            let (table, col) = match parts.len() {
+                0 => continue,
+                1 => (lookup.get(&parts[0].to_lowercase()), None),
+                n => match lookup.get(&parts[n - 2].to_lowercase()) {
+                    Some(i) => (Some(i), Some(parts[n - 1])),
+                    // "스키마.테이블" 처럼 컬럼이 빠진 것
+                    None => (lookup.get(&parts[n - 1].to_lowercase()), None),
+                },
+            };
+            let Some(&pi) = table else { continue };
+            let target = &tables[pi];
+            let found = col.and_then(|c| target.columns.iter().find(|x| x.name.eq_ignore_ascii_case(c))).or_else(|| target.columns.iter().find(|x| x.pk));
+            let Some(found) = found else { continue };
+            let s = format!("{}.{}", target.name, found.name);
+            let c = &mut tables[ti].columns[ci];
+            c.fk = s;
+            c.declared = *declared;
+        }
+    }
+    Ok(Erd { summary: text(raw, "summary", 200), db: text(raw, "db", 60), tables })
+}
+
+const ERD_SHAPE: &str = r#"{ "summary": "작업 기록·실행·구조도를 SQLite 한 파일에 담음. 세션 작업이 중심",
+  "db": "SQLite · rusqlite",
+  "tables": [
+    { "id": "t-runs", "name": "runs", "group": "실행", "desc": "Job 을 한 번 돌린 기록 (상태·결과·비용)", "files": ["core/src/db.rs:40"], "comps": ["c-core"],
+      "columns": [
+        { "name": "id", "type": "INTEGER", "pk": true },
+        { "name": "job_id", "type": "TEXT", "fk": "jobs.id", "declared": false },
+        { "name": "status", "type": "TEXT", "note": "running·success·failed" },
+        { "name": "session_id", "type": "TEXT", "null": true, "unique": true } ] } ] }"#;
+
+/// 데이터 구조 지시문: 스키마를 찾는 곳과 규칙, 계층 구조도 구성요소, 지난 그림의 테이블 id
+pub fn erd_prompt(history: &Value, map: Option<&Map>, prev: Option<&Erd>) -> String {
+    let p = &history["project"];
+    let mut s = format!(
+        "이 폴더는 프로젝트 \"{}\" 의 코드 폴더예요. 코드를 읽고 이 프로젝트가 쓰는 데이터베이스의 구조(ERD: 테이블·컬럼·키·관계)를 JSON 하나로 알려 주세요.\n\
+         파일은 고치지 않아요 (읽기만). 작업 기록 도구(mcp__hudson-fleet__*)도 쓰지 않아요.\n\n\
+         ## 찾는 곳\n\
+         - 먼저 `git ls-files` 와 Grep(CREATE TABLE, ALTER TABLE, @Entity, model , Schema(, Table( 등)으로 스키마가 있는 곳을 찾고, 그 파일만 읽어요\n\
+         - SQL: 마이그레이션·스키마 파일(*.sql, migrations/), 코드 안의 CREATE TABLE · ALTER TABLE … ADD COLUMN 문자열\n\
+         - ORM·스키마 정의: Prisma(schema.prisma), TypeORM·MikroORM 엔터티, Sequelize·Drizzle·Knex, Django models.py, SQLAlchemy, Rails db/schema.rb, JPA @Entity, GORM, Mongoose 스키마(컬렉션도 테이블처럼) 등\n\n\
+         ## 규칙\n\
+         - 실제로 있는 테이블만 써요. 지금 코드 기준이에요 (마지막 마이그레이션·ALTER TABLE 로 더한 컬럼까지)\n\
+         - columns: 모든 컬럼을 정의된 순서로. type 은 스키마에 적힌 타입 그대로 짧게 (예: INTEGER, TEXT, varchar(255), timestamptz)\n\
+         - pk: 기본 키면 true (복합 키면 그 컬럼 모두). null: NULL 을 허용하면 true (NOT NULL 이면 생략). unique: UNIQUE 면 true\n\
+         - fk: 다른 테이블을 가리키면 \"테이블.컬럼\". declared 는 스키마에 REFERENCES·외래 키 제약(ORM 관계 정의 포함)이 있으면 true, 제약은 없지만 코드가 그 값으로 다른 테이블을 찾으면(JOIN·조회) false\n\
+         - note: 값의 뜻이 이름만으로 모호할 때만 짧게 (30자 안팎, 예: \"todo·done·rejected\")\n\
+         - desc 는 그 테이블이 무엇을 담는지 쉬운 말 한 줄 (50자 안팎), files 는 정의한 곳 \"경로:줄\" 1~2개 (이 폴더 기준)\n\
+         - group: 테이블이 10개를 넘으면 주제로 묶은 이름 (예: \"작업 기록\", \"실행\"), 아니면 생략\n\
+         - comps: 그 테이블을 읽고 쓰는 계층 구조도 구성요소 id (아래 목록에서, 없으면 빈 배열)\n\
+         - db: 데이터베이스 종류와 쓰는 방법 (예: \"SQLite · rusqlite\", \"PostgreSQL · Prisma\")\n\
+         - id: 테이블 이름을 영어 소문자·- 로 (예: t-session-tasks). 지난 그림에 같은 테이블이 있으면 그 id 를 그대로\n\
+         - 데이터베이스가 없으면(설정·JSON 파일에만 저장하는 경우 등) tables 를 비우고 summary 에 어디에 저장하는지 써요\n\n\
+         ## 답 형식\n\
+         마지막 답은 아래 모양의 JSON 하나만 써요. 설명 글이나 코드 울타리(```)는 붙이지 않아요.\n{ERD_SHAPE}\n\n\
+         ## 계층 구조도 구성요소\n",
+        p["name"].as_str().unwrap_or("")
+    );
+    match map {
+        Some(m) => {
+            let comps: Vec<Value> = m.dev.layers.iter().flat_map(|l| l.components.iter().map(move |c| json!({ "id": c.id, "name": c.name, "layer": l.name }))).collect();
+            s.push_str(&serde_json::to_string(&comps).unwrap_or_default());
+        }
+        None => s.push_str("(구조도를 아직 그리지 않았어요. comps 는 빈 배열로)"),
+    }
+    if let Some(e) = prev.filter(|e| !e.tables.is_empty()) {
+        s.push_str("\n\n## 지난 그림의 테이블 id (같은 테이블은 이 id 를 그대로)\n");
+        let ids: Vec<Value> = e.tables.iter().map(|t| json!({ "id": t.id, "name": t.name })).collect();
+        s.push_str(&serde_json::to_string(&ids).unwrap_or_default());
+    }
+    s.push_str("\n\n## 프로젝트\n");
+    s.push_str(&serde_json::to_string(&json!({ "name": p["name"], "done_when": p["done_when"] })).unwrap_or_default());
+    s.push('\n');
+    s
+}
+
 const SEC_SHAPE: &str = r#"{ "summary": "높음 1, 보통 2. 웹훅 서명 검사가 빠진 것이 가장 급함",
   "checked": ["비밀 값", "인증·권한", "입력 검사", "외부 명령·파일", "네트워크 노출", "의존성·설정", "데이터 보호"],
   "findings": [
@@ -732,6 +917,22 @@ impl Maps {
         self.start(project, model, "security")
     }
 
+    /// 데이터 구조(ERD) 그리기 시작 → {id, run_id}
+    pub fn erd(&self, project: i64, model: Option<&str>) -> Result<Value, String> {
+        self.start(project, model, "erd")
+    }
+
+    /// 마지막으로 다 그린 데이터 구조 (before 보다 앞의 것)
+    fn latest_erd(&self, project: i64, before: Option<i64>) -> Option<(i64, Erd)> {
+        let row = rows_json(
+            &self.db.conn(),
+            "SELECT id, data FROM project_maps WHERE project_id = ?1 AND kind = 'erd' AND state = 'done' AND id < ?2 ORDER BY id DESC LIMIT 1",
+            params![project, before.unwrap_or(i64::MAX)],
+        )
+        .pop()?;
+        Some((row["id"].as_i64()?, serde_json::from_str(row["data"].as_str().unwrap_or("")).ok()?))
+    }
+
     fn start(&self, project: i64, model: Option<&str>, kind: &str) -> Result<Value, String> {
         let _g = self.guard();
         let history = self.db.project_history(project).ok_or("프로젝트를 찾지 못했어요")?;
@@ -754,6 +955,9 @@ impl Maps {
         let name = history["project"]["name"].as_str().unwrap_or("").to_string();
         let (job_id, job_name, job_prompt) = if kind == "security" {
             (format!("sec-{project}"), format!("보안 점검: {name}"), security_prompt(&history, prev.as_ref()))
+        } else if kind == "erd" {
+            let old = self.latest_erd(project, None).map(|(_, e)| e);
+            (format!("erd-{project}"), format!("데이터 구조 그리기: {name}"), erd_prompt(&history, prev.as_ref(), old.as_ref()))
         } else {
             (format!("map-{project}"), format!("구조도 그리기: {name}"), prompt(&history, prev.as_ref()))
         };
@@ -804,11 +1008,15 @@ impl Maps {
                 "stopped" => "멈췄어요".to_string(),
                 _ => format!("실행이 실패했어요: {}", run.error.clone().unwrap_or_default()),
             })
-        } else if row["kind"] == "security" {
+        } else if row["kind"] == "security" || row["kind"] == "erd" {
             let comps: HashSet<String> = self.latest(project, None).map(|(_, m)| m.dev.layers.iter().flat_map(|l| l.components.iter().map(|c| c.id.clone())).collect()).unwrap_or_default();
-            extract(run.result.as_deref().unwrap_or(""))
-                .and_then(|v| normalize_security(&v, &comps, Path::new(row["folder"].as_str().unwrap_or(""))))
-                .map(|sec| serde_json::to_string(&sec).unwrap_or_default())
+            let root = Path::new(row["folder"].as_str().unwrap_or(""));
+            let v = extract(run.result.as_deref().unwrap_or(""));
+            if row["kind"] == "erd" {
+                v.and_then(|v| normalize_erd(&v, &comps, root)).map(|e| serde_json::to_string(&e).unwrap_or_default())
+            } else {
+                v.and_then(|v| normalize_security(&v, &comps, root)).map(|sec| serde_json::to_string(&sec).unwrap_or_default())
+            }
         } else {
             let valid: HashSet<i64> = rows_json(&self.db.conn(), "SELECT id FROM session_tasks WHERE project_id = ?1", params![project])
                 .iter()
@@ -874,36 +1082,62 @@ impl Maps {
         }
     }
 
-    /// 마지막 보안 점검(있으면)과 도는 중·실패: {check: {id, run_id, model, created_at, summary, checked, findings} | null, running, failed}
-    fn security_view(&self, project: i64) -> Value {
+    /// 따로 도는 것(security·erd)의 마지막 결과와 도는 중·실패: (마지막 결과 줄, {running, failed})
+    fn kind_rows(&self, project: i64, kind: &str) -> (Option<Value>, Value) {
         let done = rows_json(
             &self.db.conn(),
-            "SELECT id, run_id, model, data, created_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'done' ORDER BY id DESC LIMIT 1",
-            params![project],
+            "SELECT id, run_id, model, data, created_at FROM project_maps WHERE project_id = ?1 AND kind = ?2 AND state = 'done' ORDER BY id DESC LIMIT 1",
+            params![project, kind],
         )
         .pop();
-        let check = done.as_ref().and_then(|r| {
-            let sec: Security = serde_json::from_str(r["data"].as_str().unwrap_or("")).ok()?;
-            let mut v = serde_json::to_value(&sec).ok()?;
-            for k in ["id", "run_id", "model", "created_at"] {
-                v[k] = r[k].clone();
-            }
-            Some(v)
-        });
         let running = rows_json(
             &self.db.conn(),
-            "SELECT id, run_id, model, created_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'running' ORDER BY id DESC LIMIT 1",
-            params![project],
+            "SELECT id, run_id, model, created_at FROM project_maps WHERE project_id = ?1 AND kind = ?2 AND state = 'running' ORDER BY id DESC LIMIT 1",
+            params![project, kind],
         )
         .pop();
         let running = running.filter(|r| r["run_id"].as_i64().and_then(|id| self.db.get(id)).is_some_and(|run| run.status == "running"));
         let failed = rows_json(
             &self.db.conn(),
-            "SELECT id, run_id, error, updated_at FROM project_maps WHERE project_id = ?1 AND kind = 'security' AND state = 'failed' AND id > ?2 ORDER BY id DESC LIMIT 1",
-            params![project, done.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0)],
+            "SELECT id, run_id, error, updated_at FROM project_maps WHERE project_id = ?1 AND kind = ?2 AND state = 'failed' AND id > ?3 ORDER BY id DESC LIMIT 1",
+            params![project, kind, done.as_ref().and_then(|r| r["id"].as_i64()).unwrap_or(0)],
         )
         .pop();
-        json!({ "check": check, "running": running, "failed": failed })
+        (done, json!({ "running": running, "failed": failed }))
+    }
+
+    /// 결과 줄의 data 를 펴고 id·run_id·model·created_at 을 붙인다
+    fn spread<T: Serialize + serde::de::DeserializeOwned>(row: &Value) -> Option<Value> {
+        let x: T = serde_json::from_str(row["data"].as_str().unwrap_or("")).ok()?;
+        let mut v = serde_json::to_value(&x).ok()?;
+        for k in ["id", "run_id", "model", "created_at"] {
+            v[k] = row[k].clone();
+        }
+        Some(v)
+    }
+
+    /// 마지막 보안 점검(있으면)과 도는 중·실패: {check: {id, run_id, model, created_at, summary, checked, findings} | null, running, failed}
+    fn security_view(&self, project: i64) -> Value {
+        let (done, mut v) = self.kind_rows(project, "security");
+        v["check"] = done.as_ref().and_then(Self::spread::<Security>).unwrap_or(Value::Null);
+        v
+    }
+
+    /// 마지막 데이터 구조와 도는 중·실패: {data: {id, run_id, model, created_at, summary, db, tables, new, gone} | null, running, failed}.
+    /// new·gone 은 지난 데이터 구조와 견준 테이블 이름
+    fn erd_view(&self, project: i64) -> Value {
+        let (done, mut v) = self.kind_rows(project, "erd");
+        let mut data = done.as_ref().and_then(Self::spread::<Erd>).unwrap_or(Value::Null);
+        if let Some(cur) = done.as_ref().and_then(|r| serde_json::from_str::<Erd>(r["data"].as_str().unwrap_or("")).ok())
+            && let Some((_, old)) = self.latest_erd(project, done.as_ref().and_then(|r| r["id"].as_i64()))
+        {
+            let names = |e: &Erd| e.tables.iter().map(|t| t.name.to_lowercase()).collect::<HashSet<_>>();
+            let (a, b) = (names(&cur), names(&old));
+            data["new"] = json!(cur.tables.iter().filter(|t| !b.contains(&t.name.to_lowercase())).map(|t| t.name.clone()).collect::<Vec<_>>());
+            data["gone"] = json!(old.tables.iter().filter(|t| !a.contains(&t.name.to_lowercase())).map(|t| t.name.clone()).collect::<Vec<_>>());
+        }
+        v["data"] = data;
+        v
     }
 
     /// 보안 점검에서 찾은 문제 하나를 그 프로젝트의 남은 일로 남긴다 → 작업 번호. 이미 남겼으면 그 번호.
@@ -977,6 +1211,7 @@ impl Maps {
             "project": { "id": project, "name": p["name"], "folder": explicit, "effective": effective },
             "running": running, "failed": failed, "map": null, "models": MODELS,
             "security": self.security_view(project),
+            "erd": self.erd_view(project),
         });
         let Some((row, map)) = latest else { return Ok(out) };
         // 연결된 작업의 지금 상태
@@ -1126,6 +1361,49 @@ mod tests {
         assert_eq!(m.dev.links.len(), 1, "겹친 연결·없는 상자·자기 자신은 뺀다");
         assert!(extract("JSON 없음").is_err());
         assert!(normalize(&json!({ "plan": { "groups": [] }, "dev": {} }), &valid, &root).is_err(), "빈 그림은 오류");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tidies_the_erd_answer() {
+        let root = std::env::temp_dir().join(format!("fleet-maps-erd-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/db.rs"), "x").unwrap();
+        let comps: HashSet<String> = ["c-core".to_string()].into();
+        let raw = json!({ "summary": "기록 DB", "db": "SQLite", "tables": [
+            { "id": "t-jobs", "name": "jobs", "files": ["src/db.rs:10", "nope.rs:1"], "comps": ["c-core", "c-없음"], "columns": [
+                { "name": "id", "type": "TEXT", "pk": true, "null": true }, { "name": "name", "type": "TEXT" } ] },
+            { "name": "runs", "columns": [
+                { "name": "id", "type": "INTEGER", "pk": "true" },
+                { "name": "job_id", "type": "TEXT", "fk": "jobs.id", "declared": false },
+                { "name": "job2", "fk": "\"main\".\"JOBS\"(id)" },
+                { "name": "owner", "fk": "jobs" },
+                { "name": "lost", "fk": "users.id" },
+                { "name": "id", "type": "겹친 컬럼" },
+                { "name": "parent", "fk": { "table": "runs", "column": "id" }, "null": true, "unique": 1 } ] },
+            { "name": "JOBS", "columns": [] },
+            { "name": "", "columns": [] }
+        ] });
+        let e = normalize_erd(&raw, &comps, &root).unwrap();
+        assert_eq!((e.summary.as_str(), e.db.as_str(), e.tables.len()), ("기록 DB", "SQLite", 2), "이름 겹친·빈 테이블은 뺀다");
+        let jobs = &e.tables[0];
+        assert_eq!(jobs.files, vec!["src/db.rs:10".to_string()]);
+        assert_eq!(jobs.comps, vec!["c-core".to_string()], "없는 구성요소는 뺀다");
+        assert!(jobs.columns[0].pk && !jobs.columns[0].null, "기본 키는 NULL 아님");
+        let runs = &e.tables[1];
+        assert_eq!(runs.id, "runs", "id 가 없으면 이름으로");
+        assert_eq!(runs.columns.len(), 6, "겹친 컬럼은 뺀다");
+        let col = |n: &str| runs.columns.iter().find(|c| c.name == n).unwrap();
+        assert!(col("id").pk, "\"true\" 도 받는다");
+        assert_eq!((col("job_id").fk.as_str(), col("job_id").declared), ("jobs.id", false));
+        assert_eq!((col("job2").fk.as_str(), col("job2").declared), ("jobs.id", true), "스키마·따옴표·괄호·대소문자를 맞춘다");
+        assert_eq!(col("owner").fk, "jobs.id", "테이블만 적으면 그 기본 키");
+        assert_eq!(col("lost").fk, "", "없는 테이블은 지운다");
+        assert!(col("parent").fk == "runs.id" && col("parent").null && col("parent").unique, "자기 참조·객체 모양");
+        assert!(normalize_erd(&json!({ "summary": "DB 없음 — 설정 파일에만 저장", "tables": [] }), &comps, &root).unwrap().tables.is_empty(), "DB 가 없으면 빈 채로");
+        assert!(normalize_erd(&json!({ "plan": {} }), &comps, &root).is_err());
+        let p = erd_prompt(&json!({ "project": { "name": "앱" } }), None, Some(&e));
+        assert!(p.contains("CREATE TABLE") && p.contains("\"t-jobs\"") && p.contains("comps 는 빈 배열로"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

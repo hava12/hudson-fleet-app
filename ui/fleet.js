@@ -588,7 +588,7 @@ window.HFViews = (() => {
   pst.maps = {}
   pst.mapUi = {}
   pst.mapHost = {}
-  const mapUi = (pid) => (pst.mapUi[pid] = pst.mapUi[pid] || { tab: ['dev', 'sec'].includes(store.get('maptab', 'plan')) ? store.get('maptab', 'plan') : 'plan', sel: null, model: 'sonnet' })
+  const mapUi = (pid) => (pst.mapUi[pid] = pst.mapUi[pid] || { tab: ['dev', 'erd', 'sec'].includes(store.get('maptab', 'plan')) ? store.get('maptab', 'plan') : 'plan', sel: null, model: 'sonnet', erdKeys: store.get('erdkeys', '') === '1' })
 
   function mapBox(pid) {
     const host = HF.h('div', { class: 'pmap' }, pst.maps[pid] ? mapView(pid, pst.maps[pid]) : HF.h('p', { class: 'sub' }, '불러오는 중…'))
@@ -625,7 +625,7 @@ window.HFViews = (() => {
     try { m = await HF.api(`/api/project-map?id=${pid}`) } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)); return }
     pst.maps[pid] = m
     host.replaceChildren(mapView(pid, m))
-    if (m.running || m.security?.running) setTimeout(() => { if (host.isConnected) loadMap(pid, host) }, 3000)
+    if (m.running || m.security?.running || m.erd?.running) setTimeout(() => { if (host.isConnected) loadMap(pid, host) }, 3000)
   }
 
   async function pickRoot(pid, start) {
@@ -640,6 +640,11 @@ window.HFViews = (() => {
 
   async function drawMap(pid) {
     try { await HF.api('/api/project-map', { id: pid, model: mapUi(pid).model }) } catch (e) { HF.toast(e.message); return }
+    loadMap(pid)
+  }
+
+  async function drawErd(pid) {
+    try { await HF.api('/api/project-map', { id: pid, model: mapUi(pid).model, kind: 'erd' }) } catch (e) { HF.toast(e.message); return }
     loadMap(pid)
   }
 
@@ -666,20 +671,29 @@ window.HFViews = (() => {
     const sec = m.security || {}
     const chk = sec.check
     const isSec = ui.tab === 'sec'
+    const isErd = ui.tab === 'erd'
+    const erd = m.erd || {}
+    const ed = erd.data
     const when = (s) => { const d = new Date(s * 1000); return `${day(d.toISOString())}${d.toDateString() === new Date().toDateString() ? '' : ` ${pad2(d.getHours())}:${pad2(d.getMinutes())}`}` }
     const sevCount = (k) => (chk?.findings || []).filter((f) => f.severity === k).length
-    const running = isSec ? sec.running : m.running
-    const failed = isSec ? sec.failed : m.failed
-    const status = isSec
+    const running = isSec ? sec.running : isErd ? erd.running : m.running
+    const failed = isSec ? sec.failed : isErd ? erd.failed : m.failed
+    const canRun = !!(folder || eff)
+    const status = isErd
+      ? (erd.running ? ['그리는 중… ', h('a', { href: `#run-${erd.running.run_id}` }, '진행 기록 보기')]
+        : ed ? `${when(ed.created_at)}에 그림 · ${mapModelName(ed.model)} · ${ed.tables.length ? `테이블 ${ed.tables.length}개` : '데이터베이스 없음'}` : '아직 그리지 않았어요')
+      : isSec
       ? (sec.running ? ['점검하는 중… ', h('a', { href: `#run-${sec.running.run_id}` }, '진행 기록 보기')]
         : chk ? `${when(chk.created_at)}에 점검 · ${chk.model === 'opus' ? 'Opus' : 'Sonnet'} · ${chk.findings.length ? ['high', 'medium', 'low'].filter(sevCount).map((k) => `${SEV[k]} ${sevCount(k)}`).join(' · ') : '찾은 문제 없음'}` : '아직 점검하지 않았어요')
       : (m.running ? ['그리는 중… ', h('a', { href: `#run-${m.running.run_id}` }, '진행 기록 보기')]
         : mm ? `${when(mm.created_at)}에 그림 · ${mapModelName(mm.model)}${mm.since ? ` · 그 뒤로 바뀐 작업 ${mm.since}개` : ''}` : '아직 그리지 않았어요')
-    const action = isSec
+    const action = isErd
+      ? h('button', { class: 'btn sm', type: 'button', disabled: !!erd.running || !canRun, title: canRun ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawErd(pid) }, erd.running ? '그리는 중…' : ed ? '다시 그리기' : '데이터 구조 그리기')
+      : isSec
       ? h('button', { class: 'btn sm', type: 'button', disabled: !!sec.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => checkSecurity(pid) }, sec.running ? '점검하는 중…' : chk ? '다시 점검' : '보안 점검')
       : h('button', { class: 'btn sm', type: 'button', disabled: !!m.running || !(folder || eff), title: folder || eff ? '' : '코드 폴더를 먼저 정해 주세요', onclick: () => drawMap(pid) }, m.running ? '그리는 중…' : mm ? '다시 그리기' : '구조도 그리기')
     const high = sevCount('high')
-    const tabs = [['plan', '기능 지도'], ['dev', '계층 구조도'], ['sec', chk?.findings.length ? `보안 점검 ${chk.findings.length}` : '보안 점검']]
+    const tabs = [['plan', '기능 지도'], ['dev', '계층 구조도'], ['erd', ed?.tables.length ? `데이터 구조 ${ed.tables.length}` : '데이터 구조'], ['sec', chk?.findings.length ? `보안 점검 ${chk.findings.length}` : '보안 점검']]
     const rows = [
       h('div', { class: 'mrow' },
         h('span', { class: 'sub' }, '코드 폴더'),
@@ -706,6 +720,11 @@ window.HFViews = (() => {
     if (isSec) {
       rows.push(secView(pid, m, mm, pick))
       if (mm) renderMapSide(pid, mm, ui, pick)
+      return h('div', { class: 'mapv' }, rows)
+    }
+    if (isErd) {
+      rows.push(erdView(pid, m, mm, ui, pick))
+      renderMapSide(pid, mm, ui, pick)
       return h('div', { class: 'mapv' }, rows)
     }
     if (!mm) {
@@ -748,6 +767,342 @@ window.HFViews = (() => {
   }
 
 
+  // ── 데이터 구조 (ERD): 흔히 쓰는 까마귀발(crow's foot) 표기 ──
+  // 테이블 상자 = 머리(이름) + 컬럼 줄(PK·FK·UQ, 이름, 타입). 관계선은 FK 컬럼 줄 → 가리키는 컬럼 줄.
+  // 끝 모양: ‖ 꼭 하나 · o| 없거나 하나 · o< 없거나 여럿. 실선은 DB 에 걸린 외래 키, 점선은 코드가 값으로만 잇는 관계.
+  // 놓는 법: 가리켜지는(부모) 테이블이 왼쪽, 가리키는(자식) 테이블이 오른쪽 층으로. 관계가 없는 테이블은 아래에 따로
+  const ER = { row: 22, head: 34, gapX: 120, gapY: 26, maxH: 1300 }
+  const ERD_TINTS = ['#e9efff', '#e6f6ec', '#fff1dc', '#f1e9ff', '#ffe8ec', '#e2f4f7', '#f1f1e4']
+  const erdText = (() => { let c = null; return (s, font) => { c = c || document.createElement('canvas').getContext('2d'); c.font = font; return c.measureText(String(s || '')).width } })()
+  const ERD_MONO = '12px ui-monospace, "SF Mono", Menlo, monospace'
+  const ERD_BOLD = '600 13.5px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif'
+  const fkParts = (fk) => { const i = fk.lastIndexOf('.'); return [fk.slice(0, i), fk.slice(i + 1)] }
+
+  function erdLayout(erd, keysOnly) {
+    const nodes = erd.tables.map((t) => {
+      const rows = keysOnly ? t.columns.filter((c) => c.pk || c.fk) : t.columns
+      // 이름이 시작하는 자리: 키 칸 (PK 이면서 FK 인 컬럼이 있으면 넓게)
+      const kx = rows.some((c) => c.pk && c.fk) ? 54 : 38
+      const w = Math.min(440, Math.max(180, erdText(t.name, ERD_BOLD) + 36 + (t.group ? erdText(t.group, '11.5px sans-serif') + 16 : 0),
+        ...rows.map((c) => kx + erdText(`${c.name}${c.null ? '?' : ''}`, ERD_MONO) + 22 + erdText(c.type, ERD_MONO) + 12)))
+      return { t, rows, kx, w: Math.ceil(w), h: ER.head + rows.length * ER.row + (rows.length ? 6 : 0), x: 0, y: 0 }
+    })
+    const byName = new Map(nodes.map((n) => [n.t.name, n]))
+    const edges = []
+    for (const n of nodes) for (const c of n.t.columns) {
+      if (!c.fk) continue
+      const [pt, pc] = fkParts(c.fk)
+      const p = byName.get(pt)
+      if (p) edges.push({ child: n, col: c, parent: p, pcol: pc })
+    }
+    const linked = new Set()
+    for (const e of edges) { linked.add(e.child); linked.add(e.parent) }
+    const main = nodes.filter((n) => linked.has(n))
+    const lone = nodes.filter((n) => !linked.has(n))
+    // 층: 자식은 부모보다 오른쪽 (돌고 도는 관계는 테이블 수에서 멈춤)
+    const rank = new Map(main.map((n) => [n, 0]))
+    for (let i = 0; i < main.length; i++) {
+      let moved = false
+      for (const e of edges) {
+        if (e.child === e.parent) continue
+        const r = rank.get(e.parent) + 1
+        if (r > rank.get(e.child) && r < main.length) { rank.set(e.child, r); moved = true }
+      }
+      if (!moved) break
+    }
+    const R = main.length ? Math.max(...main.map((n) => rank.get(n))) : -1
+    const cols = Array.from({ length: R + 1 }, (_, r) => main.filter((n) => rank.get(n) === r))
+    // 층 안의 차례: 이웃 테이블의 평균 자리로 몇 번 맞춰 선이 덜 엇갈리게
+    const nb = new Map(main.map((n) => [n, []]))
+    for (const e of edges) if (e.child !== e.parent) { nb.get(e.child).push(e.parent); nb.get(e.parent).push(e.child) }
+    const pos = new Map()
+    const index = () => cols.forEach((c) => c.forEach((n, i) => pos.set(n, c.length > 1 ? i / (c.length - 1) : 0.5)))
+    index()
+    for (let sweep = 0; sweep < 6; sweep++) {
+      const order = sweep % 2 ? [...cols.keys()].reverse() : [...cols.keys()]
+      for (const r of order) {
+        const bc = (n) => { const o = nb.get(n).filter((x) => rank.get(x) !== r); return o.length ? o.reduce((a, x) => a + pos.get(x), 0) / o.length : pos.get(n) }
+        const keyed = cols[r].map((n) => [bc(n), n])
+        keyed.sort((a, b) => a[0] - b[0])
+        cols[r] = keyed.map((k) => k[1])
+        index()
+      }
+    }
+    // 너무 긴 층은 여러 줄기로 나눈다
+    const sub = []
+    for (const c of cols) {
+      let cur = [], hh = 0
+      for (const n of c) { if (cur.length && hh + n.h > ER.maxH) { sub.push(cur); cur = []; hh = 0 } cur.push(n); hh += n.h + ER.gapY }
+      if (cur.length) sub.push(cur)
+    }
+    const heights = sub.map((c) => c.reduce((a, n) => a + n.h, 0) + ER.gapY * (c.length - 1))
+    const H = heights.length ? Math.max(...heights) : 0
+    let x = 24
+    sub.forEach((c, i) => {
+      const w = Math.max(...c.map((n) => n.w))
+      let y = 24 + (H - heights[i]) / 2
+      for (const n of c) { n.x = x; n.y = Math.round(y); y += n.h + ER.gapY }
+      x += w + ER.gapX
+    })
+    let W = sub.length ? x - ER.gapX + 24 : 0
+    let bottom = sub.length ? 24 + H : 0
+    let loneY = null
+    if (lone.length) {
+      const maxW = Math.max(W, 1000)
+      let lx = 24, ly = bottom + (sub.length ? 64 : 24), rowH = 0
+      loneY = sub.length ? ly - 16 : null
+      for (const n of lone) {
+        if (lx > 24 && lx + n.w > maxW) { lx = 24; ly += rowH + ER.gapY; rowH = 0 }
+        n.x = lx; n.y = ly; lx += n.w + 36; rowH = Math.max(rowH, n.h)
+        W = Math.max(W, lx - 36 + 24)
+      }
+      bottom = ly + rowH
+    }
+    // 오른쪽 여백: 자기 참조·같은 줄기 안의 관계선은 상자 오른쪽으로 돌아 나간다
+    return { nodes, edges, W: Math.max(W + 72, 320), H: bottom + 28, loneY }
+  }
+
+  // 관계선 끝 모양: x,y 는 상자 가장자리, d 는 상자 밖으로 나가는 쪽(+1 오른쪽, −1 왼쪽)
+  function erdEnd(x, y, d, kind) {
+    const p = []
+    let ring = null
+    if (kind === 'many') {
+      const t = x + d * 13
+      p.push(`M${t},${y}L${x},${y - 7}M${t},${y}L${x},${y + 7}`)
+      ring = x + d * 19
+    } else {
+      p.push(`M${x + d * 8},${y - 7}V${y + 7}`)
+      if (kind === 'one') p.push(`M${x + d * 13},${y - 7}V${y + 7}`)
+      else ring = x + d * 17
+    }
+    return { d: p.join(''), ring }
+  }
+
+  function erdSvg(erd, ui, onPick) {
+    const NS = 'http://www.w3.org/2000/svg'
+    const el = (tag, attrs = {}, text) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) if (v != null) e.setAttribute(k, v); if (text != null) e.textContent = text; return e }
+    const L = erdLayout(erd, ui.erdKeys)
+    const groups = [...new Set(erd.tables.map((t) => t.group).filter(Boolean))]
+    const tint = (t) => (t.group ? ERD_TINTS[groups.indexOf(t.group) % ERD_TINTS.length] : ERD_TINTS[0])
+    const svg = el('svg', { class: 'erd', viewBox: `0 0 ${L.W} ${L.H}`, role: 'img', 'aria-label': `데이터 구조: 테이블 ${erd.tables.length}개, 관계 ${L.edges.length}개` })
+    const rowY = (n, col) => { const i = n.rows.findIndex((c) => c.name === col); return i < 0 ? n.y + ER.head / 2 : n.y + ER.head + 3 + i * ER.row + ER.row / 2 }
+    const edgeLayer = el('g', { class: 'eedges' })
+    const tableLayer = el('g')
+    svg.append(edgeLayer, tableLayer)
+    const edgeEls = []
+    for (const e of L.edges) {
+      const { child: c, parent: p } = e
+      const cy = rowY(c, e.col.name), py = rowY(p, e.pcol)
+      let px, cx, dp, dc
+      if (c === p) { px = cx = p.x + p.w; dp = dc = 1 }
+      else if (c.x >= p.x + p.w) { px = p.x + p.w; dp = 1; cx = c.x; dc = -1 }
+      else if (c.x + c.w <= p.x) { px = p.x; dp = -1; cx = c.x + c.w; dc = 1 }
+      else { px = p.x + p.w; cx = c.x + c.w; dp = dc = 1 }
+      const k = dp === dc ? 48 + Math.min(80, Math.abs(cy - py) / 6) : Math.max(36, Math.abs(cx - px) / 2.2)
+      const g = el('g', { class: `eedge${e.col.declared ? '' : ' logic'}`, 'data-a': c.t.id, 'data-b': p.t.id })
+      g.append(el('title', {}, `${c.t.name}.${e.col.name} → ${e.col.fk}${e.col.declared ? '' : ' (제약 없이 코드로 이음)'}`))
+      g.append(el('path', { class: 'eline', d: `M${px},${py}C${px + dp * k},${py} ${cx + dc * k},${cy} ${cx},${cy}` }))
+      const ends = [erdEnd(px, py, dp, e.col.null ? 'zone' : 'one'), erdEnd(cx, cy, dc, e.col.unique || (e.col.pk && c.t.columns.filter((x) => x.pk).length === 1) ? 'zone' : 'many')]
+      for (const [i, en] of ends.entries()) {
+        g.append(el('path', { class: 'emark', d: en.d }))
+        if (en.ring != null) g.append(el('circle', { class: 'ering', cx: en.ring, cy: i ? cy : py, r: 4 }))
+      }
+      edgeLayer.append(g)
+      edgeEls.push(g)
+    }
+    if (L.loneY != null) tableLayer.append(el('text', { class: 'elone', x: 24, y: L.loneY }, '관계가 없는 테이블'))
+    const tableEls = new Map()
+    for (const n of L.nodes) {
+      const t = n.t
+      const g = el('g', { class: `etable${ui.sel === t.id ? ' sel' : ''}`, transform: `translate(${n.x},${n.y})`, tabindex: 0, role: 'button', 'aria-label': `${t.name} 테이블${t.desc ? `: ${t.desc}` : ''}` })
+      g.append(el('rect', { class: 'ebox', width: n.w, height: n.h, rx: 8 }))
+      g.append(el('path', { class: 'ehead', d: `M0,8a8,8 0 0 1 8,-8H${n.w - 8}a8,8 0 0 1 8,8V${ER.head}H0Z`, fill: tint(t) }))
+      g.append(el('text', { class: 'ename', x: 12, y: 22 }, t.name))
+      if (t.group) g.append(el('text', { class: 'egroup', x: n.w - 10, y: 21, 'text-anchor': 'end' }, t.group))
+      n.rows.forEach((c, i) => {
+        const y = ER.head + 3 + i * ER.row
+        if (i % 2 === 1) g.append(el('rect', { class: 'ezebra', x: 1, y, width: n.w - 2, height: ER.row }))
+        const keys = [c.pk && 'PK', c.fk && 'FK', !c.pk && !c.fk && c.unique && 'UQ'].filter(Boolean)
+        if (keys.length) {
+          const kt = el('text', { class: 'ekey', x: 10, y: y + 15 })
+          keys.forEach((k, j) => kt.append(el('tspan', { class: `k-${k.toLowerCase()}`, dx: j ? 5 : null }, k)))
+          g.append(kt)
+        }
+        g.append(el('text', { class: `ecol${c.pk ? ' pk' : ''}`, x: n.kx, y: y + 15 }, `${c.name}${c.null ? '?' : ''}`))
+        g.append(el('text', { class: 'etype', x: n.w - 10, y: y + 15, 'text-anchor': 'end' }, c.type))
+      })
+      const hl = (on) => {
+        svg.classList.toggle('focus', on)
+        for (const ge of edgeEls) if (ge.dataset.a === t.id || ge.dataset.b === t.id) { ge.classList.toggle('hl', on); for (const id of [ge.dataset.a, ge.dataset.b]) tableEls.get(id)?.classList.toggle('hl', on) }
+        g.classList.toggle('hl', on)
+      }
+      g.addEventListener('mouseenter', () => hl(true))
+      g.addEventListener('mouseleave', () => { hl(false); if (ui.sel) selHl() })
+      g.addEventListener('click', () => onPick(t.id))
+      g.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onPick(t.id) } })
+      tableLayer.append(g)
+      tableEls.set(t.id, g)
+    }
+    const selHl = () => {
+      const id = ui.sel
+      if (!tableEls.has(id)) return
+      svg.classList.add('focus')
+      tableEls.get(id).classList.add('hl')
+      for (const ge of edgeEls) if (ge.dataset.a === id || ge.dataset.b === id) { ge.classList.add('hl'); for (const x of [ge.dataset.a, ge.dataset.b]) tableEls.get(x)?.classList.add('hl') }
+    }
+    selHl()
+    return { svg, W: L.W, H: L.H, edges: L.edges.length }
+  }
+
+  // 다른 도구에 붙여 넣기: Mermaid erDiagram (GitHub·Notion 이 그려 줌) · DBML (dbdiagram.io)
+  function erdMermaid(erd) {
+    const id = (s) => String(s).replace(/[^A-Za-z0-9_-]/g, '_') || 'x'
+    const ty = (s) => String(s || 'unknown').replace(/[^A-Za-z0-9_()[\]-]/g, '_')
+    const out = ['erDiagram']
+    for (const t of erd.tables) for (const c of t.columns) {
+      if (!c.fk) continue
+      const [pt] = fkParts(c.fk)
+      const one = c.unique || (c.pk && t.columns.filter((x) => x.pk).length === 1)
+      out.push(`  ${id(pt)} ${c.null ? '|o' : '||'}${c.declared ? '--' : '..'}${one ? 'o|' : 'o{'} ${id(t.name)} : "${c.name}"`)
+    }
+    for (const t of erd.tables) {
+      out.push(`  ${id(t.name)} {`)
+      for (const c of t.columns) {
+        const keys = [c.pk && 'PK', c.fk && 'FK', c.unique && !c.pk && 'UK'].filter(Boolean).join(', ')
+        const note = c.note ? ` "${c.note.replace(/"/g, "'")}"` : ''
+        out.push(`    ${ty(c.type)} ${id(c.name)}${keys ? ` ${keys}` : ''}${note}`)
+      }
+      out.push('  }')
+    }
+    return out.join('\n')
+  }
+  function erdDbml(erd) {
+    const nm = (s) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s) ? s : `"${String(s).replace(/"/g, '')}"`)
+    const q = (s) => `'${String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+    const out = []
+    for (const t of erd.tables) {
+      out.push(`Table ${nm(t.name)}${t.desc ? ` [note: ${q(t.desc)}]` : ''} {`)
+      for (const c of t.columns) {
+        const set = []
+        if (c.pk) set.push('pk')
+        if (c.unique && !c.pk) set.push('unique')
+        if (!c.null && !c.pk) set.push('not null')
+        if (c.fk) { const [pt, pc] = fkParts(c.fk); set.push(`ref: > ${nm(pt)}.${nm(pc)}`) }
+        if (c.note) set.push(`note: ${q(c.note)}`)
+        const type = c.type ? (/^[A-Za-z0-9_()]+$/.test(c.type.replace(/,\s*/g, ',')) ? c.type.replace(/,\s*/g, ',') : `"${c.type.replace(/"/g, '')}"`) : 'unknown'
+        out.push(`  ${nm(c.name)} ${type}${set.length ? ` [${set.join(', ')}]` : ''}`)
+      }
+      out.push('}', '')
+    }
+    return out.join('\n').trim() + '\n'
+  }
+
+  function erdView(pid, m, mm, ui, pick) {
+    const { h } = HF
+    const ed = m.erd?.data
+    if (!ed) {
+      return h('p', { class: 'sub mempty' }, '[데이터 구조 그리기]를 누르면 에이전트가 코드 폴더의 스키마(SQL·마이그레이션·ORM 모델)를 읽고(고치지 않아요) 테이블·컬럼·키·관계를 흔히 쓰는 ERD(까마귀발 표기)로 그려요. 구조도를 먼저 그려 두면 테이블마다 읽고 쓰는 구성요소를 이어 보여 줘요. 그릴 때마다 에이전트를 한 번 써요.')
+    }
+    if (!ed.tables.length) {
+      return h('div', { class: 'erdv' }, h('p', { class: 'msum' }, ed.summary || '데이터베이스를 찾지 못했어요.'), h('p', { class: 'sub' }, '이 코드 폴더에서 데이터베이스 스키마를 찾지 못했어요. 스키마가 다른 저장소에 있으면 코드 폴더를 그쪽으로 바꿔 다시 그려 주세요.'))
+    }
+    const draw = erdSvg(ed, ui, (id) => pick(id))
+    const wrap = h('div', { class: 'erdwrap', tabindex: -1 }, draw.svg)
+    const zoomLabel = h('span', { class: 'sub ezoom' })
+    const setZoom = (z) => {
+      ui.erdZoom = Math.max(0.3, Math.min(2, Math.round(z * 1000) / 1000))
+      draw.svg.setAttribute('width', Math.round(draw.W * ui.erdZoom))
+      draw.svg.setAttribute('height', Math.round(draw.H * ui.erdZoom))
+      zoomLabel.textContent = `${Math.round(ui.erdZoom * 100)}%`
+    }
+    const fit = () => setZoom(Math.max(0.5, Math.min(1, (wrap.clientWidth - 4) / draw.W)))
+    // 트랙패드 오므리기·⌘+휠로 확대 (가리킨 곳을 중심으로)
+    wrap.addEventListener('wheel', (e) => {
+      if (!e.ctrlKey && !e.metaKey) return
+      e.preventDefault()
+      const r = wrap.getBoundingClientRect()
+      const ox = e.clientX - r.left, oy = e.clientY - r.top
+      const before = ui.erdZoom
+      const px = (wrap.scrollLeft + ox) / before, py = (wrap.scrollTop + oy) / before
+      setZoom(before * Math.exp(-e.deltaY / 300))
+      wrap.scrollLeft = px * ui.erdZoom - ox
+      wrap.scrollTop = py * ui.erdZoom - oy
+    }, { passive: false })
+    // 다시 그려도(테이블을 고르면 다시 그린다) 보던 자리를 지킨다
+    if (ui.erdZoom) setZoom(ui.erdZoom)
+    else setZoom(1)
+    requestAnimationFrame(() => {
+      if (!wrap.isConnected) return
+      if (!ui.erdFit) { ui.erdFit = true; fit() }
+      if (ui.erdScroll) [wrap.scrollLeft, wrap.scrollTop] = ui.erdScroll
+    })
+    // 떼어 낸 옛 그림도 (0,0) 으로 scroll 이벤트를 내므로 붙어 있을 때만 적는다
+    wrap.addEventListener('scroll', () => { if (wrap.isConnected) ui.erdScroll = [wrap.scrollLeft, wrap.scrollTop] })
+    // 빈 곳을 끌어 옮기기
+    let drag = null
+    wrap.addEventListener('pointerdown', (e) => { if (e.button !== 0 || e.target.closest('.etable')) return; drag = { x: e.clientX, y: e.clientY, l: wrap.scrollLeft, t: wrap.scrollTop }; wrap.setPointerCapture(e.pointerId); wrap.classList.add('drag') })
+    wrap.addEventListener('pointermove', (e) => { if (!drag) return; wrap.scrollLeft = drag.l - (e.clientX - drag.x); wrap.scrollTop = drag.t - (e.clientY - drag.y) })
+    const stop = () => { drag = null; wrap.classList.remove('drag') }
+    wrap.addEventListener('pointerup', stop)
+    wrap.addEventListener('pointercancel', stop)
+    const copy = async (text, btn) => {
+      try { await navigator.clipboard.writeText(text); const t = btn.textContent; btn.textContent = '복사했어요'; setTimeout(() => { btn.textContent = t }, 1200) } catch { HF.toast('복사하지 못했어요') }
+    }
+    const legend = h('div', { class: 'elegend', 'aria-label': '표기' },
+      h('span', {}, h('b', { class: 'eglyph' }, '‖'), '꼭 하나'),
+      h('span', {}, h('b', { class: 'eglyph' }, 'o|'), '없거나 하나'),
+      h('span', {}, h('b', { class: 'eglyph' }, 'o<'), '없거나 여럿'),
+      h('span', {}, h('i', { class: 'eline-s' }), 'DB 외래 키'),
+      h('span', {}, h('i', { class: 'eline-s logic' }), '코드로만 잇는 관계'),
+      h('span', {}, h('code', {}, 'name?'), 'NULL 허용'))
+    return h('div', { class: 'erdv' },
+      ed.summary ? h('p', { class: 'msum' }, ed.summary) : null,
+      h('div', { class: 'erdbar' },
+        h('span', { class: 'sub grow' }, [ed.db, `테이블 ${ed.tables.length}개`, `관계 ${draw.edges}개`].filter(Boolean).join(' · ')),
+        h('label', { class: 'echk' }, h('input', { type: 'checkbox', id: 'erd-keys', checked: ui.erdKeys || null, onchange: (e) => { ui.erdKeys = e.target.checked; store.set('erdkeys', ui.erdKeys ? '1' : ''); ui.erdFit = false; ui.erdScroll = null; pick(null, null, { all: ui.all }) } }), '키만 보기'),
+        h('div', { class: 'ezoombox' },
+          h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '작게', onclick: () => setZoom(ui.erdZoom - 0.1) }, '−'),
+          zoomLabel,
+          h('button', { class: 'btn ghost sm', type: 'button', 'aria-label': '크게', onclick: () => setZoom(ui.erdZoom + 0.1) }, '+'),
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: fit }, '맞춤')),
+        h('button', { class: 'btn ghost sm', type: 'button', title: 'Mermaid erDiagram — GitHub·Notion 에 붙이면 그림이 돼요', onclick: (e) => copy(erdMermaid(ed), e.currentTarget) }, 'Mermaid 복사'),
+        h('button', { class: 'btn ghost sm', type: 'button', title: 'DBML — dbdiagram.io 에 붙이면 그림이 돼요', onclick: (e) => copy(erdDbml(ed), e.currentTarget) }, 'DBML 복사')),
+      ed.new?.length ? h('p', { class: 'sub' }, `지난번보다 새로 생긴 테이블: ${ed.new.join(', ')}`) : null,
+      ed.gone?.length ? h('p', { class: 'sub' }, `지난번에서 빠진 테이블: ${ed.gone.join(', ')}`) : null,
+      wrap,
+      legend)
+  }
+
+  function erdDetail(pid, mm, ui, pick) {
+    const { h } = HF
+    const ed = pst.maps[pid]?.erd?.data
+    const t = ed?.tables.find((x) => x.id === ui.sel)
+    if (!t) return null
+    const byName = new Map(ed.tables.map((x) => [x.name, x]))
+    const comps = (mm?.dev.layers || []).flatMap((l) => l.components)
+    const uses = t.comps.map((id) => comps.find((c) => c.id === id)).filter(Boolean)
+    const out = t.columns.filter((c) => c.fk).map((c) => ({ c, other: byName.get(fkParts(c.fk)[0]) }))
+    const inn = ed.tables.flatMap((x) => x.columns.filter((c) => c.fk && fkParts(c.fk)[0] === t.name).map((c) => ({ c, other: x })))
+    const jump = (x) => h('button', { type: 'button', class: 'pill mjump', onclick: () => pick(x.id) }, x.name)
+    return h('div', { class: 'mdetail' },
+      h('div', { class: 'mdhead' }, h('b', {}, t.name), h('span', { class: 'sub' }, `테이블${t.group ? ` · ${t.group}` : ''} · 컬럼 ${t.columns.length}개`),
+        h('button', { class: 'btn ghost sm bclose', type: 'button', 'aria-label': '닫기', onclick: () => closeMapSide() }, '닫기')),
+      t.desc ? h('p', {}, t.desc) : null,
+      h('h4', {}, '컬럼'),
+      h('div', { class: 'ecolwrap' }, h('table', { class: 'ecols' },
+        h('thead', {}, h('tr', {}, h('th', {}, '키'), h('th', {}, '이름'), h('th', {}, '타입'), h('th', {}, 'NULL'), h('th', {}, '설명'))),
+        h('tbody', {}, t.columns.map((c) => h('tr', {},
+          h('td', {}, [c.pk && 'PK', c.fk && 'FK', c.unique && !c.pk && 'UQ'].filter(Boolean).join(' ')),
+          h('td', {}, h('code', {}, c.name)),
+          h('td', {}, h('code', { class: 'sub' }, c.type || '')),
+          h('td', {}, c.null ? '허용' : ''),
+          h('td', {}, c.fk ? h('span', {}, `→ ${c.fk}${c.declared ? '' : ' (코드로 이음)'}`) : null, c.fk && c.note ? ' · ' : null, c.note || null)))))),
+      out.length ? [h('h4', {}, '가리키는 테이블'), h('ul', { class: 'mtlist' }, out.map(({ c, other }) => h('li', {}, other ? jump(other) : null, h('span', { class: 'sub' }, ` ${c.name} → ${c.fk}`))))] : null,
+      inn.length ? [h('h4', {}, '이 테이블을 가리키는 테이블'), h('ul', { class: 'mtlist' }, inn.map(({ c, other }) => h('li', {}, jump(other), h('span', { class: 'sub' }, ` ${other.name}.${c.name}`))))] : null,
+      uses.length ? [h('h4', {}, '읽고 쓰는 구성요소'), h('div', { class: 'chips' }, uses.map((c) => h('button', { type: 'button', class: 'pill mjump', title: '계층 구조도에서 보기', onclick: () => pick(c.id, 'dev') }, c.name)))] : null,
+      t.files.length ? [h('h4', {}, '정의한 곳'), h('div', { class: 'chips' }, t.files.map((x) => h('code', { class: 'mfile' }, x)))] : null)
+  }
+
   // 기능별 플로우차트 (세로): 시작 → 단계 → 결과. 갈림길은 단계 아래 마름모로 옆으로 빠지고, 단계 오른쪽에 그 일을 맡은 구성요소 (누르면 계층 구조도에서 고름)
   function flowChart(fl, mm, pick) {
     const { h } = HF
@@ -776,7 +1131,7 @@ window.HFViews = (() => {
     if (!box) return
     if (ui.sel) for (const [k, u] of Object.entries(pst.mapUi)) if (Number(k) !== pid) u.sel = null
     pst.mapSec = pst.maps[pid]?.security?.check || null
-    const d = ui.sel ? mapDetail(mm, ui, pick) : null
+    const d = !ui.sel ? null : ui.tab === 'erd' ? erdDetail(pid, mm, ui, pick) : mm ? mapDetail(mm, ui, pick) : null
     if (!d) {
       if (pst.mapSideFor === pid || pst.mapSideFor == null) { box.hidden = true; document.body.classList.remove('mpanel'); pst.mapSideFor = null }
       return

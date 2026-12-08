@@ -1501,3 +1501,50 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .dacts .btn { white-space: nowrap; }
 .nsp-git.warn { color: var(--fail); }
 .nsp-ws:has(input:disabled) { opacity: .55; }
+/* 데이터 구조 (ERD, 까마귀발 표기) */
+.erdv { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.erdbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.erdbar .grow { flex: 1 1 200px; min-width: 0; }
+.echk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink2); }
+.ezoombox { display: inline-flex; align-items: center; gap: 2px; }
+.ezoom { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
+.erdwrap { overflow: auto; max-height: 72vh; border: 1px solid var(--line); border-radius: 12px; cursor: grab;
+  background-color: #fbfbfc; background-image: radial-gradient(#dde0e5 1px, transparent 1px); background-size: 18px 18px; }
+.erdwrap.drag { cursor: grabbing; user-select: none; }
+svg.erd { display: block; }
+.erd .etable { cursor: pointer; transition: opacity .12s; }
+.erd .etable:focus { outline: none; }
+.erd .ebox { fill: #fff; stroke: #c9ced6; stroke-width: 1; }
+.erd .etable:focus-visible .ebox, .erd .etable.sel .ebox { stroke: var(--blue); stroke-width: 2; }
+.erd .etable.hl .ebox { stroke: var(--blue); }
+.erd .ehead { stroke: none; }
+.erd .ename { font: 600 13.5px var(--sans); fill: var(--ink); }
+.erd .egroup { font: 11.5px var(--sans); fill: var(--ink3); }
+.erd .ezebra { fill: #f6f7f9; }
+.erd .ecol { font: 12px var(--mono); fill: var(--ink); }
+.erd .ecol.pk { font-weight: 700; }
+.erd .etype { font: 12px var(--mono); fill: var(--ink3); }
+.erd .ekey { font: 700 10px var(--mono); letter-spacing: .02em; }
+.erd .k-pk { fill: #a3620a; }
+.erd .k-fk { fill: var(--blue); }
+.erd .k-uq { fill: #6b7280; }
+.erd .eline { fill: none; stroke: #8d95a3; stroke-width: 1.4; }
+.erd .eedge.logic .eline { stroke-dasharray: 5 4; }
+.erd .emark { fill: none; stroke: #6f7786; stroke-width: 1.5; }
+.erd .ering { fill: #fff; stroke: #6f7786; stroke-width: 1.5; }
+.erd .eedge { transition: opacity .12s; }
+.erd.focus .eedge:not(.hl) { opacity: .15; }
+.erd.focus .etable:not(.hl) { opacity: .4; }
+.erd .eedge.hl .eline, .erd .eedge.hl .emark, .erd .eedge.hl .ering { stroke: var(--blue); stroke-width: 2; }
+.erd .elone { font: 600 12.5px var(--sans); fill: var(--ink3); }
+.elegend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--ink2); }
+.elegend span { display: inline-flex; align-items: center; gap: 6px; }
+.elegend .eglyph { font: 700 13px var(--mono); color: #6f7786; min-width: 18px; text-align: center; }
+.elegend .eline-s { display: inline-block; width: 26px; border-top: 1.6px solid #8d95a3; }
+.elegend .eline-s.logic { border-top-style: dashed; }
+.ecolwrap { overflow-x: auto; }
+.ecols { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ecols th { text-align: left; font-weight: 600; color: var(--ink3); padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ecols td { padding: 4px 6px; border-bottom: 1px solid var(--line2); vertical-align: top; }
+.ecols td:first-child { font: 700 10.5px var(--mono); color: #a3620a; white-space: nowrap; }
+.ecols code { font-size: 12px; }

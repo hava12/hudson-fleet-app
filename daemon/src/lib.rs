@@ -4504,13 +4504,17 @@ async fn project_map(State(st): S, axum::extract::Query(q): axum::extract::Query
 struct MapDraw {
     id: i64,
     model: Option<String>,
-    /// "security" 면 보안 점검
+    /// "security" 면 보안 점검, "erd" 면 데이터 구조
     kind: Option<String>,
 }
 
 /// 구조도 그리기(또는 보안 점검) 시작 → {id, run_id}
 async fn project_map_draw(State(st): S, Json(b): Json<MapDraw>) -> Response {
-    blocking(move || match if b.kind.as_deref() == Some("security") { st.maps.check(b.id, b.model.as_deref()) } else { st.maps.draw(b.id, b.model.as_deref()) } {
+    blocking(move || match match b.kind.as_deref() {
+        Some("security") => st.maps.check(b.id, b.model.as_deref()),
+        Some("erd") => st.maps.erd(b.id, b.model.as_deref()),
+        _ => st.maps.draw(b.id, b.model.as_deref()),
+    } {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": e }))).into_response(),
     })
