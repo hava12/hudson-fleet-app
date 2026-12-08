@@ -1,4 +1,4 @@
-// hudson-fleet 맥 네이티브 앱 (베타). 서버에 붙고 작업대를 띄운다.
+// hudson-fleet 맥 네이티브 앱. 서버에 붙고 작업대를 띄운다.
 // 시험: HF_SNAPSHOT=<png> 면 몇 초 뒤 창을 그림 파일로 찍고 끝난다, HF_OPEN="session:<sid>,web:#tasks" 면 그 탭을 연다
 import AppKit
 import SwiftUI

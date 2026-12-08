@@ -1,8 +1,9 @@
 #!/bin/bash
-# 맥 네이티브 앱(베타) 묶기: SwiftPM 으로 빌드하고 .app 으로 묶는다. 서버 실행 파일(target/release/hudson-fleet)을 함께 넣는다.
-#   mac/build.sh            → mac/build/hudson-fleet 베타.app
+# 맥 네이티브 앱 묶기: SwiftPM 으로 빌드하고 .app 으로 묶는다. 서버 실행 파일(target/release/hudson-fleet)을 함께 넣는다.
+#   mac/build.sh            → mac/build/hudson-fleet.app
 #   mac/build.sh --no-server → 서버 실행 파일 없이 (늘 켜져 있는 서버에 붙을 때)
-#   mac/build.sh --install   → 묶은 뒤 /Applications/hudson-fleet 베타.app 에 깐다 (켜져 있으면 끄고 바꿔 끼운 뒤 다시 켬)
+#   mac/build.sh --install   → 묶은 뒤 /Applications/hudson-fleet.app 에 깐다. 그 자리에 예전 앱(Tauri, 번들 ID dev.hudson.fleet)이 있으면
+#                              지우지 않고 'hudson-fleet 예전.app' 으로 옮겨 둔다 (켜져 있으면 깔지 않음)
 # 시험: HF_VERSION(번들 버전) · HF_BUNDLE_ID(번들 ID) 로 바꿔 묶을 수 있다
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,7 +15,9 @@ for a in "$@"; do case "$a" in --no-server) NO_SERVER=1 ;; --install) INSTALL=1 
 swift build -c release --product HudsonFleet >/dev/null
 BIN="$(swift build -c release --show-bin-path)"
 # HF_APP_OUT: 다른 자리에 묶기 (시험용 — 쓰고 있는 앱을 덮지 않게)
-APP="${HF_APP_OUT:-build/hudson-fleet 베타.app}"
+APP="${HF_APP_OUT:-build/hudson-fleet.app}"
+# 예전 이름(베타)으로 묶어 둔 것은 지운다
+[ -z "${HF_APP_OUT:-}" ] && rm -rf "build/hudson-fleet 베타.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 cp "$BIN/HudsonFleet" "$APP/Contents/MacOS/HudsonFleet"
@@ -30,8 +33,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>hudson-fleet 베타</string>
-  <key>CFBundleDisplayName</key><string>hudson-fleet 베타</string>
+  <key>CFBundleName</key><string>hudson-fleet</string>
+  <key>CFBundleDisplayName</key><string>hudson-fleet</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleExecutable</key><string>HudsonFleet</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -47,18 +50,26 @@ PLIST
 codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 codesign --verify --deep --strict "$APP"
 if [ "$INSTALL" = 1 ]; then
-  DEST="/Applications/hudson-fleet 베타.app"
-  was=0
-  if pgrep -f "$DEST/Contents/MacOS/HudsonFleet" >/dev/null; then
-    was=1
-    osascript -e "tell application id \"$BUNDLE_ID\" to quit" >/dev/null 2>&1 || true
-    for _ in $(seq 1 40); do pgrep -f "$DEST/Contents/MacOS/HudsonFleet" >/dev/null || break; sleep 0.5; done
-    pgrep -f "$DEST/Contents/MacOS/HudsonFleet" >/dev/null && { echo "켜져 있는 베타 앱이 꺼지지 않아 깔지 않았어요. 앱을 끈 뒤 다시 해 주세요" >&2; exit 4; }
+  DEST="/Applications/hudson-fleet.app"
+  running() { pgrep -f "$1/Contents/MacOS/HudsonFleet" >/dev/null; }
+  # 그 자리의 예전 앱(다른 번들 ID): 켜져 있으면 멈추고, 아니면 옆으로 옮겨 보관
+  if [ -d "$DEST" ] && [ "$(defaults read "$DEST/Contents/Info.plist" CFBundleIdentifier 2>/dev/null)" != "$BUNDLE_ID" ]; then
+    if pgrep -f "$DEST/Contents/MacOS/hudson-fleet-app\$" >/dev/null; then echo "예전 hudson-fleet 앱이 켜져 있어 깔지 않았어요. 그 앱을 끈 뒤 다시 해 주세요" >&2; exit 4; fi
+    OLD="/Applications/hudson-fleet 예전.app"
+    [ -e "$OLD" ] && OLD="/Applications/hudson-fleet 예전 $(date +%Y%m%d-%H%M%S).app"
+    mv "$DEST" "$OLD"
+    echo "예전 앱을 옮겨 두었어요: $OLD"
   fi
-  rm -rf "/Applications/.hudson-fleet 베타.app.new"
-  ditto "$APP" "/Applications/.hudson-fleet 베타.app.new"
-  rm -rf "$DEST" && mv "/Applications/.hudson-fleet 베타.app.new" "$DEST"
+  # 지금 자리의 새 앱이 켜져 있으면 깔지 않는다 (켜진 앱의 파일을 바꾸면 꼬인다)
+  if running "$DEST" && [ "$(defaults read "$DEST/Contents/Info.plist" CFBundleIdentifier 2>/dev/null)" = "$BUNDLE_ID" ]; then
+    echo "hudson-fleet 이 켜져 있어 깔지 않았어요. 앱을 끈 뒤 다시 해 주세요" >&2; exit 4
+  fi
+  rm -rf "/Applications/.hudson-fleet.app.new"
+  ditto "$APP" "/Applications/.hudson-fleet.app.new"
+  rm -rf "$DEST" && mv "/Applications/.hudson-fleet.app.new" "$DEST"
+  # 예전 이름(베타)으로 깔았던 것은 지운다 (같은 번들 ID 이고 꺼져 있을 때만)
+  B="/Applications/hudson-fleet 베타.app"
+  if [ -d "$B" ] && [ "$(defaults read "$B/Contents/Info.plist" CFBundleIdentifier 2>/dev/null)" = "$BUNDLE_ID" ] && ! running "$B"; then rm -rf "$B"; fi
   echo "깔았어요: $DEST"
-  [ "$was" = 1 ] && open "$DEST"
 fi
 echo "$APP"

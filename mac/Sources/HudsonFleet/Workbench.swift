@@ -999,7 +999,6 @@ struct StatusBar: View {
                     .buttonStyle(.plain).foregroundStyle(Color(red: 1, green: 0.7, blue: 0.54))
             }
             Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 밝게 → 어둡게 → 시스템")
-            Text("베타").font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(white: 0.6))
         }
         .font(.system(size: 12))
         .foregroundStyle(Color(white: 0.79))

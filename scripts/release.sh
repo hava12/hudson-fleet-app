@@ -1,6 +1,6 @@
 #!/bin/bash
 # GitHub 릴리스 만들기: 앱 빌드(전체 임시 서명) → zip(앱 안 업데이트용) · dmg(사람이 받는 것, 끌어다 놓는 설치 창) · SHA256SUMS → gh release
-# 맥 네이티브 베타 앱(mac/)도 묶어 hudson-fleet-native-<버전>-mac-arm64.zip 으로 함께 올린다 (베타 앱의 업데이트용)
+# 맥 네이티브 앱(mac/)도 묶어 hudson-fleet-native-<버전>-mac-arm64.zip 으로 함께 올린다 (네이티브 앱의 업데이트용)
 #   scripts/release.sh 0.5.3 <노트.md>
 # 먼저: app/tauri.conf.json·Cargo.toml 버전을 올리고 커밋해 main 을 올려 둔다(git push). dmg 는 dmgbuild 가 필요하다 (pip install dmgbuild, 또는 DMGBUILD=<경로>)
 set -euo pipefail
@@ -28,10 +28,10 @@ ZIP="hudson-fleet-$VER-mac-arm64.zip"
 NZIP="hudson-fleet-native-$VER-mac-arm64.zip"
 DMG="hudson-fleet-$VER-mac-arm64.dmg"
 (cd "$(dirname "$APP")" && ditto -c -k --sequesterRsrc --keepParent hudson-fleet.app "$OUT/$ZIP")
-NAPP="$ROOT/mac/build/hudson-fleet 베타.app"
+NAPP="$ROOT/mac/build/hudson-fleet.app"
 mac/build.sh >/dev/null
-[ "$(defaults read "$NAPP/Contents/Info.plist" CFBundleShortVersionString)" = "$VER" ] || { echo "베타 앱 버전이 $VER 가 아니에요" >&2; exit 1; }
-(cd "$(dirname "$NAPP")" && ditto -c -k --sequesterRsrc --keepParent "hudson-fleet 베타.app" "$OUT/$NZIP")
+[ "$(defaults read "$NAPP/Contents/Info.plist" CFBundleShortVersionString)" = "$VER" ] || { echo "네이티브 앱 버전이 $VER 가 아니에요" >&2; exit 1; }
+(cd "$(dirname "$NAPP")" && ditto -c -k --sequesterRsrc --keepParent hudson-fleet.app "$OUT/$NZIP")
 "$DMGBUILD" -s scripts/dmg-settings.py -D app="$APP" -D bg="$ROOT/scripts/dmg/background.png" "hudson-fleet" "$OUT/$DMG" 2>&1 | grep -v deprecated || true
 (cd "$OUT" && shasum -a 256 "$ZIP" "$DMG" "$NZIP" > SHA256SUMS)
 
@@ -40,9 +40,10 @@ CHECK="$OUT/check" && mkdir -p "$CHECK"
 ditto -x -k "$OUT/$ZIP" "$CHECK"
 xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$CHECK/hudson-fleet.app"
 codesign --verify --deep --strict "$CHECK/hudson-fleet.app"
-ditto -x -k "$OUT/$NZIP" "$CHECK"
-xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$CHECK/hudson-fleet 베타.app"
-codesign --verify --deep --strict "$CHECK/hudson-fleet 베타.app"
+mkdir -p "$CHECK/native"
+ditto -x -k "$OUT/$NZIP" "$CHECK/native"
+xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$CHECK/native/hudson-fleet.app"
+codesign --verify --deep --strict "$CHECK/native/hudson-fleet.app"
 rm -rf "$CHECK"
 
 gh release create "v$VER" --target main --title "hudson-fleet $VER" --notes-file "$NOTES" "$OUT/$DMG" "$OUT/$ZIP" "$OUT/$NZIP" "$OUT/SHA256SUMS"

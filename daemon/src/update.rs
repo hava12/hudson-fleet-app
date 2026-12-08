@@ -8,9 +8,9 @@
 //! 3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미가 앱을 정상 종료(`quit`)로 끈 뒤 바꿔 끼우고 다시 켠다.
 //!    앱 터미널은 터미널 지기가 들고 있어 끊기지 않는다. 앱이 꺼지지 않으면 바꾸지 않고 `update/state.json` 에 까닭을 남긴다
 //!
-//! 맥 네이티브 베타 앱(mac/, 번들 ID app.hudson-fleet.native)이 띄운 서버면 바꿀 앱은 베타 앱이다:
+//! 맥 네이티브 앱(mac/, 번들 ID app.hudson-fleet.native)이 띄운 서버면 바꿀 앱은 네이티브 앱이다:
 //! 같은 릴리스의 `hudson-fleet-native-<버전>-mac-arm64.zip` 을 받아 같은 확인을 거쳐 바꿔 끼운다.
-//! 베타 앱은 업데이트 상태가 restarting 이 되면 스스로 꺼지고(그때 자기 서버도 끈다), 도우미가 바꿔 끼운 뒤 다시 켠다
+//! 네이티브 앱은 업데이트 상태가 restarting 이 되면 스스로 꺼지고(그때 자기 서버도 끈다), 도우미가 바꿔 끼운 뒤 다시 켠다
 //!
 //! 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) ·
 //! `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄고 다시 켜지 않고 바로 바꿔 끼움)
@@ -43,7 +43,7 @@ struct Release {
     published: String,
     page: String,
     zip: Option<(String, String)>,
-    /// 맥 네이티브 베타 앱 zip (이름, 주소)
+    /// 맥 네이티브 앱 zip (이름, 주소)
     native_zip: Option<(String, String)>,
     sums: Option<String>,
 }
@@ -82,13 +82,13 @@ fn current() -> String {
 }
 
 /// 바꿔 끼울 앱 묶음 (지금 돌고 있는 .app). 앱이 아니라 `hudson-fleet serve` 로 돌면 None
-/// 맥 네이티브 베타 앱(mac/)의 번들 ID — 그 앱 안의 서버는 스스로 업데이트하지 않는다
-const NATIVE_BETA_ID: &str = "app.hudson-fleet.native";
+/// 맥 네이티브 앱(mac/)의 번들 ID
+const NATIVE_ID: &str = "app.hudson-fleet.native";
 /// 그 앱의 묶음 이름 (릴리스 zip 안)
-const NATIVE_BETA_APP: &str = "hudson-fleet 베타.app";
+const NATIVE_APP: &str = "hudson-fleet.app";
 
-/// 바꿀 앱이 맥 네이티브 베타 앱인지 (번들 ID 로, 한 번 보고 기억)
-fn is_native_beta(target: &Path) -> bool {
+/// 바꿀 앱이 맥 네이티브 앱인지 (번들 ID 로, 한 번 보고 기억)
+fn is_native_app(target: &Path) -> bool {
     static SEEN: std::sync::OnceLock<Mutex<Option<(PathBuf, bool)>>> = std::sync::OnceLock::new();
     let m = SEEN.get_or_init(|| Mutex::new(None));
     let mut g = lock(m);
@@ -97,8 +97,8 @@ fn is_native_beta(target: &Path) -> bool {
     {
         return *v;
     }
-    // 시험용 묶음(app.hudson-fleet.native.test 등)도 베타로 친다
-    let v = plist(target, "CFBundleIdentifier").is_some_and(|id| id == NATIVE_BETA_ID || id.starts_with(&format!("{NATIVE_BETA_ID}.")));
+    // 시험용 묶음(app.hudson-fleet.native.test 등)도 네이티브 앱으로 친다
+    let v = plist(target, "CFBundleIdentifier").is_some_and(|id| id == NATIVE_ID || id.starts_with(&format!("{NATIVE_ID}.")));
     *g = Some((target.to_path_buf(), v));
     v
 }
@@ -276,14 +276,14 @@ impl Updater {
         let lost = env("HUDSON_FLEET_UPDATE_TARGET").is_none()
             && std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()).is_some_and(|e| translocated(&e))
             && target.is_none();
-        let native_beta = target.as_ref().is_some_and(|t| is_native_beta(t));
-        let blocked = if native_beta && s.latest.as_ref().is_some_and(|r| r.native_zip.is_none() || r.sums.is_none()) {
-            Some("이 릴리스에는 맥 네이티브 베타 앱 파일이 없어 이 화면에서 업데이트할 수 없어요")
+        let native_app = target.as_ref().is_some_and(|t| is_native_app(t));
+        let blocked = if native_app && s.latest.as_ref().is_some_and(|r| r.native_zip.is_none() || r.sums.is_none()) {
+            Some("이 릴리스에는 맥 네이티브 앱 파일이 없어 이 화면에서 업데이트할 수 없어요")
         } else if lost {
             Some("받은 자리에서 그대로 연 앱이라 바꿀 곳을 찾지 못했어요. Finder 에서 hudson-fleet 을 응용 프로그램 폴더로 옮긴 뒤 다시 켜 주세요")
         } else if target.is_none() {
             Some("앱으로 실행할 때만 이 화면에서 업데이트할 수 있어요")
-        } else if !native_beta && s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
+        } else if !native_app && s.latest.as_ref().is_some_and(|r| r.zip.is_none() || r.sums.is_none()) {
             Some("이 릴리스에는 확인 값(SHA256SUMS)이 없어 이 화면에서 업데이트할 수 없어요. 릴리스 페이지에서 받아 주세요")
         } else {
             None
@@ -337,10 +337,10 @@ impl Updater {
     fn install(&self) -> Result<(), String> {
         let rel = lock(&self.state).latest.clone().ok_or("새 버전 정보가 없어요")?;
         let target = target_bundle().ok_or("바꿀 앱을 찾지 못했어요")?;
-        let native_beta = is_native_beta(&target);
-        let (zip_name, zip_url) = if native_beta { rel.native_zip.clone().ok_or("이 릴리스에 맥 네이티브 베타 앱 zip 이 없어요")? } else { rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")? };
+        let native_app = is_native_app(&target);
+        let (zip_name, zip_url) = if native_app { rel.native_zip.clone().ok_or("이 릴리스에 맥 네이티브 앱 zip 이 없어요")? } else { rel.zip.clone().ok_or("이 릴리스에 앱 zip 이 없어요")? };
         let sums_url = rel.sums.clone().ok_or("이 릴리스에 확인 값(SHA256SUMS)이 없어요")?;
-        let app_name = if native_beta { NATIVE_BETA_APP } else { "hudson-fleet.app" };
+        let app_name = if native_app { NATIVE_APP } else { "hudson-fleet.app" };
         let work = self.dir().join(&rel.version);
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -412,8 +412,8 @@ impl Updater {
         //    앱이 넣어 준 종료가 있으면 이 프로세스만 끈다 (같은 번들 ID 의 다른 앱을 끄지 않게). 없으면 osascript 로
         self.set("restarting", None);
         let quit = lock(&self.quit).clone();
-        // 베타 앱은 restarting 을 보고 스스로 꺼진다 (osascript 로 끄면 자동 제어 권한을 물을 수 있어서)
-        let id = if quit.is_some() || native_beta { String::new() } else { plist(&target, "CFBundleIdentifier").unwrap_or_default() };
+        // 네이티브 앱은 restarting 을 보고 스스로 꺼진다 (osascript 로 끄면 자동 제어 권한을 물을 수 있어서)
+        let id = if quit.is_some() || native_app { String::new() } else { plist(&target, "CFBundleIdentifier").unwrap_or_default() };
         let script = r#"pid="$1"; app="$2"; stage="$3"; id="$4"; state="$5"
 sleep 1
 [ -n "$id" ] && osascript -e "tell application id \"$id\" to quit" >/dev/null 2>&1

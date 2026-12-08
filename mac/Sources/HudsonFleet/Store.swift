@@ -70,6 +70,9 @@ final class Store: ObservableObject {
     @Published var presets: [Preset] = []
     @Published var serverOn = false
     private var loop: Task<Void, Never>?
+    /// 서버가 몇 번 이어서 안 보였나 (붙어 있던 서버가 꺼지면 이 앱이 서버를 다시 띄운다)
+    private var missed = 0
+    private var reviving = false
 
     func connect() {
         error = nil
@@ -96,7 +99,20 @@ final class Store: ObservableObject {
 
     func fast() async {
         let s = Server.shared
-        if let list = try? await s.get("/api/sessions", as: [Session].self) { if list != sessions { sessions = list }; serverOn = true } else { serverOn = await s.alive() }
+        if let list = try? await s.get("/api/sessions", as: [Session].self) {
+            if list != sessions { sessions = list }
+            serverOn = true
+            missed = 0
+        } else {
+            serverOn = await s.alive()
+            missed = serverOn ? 0 : missed + 1
+            // 붙어 있던 서버(다른 앱이 띄운 것 등)가 꺼졌으면: 이 앱 안의 서버를 띄운다
+            if missed >= 3 && !reviving {
+                reviving = true
+                if await s.ensure() == nil { missed = 0; serverOn = true }
+                reviving = false
+            }
+        }
         if let w = try? await s.get("/api/waiting", as: Waiting.self) {
             let now = Date().timeIntervalSince1970
             let list = (w.sessions ?? []).filter { $0.group == "wait" || ($0.group == "idle" && now - ($0.since ?? 0) < 12 * 3600) }

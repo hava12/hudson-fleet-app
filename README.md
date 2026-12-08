@@ -61,7 +61,7 @@ The Mac app also needs Swift 6.2 or later (Xcode or the Command Line Tools: `xco
 
 Server only (Linux or development): `cargo run -p hudson-fleet -- serve`, then open http://127.0.0.1:8770.
 
-Native Mac app (beta, SwiftUI): `mac/build.sh` → `mac/build/hudson-fleet 베타.app` (`mac/build.sh --install` puts it in /Applications; from then on **Settings → Update** in the beta replaces it with the `hudson-fleet-native-<version>-mac-arm64.zip` of a newer release). It uses the server already running on 127.0.0.1:8770 (for example the one the Tauri app started) or starts the bundled one. Session tabs are native Ghostty terminals; the other screens are the web screens shown inside the window (`?embed=1`) until each is rebuilt natively.
+Native Mac app (SwiftUI): `mac/build.sh` → `mac/build/hudson-fleet.app` (`mac/build.sh --install` puts it at /Applications/hudson-fleet.app and moves an existing Tauri app there aside to `hudson-fleet 예전.app`; from then on **Settings → Update** in the native app replaces it with the `hudson-fleet-native-<version>-mac-arm64.zip` of a newer release). It uses the server already running on 127.0.0.1:8770 (for example the one the Tauri app started) or starts the bundled one. Session tabs are native Ghostty terminals; the other screens are the web screens shown inside the window (`?embed=1`) until each is rebuilt natively.
 
 ## How it works
 
