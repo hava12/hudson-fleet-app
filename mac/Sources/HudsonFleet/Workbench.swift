@@ -1,6 +1,7 @@
 // 작업대 틀: 아이콘 줄 · 탐색 · 탭 칸(여러 개 나란히, 탭을 끌어 옮기고 나누기) · 아래 패널 · 상태 줄. 칸 경계는 끌어서 크기 조절
 import AppKit
 import SwiftUI
+import WebKit
 
 /// 앱 설정 저장소 (시험은 HF_PREFS 로 따로 두어, 쓰고 있는 앱의 탭·크기를 건드리지 않는다)
 let prefs: UserDefaults = ProcessInfo.processInfo.environment["HF_PREFS"].flatMap { UserDefaults(suiteName: $0) } ?? .standard
@@ -29,6 +30,8 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
     if hash.hasPrefix("#presets") { return ("web:presets", "프리셋", "square.stack.3d.up") }
+    if hash == "#extensions" { return ("web:extensions", "확장", "puzzlepiece.extension") }
+    if hash == "#github" { return ("web:github", "GitHub", "arrow.triangle.branch") }
     if hash.hasPrefix("#session-") { return ("web:\(hash)", "대화", "bubble.left.and.bubble.right") }
     return ("web:\(hash)", hash, "doc")
 }
@@ -338,6 +341,9 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         }
     }
 
+    /// 시험: 지금 탭의 웹 화면 (그림으로 찍기)
+    var activeWebView: WKWebView? { active.flatMap { webs[$0]?.view } }
+
     /// 시험: 지금 탭의 웹 화면에서 JS 실행
     func runJS(_ js: String) {
         guard let a = active else { return }
@@ -476,7 +482,9 @@ struct ActivityBar: View {
             }
             item("point.3.connected.trianglepath.dotted", "Workflows", on: wb.active?.hasPrefix("web:#flow") == true || wb.active?.hasPrefix("web:#wf") == true) { wb.openWeb("#flows") }
             item("folder", "Projects", on: wb.active?.hasPrefix("web:para") == true || wb.active?.hasPrefix("web:#para") == true) { wb.openWeb("#para") }
+            item("arrow.triangle.branch", "GitHub", on: wb.active == "web:github") { wb.openWeb("#github") }
             Spacer()
+            item("puzzlepiece.extension", "확장", on: wb.active == "web:extensions") { wb.openWeb("#extensions") }
             item("sidebar.left", "탐색", on: false) { withAnimation(.easeOut(duration: 0.15)) { wb.showExplorer.toggle() }; wb.save() }
             item("gearshape", "설정", on: wb.active == "web:settings") { wb.openWeb("#settings") }
         }

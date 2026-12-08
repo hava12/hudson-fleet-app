@@ -5927,5 +5927,146 @@ ${parts.join('\n')}
     }
   }, true)
 
-  return { live, para, tasks, sessions, settings, presets, mcpDot, menu: showMenu, find: openFinder }
+  // ── 확장 (#extensions): Claude Code · Codex · Antigravity 마다 들인 플러그인 · 스킬 · MCP 서버 ──
+  const AGENT_TABS = [['claude', 'Claude Code'], ['codex', 'Codex'], ['agy', 'Antigravity']]
+  const ext = { data: null, at: 0, tab: store.get('exttab', 'claude'), busy: false }
+  async function extLoad(fresh) {
+    if (ext.busy) return
+    ext.busy = true
+    if (fresh || !ext.data) renderExt()
+    try { ext.data = await HF.api(`/api/extensions${fresh ? '?fresh=1' : ''}`, null, { timeout: 120000 }); ext.at = Date.now() } catch (e) { HF.toast(e.message) }
+    ext.busy = false
+    renderExt()
+  }
+  function renderExt() {
+    const { h } = HF
+    const tabs = $('ext-tabs'), body = $('ext-body')
+    if (!tabs || !body) return
+    if (!$('ext-reload').dataset.on) { $('ext-reload').dataset.on = '1'; $('ext-reload').addEventListener('click', () => extLoad(true)) }
+    const d = ext.data
+    const n = (a) => d?.[a]?.ok ? (d[a].plugins.length + d[a].skills.length + d[a].mcp.length) : 0
+    tabs.replaceChildren(...AGENT_TABS.map(([k, name]) => h('button', { type: 'button', role: 'tab', class: `ext-tab ag-${k}`, 'aria-selected': String(ext.tab === k), onclick: () => { ext.tab = k; store.set('exttab', k); renderExt() } },
+      h('span', { class: 'ext-dot', 'aria-hidden': 'true' }), name, d ? h('span', { class: 'bcount' }, String(n(k))) : null)))
+    if (!d) { body.replaceChildren(h('p', { class: 'sub' }, ext.busy ? '에이전트마다 목록을 모으는 중… (몇 초 걸려요)' : '불러오지 못했어요. [새로 읽기] 를 눌러 주세요.')); return }
+    const sum = $('ext-sum')
+    if (sum) sum.textContent = AGENT_TABS.map(([k, name]) => d[k]?.ok ? `${name} ${d[k].plugins.length}·${d[k].skills.length}·${d[k].mcp.length}` : `${name} 없음`).join('  ·  ') + '  (플러그인·스킬·MCP)'
+    const a = d[ext.tab]
+    if (!a?.ok) { body.replaceChildren(h('div', { class: 'card ext-card' }, h('p', { class: 'sub' }, a?.note || '없어요'))); return }
+    const act = async (op, x, ask) => {
+      if (ask && !(await HF.ask(ask))) return
+      try { await HF.api('/api/extensions/action', { agent: ext.tab, op, id: x.id, path: x.path }); if (op !== 'reveal') { HF.toast('바꿨어요'); await extLoad(true) } } catch (e) { HF.toast(e.message) }
+    }
+    const chip = (t) => t ? h('span', { class: 'ttag' }, t) : null
+    const plugins = h('section', { class: 'card ext-card' },
+      h('h2', {}, '플러그인', h('span', { class: 'bcount' }, String(a.plugins.length))),
+      a.plugins.length ? h('div', { class: 'ext-list' }, a.plugins.map((x) => h('div', { class: 'ext-row' },
+        h('span', { class: `pill ${x.enabled ? 'ext-on' : 'ext-off'}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), x.enabled ? '켜짐' : '꺼짐'),
+        h('div', { class: 'ext-main' }, h('b', {}, x.name), x.summary ? h('span', { class: 'sub' }, x.summary) : null),
+        chip(x.source), x.version ? h('span', { class: 'sub mono' }, `v${x.version}`) : null,
+        h('span', { class: 'ext-acts' },
+          ext.tab === 'claude' ? h('button', { class: 'btn ghost sm', type: 'button', onclick: () => act(x.enabled ? 'disable' : 'enable', x) }, x.enabled ? '끄기' : '켜기') : null,
+          ext.tab === 'claude' || ext.tab === 'codex' ? h('button', { class: 'btn ghost sm danger-text', type: 'button', onclick: () => act(ext.tab === 'codex' ? 'remove' : 'uninstall', x, { title: '플러그인을 지울까요?', body: `"${x.name}" 플러그인을 이 Mac 의 ${ext.tab === 'codex' ? 'Codex' : 'Claude Code'} 에서 지워요. 다시 쓰려면 다시 깔아야 해요.`, ok: '지우기', danger: true }) }, '지우기') : null))))
+        : h('p', { class: 'sub' }, '들인 플러그인이 없어요.'))
+    const skills = h('section', { class: 'card ext-card' },
+      h('h2', {}, '스킬', h('span', { class: 'bcount' }, String(a.skills.length))),
+      a.skills.length ? h('div', { class: 'ext-list' }, a.skills.map((x) => h('div', { class: 'ext-row' },
+        h('div', { class: 'ext-main' }, h('b', {}, x.name), x.desc ? h('span', { class: 'sub ext-desc', title: x.desc }, x.desc) : null),
+        chip(x.source),
+        h('span', { class: 'ext-acts' },
+          h('button', { class: 'btn ghost sm', type: 'button', onclick: () => showSkill(x) }, '보기'),
+          h('button', { class: 'btn ghost sm', type: 'button', title: 'Finder 에서 이 스킬 폴더 보기', onclick: () => act('reveal', { path: x.folder }) }, 'Finder')))))
+        : h('p', { class: 'sub' }, '들인 스킬이 없어요.'))
+    const mcp = h('section', { class: 'card ext-card' },
+      h('h2', {}, 'MCP 서버', h('span', { class: 'bcount' }, String(a.mcp.length))),
+      a.mcp.length ? h('div', { class: 'ext-list' }, a.mcp.map((x) => h('div', { class: 'ext-row' },
+        h('span', { class: `pill ${x.ok ? 'ext-on' : 'ext-warn'}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), x.ok ? '연결됨' : (x.status || '확인 필요')),
+        h('div', { class: 'ext-main' }, h('b', {}, x.name), h('span', { class: 'sub mono ext-desc', title: x.target }, x.target)))))
+        : h('p', { class: 'sub' }, '등록한 MCP 서버가 없어요.'))
+    body.replaceChildren(plugins, skills, mcp,
+      a.errors?.length ? h('p', { class: 'error' }, `일부를 읽지 못했어요: ${a.errors.join(' · ')}`) : null,
+      h('p', { class: 'sub ext-foot' }, `처음부터 들어 있는 플러그인·스킬(Claude Code 기본, Anthropic 기본 스킬, Codex 기본)은 빼고 보여요. ${ext.at ? `${new Date(ext.at).toLocaleTimeString()} 에 읽음` : ''}`))
+  }
+  async function showSkill(x) {
+    const { h } = HF
+    let text = ''
+    try { text = (await HF.api(`/api/extensions/skill?path=${encodeURIComponent(x.path)}`)).text } catch (e) { HF.toast(e.message); return }
+    let dlg = $('skill-dlg')
+    if (!dlg) { dlg = h('dialog', { id: 'skill-dlg', class: 'ask wide', 'aria-labelledby': 'skill-title' }); document.body.append(dlg) }
+    dlg.replaceChildren(h('div', { class: 'ask-form' },
+      h('h2', { id: 'skill-title' }, x.name),
+      h('p', { class: 'sub mono' }, x.path),
+      h('pre', { class: 'skillpre' }, text),
+      h('div', { class: 'ask-acts' }, h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, '닫기'))))
+    if (!dlg.open) dlg.showModal()
+  }
+  const extensions = {
+    async tick() { if (!ext.data && !ext.busy) return extLoad(false); if (Date.now() - ext.at > 60000 && !document.querySelector('dialog[open]')) return extLoad(false) },
+  }
+
+  // ── GitHub (#github): 프로젝트·세션 폴더의 저장소마다 열린 PR·이슈 (gh 로 읽기만), 이슈는 작업으로 가져오기 ──
+  const ghs = { data: null, at: 0, busy: false }
+  async function ghLoad(fresh) {
+    if (ghs.busy) return
+    ghs.busy = true
+    if (fresh || !ghs.data) renderGh()
+    try { ghs.data = await HF.api(`/api/github${fresh ? '?fresh=1' : ''}`, null, { timeout: 120000 }); ghs.at = Date.now() } catch (e) { HF.toast(e.message) }
+    ghs.busy = false
+    renderGh()
+  }
+  const ago = (iso) => { const t = Date.parse(iso || ''); if (!t) return ''; const m = Math.round((Date.now() - t) / 60000); return m < 60 ? `${Math.max(m, 1)}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : `${Math.round(m / 1440)}일 전` }
+  function renderGh() {
+    const { h } = HF
+    const body = $('gh-body')
+    if (!body) return
+    if (!$('gh-reload').dataset.on) { $('gh-reload').dataset.on = '1'; $('gh-reload').addEventListener('click', () => ghLoad(true)) }
+    const d = ghs.data
+    if (!d) { body.replaceChildren(h('p', { class: 'sub' }, ghs.busy ? '저장소를 찾고 PR·이슈를 읽는 중…' : '불러오지 못했어요. [새로 읽기] 를 눌러 주세요.')); return }
+    const sum = $('gh-sum')
+    const prN = d.repos.reduce((a, r) => a + r.prs.length, 0), isN = d.repos.reduce((a, r) => a + r.issues.length, 0)
+    if (sum) sum.textContent = d.login ? `${d.login} 로 로그인 · 저장소 ${d.repos.length} · 열린 PR ${prN} · 열린 이슈 ${isN}` : 'GitHub 에 연결되어 있지 않아요'
+    if (!d.gh || !d.login) { body.replaceChildren(h('div', { class: 'card gh-card' }, h('h2', {}, 'GitHub 연결'), h('p', {}, d.note), h('p', { class: 'sub' }, '로그인하면 [새로 읽기] 를 눌러 주세요. 이 화면은 읽기만 하고 GitHub 에 아무것도 올리지 않아요.'))); return }
+    if (!d.repos.length) { body.replaceChildren(h('div', { class: 'card gh-card' }, h('p', { class: 'sub' }, '프로젝트·세션 폴더에서 GitHub 저장소를 찾지 못했어요. 프로젝트에 코드 폴더를 정하거나, 저장소 폴더에서 세션을 열면 여기에 보여요.'))); return }
+    const checks = { pass: ['통과', 'gh-pass'], fail: ['실패', 'gh-fail'], pending: ['도는 중', 'gh-pend'] }
+    const review = { APPROVED: '승인됨', CHANGES_REQUESTED: '고칠 것 요청', REVIEW_REQUIRED: '리뷰 기다림' }
+    const take = async (r, i, btn) => {
+      btn.disabled = true
+      try {
+        const q = await HF.api('/api/github/issue-task', { repo: r.repo, number: i.number, title: i.title, labels: i.labels, url: i.url, project: r.project?.id })
+        HF.toast(q.existed ? `이미 가져온 작업 #${q.id} 이에요` : `작업 #${q.id} 로 가져왔어요 (Tasks 의 남은 일)`)
+        btn.textContent = `작업 #${q.id}`
+      } catch (e) { HF.toast(e.message); btn.disabled = false }
+    }
+    const link = (url, text, cls) => h('a', { class: cls, href: url, target: '_blank', rel: 'noopener' }, text)
+    body.replaceChildren(...d.repos.map((r) => h('section', { class: 'card gh-card' },
+      h('div', { class: 'gh-head' },
+        link(r.url, r.repo, 'gh-repo'),
+        r.project ? h('span', { class: 'gh-proj' }, r.project.name) : null,
+        h('span', { class: 'sub mono gh-folder', title: r.folders.join('\n') }, HF.tilde(r.folders[0])),
+        h('span', { class: 'gh-links' }, link(`${r.url}/pulls`, 'PR 전체'), link(`${r.url}/issues`, '이슈 전체'))),
+      h('div', { class: 'gh-cols' },
+        h('div', { class: 'gh-col' },
+          h('h3', {}, '열린 PR', h('span', { class: 'bcount' }, String(r.prs.length))),
+          r.prs.length ? r.prs.map((p) => h('div', { class: 'gh-row' },
+            h('span', { class: 'gh-num' }, `#${p.number}`),
+            h('div', { class: 'ext-main' }, link(p.url, p.title, 'gh-title'), h('span', { class: 'sub' }, [p.author, p.branch, ago(p.updated)].filter(Boolean).join(' · '))),
+            p.draft ? h('span', { class: 'ttag' }, '초안') : null,
+            p.review && review[p.review] ? h('span', { class: 'ttag' }, review[p.review]) : null,
+            p.checks ? h('span', { class: `pill ${checks[p.checks][1]}` }, h('span', { class: 'pdot', 'aria-hidden': 'true' }), checks[p.checks][0]) : null))
+            : h('p', { class: 'sub' }, '열린 PR 이 없어요.')),
+        h('div', { class: 'gh-col' },
+          h('h3', {}, '열린 이슈', h('span', { class: 'bcount' }, String(r.issues.length))),
+          r.issues.length ? r.issues.map((i) => h('div', { class: 'gh-row' },
+            h('span', { class: 'gh-num' }, `#${i.number}`),
+            h('div', { class: 'ext-main' }, link(i.url, i.title, 'gh-title'), h('span', { class: 'sub' }, [i.author, i.assignees.length ? `맡음 ${i.assignees.join(', ')}` : '', ago(i.updated)].filter(Boolean).join(' · '))),
+            i.labels.slice(0, 3).map((l) => h('span', { class: 'ttag' }, l)),
+            (() => { const b = h('button', { class: 'btn ghost sm', type: 'button', title: '이 이슈를 Tasks 의 남은 일로 가져와요 (GitHub 에는 아무것도 올리지 않아요)' }, '작업으로'); b.addEventListener('click', () => take(r, i, b)); return b })()))
+            : h('p', { class: 'sub' }, '열린 이슈가 없어요.'))),
+      r.errors?.length ? h('p', { class: 'error' }, r.errors.join(' · ')) : null)),
+      h('p', { class: 'sub ext-foot' }, `이 화면은 gh 로 읽기만 해요. ${ghs.at ? `${new Date(ghs.at).toLocaleTimeString()} 에 읽음` : ''}`))
+  }
+  const github = {
+    async tick() { if (!ghs.data && !ghs.busy) return ghLoad(false); if (Date.now() - ghs.at > 90000) return ghLoad(false) },
+  }
+
+  return { live, para, tasks, sessions, settings, presets, extensions, github, mcpDot, menu: showMenu, find: openFinder }
 })()

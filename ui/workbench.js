@@ -132,6 +132,8 @@ window.HFWB = (() => {
     if (hash === '#flows') return 'flows'
     if (hash === '#settings') return 'settings'
     if (/^#presets/.test(hash)) return 'presets'
+    if (hash === '#extensions') return 'extensions'
+    if (hash === '#github') return 'github'
     return hash.slice(1)
   }
   function tabInfo(t) {
@@ -156,6 +158,8 @@ window.HFWB = (() => {
       case 'flows': return { title: 'Workflows', icon: 'flows' }
       case 'settings': return { title: '설정', icon: 'settings' }
       case 'presets': return { title: '프리셋', icon: 'settings' }
+      case 'extensions': return { title: '확장', icon: 'settings' }
+      case 'github': return { title: 'GitHub', icon: 'flows' }
       default: return { title: cut(t.hash, 24) }
     }
   }

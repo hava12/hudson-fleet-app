@@ -35,6 +35,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod ext;
+mod github;
 mod helper;
 pub mod hook;
 mod remote;
@@ -489,6 +491,11 @@ impl Server {
             .route("/api/terms", get(terms_list))
             .route("/api/agents", get(agents_list))
             .route("/api/presets", get(presets_list))
+            .route("/api/extensions", get(extensions_list))
+            .route("/api/extensions/skill", get(extensions_skill))
+            .route("/api/extensions/action", post(extensions_action))
+            .route("/api/github", get(github_view))
+            .route("/api/github/issue-task", post(github_issue_task))
             .route("/api/helpers", get(helpers_view))
             .route("/api/helper/link", post(helper_link))
             .route("/api/helper/unlink", post(helper_unlink))
@@ -1173,6 +1180,8 @@ async fn waiting(State(st): S) -> Json<Value> {
         let st = st.clone();
         blocking(move || {
             let live_sids: std::collections::HashSet<String> = live_agents(&st.live).iter().filter_map(|a| a["sessionId"].as_str().map(String::from)).collect();
+            // 도우미·하위 세션: 답은 부탁한 세션이 받으니 "일을 마쳤어요" 에는 넣지 않게 화면에 알린다 (답·허락을 기다리면 그대로 보인다)
+            let helpers: std::collections::HashSet<String> = st.helpers.links().into_iter().filter_map(|l| l.sid).collect();
             live_agents(&st.live)
                 .into_iter()
                 .filter(|a| a["kind"] != "auto")
@@ -1196,7 +1205,7 @@ async fn waiting(State(st): S) -> Json<Value> {
                     if title.is_empty() {
                         title = a["name"].as_str().unwrap_or("").to_string();
                     }
-                    let mut v = json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)) });
+                    let mut v = json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)), "helper": helpers.contains(&sid) });
                     if group == "wait" {
                         match &term {
                             // 바로 답하기: 앱 터미널 화면에 뜬 메뉴
@@ -3868,6 +3877,78 @@ async fn artifact_open(State(st): S, Path(id): Path<i64>, Json(req): Json<OpenRe
 /// 오래 걸릴 수 있는 일(claude agents, 대화 기록 읽기)은 따로 돌린다
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(f).await.expect("작업이 멈췄습니다")
+}
+
+// ── 확장 관리: 에이전트마다 들인 플러그인·스킬·MCP (ext.rs) ──
+
+async fn extensions_list(axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    let fresh = q.get("fresh").is_some_and(|v| v == "1");
+    Json(blocking(move || ext::list(fresh)).await)
+}
+
+async fn extensions_skill(axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Response {
+    let path = q.get("path").cloned().unwrap_or_default();
+    match blocking(move || ext::skill_text(&path)).await {
+        Ok(t) => Json(json!({ "text": t })).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+async fn extensions_action(Json(b): Json<Value>) -> Response {
+    match blocking(move || ext::act(&b)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+
+// ── GitHub: 프로젝트·세션 폴더의 저장소마다 열린 PR·이슈 (github.rs) ──
+
+/// 저장소를 찾을 폴더들: 프로젝트의 코드 폴더 → 열린 세션 폴더 → 앱 터미널 폴더
+fn github_sources(st: &AppState) -> Vec<github::Source> {
+    let mut out: Vec<github::Source> = st.db.project_folders().into_iter().map(|(id, name, folder)| github::Source { folder, project: Some((id, name)) }).collect();
+    for a in live_agents(&st.live) {
+        if let Some(cwd) = a["cwd"].as_str() {
+            out.push(github::Source { folder: cwd.to_string(), project: None });
+        }
+    }
+    for t in st.terms.list() {
+        out.push(github::Source { folder: t.folder.clone(), project: None });
+    }
+    out
+}
+
+async fn github_view(State(st): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    let fresh = q.get("fresh").is_some_and(|v| v == "1");
+    Json(blocking(move || github::overview(fresh, github_sources(&st))).await)
+}
+
+/// 이슈를 작업으로 가져오기 `{repo, number, title, labels?, url?, project?}` → `{id, existed}` (같은 이슈는 한 번만)
+async fn github_issue_task(State(st): S, Json(b): Json<Value>) -> Response {
+    let r = blocking(move || {
+        let repo = b["repo"].as_str().filter(|r| github::parse_remote(&format!("https://github.com/{r}")).as_deref() == Some(*r)).ok_or("저장소 확인")?.to_string();
+        let number = b["number"].as_i64().filter(|n| *n > 0).ok_or("이슈 번호 확인")?;
+        let title = b["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("이슈 제목 확인")?;
+        let text = github::issue_text(&repo, number, title);
+        let prefix = format!("[{repo}#{number}]");
+        if let Some(id) = st.db.task_with_prefix(&prefix) {
+            return Ok(json!({ "id": id, "existed": true }));
+        }
+        let labels: Vec<String> = b["labels"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        let tag = json!(github::issue_tag(&labels));
+        let url = b["url"].as_str().filter(|u| u.starts_with("https://github.com/")).map(String::from).unwrap_or_else(|| format!("https://github.com/{repo}/issues/{number}"));
+        let details = json!([format!("GitHub 이슈 {url}")]);
+        let project = b["project"].as_i64().filter(|p| *p > 0);
+        if st.db.my_title(github::ISSUE_SID).is_none() {
+            let _ = st.db.set_title(github::ISSUE_SID, "GitHub 에서 가져온 일");
+        }
+        let id = st.db.add_task(github::ISSUE_SID, &fleet_core::records::cut(&text, 160), "human", Some(&tag), Some(&details), project)?;
+        Ok::<Value, String>(json!({ "id": id, "existed": false }))
+    })
+    .await;
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
 }
 
 fn done(r: Result<(), String>) -> Response {

@@ -34,6 +34,7 @@ struct WaitSession: Decodable, Identifiable, Hashable {
     let agent: String?
     let since: Double?
     let menu: WaitMenu?
+    let helper: Bool?
     var id: String { sid }
 }
 struct Waiting: Decodable { let sessions: [WaitSession]? }
@@ -181,7 +182,7 @@ final class Store: ObservableObject {
     private func refilter() {
         let now = Date().timeIntervalSince1970
         let list = rawWaiting
-            .filter { $0.group == "wait" || ($0.group == "idle" && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
+            .filter { $0.group == "wait" || ($0.group == "idle" && !($0.helper ?? false) && session($0.sid)?.helper_of == nil && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
             .sorted { ($0.group == "wait" ? 0 : 1, -($0.since ?? 0)) < ($1.group == "wait" ? 0 : 1, -($1.since ?? 0)) }
         if list != waiting { waiting = list }
     }

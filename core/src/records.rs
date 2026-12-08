@@ -453,6 +453,24 @@ impl Db {
         }
     }
 
+    /// 이 글로 시작하는 작업 (가져온 이슈를 다시 가져오지 않게)
+    pub fn task_with_prefix(&self, prefix: &str) -> Option<i64> {
+        let like = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        self.conn()
+            .query_row("SELECT id FROM session_tasks WHERE text LIKE ?1 ESCAPE '\\' ORDER BY id DESC LIMIT 1", params![like], |r| r.get(0))
+            .ok()
+    }
+
+    /// 끝나지 않은 프로젝트의 코드 폴더 (id, 이름, 폴더)
+    pub fn project_folders(&self) -> Vec<(i64, String, String)> {
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let c = self.conn();
+            let Ok(mut q) = c.prepare("SELECT id, name, folder FROM projects WHERE status != 'archived' ORDER BY id") else { return Vec::new() };
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+        };
+        rows.into_iter().filter_map(|(id, name, f)| self.code_folder(id, f.as_deref()).map(|folder| (id, name, folder))).collect()
+    }
+
     /// 작업 한 줄을 만든다 (분류는 남은 일).
     #[allow(clippy::too_many_arguments)]
     pub fn add_task(&self, sid: &str, text: &str, source: &str, tag: Option<&Value>, details: Option<&Value>, project: Option<i64>) -> Result<i64, String> {

@@ -23,7 +23,7 @@ struct PaletteView: View {
 
     var items: [PItem] {
         var out: [PItem] = []
-        let screens: [(String, String, String)] = [("현황", "#live", "square.grid.2x2"), ("Tasks", "#tasks", "checklist"), ("Workflows", "#flows", "point.3.connected.trianglepath.dotted"), ("Projects", "#para", "folder"), ("Job", "#jobs", "play.rectangle"), ("설정", "#settings", "gearshape")]
+        let screens: [(String, String, String)] = [("현황", "#live", "square.grid.2x2"), ("Tasks", "#tasks", "checklist"), ("Workflows", "#flows", "point.3.connected.trianglepath.dotted"), ("Projects", "#para", "folder"), ("Job", "#jobs", "play.rectangle"), ("프리셋", "#presets", "square.stack.3d.up"), ("GitHub", "#github", "arrow.triangle.branch"), ("확장 — 플러그인·스킬·MCP", "#extensions", "puzzlepiece.extension"), ("설정", "#settings", "gearshape")]
         for (n, h, i) in screens { out.append(PItem(id: "s\(h)", icon: i, title: n, sub: "화면", run: { [wb] in wb.openWeb(h) })) }
         for (s, _) in store.liveTree() {
             out.append(PItem(id: "x\(s.sid)", icon: s.agent == "shell" ? "terminal" : "bubble.left.and.text.bubble.right", title: s.label, sub: ["열린 세션", s.model_name, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }].compactMap { $0 }.joined(separator: " · "), run: { [wb] in wb.openSession(s.sid, title: s.label) }))

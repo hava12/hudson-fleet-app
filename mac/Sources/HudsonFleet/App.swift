@@ -140,6 +140,15 @@ struct Root: View {
                 }
             }
         }
+        // HF_SNAPSHOT_WEB=<png>: 지금 웹 탭의 화면을 WebKit 으로 찍는다 (창 찍기가 웹 그림을 못 담을 때 확인용)
+        if let wpath = env["HF_SNAPSHOT_WEB"] {
+            let wait = (Double(env["HF_SNAPSHOT_WAIT"] ?? "") ?? 6) - 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
+                wb.activeWebView?.takeSnapshot(with: nil) { img, _ in
+                    if let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) { try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: wpath)) }
+                }
+            }
+        }
         if let path = env["HF_SNAPSHOT"] {
             let wait = Double(env["HF_SNAPSHOT_WAIT"] ?? "") ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {

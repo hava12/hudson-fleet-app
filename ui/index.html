@@ -131,6 +131,25 @@
       <aside id="map-detail" class="bdetail" aria-label="고른 기능·구성요소" hidden></aside>
     </div>
 
+    <div id="view-extensions" class="view" hidden>
+      <header class="head band b-ext">
+        <span class="band-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6v4a2 2 0 1 0 4 0V3h2v6h-4a2 2 0 1 0 0 4h4v8H3v-8h4a2 2 0 1 0 0-4H3V3h6"/></svg></span>
+        <h1>확장</h1>
+        <p class="lead" id="ext-sum">에이전트마다 들인 플러그인·스킬·MCP 서버 (처음부터 들어 있는 것은 빼고)</p>
+        <button id="ext-reload" class="btn ghost sm" type="button">새로 읽기</button>
+      </header>
+      <div id="ext-tabs" class="ext-tabs" role="tablist" aria-label="에이전트"></div>
+      <div id="ext-body" class="ext-body"></div>
+    </div>
+    <div id="view-github" class="view" hidden>
+      <header class="head band b-gh">
+        <span class="band-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M18 10c0 4-6 3-10 7"/></svg></span>
+        <h1>GitHub</h1>
+        <p class="lead" id="gh-sum">프로젝트·세션 폴더의 저장소마다 열린 PR·이슈</p>
+        <button id="gh-reload" class="btn ghost sm" type="button">새로 읽기</button>
+      </header>
+      <div id="gh-body" class="gh-body"></div>
+    </div>
     <div id="view-presets" class="view" hidden>
       <header class="head">
         <h1>프리셋</h1>
