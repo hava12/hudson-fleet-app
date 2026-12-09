@@ -514,7 +514,7 @@ job = "summarize"
 **설정 → 업데이트** 에서 앱을 새 버전으로 바꿉니다. 앱은 켜지고 20초 뒤와 6시간마다(그리고 [다시 확인] 때) GitHub 의 최신 릴리스(`api.github.com/repos/hava12/hudson-fleet-app/releases/latest`, curl, 이 사람의 정보는 보내지 않음)를 읽고, 지금보다 새 버전이면 카드와 사이드바의 **설정** 옆에 "새 버전" 을 띄웁니다. 카드에는 지금·최신 버전, 마지막 확인, 그 버전에서 바뀐 것(릴리스 노트), [업데이트]·[다시 확인]·[릴리스 페이지].
 
 [업데이트] 를 누르면 (`daemon/src/update.rs`):
-1. 릴리스의 `hudson-fleet-<버전>-mac-arm64.zip` 과 `SHA256SUMS` 를 `기록 폴더/update/<버전>/` 에 받습니다.
+1. 릴리스의 업데이트 zip 과 `SHA256SUMS` 를 `기록 폴더/update/<버전>/` 에 받습니다. 네이티브 앱은 `hudson-fleet-native-<버전>-mac-arm64.zip`, 예전 앱(Tauri)은 `hudson-fleet-<버전>-mac-arm64.zip` (예전 앱 zip 은 0.5.24 부터 올리지 않아 예전 앱은 더 업데이트되지 않습니다).
 2. zip 의 SHA-256 이 `SHA256SUMS` 의 값과 같은지, 풀어 낸 앱의 서명이 온전한지(`codesign --verify --deep --strict`), 번들 ID 가 지금 앱과 같고 버전이 그 릴리스인지 봅니다. 하나라도 어긋나면 설치하지 않고 까닭을 보입니다. `SHA256SUMS` 가 없는 릴리스(0.5.0 까지)는 이 화면에서 설치하지 않고 릴리스 페이지로 안내합니다.
 3. 새 앱을 지금 앱 옆(`.hudson-fleet.app.new`)에 놓고, 따로 도는 도우미를 띄운 뒤 앱을 정상 종료합니다 (Mac 앱이 넣어 준 `app.exit` 로 이 앱만 끔 — 같은 번들 ID 의 다른 앱은 건드리지 않음. 꺼질 때의 정리가 돌아 앱 터미널은 연결만 놓고, 다른 컴퓨터 터널·중계 연결은 닫힘). 도우미는 그 프로세스가 끝나기를(길어야 30초) 기다려 바꿔 끼우고 다시 엽니다. 앱이 꺼지지 않거나 바꿔 끼우지 못하면 예전 앱으로 두고 `update/state.json` 에 까닭을 남겨 다음에 켜질 때 카드에 보입니다.
 
@@ -522,7 +522,7 @@ job = "summarize"
 
 앱 터미널은 터미널 지기가 들고 있어 업데이트 중에도 끊기지 않습니다. `hudson-fleet serve` 로 돌릴 때는 바꿀 앱이 없어 이 화면에서 업데이트하지 않습니다. 시험용 환경 변수: `HUDSON_FLEET_UPDATE_API`(릴리스 주소) · `HUDSON_FLEET_UPDATE_CURRENT`(지금 버전) · `HUDSON_FLEET_UPDATE_TARGET`(바꿀 앱 묶음) · `HUDSON_FLEET_UPDATE_NO_RESTART`(끄지 않고 바로 바꿔 끼움) · `HUDSON_FLEET_UPDATE_NO_AUTO`(저절로 확인하지 않음).
 
-**릴리스 만들기:** 버전(app/tauri.conf.json·Cargo.toml)을 올려 커밋하고 main 을 올린 뒤 `scripts/release.sh <버전> <노트.md>`: `cargo tauri build`(앱 전체 임시 서명) → zip(`ditto -c -k --sequesterRsrc --keepParent`, 앱 안 업데이트가 받음) · **dmg**(`dmgbuild -s scripts/dmg-settings.py`: 열면 앱과 응용 프로그램 폴더가 화살표와 함께 뜨는 끌어다 놓는 설치 창, 바탕은 `scripts/dmg-background.swift` 로 그린 `scripts/dmg/background.png`·`@2x`, Finder 를 자동 제어하지 않고 창 모양을 직접 만듦, lzfse) → `SHA256SUMS`(zip·dmg) → 받은 사본(격리 표시)의 서명 확인 → `gh release create`. dmg 는 `pip install dmgbuild` 가 필요합니다. 사람이 받는 것은 dmg (Finder 로 옮겨 깔아 받은 자리에서 그대로 열리는 일이 없음), 앱의 [업데이트] 는 zip 과 SHA256SUMS 를 받습니다.
+**릴리스 만들기:** 버전(Cargo.toml)을 올려 커밋하고 main 을 올린 뒤 `scripts/release.sh <버전> <노트.md>`: 네이티브 앱 `mac/build.sh`(서버를 함께 빌드해 넣고 임시 서명) → 업데이트 zip `hudson-fleet-native-<버전>-mac-arm64.zip`(`ditto -c -k --sequesterRsrc --keepParent`, 앱 안 업데이트가 받음 — 이미 깔린 앱이 이 이름을 찾으므로 그대로) · **dmg** `hudson-fleet-<버전>-mac-arm64.dmg`(`dmgbuild -s scripts/dmg-settings.py`: 열면 앱과 응용 프로그램 폴더가 화살표와 함께 뜨는 끌어다 놓는 설치 창, 바탕은 `scripts/dmg-background.swift` 로 그린 `scripts/dmg/background.png`·`@2x`, Finder 를 자동 제어하지 않고 창 모양을 직접 만듦, lzfse) → `SHA256SUMS`(dmg·zip) → 받은 사본(격리 표시)과 dmg 안 앱의 서명·번들 ID 확인 → `gh release create`. 예전 앱(Tauri, `app/`)은 0.5.25 부터 만들지 않습니다. dmg 는 `pip install dmgbuild` 가 필요합니다. 사람이 받는 것은 dmg (Finder 로 옮겨 깔아 받은 자리에서 그대로 열리는 일이 없음), 앱의 [업데이트] 는 zip 과 SHA256SUMS 를 받습니다.
 
 ## 다른 컴퓨터 (SSH)
 

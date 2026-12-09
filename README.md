@@ -40,7 +40,7 @@ and chain agent jobs into workflows with approval steps.</p>
 
 ### Download
 
-1. Download `hudson-fleet-<version>-mac-arm64.dmg` from [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest), open it, and drag `hudson-fleet` onto **Applications** in the window that appears. (Releases before 0.5.3 have only a zip: unzip it and move `hudson-fleet.app` to Applications in Finder.)
+1. Download `hudson-fleet-<version>-mac-arm64.dmg` from [Releases](https://github.com/hava12/hudson-fleet-app/releases/latest), open it, and drag `hudson-fleet` onto **Applications** in the window that appears. From 0.5.24 the dmg holds the native Mac app; the older Tauri app is no longer published. (Releases before 0.5.3 have only a zip: unzip it and move `hudson-fleet.app` to Applications in Finder.)
 2. The app is not signed with an Apple Developer ID yet, so macOS blocks it the first time. Open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
    Or run this once in Terminal:
    ```
