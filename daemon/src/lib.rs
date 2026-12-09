@@ -496,6 +496,9 @@ impl Server {
             .route("/api/extensions/action", post(extensions_action))
             .route("/api/github", get(github_view))
             .route("/api/github/issue-task", post(github_issue_task))
+            .route("/api/github/login", get(github_login_status).post(github_login_start))
+            .route("/api/github/login/cancel", post(github_login_cancel))
+            .route("/api/github/logout", post(github_logout))
             .route("/api/helpers", get(helpers_view))
             .route("/api/helper/link", post(helper_link))
             .route("/api/helper/unlink", post(helper_unlink))
@@ -3919,7 +3922,33 @@ fn github_sources(st: &AppState) -> Vec<github::Source> {
 
 async fn github_view(State(st): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
     let fresh = q.get("fresh").is_some_and(|v| v == "1");
-    Json(blocking(move || github::overview(fresh, github_sources(&st))).await)
+    Json(
+        blocking(move || {
+            let mut v = github::overview(fresh, github_sources(&st));
+            v["flow"] = github::login_status();
+            v
+        })
+        .await,
+    )
+}
+
+/// 앱으로 GitHub 로그인 시작 → `{phase:"wait", code, uri, left}`. github.com 에서 코드를 넣고 [Authorize] 하면 서버가 뒤에서 마친다
+async fn github_login_start() -> Response {
+    match blocking(github::login_start).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    }
+}
+async fn github_login_status() -> Json<Value> {
+    Json(github::login_status())
+}
+async fn github_login_cancel() -> Json<Value> {
+    github::login_cancel();
+    Json(github::login_status())
+}
+/// 앱 로그인 지우기 (키체인의 토큰)
+async fn github_logout() -> Response {
+    done(blocking(github::logout).await)
 }
 
 /// 이슈를 작업으로 가져오기 `{repo, number, title, labels?, url?, project?}` → `{id, existed}` (같은 이슈는 한 번만)

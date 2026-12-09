@@ -6003,15 +6003,63 @@ ${parts.join('\n')}
     async tick() { if (!ext.data && !ext.busy) return extLoad(false); if (Date.now() - ext.at > 60000 && !document.querySelector('dialog[open]')) return extLoad(false) },
   }
 
-  // ── GitHub (#github): 프로젝트·세션 폴더의 저장소마다 열린 PR·이슈 (gh 로 읽기만), 이슈는 작업으로 가져오기 ──
+  // ── GitHub (#github): 앱으로 GitHub 에 로그인(기기 코드)하고, 프로젝트·세션 폴더의 저장소마다 열린 PR·이슈를 읽기만, 이슈는 작업으로 가져오기 ──
   const ghs = { data: null, at: 0, busy: false }
+  // 로그인 진행 {phase: wait|fail|done, code, uri, left, note, login} — 기다리는 동안 2초마다 서버에 묻는다
+  const ghl = { flow: null, timer: 0 }
   async function ghLoad(fresh) {
     if (ghs.busy) return
     ghs.busy = true
     if (fresh || !ghs.data) renderGh()
-    try { ghs.data = await HF.api(`/api/github${fresh ? '?fresh=1' : ''}`, null, { timeout: 120000 }); ghs.at = Date.now() } catch (e) { HF.toast(e.message) }
+    try {
+      ghs.data = await HF.api(`/api/github${fresh ? '?fresh=1' : ''}`, null, { timeout: 120000 }); ghs.at = Date.now()
+      // 화면을 새로 열었는데 서버가 아직 코드를 기다리는 중이면 이어서 보여 준다
+      if (ghs.data.flow?.phase === 'wait' && ghl.flow?.phase !== 'wait') { ghl.flow = ghs.data.flow; ghWatch() }
+    } catch (e) { HF.toast(e.message) }
     ghs.busy = false
     renderGh()
+  }
+  async function ghLogin() {
+    try { ghl.flow = await HF.api('/api/github/login', {}, { timeout: 30000 }); renderGh(); ghWatch() } catch (e) { HF.toast(e.message) }
+  }
+  function ghWatch() {
+    clearTimeout(ghl.timer)
+    if (ghl.flow?.phase !== 'wait') return
+    ghl.timer = setTimeout(async () => {
+      try { ghl.flow = await HF.api('/api/github/login') } catch { /* 다음 차례에 다시 */ }
+      const f = ghl.flow
+      if (f?.phase === 'done') { HF.toast(`${f.login} 로 GitHub 에 로그인했어요`); ghl.flow = null; ghs.busy = false; return ghLoad(true) }
+      if (f?.phase === 'wait') { const w = document.querySelector('#gh-body .gh-wait-t'); if (w) w.textContent = ghWaitText(f) } else renderGh()
+      ghWatch()
+    }, 2000)
+  }
+  async function ghCancel() {
+    clearTimeout(ghl.timer)
+    try { await HF.api('/api/github/login/cancel', {}) } catch { /* 서버가 알아서 시간이 지나면 멈춘다 */ }
+    ghl.flow = null
+    renderGh()
+  }
+  async function ghLogout() {
+    if (!(await HF.ask({ title: 'GitHub 로그아웃', body: '이 Mac 의 키체인에 둔 GitHub 토큰을 지워요. GitHub 쪽 권한까지 거두려면 github.com → Settings → Applications 에서 hudson-fleet 을 지워 주세요.', ok: '로그아웃', danger: true }))) return
+    try { await HF.api('/api/github/logout', {}); HF.toast('GitHub 에서 로그아웃했어요'); ghs.busy = false; ghLoad(true) } catch (e) { HF.toast(e.message) }
+  }
+  const ghWaitText = (f) => `GitHub 에서 코드를 넣기를 기다리는 중 · ${Math.max(1, Math.ceil((f.left || 0) / 60))}분 안에 넣어 주세요`
+  function ghCodeCard(f) {
+    const { h } = HF
+    const copy = async () => { try { await navigator.clipboard.writeText(f.code); return true } catch { return false } }
+    const site = (f.uri || '').replace(/^https?:\/\//, '')
+    return h('section', { class: 'card gh-card gh-login' },
+      h('h2', {}, 'GitHub 에서 이 코드를 넣어 주세요'),
+      h('div', { class: 'gh-code', 'aria-label': `코드 ${f.code}` }, f.code),
+      h('ol', { class: 'gh-steps' },
+        h('li', {}, '[코드 복사하고 GitHub 열기] 를 누르면 브라우저에 ', h('span', { class: 'mono' }, site), ' 가 열려요.'),
+        h('li', {}, '코드를 붙여 넣고 [Continue] → [Authorize hudson-fleet] 을 눌러요.'),
+        h('li', {}, '끝나면 이 화면이 저절로 바뀌어요.')),
+      h('div', { class: 'gh-login-acts' },
+        h('a', { class: 'btn', href: f.uri, target: '_blank', rel: 'noopener', onclick: () => { copy() } }, '코드 복사하고 GitHub 열기'),
+        h('button', { class: 'btn ghost', type: 'button', onclick: async (e) => { const b = e.currentTarget; if (await copy()) { b.textContent = '복사했어요'; setTimeout(() => { b.textContent = '코드만 복사' }, 1200) } else HF.toast('복사하지 못했어요. 코드를 보고 적어 주세요') } }, '코드만 복사'),
+        h('button', { class: 'btn ghost', type: 'button', onclick: ghCancel }, '그만두기')),
+      h('p', { class: 'sub gh-wait' }, h('span', { class: 'gh-spin spin', 'aria-hidden': 'true' }), h('span', { class: 'gh-wait-t' }, ghWaitText(f))))
   }
   const ago = (iso) => { const t = Date.parse(iso || ''); if (!t) return ''; const m = Math.round((Date.now() - t) / 60000); return m < 60 ? `${Math.max(m, 1)}분 전` : m < 1440 ? `${Math.round(m / 60)}시간 전` : `${Math.round(m / 1440)}일 전` }
   function renderGh() {
@@ -6023,8 +6071,31 @@ ${parts.join('\n')}
     if (!d) { body.replaceChildren(h('p', { class: 'sub' }, ghs.busy ? '저장소를 찾고 PR·이슈를 읽는 중…' : '불러오지 못했어요. [새로 읽기] 를 눌러 주세요.')); return }
     const sum = $('gh-sum')
     const prN = d.repos.reduce((a, r) => a + r.prs.length, 0), isN = d.repos.reduce((a, r) => a + r.issues.length, 0)
-    if (sum) sum.textContent = d.login ? `${d.login} 로 로그인 · 저장소 ${d.repos.length} · 열린 PR ${prN} · 열린 이슈 ${isN}` : 'GitHub 에 연결되어 있지 않아요'
-    if (!d.gh || !d.login) { body.replaceChildren(h('div', { class: 'card gh-card' }, h('h2', {}, 'GitHub 연결'), h('p', {}, d.note), h('p', { class: 'sub' }, '로그인하면 [새로 읽기] 를 눌러 주세요. 이 화면은 읽기만 하고 GitHub 에 아무것도 올리지 않아요.'))); return }
+    const how = d.source === 'app' ? '앱으로 로그인' : 'gh 의 로그인을 빌려 씀'
+    if (sum) sum.textContent = d.login ? `${d.login} · ${how} · 저장소 ${d.repos.length} · 열린 PR ${prN} · 열린 이슈 ${isN}` : 'GitHub 에 로그인되어 있지 않아요'
+    const f = ghl.flow
+    // 머리 띠의 계정 단추: 앱 로그인이면 [로그아웃], gh 를 빌려 쓰면 [앱으로 로그인]
+    const acct = $('gh-acct')
+    if (acct) {
+      const mode = d.login && d.source === 'app' ? 'out' : d.login && d.source === 'gh' && d.can_login ? 'in' : ''
+      acct.hidden = !mode || f?.phase === 'wait'
+      acct.textContent = mode === 'out' ? '로그아웃' : '앱으로 로그인'
+      acct.title = mode === 'out' ? '이 Mac 키체인에 둔 GitHub 토큰을 지워요' : '지금은 gh 의 로그인을 빌려 써요. 앱으로 따로 로그인해 두면 gh 없이도 돼요'
+      acct.onclick = mode === 'out' ? ghLogout : ghLogin
+    }
+    if (f?.phase === 'wait') { body.replaceChildren(ghCodeCard(f)); return }
+    if (!d.login) {
+      body.replaceChildren(h('section', { class: 'card gh-card gh-login' },
+        h('h2', {}, 'GitHub 계정 연결'),
+        h('p', {}, d.note || ''),
+        f?.phase === 'fail' && f.note ? h('p', { class: 'error' }, f.note) : null,
+        h('div', { class: 'gh-login-acts' }, h('button', { class: 'btn', type: 'button', disabled: !d.can_login, onclick: ghLogin }, 'GitHub 로 로그인')),
+        h('p', { class: 'sub' }, d.can_login
+          ? '누르면 8자리 코드가 나와요. GitHub 페이지에 그 코드를 넣으면 연결돼요. 비밀번호는 이 앱에 넣지 않고, 받은 열쇠(토큰)는 이 Mac 의 키체인에만 둬요. 이 화면은 읽기만 하고 GitHub 에 아무것도 올리지 않아요.'
+          : '이 판에는 GitHub 앱 등록 정보가 없어 앱으로 로그인할 수 없어요. gh 가 깔려 있으면 터미널에서 gh auth login 으로 로그인해도 돼요.')))
+      return
+    }
+    if (f?.phase === 'fail') { HF.toast(f.note || 'GitHub 로그인을 마치지 못했어요'); ghl.flow = null }
     if (!d.repos.length) { body.replaceChildren(h('div', { class: 'card gh-card' }, h('p', { class: 'sub' }, '프로젝트·세션 폴더에서 GitHub 저장소를 찾지 못했어요. 프로젝트에 코드 폴더를 정하거나, 저장소 폴더에서 세션을 열면 여기에 보여요.'))); return }
     const checks = { pass: ['통과', 'gh-pass'], fail: ['실패', 'gh-fail'], pending: ['도는 중', 'gh-pend'] }
     const review = { APPROVED: '승인됨', CHANGES_REQUESTED: '고칠 것 요청', REVIEW_REQUIRED: '리뷰 기다림' }
@@ -6062,7 +6133,7 @@ ${parts.join('\n')}
             (() => { const b = h('button', { class: 'btn ghost sm', type: 'button', title: '이 이슈를 Tasks 의 남은 일로 가져와요 (GitHub 에는 아무것도 올리지 않아요)' }, '작업으로'); b.addEventListener('click', () => take(r, i, b)); return b })()))
             : h('p', { class: 'sub' }, '열린 이슈가 없어요.'))),
       r.errors?.length ? h('p', { class: 'error' }, r.errors.join(' · ')) : null)),
-      h('p', { class: 'sub ext-foot' }, `이 화면은 gh 로 읽기만 해요. ${ghs.at ? `${new Date(ghs.at).toLocaleTimeString()} 에 읽음` : ''}`))
+      h('p', { class: 'sub ext-foot' }, `이 화면은 읽기만 하고 GitHub 에 아무것도 올리지 않아요. ${ghs.at ? `${new Date(ghs.at).toLocaleTimeString()} 에 읽음` : ''}`))
   }
   const github = {
     async tick() { if (!ghs.data && !ghs.busy) return ghLoad(false); if (Date.now() - ghs.at > 90000) return ghLoad(false) },

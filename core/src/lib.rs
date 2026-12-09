@@ -53,9 +53,21 @@ pub fn now() -> i64 {
 
 /// 명령을 돌려 출력을 받는다. `limit` 안에 끝나지 않으면 끄고 None (그 명령이 멈춰도 앱이 함께 멈추지 않게)
 pub fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
-    use std::io::Read;
+    output_within_input(cmd, None, limit)
+}
+
+/// `output_within` 과 같되 표준 입력으로 글을 넣는다 (토큰 같은 비밀값을 명령줄(ps)에 드러내지 않으려고)
+pub fn output_within_input(cmd: &mut std::process::Command, input: Option<&[u8]>, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::{Read, Write};
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let (Some(data), Some(mut sin)) = (input, child.stdin.take()) {
+        let data = data.to_vec();
+        // 다 쓰면 닫는다 (받는 쪽이 끝을 알게)
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
+    }
     let read = |p: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut v = Vec::new();
