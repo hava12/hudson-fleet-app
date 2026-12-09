@@ -108,10 +108,33 @@ private func when(_ t: Double?) -> String {
 struct SettingsView: View {
     @EnvironmentObject var wb: WB
     @StateObject private var m = SettingsModel()
+    /// 설정 창의 오른쪽 칸: 고른 항목 하나만 (nil 이면 예전처럼 전부 — 탭으로 열린 것)
+    var pane: SetPane? = nil
+
+    @ViewBuilder func paneView(_ p: SetPane) -> some View {
+        switch p {
+        case .look: appearance
+        case .term: termCard
+        case .mcp: mcpCard
+        case .hook: hookCard
+        case .out: outCard
+        case .remote: remoteCard
+        case .update: updateCard
+        case .perm: permCard
+        case .keep: keepCard
+        case .dirs: dirsCard
+        }
+    }
 
     var body: some View {
         ScrollViewReader { sv in
         ScrollView {
+            if let p = pane {
+                paneView(p)
+                    .padding(.horizontal, 26).padding(.top, 18).padding(.bottom, 24)
+                    .frame(maxWidth: 820, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("설정").font(.system(size: 24, weight: .bold)).foregroundStyle(Color.uiInk)
@@ -131,6 +154,7 @@ struct SettingsView: View {
             .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 24)
             .frame(maxWidth: 900, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         // 시험: HF_SETTINGS_AT=term 이면 그 카드로 내려 둔다
         .onAppear { if let at = ProcessInfo.processInfo.environment["HF_SETTINGS_AT"] { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { sv.scrollTo(at, anchor: .top) } } }
@@ -154,7 +178,15 @@ struct SettingsView: View {
 
     // ── 공통 모양 ──
 
-    func card<C: View>(_ title: String, pill: (String, String)? = nil, @ViewBuilder _ c: () -> C) -> some View {
+    @ViewBuilder func card<C: View>(_ title: String, pill: (String, String)? = nil, @ViewBuilder _ c: () -> C) -> some View {
+        if pane != nil {
+            // 설정 창: 제목은 위 머리줄(경로)에 있으니 상태 표와 내용만, 상자 없이
+            VStack(alignment: .leading, spacing: 14) {
+                if let p = pill { statePill(p.0, p.1) }
+                c()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(Color.uiInk)
@@ -167,6 +199,7 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.uiLine))
+        }
     }
 
     func statePill(_ tone: String, _ label: String) -> some View {
@@ -456,7 +489,11 @@ struct SettingsView: View {
                 }
             }
             HStack(spacing: 8) {
-                Button("다른 컴퓨터 설정 열기") { wb.openWeb("#settings-remote") }.buttonStyle(.borderedProminent)
+                Button("다른 컴퓨터 설정 열기") {
+                    wb.openWeb("#settings-remote")
+                    // 설정 창에서 눌렀으면 그 화면이 열린 작업대 창을 앞으로
+                    if pane != nil { NSApp.windows.first { $0.title != "설정" && $0.isVisible && $0.sheetParent == nil && $0.canBecomeMain }?.makeKeyAndOrderFront(nil) }
+                }.buttonStyle(.borderedProminent)
                 sub("기기 잇기·연결 코드·QR 은 이 화면에서 해요 (아직 웹 화면)")
             }
         }

@@ -250,7 +250,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     /// 앱 터미널로 옮기는 중인 세션들 (그동안 탭에는 "이어 여는 중")
     @Published var resuming: Set<String> = []
 
+    /// 설정 창 열기 (Root 가 채운다: SwiftUI 의 openWindow)
+    var openSettings: ((SetPane?) -> Void)?
+
     func openWeb(_ hash: String, side: Bool = false) {
+        // 설정은 탭이 아니라 따로 뜨는 창
+        if hash == "#settings", let o = openSettings { o(nil); return }
         let k = webKey(hash)
         if let i = tabs.firstIndex(where: { $0.id == k.id }), case .web(let old) = tabs[i].kind, old != hash {
             tabs[i].kind = .web(hash)
@@ -637,7 +642,7 @@ struct ActivityBar: View {
             Spacer()
             item("puzzlepiece.extension", "확장", on: wb.active == "web:extensions") { wb.openWeb("#extensions") }
             item("sidebar.left", "탐색", on: false) { withAnimation(.easeOut(duration: 0.15)) { wb.showExplorer.toggle() }; wb.save() }
-            item("gearshape", "설정", on: wb.active == "web:settings") { wb.openWeb("#settings") }
+            item("gearshape", "설정", on: false) { wb.openWeb("#settings") }
         }
         .padding(.top, titleInset + 4).padding(.bottom, 8)
         .frame(width: 64)

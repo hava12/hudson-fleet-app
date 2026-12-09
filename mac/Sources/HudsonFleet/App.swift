@@ -34,6 +34,8 @@ struct HudsonFleetApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1360, height: 860)
         .commands {
+            // 설정은 따로 뜨는 창 (⌘,)
+            CommandGroup(replacing: .appSettings) { SettingsMenuButton() }
             CommandGroup(replacing: .newItem) {
                 Button("새 세션…") { wb.newSession = true }.keyboardShortcut("n")
                 Button("명령 팔레트…") { wb.palette.toggle() }.keyboardShortcut("p", modifiers: [.command, .shift])
@@ -61,12 +63,21 @@ struct HudsonFleetApp: App {
                 Button("창 닫기") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut("w", modifiers: [.command, .shift])
             }
         }
+        // 설정 창: 작업대와 따로 (IntelliJ Settings 처럼 왼쪽 목록·찾기, 오른쪽 내용)
+        Window("설정", id: "settings") {
+            SettingsWindow()
+                .environmentObject(store)
+                .environmentObject(wb)
+        }
+        .defaultSize(width: 1000, height: 700)
+        .windowResizability(.contentMinSize)
     }
 }
 
 struct Root: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var wb: WB
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
@@ -86,6 +97,12 @@ struct Root: View {
         }
         .onAppear {
             wb.store = store
+            // 설정은 따로 뜨는 창: 탭으로 열던 #settings 도 창으로 (예전에 열어 둔 설정 탭은 닫는다)
+            wb.openSettings = { [openWindow] pane in
+                if let p = pane { SetNav.shared.pane = p }
+                openWindow(id: "settings")
+            }
+            if wb.tab("web:settings") != nil { wb.close("web:settings") }
             store.visibleSessions = { [weak wb] in wb?.visibleSessionIds ?? [] }
             // 알림을 누르면 그 화면으로 (세션 알림은 그 세션 탭)
             Notifier.shared.open = { [weak wb] t in wb?.open(t) }
@@ -108,6 +125,8 @@ struct Root: View {
                     else if s.hasPrefix("web:") { wb.openWeb(String(s.dropFirst(4))) }
                     else if s.hasPrefix("splitsession:") { wb.openSession(String(s.dropFirst(13)), side: true) }
                     else if s == "palette" { wb.palette = true }
+                    // settings · settings:<항목> (mcp·term·remote …): 설정 창
+                    else if s.hasPrefix("settings") { wb.openSettings?(SetPane(rawValue: String(s.dropFirst(9)))) }
                 }
             }
         }
@@ -180,7 +199,9 @@ struct Root: View {
         if let path = env["HF_SNAPSHOT"] {
             let wait = Double(env["HF_SNAPSHOT_WAIT"] ?? "") ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
-                if let w = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil }), let v = w.contentView {
+                // HF_SNAPSHOT_WIN=<창 제목>: 그 창을 찍는다 (예: 설정)
+                let title = env["HF_SNAPSHOT_WIN"]
+                if let w = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil && (title == nil || $0.title == title) }), let v = w.contentView {
                     if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
                         v.cacheDisplay(in: v.bounds, to: rep)
                         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
