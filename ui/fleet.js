@@ -2478,7 +2478,7 @@ ${parts.join('\n')}
       draggable: 'true', ondragstart: (e) => { e.dataTransfer.setData('text/x-hf-sid', x.sid); e.dataTransfer.effectAllowed = 'move' } },
       h('span', { class: `sdot g-${gOf(x)}`, 'aria-hidden': 'true' }),
       h('span', { class: 'sname' }, short(x.title || x.name || x.sid.slice(0, 8), 60)),
-      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.workspace ? h('span', { class: 'tlabel', title: `원래 폴더: ${x.workspace.origin}` }, '작업 공간') : null, x.live ? whereTag(x) : null, x.live
+      h('span', { class: 'smeta' }, x.live ? agentTag(x) : null, x.workspace ? h('span', { class: 'tlabel', title: `원래 폴더: ${x.workspace.origin}` }, 'worktree') : null, x.live ? whereTag(x) : null, x.live
         ? [innerText(x).length ? innerText(x).join(' · ') : GL[x.group]?.[1], x.helper_of ? (x.helper_of.auto ? `하위 · ${x.helper_of.role} · ${x.helper_of.level}단계` : `도우미 · ${x.helper_of.role}`) : null, x.helpers ? (x.helpers_auto ? `하위 ${x.helpers}` : `도우미 ${x.helpers}`) : null, x.kind === 'app' ? '앱 세션' : outside(x) ? null : x.app || (x.kind === 'background' ? '뒤에서 도는 세션' : x.kind), lastDir(x.cwd)].filter(Boolean).join(' · ')
         : [day(x.last), lastDir(x.cwd)].filter(Boolean).join(' · ')))
     // 도우미 세션은 부탁하는 세션 바로 아래에 묶는다
@@ -2718,10 +2718,10 @@ ${parts.join('\n')}
           { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
           { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: p.approval || '' },
           { label: '맡는 일', value: p.desc || '', placeholder: '예: 코드를 고치고 테스트까지 돌림', note: '다른 프리셋이 이 프리셋을 하위로 부를 때 보는 설명이에요. 무엇을 맡기면 좋은지 한 줄로.' },
-          { label: '하위 프리셋', checks: others.map((x) => ({ value: x.id, label: x.name, note: [x.desc, x.run === 'background' ? '뒤에서' : '보이는 세션', x.workspace ? '작업 공간' : '', x.subs?.length ? `하위 ${x.subs.length}` : ''].filter(Boolean).join(' · ') })), value: p.subs || [],
+          { label: '하위 프리셋', checks: others.map((x) => ({ value: x.id, label: x.name, note: [x.desc, x.run === 'background' ? '뒤에서' : '보이는 세션', x.workspace ? 'worktree' : '', x.subs?.length ? `하위 ${x.subs.length}` : ''].filter(Boolean).join(' · ') })), value: p.subs || [],
             empty: '다른 프리셋이 아직 없어요. 하위로 쓸 프리셋을 먼저 만들어요.', note: '이 프리셋으로 띄운 세션이 필요할 때 이 프리셋들로 하위 세션을 띄워 일을 맡겨요 (도우미 도구 helper_ask). 하위의 하위까지 4단계.' },
           { label: '하위로 불릴 때', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: p.run || '', onchange: (v, f) => { f.show(12, v !== 'background'); f.show(13, v !== 'background') } },
-          { label: '하위로 불릴 때 작업 공간(저장소 복사본)에서 일하기', check: true, value: !!p.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
+          { label: '하위로 불릴 때 worktree로 작업', check: true, value: !!p.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
           { label: '일회성 — 부탁 하나를 마치면 바로 닫기', check: true, value: !!p.once, note: '끄면 지속: 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요. 켜면 부탁마다 새 세션이 떴다가 답을 돌려주고 닫혀요.' },
         ],
         onopen: (f) => { perms(f, p.agent); f.show(12, p.run !== 'background'); f.show(13, p.run !== 'background') },
@@ -2754,7 +2754,7 @@ ${parts.join('\n')}
         h('b', {}, p.name),
         depth ? h('span', { class: 'tlabel' }, `${depth + 1}단계`) : null,
         depth ? h('span', { class: `tlabel${p.run !== 'background' && p.once ? ' once' : ''}`, title: p.run === 'background' ? '화면 없이 부탁마다 새로 돌아요' : p.once ? '부탁 하나를 마치면 닫혀요' : '부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요' }, p.run === 'background' ? '뒤에서 · 일회성' : p.once ? '일회성' : '지속') : null,
-        p.workspace ? h('span', { class: 'tlabel' }, '작업 공간') : null,
+        p.workspace ? h('span', { class: 'tlabel' }, 'worktree') : null,
         h('div', { class: 'sub' }, presetLine(p, o)),
         p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null),
       depth < 3 ? h('button', { class: 'btn quiet sm', type: 'button', title: '이 프리셋 아래에 하위 프리셋을 새로 만들어 붙여요', onclick: async () => { if (await addSubPreset(p, agents, list)) redraw() } }, '+ 하위') : null,
@@ -2841,7 +2841,7 @@ ${parts.join('\n')}
       const row = (p) => h('div', { class: `pset-row ag-${p.agent}` },
         h('div', { class: 'grow' }, h('b', {}, p.name),
           p.run === 'background' ? h('span', { class: 'tlabel' }, '하위로 불리면 뒤에서') : null,
-          p.workspace ? h('span', { class: 'tlabel' }, '작업 공간') : null,
+          p.workspace ? h('span', { class: 'tlabel' }, 'worktree') : null,
           h('div', { class: 'sub' }, presetLine(p, o)),
           p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null,
           p.subs?.length ? h('div', { class: 'psubs' }, h('span', { class: 'sub' }, '하위'), p.subs.map((id) => h('span', { class: 'pill' }, nameOf(id)))) : null),
@@ -2921,8 +2921,8 @@ ${parts.join('\n')}
         if (!can) wsIn.checked = false
         gitLine.classList.toggle('warn', !g.exists)
         gitLine.textContent = !g.exists ? '폴더가 없어요'
-          : !g.git ? 'git 저장소가 아니에요 (새 작업 공간은 git 저장소에서만)'
-          : !g.commits ? 'git 저장소 · 아직 커밋이 없어요 (새 작업 공간은 커밋이 있어야 해요)'
+          : !g.git ? 'git 저장소가 아니에요 (worktree로 작업은 git 저장소에서만)'
+          : !g.commits ? 'git 저장소 · 아직 커밋이 없어요 (worktree로 작업은 커밋이 있어야 해요)'
           : `git 저장소 · ${g.branch ? `브랜치 ${g.branch}` : `커밋 ${g.head} (브랜치 없음)`} · ${g.dirty ? `커밋 안 한 변경 ${g.dirty >= 200 ? '200개 넘게' : `${g.dirty}개`}` : '바뀐 것 없음'}`
       }, 350)
     }
@@ -2986,7 +2986,7 @@ ${parts.join('\n')}
       h('label', { class: 'ask-field', for: 'nsp-preset' }, h('span', {}, '프리셋'), h('div', { class: 'ask-row nsp-prow' }, sel, editBtn, newBtn), sum),
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
         h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) }))), gitLine),
-      h('label', { class: 'nsp-ws', for: 'nsp-ws' }, wsIn, h('span', {}, h('b', {}, '새 작업 공간에서'), ' — 원래 폴더는 그대로 두고 복사본(git worktree)에서 일해요. 끝나면 [바뀐 내용] 에서 원래 폴더에 넣거나 브랜치로 남기거나 버려요. git 저장소만')),
+      h('label', { class: 'nsp-ws', for: 'nsp-ws' }, wsIn, h('span', {}, h('b', {}, 'worktree로 작업'), ' — 원래 폴더는 그대로 두고 git worktree 에서 일해요. 끝나면 [바뀐 내용] 에서 원래 폴더에 넣거나 브랜치로 남기거나 버려요. git 저장소만')),
       textField,
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
@@ -3140,7 +3140,7 @@ ${parts.join('\n')}
         d.model ? h('span', { class: 'mchip', title: '이 세션의 마지막 답을 쓴 모델 · effort' }, modelLine(d)) : null,
         h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'rename', onclick: () => renameSession(sst.sid, d.title || x.title || '', !!d.live && !termId, () => { HF.changed('sess-head', null); HF.changed('sess-list', null) }, d.agent === 'shell') }, '이름 바꾸기'),
         d.agent === 'shell' ? null : filesBtn(sst.sid, 'btn quiet sm hfiles'),
-        d.workspace ? h('span', { class: 'wschip', title: `원래 폴더: ${d.workspace.origin}\n복사본: ${d.workspace.dir}` }, '작업 공간') : null,
+        d.workspace ? h('span', { class: 'wschip', title: `원래 폴더: ${d.workspace.origin}\n복사본: ${d.workspace.dir}` }, 'worktree') : null,
         d.folder || d.cwd || termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'diff', title: '이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요', onclick: () => openDiff(sst.sid, d.title || x.title || '') }, '바뀐 내용') : null,
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
@@ -3225,7 +3225,7 @@ ${parts.join('\n')}
         h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
         l.alive
           ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
-          : h('span', { title: l.desc || null }, l.auto ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : '부탁하면 띄움'}${l.workspace ? ' · 작업 공간' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
+          : h('span', { title: l.desc || null }, l.auto ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : '부탁하면 띄움'}${l.workspace ? ' · worktree' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
@@ -3339,7 +3339,7 @@ ${parts.join('\n')}
     if (!d) body.push(h('p', { class: 'sub' }, '읽는 중…'))
     else if (d.error) body.push(h('p', { class: 'rerr' }, d.error))
     else if (!d.git) body.push(h('p', { class: 'sub' }, '이 세션의 폴더가 git 저장소가 아니라 바뀐 내용을 보여 줄 수 없어요.'))
-    else if (d.gone) body.push(h('p', { class: 'sub' }, '작업 공간이 이미 정리됐어요.'))
+    else if (d.gone) body.push(h('p', { class: 'sub' }, 'worktree 가 이미 정리됐어요.'))
     else {
       const files = parseDiff(d.diff)
       if (!files.length) body.push(h('p', { class: 'sempty' }, ws ? '아직 바뀐 것이 없어요.' : '마지막 커밋 뒤로 바뀐 것이 없어요.'))
@@ -3363,17 +3363,17 @@ ${parts.join('\n')}
       if (confirm && !(await HF.ask(confirm))) return
       try {
         const r = await HF.api('/api/session/workspace', { sid: ds.sid, action })
-        HF.toast(action === 'merge' ? (r.files?.length ? `원래 폴더에 넣었어요 (${r.files.length}개 파일, 커밋은 안 했어요)` : '넣을 바뀐 것이 없어요') : action === 'keep' ? `브랜치로 남겼어요: ${r.branch}` : '작업 공간을 버렸어요')
+        HF.toast(action === 'merge' ? (r.files?.length ? `원래 폴더에 넣었어요 (${r.files.length}개 파일, 커밋은 안 했어요)` : '넣을 바뀐 것이 없어요') : action === 'keep' ? `브랜치로 남겼어요: ${r.branch}` : 'worktree 를 버렸어요')
         if (action === 'discard') { closeDiff(ds); return }
       } catch (e) { HF.toast(e.message) }
     } }, label)
     HF.fill(ds.host, h('div', { class: `ask-form${side ? ' dside' : ''}` },
       h('div', { class: 'dhead' }, h('h2', { id: side ? null : 'ddlg-title' }, `바뀐 내용${ds.title ? ` — ${short(ds.title, 40)}` : ''}`),
         h('button', { class: 'btn quiet sm', type: 'button', onclick: () => openDiff(ds.sid, ds.title) }, '새로 읽기')),
-      h('p', { class: 'sub' }, ws ? `작업 공간에서 바꾼 것 (만들 때 모습과 비교). 원래 폴더: ${HF.tilde(ws.origin)}` : d?.top ? `${HF.tilde(d.top)} · 마지막 커밋과 지금의 차이` : ''),
+      h('p', { class: 'sub' }, ws ? `worktree 에서 바꾼 것 (만들 때 모습과 비교). 원래 폴더: ${HF.tilde(ws.origin)}` : d?.top ? `${HF.tilde(d.top)} · 마지막 커밋과 지금의 차이` : ''),
       h('div', { class: 'dbody' }, body),
       h('div', { class: 'ask-acts dacts' },
-        ws ? wsAct('버리기', 'discard', { title: '작업 공간을 버릴까요?', body: '터미널을 닫고 복사본을 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요.', ok: '버리기', danger: true }, 'btn quiet danger-text') : null,
+        ws ? wsAct('버리기', 'discard', { title: 'worktree 를 버릴까요?', body: '터미널을 닫고 worktree 를 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요.', ok: '버리기', danger: true }, 'btn quiet danger-text') : null,
         ws ? wsAct('브랜치로 남기기', 'keep', null) : null,
         ws ? wsAct('원래 폴더에 넣기', 'merge', { title: '바뀐 내용을 원래 폴더에 넣을까요?', body: `${HF.tilde(ws.origin)} 에 그대로 적용해요 (커밋은 하지 않아요). 그사이 원래 폴더에서 같은 곳이 바뀌었으면 아무것도 넣지 않고 알려 줘요.`, ok: '넣기' }) : null,
         h('span', { class: 'grow' }),

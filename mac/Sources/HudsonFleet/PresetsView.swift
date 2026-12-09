@@ -239,7 +239,7 @@ struct PresetsView: View {
                         smallChip(run == "background" ? "뒤에서 · 일회성" : once ? "일회성" : "지속")
                             .help(run == "background" ? "화면 없이 부탁마다 새로 돌아요" : once ? "부탁 하나를 마치면 닫혀요" : "부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요")
                     }
-                    if p["workspace"] as? Bool == true { smallChip("작업 공간") }
+                    if p["workspace"] as? Bool == true { smallChip("worktree") }
                 }
                 Text(m.line(p)).font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 if let d = p["desc"] as? String, !d.isEmpty { Text("맡는 일: \(d)").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
@@ -329,7 +329,7 @@ struct PresetEditor: View {
                                     Toggle(isOn: Binding(get: { draft.subs.contains(id) }, set: { on in if on { draft.subs.insert(id) } else { draft.subs.remove(id) } })) {
                                         HStack(spacing: 6) {
                                             Text(o["name"] as? String ?? "").font(.system(size: 12.5))
-                                            Text([o["desc"] as? String, (o["run"] as? String) == "background" ? "뒤에서" : "보이는 세션", (o["workspace"] as? Bool ?? false) ? "작업 공간" : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                                            Text([o["desc"] as? String, (o["run"] as? String) == "background" ? "뒤에서" : "보이는 세션", (o["workspace"] as? Bool ?? false) ? "worktree" : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                                                 .font(.system(size: 11.5)).foregroundStyle(.secondary)
                                         }
                                     }
@@ -340,7 +340,7 @@ struct PresetEditor: View {
                     }
                     field("하위로 불릴 때") { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                     if draft.run != "background" {
-                        Toggle("하위로 불릴 때 작업 공간(저장소 복사본)에서 일하기", isOn: $draft.workspace).toggleStyle(.checkbox).font(.system(size: 12.5))
+                        Toggle("하위로 불릴 때 worktree로 작업", isOn: $draft.workspace).toggleStyle(.checkbox).font(.system(size: 12.5))
                         Text("보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
                         Toggle("일회성 — 부탁 하나를 마치면 바로 닫기", isOn: $draft.once).toggleStyle(.checkbox).font(.system(size: 12.5))
                         Text("끄면 지속: 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요. 켜면 부탁마다 새 세션이 떴다가 답을 돌려주고 닫혀요.").font(.system(size: 11.5)).foregroundStyle(.secondary)

@@ -476,7 +476,7 @@ window.HFWB = (() => {
         row('상태', [x.live ? (x.waiting_on ? `하위·도우미 답 기다림 (${x.waiting_on.role})` : G2[x.group] || x.group) : '끝남', x.serving ? ` · ${x.serving.owner} 의 부탁 처리 중` : ''].join('')),
         row('에이전트', [agent, x.model_name].filter(Boolean).join(' · ')),
         row('단계', x.helper_of ? (x.helper_of.auto ? `${x.helper_of.level}단계 하위 · ${x.helper_of.role}` : `도우미 · ${x.helper_of.role}`) : x.helpers ? `${x.helpers_auto ? '하위' : '도우미'} ${x.helpers}개를 둠` : ''),
-        row('작업 공간', x.workspace ? `복사본 (원래 ${HF.tilde(x.workspace.origin)})` : ''),
+        row('worktree', x.workspace ? `worktree로 작업 (원래 ${HF.tilde(x.workspace.origin)})` : ''),
         row('폴더', x.cwd ? HF.tilde(x.cwd) : ''),
         row('어디서', x.live ? (x.term ? '앱 터미널' : x.app || (x.kind === 'background' ? '뒤에서' : '')) : ago(x.last)),
         h('div', { class: 'hc-foot' }, '누르면 탭으로 · 끌어서 화면 오른쪽·아래에 놓으면 나란히')]

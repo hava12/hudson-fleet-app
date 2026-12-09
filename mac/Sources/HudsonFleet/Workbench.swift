@@ -751,7 +751,7 @@ struct Explorer: View {
             if s.isLive, s.term == nil, s.movable == true { Divider(); Button("앱으로 옮기기…") { wb.moveIn(s) } }
             if let cwd = s.cwd { Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cwd)]) } }
         }
-        .help([s.label, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }, s.workspace != nil ? "작업 공간" : nil].compactMap { $0 }.joined(separator: "\n"))
+        .help([s.label, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }, s.workspace != nil ? "worktree로 작업" : nil].compactMap { $0 }.joined(separator: "\n"))
     }
 
     func row(icon: String?, color: Color, title: String, meta: String?, on: Bool, depth: Int = 0, state: String? = nil, dim: Bool = false, _ run: @escaping () -> Void) -> some View {
@@ -1109,7 +1109,7 @@ struct SessionHeadBar: View {
             if let g = s?.group { stateChip(s?.waiting_on != nil && g == "work" ? "inner" : g) }
             if let m = s?.model_name, !m.isEmpty { Text(m).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
             if let c = s?.cwd { Text(c.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.system(size: 11.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).help(c) }
-            if s?.workspace != nil { Text("작업 공간").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor) }
+            if s?.workspace != nil { Text("worktree").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor) }
             Spacer(minLength: 6)
             // 단추: 자리가 있으면 아이콘 + 글자, 좁으면 아이콘만 (어느 쪽이든 올리면 설명)
             ViewThatFits(in: .horizontal) {
@@ -1414,9 +1414,9 @@ struct NewSessionSheet: View {
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Toggle("새 작업 공간에서 (저장소 복사본, git 저장소만)", isOn: $m.workspace)
+                Toggle("worktree로 작업 (git 저장소만)", isOn: $m.workspace)
                 // 무엇을 하는지 바로 보이게 (웹의 새 세션 창과 같은 설명)
-                Text("원래 폴더는 그대로 두고 복사본(git worktree)에서 일해요. 끝나면 세션의 [바뀐 내용]에서 원래 폴더에 넣거나, 브랜치로 남기거나, 버려요. 같은 저장소에서 세션 여러 개를 서로 부딪치지 않게 돌릴 때 좋아요.")
+                Text("원래 폴더는 그대로 두고 git worktree 에서 일해요 (커밋 안 한 변경까지 담아 만들어요). 끝나면 세션의 [바뀐 내용]에서 원래 폴더에 넣거나, 브랜치로 남기거나, 버려요. 같은 저장소에서 세션 여러 개를 서로 부딪치지 않게 돌릴 때 좋아요.")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if presetId != "__shell__" {
