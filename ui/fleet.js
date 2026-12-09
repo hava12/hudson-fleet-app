@@ -774,6 +774,13 @@ ${parts.join('\n')}
       HF.toast(e.message)
     }
   }
+  // 네이티브 앱의 [HTML로 저장]: 앱이 보이지 않는 웹 화면에서 부른다. 웹과 같은 문서를 만들어 저장하고 그 경로를 돌려준다 (실패하면 오류)
+  window.hfExportMap = async (pid, force) => {
+    if (!mapAgents) mapAgents = await loadAgents().catch(() => [])
+    pst.maps[pid] = await HF.api(`/api/project-map?id=${pid}`)
+    const r = await HF.api('/api/project-map/export', { id: pid, html: mapExportHtml(pid), force: force || undefined })
+    return r.path
+  }
   async function openExport(pid) {
     try { await HF.api('/api/project-map/export', { id: pid, open: true }) } catch (e) { HF.toast(e.message) }
   }
@@ -1281,7 +1288,8 @@ ${parts.join('\n')}
       const c = it.c
       it.name = wrapLines(c.name, SYS_NAME, tw, 2)
       it.meta = `[${[SYS_KIND[it.kind] || '', c.tech].filter(Boolean).join(' · ')}]`
-      while (it.meta.length > 3 && erdText(it.meta, SYS_META) > tw) it.meta = `${it.meta.slice(0, -2)}…]`
+      // 넘치면 끝을 한 글자씩 줄이고 "…]" 로 닫는다 (예전에는 같은 두 글자를 떼고 붙여 끝나지 않았다)
+      while (it.meta.length > 3 && erdText(it.meta, SYS_META) > tw) it.meta = `${it.meta.replace(/…?\]$/, '').slice(0, -1)}…]`
       it.desc = wrapLines(c.desc, SYS_DESC, tw, 3)
       const top = it.kind === 'person' ? 34 : it.kind === 'db' || it.kind === 'cache' ? 10 : 0
       it.top = top

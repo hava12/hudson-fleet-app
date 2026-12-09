@@ -973,6 +973,9 @@ struct TabGroup: View {
             } else if let r = h.range(of: "^#run-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(5)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 // Job 실행 하나·Job 자세히도 네이티브
                 RunView(id: n)
+            } else if let r = h.range(of: "^#para-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(6)), ProcessInfo.processInfo.environment["HF_WEB_PARA"] == nil {
+                // 프로젝트 화면도 네이티브 (구조도 그림 포함)
+                ProjectView(id: n)
             } else if let r = h.range(of: "^#assign-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(8)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 // 맡긴 일 하나도 네이티브 (자기 탭으로)
                 AssignView(id: n)
