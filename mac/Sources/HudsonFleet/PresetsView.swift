@@ -71,6 +71,10 @@ final class PresetEditRequest: Identifiable {
     @Published var loaded = false
     @Published var editing: PresetEditRequest?
     @Published var toast: String?
+    /// 보는 방식: list(목록) · compose(조합 — 노드를 끌어 놓아 하위를 짬)
+    @Published var mode = (pref("hf.presetsMode") as? String) ?? "list" { didSet { prefs.set(mode, forKey: "hf.presetsMode") } }
+    /// 끌어 놓는 중 위에 있는 노드 (조합)
+    @Published var over: String?
     let asker = Asker()
     private var toastClear: DispatchWorkItem?
 
@@ -162,29 +166,41 @@ final class PresetEditRequest: Identifiable {
 
 struct PresetsView: View {
     @EnvironmentObject var wb: WB
+    @EnvironmentObject var store: Store
     let hash: String
     @StateObject private var m = PresetsModel()
     @StateObject private var acted = ActedHash()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text("프리셋").font(.system(size: 24, weight: .bold)).foregroundStyle(Color.uiInk)
+                    Picker("", selection: $m.mode) { Text("목록").tag("list"); Text("조합").tag("compose") }
+                        .pickerStyle(.segmented).labelsHidden().frame(width: 140)
+                        .help("조합: 하위 프리셋을 노드 그림으로 보고 끌어 놓아 짜요")
                     Spacer()
                     Button("+ 새 프리셋") { Task { _ = await m.edit([:]) } }.buttonStyle(.borderedProminent)
                 }
                 Text("새 세션·Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 하위 프리셋을 붙이면 그 프리셋으로 띄운 세션이 필요할 때 하위 세션을 띄워 일을 맡겨요 (4단계까지).")
                     .font(.system(size: 13)).foregroundStyle(Color.uiInk3)
-                uiCard {
-                    if !m.loaded { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
-                    else if m.list.isEmpty { Text("아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
-                    ForEach(m.tree, id: \.key) { item in row(item.p, depth: item.depth, parent: item.parent) }
+            }
+            .padding(.horizontal, 22).padding(.top, 18)
+            if m.mode == "compose" {
+                PresetComposer(m: m).padding(.horizontal, 22).padding(.bottom, 20)
+            } else {
+                ScrollView {
+                    uiCard {
+                        if !m.loaded { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
+                        else if m.list.isEmpty { Text("아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
+                        ForEach(m.tree, id: \.key) { item in row(item.p, depth: item.depth, parent: item.parent) }
+                    }
+                    .padding(.horizontal, 22).padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 24)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color.uiGround)
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
@@ -194,12 +210,22 @@ struct PresetsView: View {
         .task {
             await m.refresh()
             act(hash)
+            // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (끌어 온 것은 "프리셋id|부모id", 놓은 곳이 비면 왼쪽 목록) — 끌어 놓기와 같은 처리를 차례로
+            if let steps = ProcessInfo.processInfo.environment["HF_PRESET_DROP"] {
+                for st in steps.split(separator: ";") {
+                    let kv = st.split(separator: ">", omittingEmptySubsequences: false).map(String.init)
+                    await m.dropped(kv[0], on: kv.count > 1 && !kv[1].isEmpty ? kv[1] : nil)
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 if m.editing == nil { await m.refresh() }
             }
         }
         .onChange(of: hash) { _, h in act(h) }
+        // 여기서 바꾸면 탐색의 프리셋 나무도 바로 따라오게
+        .onReceive(m.$list.dropFirst()) { _ in Task { await store.loadPresets() } }
     }
 
     /// 주소의 동작: #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> (같은 주소는 한 번만)
