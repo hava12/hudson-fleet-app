@@ -24,7 +24,24 @@ struct WTab: Identifiable, Codable, Hashable {
 }
 
 /// 웹 주소 → 탭 열쇠 (웹 작업대와 같은 규칙: Tasks·현황·Projects·설정은 하나, 프로젝트·실행·Job·워크플로우는 하나씩)
-func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
+/// 다른 Mac 의 화면 주소: "#para-4@<기기 id>" → ("#para-4", 기기 id)
+func splitDevice(_ hash: String) -> (String, String?) {
+    guard let i = hash.lastIndex(of: "@"), hash.hasPrefix("#") else { return (hash, nil) }
+    let d = String(hash[hash.index(after: i)...])
+    return d.isEmpty ? (hash, nil) : (String(hash[..<i]), d)
+}
+/// 다른 Mac 의 화면에서 연 주소는 그 Mac 의 것으로 (세션은 세션 id 로 찾으므로 그대로)
+func tagDevice(_ to: String, _ dev: String?) -> String {
+    guard let dev, to.hasPrefix("#"), !to.contains("@"), !to.hasPrefix("#session") else { return to }
+    return "\(to)@\(dev)"
+}
+
+func webKey(_ hash0: String) -> (id: String, title: String, icon: String) {
+    let (hash, dev) = splitDevice(hash0)
+    if let dev {
+        let k = webKey(hash)
+        return ("\(k.id)@\(dev)", "\(k.title) · 원격", k.icon)
+    }
     func m(_ p: String) -> String? { hash.range(of: p, options: .regularExpression).map { String(hash[$0]) } }
     if let id = m("^#assign-\\d+$") { return ("web:\(id)", "맡긴 일 \(id.dropFirst(8))", "tray.full") }
     if hash.isEmpty || hash == "#live" || hash.hasPrefix("#assign-") { return ("web:live", "현황", "square.grid.2x2") }
@@ -279,7 +296,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         Task {
             defer { resuming.remove(sid) }
             do {
-                try await Server.shared.post("/api/session/move", ["sid": sid], timeout: 40)
+                try await Server.shared.post("/api/session/move", ["sid": sid], timeout: 40, device: s.device)
                 for _ in 0..<30 {
                     await store?.fast()
                     if let x = store?.session(sid), x.isLive, x.term != nil { return }
@@ -351,7 +368,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func termLink(_ sid: String, term: String) -> TermLink {
         if let t = terms[sid], t.termId == term { return t }
         terms[sid]?.close()
-        let t = TermLink(termId: term, light: isLight)
+        let t = TermLink(termId: term, light: isLight, device: store?.session(sid)?.device)
         t.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         terms[sid] = t
         return t
@@ -415,15 +432,16 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     func headLink(_ sid: String) -> WebLink {
         if let w = heads[sid] { return w }
-        let w = WebLink(hash: "#session-\(sid)", theme: theme, head: true)
-        w.onOpen = { [weak self] to in self?.open(to) }
+        let dev = store?.session(sid)?.device
+        let w = WebLink(hash: "#session-\(sid)", theme: theme, head: true, device: dev)
+        w.onOpen = { [weak self] to in self?.open(tagDevice(to, dev)) }
         w.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         heads[sid] = w
         return w
     }
 
     /// 앱 밖에서 만든 세션·끝난 세션: 웹 본문(?feed)이 대화를 Claude Code 모양의 글로 만들어 넘긴다 (보이지 않게 둔다)
-    func feedLink(_ tab: WTab, sid: String) -> WebLink { webLink(tab, hash: "#session-\(sid)", key: "\(tab.id)#body", body: true, feed: true) }
+    func feedLink(_ tab: WTab, sid: String) -> WebLink { webLink(tab, hash: "#session-\(sid)", key: "\(tab.id)#body", body: true, feed: true, device: store?.session(sid)?.device) }
 
     /// 대화 터미널: 앱 세션과 같은 Ghostty 뷰에 그 글을 그리고, 입력 줄의 말은 웹 본문의 보내기로
     var convs: [String: ConvLink] = [:]
@@ -451,16 +469,16 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         return "끝난 세션 · 말을 보내면 앱 터미널에서 같은 세션으로 이어 열려요"
     }
 
-    func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false, feed: Bool = false) -> WebLink {
+    func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false, feed: Bool = false, device: String? = nil) -> WebLink {
         if let w = webs[key ?? tab.id] { return w }
-        let w = WebLink(hash: hash, theme: theme, body: body, feed: feed)
+        let w = WebLink(hash: hash, theme: theme, body: body, feed: feed, device: device)
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
         w.onClose = { [weak self] in DispatchQueue.main.async { self?.close(tid) } }
         w.onOpen = { [weak self] to in
             if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
-            self?.open(to)
+            self?.open(tagDevice(to, device))
         }
         webs[key ?? tab.id] = w
         return w
@@ -656,15 +674,28 @@ struct Explorer: View {
             .background(WindowDragArea())
             ScrollView {
                 VStack(alignment: .leading, spacing: 1) {
-                    section("열린 세션", count: store.liveTree().count, toggle: $wb.showLive)
-                    if wb.showLive { ForEach(store.liveTree(), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) } }
+                    section("열린 세션", count: store.liveTree().count + store.peers.reduce(0) { $0 + store.liveTree(device: $1.id).count }, toggle: $wb.showLive)
+                    if wb.showLive {
+                        ForEach(store.liveTree(), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) }
+                        // 다른 Mac 의 열린 세션 (그 Mac 이름 표)
+                        ForEach(store.peers) { p in
+                            ForEach(store.liveTree(device: p.id), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) }
+                        }
+                    }
                     section("최근 끝난 세션", count: closed.count, toggle: $wb.showClosed)
                     if wb.showClosed { ForEach(closed) { s in sessionRow(s, depth: 0) } }
-                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count, toggle: $wb.showProjects)
+                    let remoteProjects = store.peers.flatMap { (store.remoteProjects[$0.id] ?? []).filter { $0.status != "archived" } }
+                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count + remoteProjects.count, toggle: $wb.showProjects)
                     if wb.showProjects {
                         ForEach(store.projects.filter { $0.status != "archived" }) { p in
                             row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
                                 .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
+                        }
+                        // 다른 Mac 의 프로젝트
+                        ForEach(remoteProjects, id: \.self) { p in
+                            let h = "#para-\(p.id)@\(p.device ?? "")"
+                            row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == webKey(h).id, remote: store.peerName(p.device)) { wb.openWeb(h) }
+                                .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb(h, side: true) } }
                         }
                     }
                     section("프리셋", count: store.presets.count, toggle: $wb.showPresets)
@@ -743,19 +774,19 @@ struct Explorer: View {
     func sessionRow(_ s: Session, depth: Int) -> some View {
         let meta: String? = s.helper_of.map { ($0.auto ?? false) ? "\($0.level ?? 2)단계 · \($0.role ?? "")" : "도우미 · \($0.role ?? "")" }
             ?? s.model_name ?? (s.agent == "shell" ? "터미널" : nil)
-        return row(icon: nil, color: Color.agent(s.agent), title: s.label, meta: meta, on: wb.active == "session:\(s.sid)", depth: depth, state: s.isLive ? (s.waiting_on != nil ? "work" : s.group) : nil, dim: !s.isLive) {
+        return row(icon: nil, color: Color.agent(s.agent), title: s.label, meta: meta, on: wb.active == "session:\(s.sid)", depth: depth, state: s.isLive ? (s.waiting_on != nil ? "work" : s.group) : nil, dim: !s.isLive, remote: s.device.map { store.peerName($0) }) {
             wb.openSession(s.sid, title: s.label)
         }
         .contextMenu {
             Button("열기") { wb.openSession(s.sid, title: s.label) }
             Button("오른쪽에 나란히 열기") { wb.openSession(s.sid, title: s.label, side: true) }
             if s.isLive, s.term == nil, s.movable == true { Divider(); Button("앱으로 옮기기…") { wb.moveIn(s) } }
-            if let cwd = s.cwd { Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cwd)]) } }
+            if let cwd = s.cwd, s.device == nil { Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cwd)]) } }
         }
         .help([s.label, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }, s.workspace != nil ? "worktree로 작업" : nil].compactMap { $0 }.joined(separator: "\n"))
     }
 
-    func row(icon: String?, color: Color, title: String, meta: String?, on: Bool, depth: Int = 0, state: String? = nil, dim: Bool = false, _ run: @escaping () -> Void) -> some View {
+    func row(icon: String?, color: Color, title: String, meta: String?, on: Bool, depth: Int = 0, state: String? = nil, dim: Bool = false, remote: String? = nil, _ run: @escaping () -> Void) -> some View {
         Button(action: run) {
             HStack(spacing: 7) {
                 if depth > 0 { Text("└").font(.system(size: 11)).foregroundStyle(.tertiary) }
@@ -763,6 +794,7 @@ struct Explorer: View {
                 Text(title).font(.system(size: 13)).lineLimit(1).truncationMode(.tail).foregroundStyle(dim ? .secondary : .primary)
                 Spacer(minLength: 4)
                 if let meta { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+                if let remote { remoteChip(remote) }
                 if let state { stateDot(state) }
             }
             .padding(.leading, 6 + CGFloat(depth) * 16).padding(.trailing, 8)
@@ -771,6 +803,18 @@ struct Explorer: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    /// 다른 Mac 의 것이라는 표 (그 Mac 이름)
+    func remoteChip(_ name: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "network").font(.system(size: 9, weight: .semibold))
+            Text(name).font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+        }
+        .padding(.horizontal, 5).padding(.vertical, 1)
+        .background(Color.accentColor.opacity(0.14), in: Capsule())
+        .foregroundStyle(Color.accentColor)
+        .help("\(name) 의 것 (원격)")
     }
 
     @ViewBuilder func stateDot(_ g: String) -> some View {
@@ -936,8 +980,13 @@ struct TabGroup: View {
     }
 
     func tabTitle(_ t: WTab) -> String {
-        if case .session(let sid) = t.kind, let s = store.session(sid) { return s.label }
-        if case .web(let h) = t.kind, h.hasPrefix("#para-"), let id = Int(h.dropFirst(6)), let p = store.projects.first(where: { $0.id == id }) { return p.name }
+        if case .session(let sid) = t.kind, let s = store.session(sid) { return s.device != nil ? "\(s.label) · \(store.peerName(s.device))" : s.label }
+        if case .web(let h0) = t.kind {
+            let (h, dev) = splitDevice(h0)
+            if h.hasPrefix("#para-"), let id = Int(h.dropFirst(6)), let p = (dev.map { store.remoteProjects[$0] ?? [] } ?? store.projects).first(where: { $0.id == id }) {
+                return dev != nil ? "\(p.name) · \(store.peerName(dev))" : p.name
+            }
+        }
         return t.title
     }
 
@@ -960,6 +1009,18 @@ struct TabGroup: View {
             } else {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
+        case .web(let h0) where splitDevice(h0).1 != nil:
+            // 다른 Mac 의 화면 ("#…@<기기>"): 프로젝트 화면은 네이티브로, 나머지는 그 Mac 의 웹 화면을 칸 안에
+            let (h, dev) = splitDevice(h0)
+            let num = { (pre: String) -> Int? in h.range(of: "^\(pre)\\d+$", options: .regularExpression).flatMap { Int(h[$0].dropFirst(pre.count)) } }
+            let rest = { (pre: String) in String(h.dropFirst(pre.count)).removingPercentEncoding ?? String(h.dropFirst(pre.count)) }
+            if let n = num("#para-") { ProjectView(id: n, device: dev) }
+            else if let n = num("#run-") { RunView(id: n, device: dev) }
+            else if let n = num("#flow-") { FlowRunView(id: n, device: dev) }
+            else if let n = num("#assign-") { AssignView(id: n, device: dev) }
+            else if h.hasPrefix("#wf-") { FlowInfoView(id: rest("#wf-"), device: dev) }
+            else if h.hasPrefix("#job-") { JobView(id: rest("#job-"), device: dev) }
+            else { WebPane(link: wb.webLink(t, hash: h, device: dev)) }
         case .web(let h):
             // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
             if (h == "#live" || h.isEmpty), ProcessInfo.processInfo.environment["HF_WEB_LIVE"] == nil {

@@ -20,6 +20,7 @@ func assignPill(_ state: String, ask: Bool) -> some View {
 }
 
 @MainActor final class AssignModel: ObservableObject {
+    var device: String?
     @Published var d: [String: Any]?
     @Published var error: String?
     @Published var toast: String?
@@ -30,7 +31,7 @@ func assignPill(_ state: String, ask: Bool) -> some View {
 
     func load(_ id: Int) async {
         do {
-            let data = try await Server.shared.raw("/api/assignments/\(id)", timeout: 30)
+            let data = try await Server.shared.raw("/api/assignments/\(id)", timeout: 30, device: device)
             guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             if let e = o["error"] as? String { error = e; d = nil; return }
             let s = String(decoding: data, as: UTF8.self)
@@ -50,12 +51,13 @@ func assignPill(_ state: String, ask: Bool) -> some View {
 struct AssignView: View {
     @EnvironmentObject var wb: WB
     let id: Int
+    var device: String? = nil
     @StateObject private var m = AssignModel()
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Button("← 현황") { wb.openWeb("#live") }.buttonStyle(.link).font(.system(size: 12.5))
+                Button("← 현황") { wb.openWeb(tagDevice("#live", device)) }.buttonStyle(.link).font(.system(size: 12.5))
                 if let e = m.error { Text(e).foregroundStyle(.red).font(.system(size: 13)) }
                 if let d = m.d { content(d) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
             }
@@ -67,6 +69,7 @@ struct AssignView: View {
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
         .task(id: id) {
+            m.device = device
             await m.load(id)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: (m.d?.str("state") == "running" ? 4 : 15) * 1_000_000_000)
@@ -85,7 +88,7 @@ struct AssignView: View {
             Text(d.str("text") ?? "맡긴 일").font(.system(size: 21, weight: .bold)).foregroundStyle(Color.uiInk).fixedSize(horizontal: false, vertical: true)
             assignPill(state, ask: !qs.isEmpty)
             Spacer()
-            if let rid = d.int("run_id") { Button("진행 기록 보기") { wb.openWeb("#run-\(rid)") } }
+            if let rid = d.int("run_id") { Button("진행 기록 보기") { wb.openWeb(tagDevice("#run-\(rid)", device)) } }
         }
         if state == "review", !qs.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -109,7 +112,7 @@ struct AssignView: View {
                         Text("복사본").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
                         HStack(spacing: 8) {
                             Text(tilde(c.str("dir"))).font(.system(size: 12.5)).textSelection(.enabled)
-                            Button("Finder") { Task { do { try await Server.shared.post("/api/assignments/\(id)/open", [:]) } catch { m.say(error.localizedDescription) } } }
+                            Button("Finder") { Task { do { try await Server.shared.post("/api/assignments/\(id)/open", [:], device: device) } catch { m.say(error.localizedDescription) } } }
                                 .controlSize(.small).help("맡긴 일이 일하는 복사본 폴더를 Finder 에서 열어요 (직접 돌려 볼 수 있어요)")
                         }
                     }
@@ -235,12 +238,12 @@ struct AssignView: View {
         do {
             var b: [String: Any] = ["action": action]
             if let feedback { b["feedback"] = feedback }
-            var r = try await Server.shared.post("/api/assignments/\(id)/decide", b)
+            var r = try await Server.shared.post("/api/assignments/\(id)/decide", b, device: device)
             if r["conflict"] as? Bool == true {
                 let files = (r["files"] as? [String] ?? []).joined(separator: ", ")
                 guard await branchAsk(d, "그사이 원래 폴더에서 같은 곳이 바뀌어 바뀐 내용을 넣지 못했어요\(files.isEmpty ? "" : " (\(files))"). 아무것도 바꾸지 않았어요.\n\n") else { return }
                 action = "branch"
-                r = try await Server.shared.post("/api/assignments/\(id)/decide", ["action": action])
+                r = try await Server.shared.post("/api/assignments/\(id)/decide", ["action": action], device: device)
             }
             let applied = r["applied"] as? Int ?? 0
             m.say([
@@ -260,7 +263,7 @@ struct AssignView: View {
         let body = "이 맡긴 일의 대화를 앱 터미널에서 열어 직접 묻고 답해요. \(d.str("state") == "running" ? "도는 실행은 멈추고, " : "")\(copy ? "복사본에서 바꾼 내용을 원래 폴더에 넣고, 원래 폴더에서 대화를 이어 열어요. " : "")맡긴 일은 그만두고 그 세션이 이어서 해요. 끝나면 그 세션이 작업 #\(t) 을 완료로 기록해요."
         guard await m.asker.ask("앱 터미널에서 이어 할까요?", body, ok: "앱 터미널에서 열기") != nil else { return }
         do {
-            let q = try await Server.shared.post("/api/assignments/\(id)/takeover", [:])
+            let q = try await Server.shared.post("/api/assignments/\(id)/takeover", [:], device: device)
             m.say("앱 터미널에서 이어서 열었어요")
             if let sid = q["sid"] as? String { wb.openSession(sid) }
         } catch { m.say(error.localizedDescription) }

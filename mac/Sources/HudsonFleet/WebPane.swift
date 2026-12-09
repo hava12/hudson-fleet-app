@@ -37,8 +37,12 @@ import WebKit
     /// 웹 화면이 이 탭을 닫아 달라고 할 때 (Job 편집을 마침 등)
     var onClose: (() -> Void)?
 
-    init(hash: String, theme: String, head: Bool = false, body: Bool = false, feed: Bool = false) {
+    /// 다른 Mac 의 화면이면 그 기기 id
+    let device: String?
+
+    init(hash: String, theme: String, head: Bool = false, body: Bool = false, feed: Bool = false, device: String? = nil) {
         self.startHash = hash
+        self.device = device
         let cfg = WKWebViewConfiguration()
         let uc = WKUserContentController()
         // 앱의 테마를 웹 화면의 테마 설정으로 (첫 그림 전에)
@@ -53,7 +57,7 @@ import WebKit
         uc.add(self, name: "hf")
         view.navigationDelegate = self
         view.setValue(false, forKey: "drawsBackground")
-        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body, feed: feed)))
+        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body, feed: feed, device: device)))
     }
 
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {

@@ -919,22 +919,24 @@ struct ErdDetail: View {
 /// 보이지 않는 웹 화면을 띄워 웹과 같은 문서(그림 SVG·표)를 만들고 코드 폴더의 docs/architecture.html 에 저장한다
 @MainActor final class MapExporter: NSObject, WKNavigationDelegate {
     static let shared = MapExporter()
-    private var view: WKWebView?
+    private var views: [String: WKWebView] = [:]
     private var ready: CheckedContinuation<Void, Never>?
 
-    func export(_ pid: Int, force: Bool = false) async throws -> String {
-        let v = try await webView()
+    func export(_ pid: Int, force: Bool = false, device: String? = nil) async throws -> String {
+        let v = try await webView(device)
         let r = try await v.callAsyncJavaScript("return await window.hfExportMap(pid, force)", arguments: ["pid": pid, "force": force], contentWorld: .page)
         guard let path = r as? String else { throw NSError(domain: "hf", code: 1, userInfo: [NSLocalizedDescriptionKey: "문서를 만들지 못했어요"]) }
         return path
     }
 
-    private func webView() async throws -> WKWebView {
-        if let v = view, (try? await v.evaluateJavaScript("typeof window.hfExportMap")) as? String == "function" { return v }
+    /// 기기마다 하나 (다른 Mac 의 프로젝트는 그 Mac 의 기록으로 문서를 만들고 그 Mac 의 코드 폴더에 저장)
+    private func webView(_ device: String?) async throws -> WKWebView {
+        let key = device ?? ""
+        if let v = views[key], (try? await v.evaluateJavaScript("typeof window.hfExportMap")) as? String == "function" { return v }
         let v = WKWebView(frame: CGRect(x: 0, y: 0, width: 1200, height: 800), configuration: WKWebViewConfiguration())
         v.navigationDelegate = self
-        view = v
-        v.load(URLRequest(url: Server.shared.webURL("#para", body: true)))
+        views[key] = v
+        v.load(URLRequest(url: Server.shared.webURL("#para", body: true, device: device)))
         await withCheckedContinuation { c in ready = c }
         for _ in 0..<50 {
             if (try? await v.evaluateJavaScript("typeof window.hfExportMap")) as? String == "function" { return v }

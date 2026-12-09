@@ -67,6 +67,8 @@ func fileChip(_ t: String) -> some View {
     @Published var erdKeys = (pref("hf.erdKeys") as? Bool) ?? false { didSet { prefs.set(erdKeys, forKey: "hf.erdKeys") } }
     @Published var saved: String?
     @Published var showDone = false
+    /// 다른 Mac 의 프로젝트면 그 기기 id (모든 요청을 그 Mac 으로)
+    var device: String?
     var modelSet = false
     let asker = Asker()
     private var sigs: [String: String] = [:]
@@ -79,17 +81,17 @@ func fileChip(_ t: String) -> some View {
     }
 
     func load(_ id: Int) async {
-        if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { agents = a }
-        if let d = try? await Server.shared.raw("/api/para"), changed("para", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+        if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self, device: device) { agents = a }
+        if let d = try? await Server.shared.raw("/api/para", device: device), changed("para", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
             areas = o.list("areas")
             project = o.list("projects").first { $0.int("id") == id }
             if project == nil { error = "그런 프로젝트가 없어요 (지웠거나 숨겼어요)" }
         }
         await loadMap(id)
-        if let d = try? await Server.shared.raw("/api/project-flow?id=\(id)"), changed("flow", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { flow = o }
+        if let d = try? await Server.shared.raw("/api/project-flow?id=\(id)", device: device), changed("flow", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { flow = o }
     }
     func loadMap(_ id: Int) async {
-        guard let d = try? await Server.shared.raw("/api/project-map?id=\(id)", timeout: 30), changed("map", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        guard let d = try? await Server.shared.raw("/api/project-map?id=\(id)", timeout: 30, device: device), changed("map", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         if o["error"] == nil { map = o }
         if !modelSet, let m = o.dict("map")?.str("model") { model = m; modelSet = true }
     }
@@ -98,14 +100,14 @@ func fileChip(_ t: String) -> some View {
     func say(_ t: String) { toast = t; DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in if self?.toast == t { self?.toast = nil } } }
 
     func post(_ path: String, _ body: [String: Any], id: Int) async -> Bool {
-        do { try await Server.shared.post(path, body); sigs = [:]; await load(id); return true } catch { say(error.localizedDescription); return false }
+        do { try await Server.shared.post(path, body, device: device); sigs = [:]; await load(id); return true } catch { say(error.localizedDescription); return false }
     }
 
     /// 그리기·점검 시작 (kind: nil 구조도 · erd · security)
     func draw(_ id: Int, kind: String?) async {
         var b: [String: Any] = ["id": id, "model": model]
         if let kind { b["kind"] = kind }
-        do { try await Server.shared.post("/api/project-map", b) } catch { say(error.localizedDescription); return }
+        do { try await Server.shared.post("/api/project-map", b, device: device) } catch { say(error.localizedDescription); return }
         sigs["map"] = nil
         await loadMap(id)
     }
@@ -148,13 +150,14 @@ func fileChip(_ t: String) -> some View {
 struct ProjectView: View {
     @EnvironmentObject var wb: WB
     let id: Int
+    var device: String? = nil
     @StateObject private var m = ProjectModel()
 
     var body: some View {
         HStack(alignment: .top, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Button("← Projects") { wb.openWeb("#para") }.buttonStyle(.link).font(.system(size: 12.5))
+                    Button("← Projects") { wb.openWeb(tagDevice("#para", m.device)) }.buttonStyle(.link).font(.system(size: 12.5))
                     if let e = m.error, m.project == nil { Text(e).foregroundStyle(.red).font(.system(size: 13)) }
                     if let p = m.project { header(p) }
                     if m.project != nil {
@@ -175,6 +178,7 @@ struct ProjectView: View {
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
         .task(id: id) {
+            m.device = device
             await m.load(id)
             // 시험: HF_MAP_TAB=plan|dev|erd|sec, HF_MAP_SEL=<상자 id>
             let env = ProcessInfo.processInfo.environment
@@ -220,10 +224,10 @@ struct ProjectView: View {
             Spacer(minLength: 6)
             Button("고치기") { Task { await edit(p) } }.controlSize(.small)
             Button("숨기기") {
-                Task { if await m.asker.ask("\"\(p.str("name") ?? "")\" 을 숨길까요?", "그 작업이 화면에서 빠지고, 에이전트는 계속 기록합니다.", ok: "숨기기") != nil, await m.post("/api/project", ["id": id, "hidden": true], id: id) { wb.openWeb("#para") } }
+                Task { if await m.asker.ask("\"\(p.str("name") ?? "")\" 을 숨길까요?", "그 작업이 화면에서 빠지고, 에이전트는 계속 기록합니다.", ok: "숨기기") != nil, await m.post("/api/project", ["id": id, "hidden": true], id: id) { wb.openWeb(tagDevice("#para", m.device)) } }
             }.controlSize(.small)
             Button("지우기") {
-                Task { if await m.asker.ask("\"\(p.str("name") ?? "")\" 을 지울까요?", "작업과 남긴 정리는 프로젝트 없음으로 남습니다.", ok: "지우기", danger: true) != nil, await m.post("/api/project", ["id": id, "delete": true], id: id) { wb.openWeb("#para") } }
+                Task { if await m.asker.ask("\"\(p.str("name") ?? "")\" 을 지울까요?", "작업과 남긴 정리는 프로젝트 없음으로 남습니다.", ok: "지우기", danger: true) != nil, await m.post("/api/project", ["id": id, "delete": true], id: id) { wb.openWeb(tagDevice("#para", m.device)) } }
             }.controlSize(.small)
         }
         (Text("완료 조건 ").foregroundColor(Color.uiInk3) + Text(p.str("done_when") ?? "").foregroundColor(Color.uiInk)).font(.system(size: 13))
@@ -262,7 +266,7 @@ struct ProjectView: View {
     func taskRow(_ t: [String: Any]) -> some View {
         let tid = t.int("id") ?? 0
         return HStack(spacing: 10) {
-            Button { wb.openWeb("#task-\(tid)") } label: {
+            Button { wb.openWeb(tagDevice("#task-\(tid)", m.device)) } label: {
                 HStack(spacing: 6) {
                     Text(t.str("text") ?? "").font(.system(size: 13)).foregroundStyle(t.str("status") == "todo" || t.str("status") == "stopped" ? Color.uiInk : Color.uiInk2).lineLimit(2).multilineTextAlignment(.leading)
                     Text("#\(tid)\(t.str("tag").map { ", \($0)" } ?? "")").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
@@ -309,11 +313,12 @@ struct MapSection: View {
                 Text("코드 폴더").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 if let f = folder ?? eff { Text(f.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.system(size: 12, design: .monospaced)) } else { Text("정하지 않음").font(.system(size: 12)) }
                 if folder == nil, eff != nil { Text("(작업한 세션의 폴더를 쓰는 중)").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3) }
-                Button(folder != nil ? "바꾸기" : "정하기") { Task { await pickRoot(folder ?? eff) } }.controlSize(.small)
+                if m.device == nil { Button(folder != nil ? "바꾸기" : "정하기") { Task { await pickRoot(folder ?? eff) } }.controlSize(.small) }
+                else { remoteNote }
                 Spacer()
                 if let s = m.saved {
                     Text("저장함: \(s.replacingOccurrences(of: NSHomeDirectory(), with: "~"))").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
-                    Button("열기") { Task { do { try await Server.shared.post("/api/project-map/export", ["id": id, "open": true]) } catch { m.say(error.localizedDescription) } } }.controlSize(.small)
+                    Button("열기") { Task { do { try await Server.shared.post("/api/project-map/export", ["id": id, "open": true], device: m.device) } catch { m.say(error.localizedDescription) } } }.controlSize(.small)
                 }
                 if m.mm != nil || !(ed?.list("tables").isEmpty ?? true) {
                     Button("HTML로 저장") { Task { await exportHTML() } }.controlSize(.small)
@@ -340,16 +345,22 @@ struct MapSection: View {
                 actionButton(map, ed: ed, chk: chk, canRun: canRun, running: running != nil)
             }
             if let r = running, let rid = r.int("run_id") {
-                Button("진행 기록 보기") { wb.openWeb("#run-\(rid)") }.buttonStyle(.link).font(.system(size: 12))
+                Button("진행 기록 보기") { wb.openWeb(tagDevice("#run-\(rid)", m.device)) }.buttonStyle(.link).font(.system(size: 12))
             }
             if let f = failed {
                 HStack(spacing: 6) {
                     Text("지난번 \(m.tab == "sec" ? "점검" : "그리기")가 실패했어요: \(f.str("error") ?? "")").font(.system(size: 12.5)).foregroundStyle(Color.dyn(0xB91C1C, 0xFCA5A5))
-                    if let rid = f.int("run_id") { Button("진행 기록") { wb.openWeb("#run-\(rid)") }.buttonStyle(.link).font(.system(size: 12)) }
+                    if let rid = f.int("run_id") { Button("진행 기록") { wb.openWeb(tagDevice("#run-\(rid)", m.device)) }.buttonStyle(.link).font(.system(size: 12)) }
                 }
             }
             tabBody(map)
         }
+    }
+
+    /// 다른 Mac 의 프로젝트: 코드 폴더는 그 Mac 에서 정한다
+    var remoteNote: some View {
+        HStack(spacing: 3) { Image(systemName: "network").font(.system(size: 9, weight: .semibold)); Text("다른 Mac 의 폴더 — 바꾸기는 그 Mac 에서").font(.system(size: 11.5)) }
+            .foregroundStyle(Color.accentColor)
     }
 
     func statusText(_ map: [String: Any], ed: [String: Any]?, chk: [String: Any]?) -> Text {
@@ -412,14 +423,14 @@ struct MapSection: View {
     /// HTML 로 저장: 웹 화면과 같은 문서를 만들기 위해, 보이지 않는 웹 화면에서 그 그림을 만들어 저장한다
     func exportHTML() async {
         do {
-            let path = try await MapExporter.shared.export(id)
+            let path = try await MapExporter.shared.export(id, device: m.device)
             m.saved = path
             m.say("HTML 로 저장했어요: \(path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
         } catch {
             let msg = error.localizedDescription
             if msg.contains("이미 있어요") {
                 if await m.asker.ask("docs/architecture.html 이 이미 있어요", "이 앱이 만든 문서가 아니에요 (직접 만든 파일 같아요). 덮어쓸까요?", ok: "덮어쓰기", danger: true) != nil {
-                    if let p = try? await MapExporter.shared.export(id, force: true) { m.saved = p; m.say("HTML 로 저장했어요") }
+                    if let p = try? await MapExporter.shared.export(id, force: true, device: m.device) { m.saved = p; m.say("HTML 로 저장했어요") }
                 }
             } else { m.say(msg) }
         }
@@ -712,7 +723,7 @@ struct MapDetailPanel: View {
             if tids.isEmpty { Text("연결된 작업이 없어요 (코드에만 있거나 기록 전에 만든 것).").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             ForEach(tids, id: \.self) { t in
                 let info = mm.dict("tasks")?.dict(t) ?? [:]
-                Button { wb.openWeb("#task-\(t)") } label: {
+                Button { wb.openWeb(tagDevice("#task-\(t)", m.device)) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         smallChip(taskColName[info.str("col") ?? "done"] ?? "—")
                         Text("#\(t)").font(.system(size: 12, weight: .bold)).foregroundStyle(Color.tasksC)
@@ -793,7 +804,7 @@ struct SecurityView: View {
             HStack(alignment: .bottom) {
                 FlowLayout(spacing: 4) { ForEach(f.strs("files"), id: \.self) { fileChip($0) } }
                 Spacer()
-                if let t = f.int("task") { Button("남은 일 #\(t) 보기") { wb.openWeb("#task-\(t)") }.controlSize(.small) }
+                if let t = f.int("task") { Button("남은 일 #\(t) 보기") { wb.openWeb(tagDevice("#task-\(t)", m.device)) }.controlSize(.small) }
                 else { Button("남은 일로 남기기") { Task { await toTask(check, f.str("id") ?? "") } }.controlSize(.small) }
             }
         }
@@ -807,7 +818,7 @@ struct SecurityView: View {
 
     func toTask(_ check: Int, _ finding: String) async {
         do {
-            let r = try await Server.shared.post("/api/project-map/task", ["id": id, "check": check, "finding": finding])
+            let r = try await Server.shared.post("/api/project-map/task", ["id": id, "check": check, "finding": finding], device: m.device)
             m.say("남은 일 #\(r["task"] as? Int ?? 0) 로 남겼어요 (Tasks 에서 맡기거나 세션에 요청할 수 있어요)")
             await m.loadMap(id)
         } catch { m.say(error.localizedDescription) }
@@ -908,7 +919,7 @@ struct ProjectFlowView: View {
             }
             ForEach(tasks.indices, id: \.self) { i in
                 let t = tasks[i]
-                Button { wb.openWeb("#task-\(t.int("id") ?? 0)") } label: {
+                Button { wb.openWeb(tagDevice("#task-\(t.int("id") ?? 0)", m.device)) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         smallChip(taskStatusName[t.str("status") ?? ""] ?? (t.str("status") ?? ""))
                         Text(t.str("text") ?? "").font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(2).multilineTextAlignment(.leading)

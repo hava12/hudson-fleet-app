@@ -97,8 +97,12 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     private var lastSize: (UInt16, UInt16)?
     private var typed = false
 
-    init(termId: String, light: Bool) {
+    /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
+    let device: String?
+
+    init(termId: String, light: Bool, device: String? = nil) {
         self.termId = termId
+        self.device = device
         var sendRef: ((String) -> Void)?
         var sizeRef: ((UInt16, UInt16) -> Void)?
         session = InMemoryTerminalSession(
@@ -118,8 +122,8 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     }
 
     func connect() {
-        var req = URLRequest(url: Server.shared.termSocketURL(termId))
-        req.setValue(Server.shared.origin, forHTTPHeaderField: "Origin")
+        var req = URLRequest(url: Server.shared.termSocketURL(termId, device: device))
+        req.setValue(Server.shared.originFor(device), forHTTPHeaderField: "Origin")
         let ws = URLSession.shared.webSocketTask(with: req)
         socket = ws
         ws.resume()

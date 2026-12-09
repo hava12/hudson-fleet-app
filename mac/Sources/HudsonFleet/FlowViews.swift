@@ -193,6 +193,7 @@ func runStepSub(_ st: [String: Any]) -> String {
 }
 
 @MainActor final class FlowRunModel: ObservableObject {
+    var device: String?
     @Published var fr: [String: Any]?
     @Published var steps: [[String: Any]] = []
     @Published var upstream: String?
@@ -204,7 +205,7 @@ func runStepSub(_ st: [String: Any]) -> String {
 
     func load(_ id: Int) async {
         do {
-            let d = try await Server.shared.raw("/api/flow-runs/\(id)")
+            let d = try await Server.shared.raw("/api/flow-runs/\(id)", device: device)
             guard let o = try JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
             if let e = o["error"] as? String { error = e; return }
             let s = String(decoding: d, as: UTF8.self)
@@ -218,7 +219,7 @@ func runStepSub(_ st: [String: Any]) -> String {
     func decide(_ id: Int, _ step: String, ok: Bool, choice: String? = nil) async {
         var b: [String: Any] = ["step": step, "ok": ok, "note": notes[step] ?? ""]
         if let choice { b["choice"] = choice }
-        do { try await Server.shared.post("/api/flow-runs/\(id)/decide", b); notes[step] = nil } catch { say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/flow-runs/\(id)/decide", b, device: device); notes[step] = nil } catch { say(error.localizedDescription) }
         sig = ""
         await load(id)
     }
@@ -227,12 +228,13 @@ func runStepSub(_ st: [String: Any]) -> String {
 struct FlowRunView: View {
     @EnvironmentObject var wb: WB
     let id: Int
+    var device: String? = nil
     @StateObject private var m = FlowRunModel()
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Button("← Workflows") { wb.openWeb("#flows") }.buttonStyle(.link).font(.system(size: 12.5))
+                Button("← Workflows") { wb.openWeb(tagDevice("#flows", device)) }.buttonStyle(.link).font(.system(size: 12.5))
                 if let e = m.error { Text(e).foregroundStyle(.red).font(.system(size: 13)) }
                 if let fr = m.fr { content(fr) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
             }
@@ -243,6 +245,7 @@ struct FlowRunView: View {
         .background(Color.uiGround)
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .task(id: id) {
+            m.device = device
             await m.load(id)
             // 시험: HF_FLOW_STEP=<단계 id> 를 고른 채로 연다
             if let s = ProcessInfo.processInfo.environment["HF_FLOW_STEP"] { m.sel = s }
@@ -268,9 +271,9 @@ struct FlowRunView: View {
             runStatusPill(waiting.isEmpty ? (fr.str("status") ?? "") : "waiting")
             Spacer()
             if fr.str("status") == "running" {
-                Button("멈추기") { Task { do { try await Server.shared.post("/api/flow-runs/\(id)/stop", [:]) } catch { m.say(error.localizedDescription) }; await m.load(id) } }
+                Button("멈추기") { Task { do { try await Server.shared.post("/api/flow-runs/\(id)/stop", [:], device: device) } catch { m.say(error.localizedDescription) }; await m.load(id) } }
             }
-            if let f = fr.str("flow_id") { Button("워크플로우 자세히") { wb.openWeb("#wf-\(f)") } }
+            if let f = fr.str("flow_id") { Button("워크플로우 자세히") { wb.openWeb(tagDevice("#wf-\(f)", device)) } }
         }
         uiCard {
             metaGrid([("실행", "#\(fr.int("id") ?? id)"), ("누가", fr.str("trigger_label") ?? "사람"), ("시작", whenSec(fr.num("started_at"))), ("걸린 시간", took(fr.num("started_at"), fr.num("ended_at")))])
@@ -286,7 +289,7 @@ struct FlowRunView: View {
         ForEach(waiting.indices, id: \.self) { i in approvalCard(waiting[i]) }
         if let s = m.sel, let st = m.steps.first(where: { $0.str("step_id") == s }) {
             if let rid = st.int("run_id") {
-                uiCard { RunBody(id: rid, title: "\(st.str("title") ?? s) 단계").id(rid) }
+                uiCard { RunBody(id: rid, title: "\(st.str("title") ?? s) 단계", device: device).id(rid) }
             } else {
                 Text("Job 을 아직 시작하지 않았거나 Job 이 아닌 단계예요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
             }
@@ -343,7 +346,7 @@ struct FlowRunView: View {
             ForEach(before.indices, id: \.self) { i in
                 let b = before[i]
                 if !b.list("artifacts").isEmpty {
-                    DisclosureGroup("\(b.str("title") ?? "") 결과물 미리 보기") { ArtifactsBlock(list: b.list("artifacts"), say: m.say) }.font(.system(size: 12.5))
+                    DisclosureGroup("\(b.str("title") ?? "") 결과물 미리 보기") { ArtifactsBlock(list: b.list("artifacts"), say: m.say, device: device) }.font(.system(size: 12.5))
                 }
             }
             Text("메모").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
@@ -373,6 +376,7 @@ struct FlowRunView: View {
 let flowWhenName = ["success": "성공하면", "failure": "실패하면", "always": "끝나면"]
 
 @MainActor final class FlowInfoModel: ObservableObject {
+    var device: String?
     @Published var d: [String: Any]?
     @Published var error: String?
     @Published var toast: String?
@@ -383,7 +387,7 @@ let flowWhenName = ["success": "성공하면", "failure": "실패하면", "alway
     func load(_ id: String) async {
         let q = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
         do {
-            let data = try await Server.shared.raw("/api/flow/info?id=\(q)")
+            let data = try await Server.shared.raw("/api/flow/info?id=\(q)", device: device)
             guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             if let e = o["error"] as? String { error = e; d = nil; return }
             let s = String(decoding: data, as: UTF8.self)
@@ -397,6 +401,7 @@ let flowWhenName = ["success": "성공하면", "failure": "실패하면", "alway
 struct FlowInfoView: View {
     @EnvironmentObject var wb: WB
     let id: String
+    var device: String? = nil
     @StateObject private var m = FlowInfoModel()
 
     let ovr: [(String, String)] = [("session", "부를 세션"), ("folder", "폴더"), ("model", "모델"), ("effort", "effort")]
@@ -404,7 +409,7 @@ struct FlowInfoView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Button("← Workflows") { wb.openWeb("#flows") }.buttonStyle(.link).font(.system(size: 12.5))
+                Button("← Workflows") { wb.openWeb(tagDevice("#flows", device)) }.buttonStyle(.link).font(.system(size: 12.5))
                 if let e = m.error { Text(id).font(.system(size: 22, weight: .bold)); Text(e).foregroundStyle(.red).font(.system(size: 13)) }
                 if let d = m.d, let f = d.dict("flow") { content(d, f) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
             }
@@ -416,6 +421,7 @@ struct FlowInfoView: View {
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
         .task(id: id) {
+            m.device = device
             await m.load(id)
             if let s = ProcessInfo.processInfo.environment["HF_FLOW_STEP"] { m.sel = s }
             while !Task.isCancelled {
@@ -457,13 +463,13 @@ struct FlowInfoView: View {
             Text(name).font(.system(size: 22, weight: .bold)).foregroundStyle(Color.uiInk)
             Text(f.str("id") ?? id).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.uiInk3)
             if let last = runs.first {
-                Button { wb.openWeb("#flow-\(last.int("id") ?? 0)") } label: {
+                Button { wb.openWeb(tagDevice("#flow-\(last.int("id") ?? 0)", device)) } label: {
                     HStack(spacing: 6) { runStatusPill(last.bool("waiting") == true ? "waiting" : (last.str("status") ?? "")); Text("마지막 \(whenSec(last.num("started_at")))").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
                 }
                 .buttonStyle(.plain)
             } else { Text("아직 안 돌림").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             Spacer()
-            Button("고치기") { wb.openWeb("#flowedit-\(id)") }.help("그래프 편집기(웹 탭)에서 고쳐요")
+            Button("고치기") { wb.openWeb(tagDevice("#flowedit-\(id)", device)) }.help("그래프 편집기(웹 탭)에서 고쳐요")
             Button("지우기") { Task { await remove(name, d.list("downstream")) } }
             Button(running ? "도는 중" : "실행") { Task { await run() } }.buttonStyle(.borderedProminent).disabled(running)
         }
@@ -477,7 +483,7 @@ struct FlowInfoView: View {
                 Text(sc.bool("paused") == true ? "꺼 둠" : "다음 실행 \(whenSec(sc.num("next")).isEmpty ? "-" : whenSec(sc.num("next")))").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 Button(sc.bool("paused") == true ? "켜기" : "끄기") {
                     Task {
-                        do { try await Server.shared.post("/api/schedule", ["key": sc.str("key") ?? "", "paused": !(sc.bool("paused") ?? false)]) } catch { m.say(error.localizedDescription) }
+                        do { try await Server.shared.post("/api/schedule", ["key": sc.str("key") ?? "", "paused": !(sc.bool("paused") ?? false)], device: device) } catch { m.say(error.localizedDescription) }
                         await m.load(id)
                     }
                 }
@@ -487,7 +493,7 @@ struct FlowInfoView: View {
         if let up = d.dict("upstream") {
             HStack(spacing: 4) {
                 Text("←").foregroundStyle(Color.uiInk3)
-                Button(up.str("name") ?? "") { wb.openWeb("#wf-\(up.str("id") ?? "")") }.buttonStyle(.link)
+                Button(up.str("name") ?? "") { wb.openWeb(tagDevice("#wf-\(up.str("id") ?? "")", device)) }.buttonStyle(.link)
                 Text("이(가) \(flowWhenName[up.str("when") ?? ""] ?? "끝나면") 이어서 시작").foregroundStyle(Color.uiInk3)
             }
             .font(.system(size: 12.5))
@@ -497,7 +503,7 @@ struct FlowInfoView: View {
             HStack(spacing: 4) {
                 Text("끝나면 →").foregroundStyle(Color.uiInk3)
                 ForEach(down.indices, id: \.self) { i in
-                    Button(down[i].str("name") ?? "") { wb.openWeb("#wf-\(down[i].str("id") ?? "")") }.buttonStyle(.link)
+                    Button(down[i].str("name") ?? "") { wb.openWeb(tagDevice("#wf-\(down[i].str("id") ?? "")", device)) }.buttonStyle(.link)
                     if down[i].str("when") != "success" { Text("(\(flowWhenName[down[i].str("when") ?? ""] ?? ""))").foregroundStyle(Color.uiInk3) }
                 }
             }
@@ -522,7 +528,7 @@ struct FlowInfoView: View {
             VStack(spacing: 0) {
                 ForEach(runs.indices, id: \.self) { i in
                     let r = runs[i]
-                    Button { wb.openWeb("#flow-\(r.int("id") ?? 0)") } label: {
+                    Button { wb.openWeb(tagDevice("#flow-\(r.int("id") ?? 0)", device)) } label: {
                         HStack(spacing: 10) {
                             runStatusPill(r.bool("waiting") == true ? "waiting" : (r.str("status") ?? ""))
                             Text("#\(r.int("id") ?? 0)\(r.str("error").map { " · \($0)" } ?? "")").font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(1)
@@ -568,7 +574,7 @@ struct FlowInfoView: View {
                 HStack {
                     Label("\(jobName(s, jobs)) · \(sid)", systemImage: "play").font(.system(size: 14, weight: .semibold))
                     Spacer()
-                    Button("Job 자세히") { wb.openWeb("#job-\(s.str("job") ?? "")") }.controlSize(.small)
+                    Button("Job 자세히") { wb.openWeb(tagDevice("#job-\(s.str("job") ?? "")", device)) }.controlSize(.small)
                 }
                 metaGrid([
                     ("앞 단계", needsText(s, steps).isEmpty ? "없음 (처음에 시작)" : needsText(s, steps)),
@@ -584,8 +590,8 @@ struct FlowInfoView: View {
 
     func run() async {
         do {
-            let r = try await Server.shared.post("/api/flow-run", ["flow": id])
-            if let rid = r["id"] as? Int { wb.openWeb("#flow-\(rid)") }
+            let r = try await Server.shared.post("/api/flow-run", ["flow": id], device: device)
+            if let rid = r["id"] as? Int { wb.openWeb(tagDevice("#flow-\(rid)", device)) }
             await m.load(id)
         } catch { m.say(error.localizedDescription) }
     }
@@ -596,6 +602,6 @@ struct FlowInfoView: View {
             return
         }
         guard await m.asker.ask("워크플로우를 지울까요?", "\"\(name)\" 워크플로우를 지워요. 단계로 쓰던 Job 과 지난 실행 기록은 남아요.", ok: "지우기", danger: true) != nil else { return }
-        do { try await Server.shared.post("/api/flow/delete", ["id": id]); wb.openWeb("#flows") } catch { m.say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/flow/delete", ["id": id], device: device); wb.openWeb(tagDevice("#flows", device)) } catch { m.say(error.localizedDescription) }
     }
 }

@@ -80,6 +80,7 @@ func preBlock(_ text: String) -> some View {
 // MARK: - 결과물
 
 @MainActor final class ArtModel: ObservableObject {
+    var device: String?
     @Published var base: Int?
     @Published var view: Int?
     @Published var image: NSImage?
@@ -100,7 +101,7 @@ func preBlock(_ text: String) -> some View {
             note = "불러오는 중…"
             Task {
                 do {
-                    let d = try await Server.shared.raw("/api/artifacts/\(id)/raw", timeout: 30)
+                    let d = try await Server.shared.raw("/api/artifacts/\(id)/raw", timeout: 30, device: device)
                     guard loadedId == id else { return }
                     if kind == "image" { image = NSImage(data: d); note = image == nil ? "그림을 읽지 못했어요." : nil }
                     else { text = String(decoding: d, as: UTF8.self); note = nil }
@@ -116,6 +117,7 @@ func preBlock(_ text: String) -> some View {
 struct ArtifactsBlock: View {
     let list: [[String: Any]]
     let say: (String) -> Void
+    var device: String? = nil
     @StateObject private var a = ArtModel()
 
     var current: [String: Any]? { list.first { $0.int("id") == a.base } ?? list.first }
@@ -172,12 +174,12 @@ struct ArtifactsBlock: View {
             .padding(12)
             .background(Color.dyn(0xFAFAFA, 0x1B1C1F), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
-            .onAppear { a.load(viewId, kind: kind) }
+            .onAppear { a.device = device; a.load(viewId, kind: kind) }
         }
     }
 
     func open(_ id: Int, _ how: String) {
-        Task { do { try await Server.shared.post("/api/artifacts/\(id)/open", ["how": how]) } catch { say(error.localizedDescription) } }
+        Task { do { try await Server.shared.post("/api/artifacts/\(id)/open", ["how": how], device: device) } catch { say(error.localizedDescription) } }
     }
 }
 
@@ -186,6 +188,7 @@ struct ArtifactsBlock: View {
 let runEventKind = ["start": "시작", "text": "에이전트", "tool": "도구", "tool_result": "결과", "result": "마지막 답", "fleet": "실행기", "stderr": "오류 출력", "denied": "권한 막힘"]
 
 @MainActor final class RunModel: ObservableObject {
+    var device: String?
     @Published var run: [String: Any]?
     @Published var events: [[String: Any]] = []
     @Published var arts: [[String: Any]] = []
@@ -195,10 +198,10 @@ let runEventKind = ["start": "시작", "text": "에이전트", "tool": "도구",
 
     func load(_ id: Int) async {
         do {
-            let d = try await Server.shared.raw("/api/runs/\(id)")
+            let d = try await Server.shared.raw("/api/runs/\(id)", device: device)
             guard let o = try JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
             if let e = o["error"] as? String { error = e; return }
-            let a = (try? await Server.shared.raw("/api/runs/\(id)/artifacts")).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let a = (try? await Server.shared.raw("/api/runs/\(id)/artifacts", device: device)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let s = String(decoding: d, as: UTF8.self) + String(a?.list("artifacts").count ?? 0)
             guard s != sig else { return }
             sig = s
@@ -210,9 +213,10 @@ let runEventKind = ["start": "시작", "text": "에이전트", "tool": "도구",
 
 struct RunView: View {
     let id: Int
+    var device: String? = nil
     var body: some View {
         ScrollView {
-            RunBody(id: id)
+            RunBody(id: id, device: device)
                 .padding(.horizontal, 22).padding(.vertical, 18)
                 .frame(maxWidth: 1100, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -226,6 +230,7 @@ struct RunBody: View {
     @EnvironmentObject var wb: WB
     let id: Int
     var title: String? = nil
+    var device: String? = nil
     @StateObject private var m = RunModel()
 
     var body: some View {
@@ -235,6 +240,7 @@ struct RunBody: View {
         }
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .task(id: id) {
+            m.device = device
             await m.load(id)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: (m.run?.str("status") == "running" ? 2 : 15) * 1_000_000_000)
@@ -247,7 +253,7 @@ struct RunBody: View {
         let status = r.str("status") ?? ""
         let denied = deniedItems(r)
         if title == nil {
-            Button("← Job 목록") { wb.openWeb("#jobs") }.buttonStyle(.link).font(.system(size: 12.5))
+            Button("← Job 목록") { wb.openWeb(tagDevice("#jobs", device)) }.buttonStyle(.link).font(.system(size: 12.5))
         }
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(title ?? r.str("job_name") ?? r.str("job_id") ?? "실행").font(.system(size: title == nil ? 22 : 17, weight: .bold)).foregroundStyle(Color.uiInk)
@@ -255,10 +261,10 @@ struct RunBody: View {
             if !denied.isEmpty { smallChip("권한 막힘 \(denied.count)").help("권한이 없어 막힌 도구가 있어요") }
             Spacer()
             if status == "running" {
-                Button("멈추기") { Task { do { try await Server.shared.post("/api/runs/\(id)/stop", [:]) } catch { m.say(error.localizedDescription) }; await m.load(id) } }
+                Button("멈추기") { Task { do { try await Server.shared.post("/api/runs/\(id)/stop", [:], device: device) } catch { m.say(error.localizedDescription) }; await m.load(id) } }
             }
-            if title != nil { Button("Job 화면에서 보기") { wb.openWeb("#run-\(id)") } }
-            if let j = r.str("job_id") { Button("Job 자세히") { wb.openWeb("#job-\(j.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? j)") } }
+            if title != nil { Button("Job 화면에서 보기") { wb.openWeb(tagDevice("#run-\(id)", device)) } }
+            if let j = r.str("job_id") { Button("Job 자세히") { wb.openWeb(tagDevice("#job-\(j.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? j)", device)) } }
         }
         uiCard {
             metaGrid([
@@ -272,7 +278,7 @@ struct RunBody: View {
         if let e = r.str("error") { Text(e).font(.system(size: 13)).foregroundStyle(Color.dyn(0xB91C1C, 0xFCA5A5)).textSelection(.enabled) }
         if !denied.isEmpty { deniedBox(denied) }
         if let res = r.str("result") { detailSection("에이전트의 마지막 답") { preBlock(res) } }
-        if !m.arts.isEmpty { detailSection("결과물 \(m.arts.count)개") { ArtifactsBlock(list: m.arts, say: m.say) } }
+        if !m.arts.isEmpty { detailSection("결과물 \(m.arts.count)개") { ArtifactsBlock(list: m.arts, say: m.say, device: device) } }
         if let ok = r.bool("check_ok") {
             detailSection(ok ? "확인 명령 통과" : "확인 명령 실패") { if let o = r.str("check_output") { preBlock(o) } }
         }
@@ -334,6 +340,7 @@ func shellQuote(_ s: String) -> String {
 // MARK: - Job 자세히
 
 @MainActor final class JobModel: ObservableObject {
+    var device: String?
     @Published var d: [String: Any]?
     @Published var error: String?
     @Published var toast: String?
@@ -343,7 +350,7 @@ func shellQuote(_ s: String) -> String {
     func load(_ id: String) async {
         let q = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
         do {
-            let data = try await Server.shared.raw("/api/job/info?id=\(q)")
+            let data = try await Server.shared.raw("/api/job/info?id=\(q)", device: device)
             guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
             if let e = o["error"] as? String { error = e; d = nil; return }
             let s = String(decoding: data, as: UTF8.self)
@@ -357,12 +364,13 @@ func shellQuote(_ s: String) -> String {
 struct JobView: View {
     @EnvironmentObject var wb: WB
     let id: String
+    var device: String? = nil
     @StateObject private var m = JobModel()
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Button("← Job 목록") { wb.openWeb("#jobs") }.buttonStyle(.link).font(.system(size: 12.5))
+                Button("← Job 목록") { wb.openWeb(tagDevice("#jobs", device)) }.buttonStyle(.link).font(.system(size: 12.5))
                 if let e = m.error { Text(id).font(.system(size: 22, weight: .bold)); Text(e).foregroundStyle(.red).font(.system(size: 13)) }
                 if let d = m.d, let j = d.dict("job") { content(d, j) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
             }
@@ -374,6 +382,7 @@ struct JobView: View {
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
         .task(id: id) {
+            m.device = device
             await m.load(id)
             while !Task.isCancelled {
                 let running = m.d?.list("runs").first?.str("status") == "running"
@@ -391,13 +400,13 @@ struct JobView: View {
             Text(name).font(.system(size: 22, weight: .bold)).foregroundStyle(Color.uiInk)
             Text(j.str("id") ?? id).font(.system(size: 12, design: .monospaced)).foregroundStyle(Color.uiInk3)
             if let last = runs.first {
-                Button { wb.openWeb("#run-\(last.int("id") ?? 0)") } label: {
+                Button { wb.openWeb(tagDevice("#run-\(last.int("id") ?? 0)", device)) } label: {
                     HStack(spacing: 6) { runStatusPill(last.str("status") ?? ""); Text("마지막 \(whenSec(last.num("started_at")))").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
                 }
                 .buttonStyle(.plain)
             } else { Text("아직 안 돌림").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             Spacer()
-            Button("고치기") { wb.openWeb("#jobedit-\(id)") }
+            Button("고치기") { wb.openWeb(tagDevice("#jobedit-\(id)", device)) }
             Button("지우기") { Task { await remove(name) } }
             Button(running ? "도는 중" : "실행") { Task { await run() } }.buttonStyle(.borderedProminent).disabled(running)
         }
@@ -411,7 +420,7 @@ struct JobView: View {
                 Text(sc.bool("paused") == true ? "꺼 둠" : "다음 실행 \(whenSec(sc.num("next")).isEmpty ? "-" : whenSec(sc.num("next")))").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 Button(sc.bool("paused") == true ? "켜기" : "끄기") {
                     Task {
-                        do { try await Server.shared.post("/api/schedule", ["key": sc.str("key") ?? "", "paused": !(sc.bool("paused") ?? false)]) } catch { m.say(error.localizedDescription) }
+                        do { try await Server.shared.post("/api/schedule", ["key": sc.str("key") ?? "", "paused": !(sc.bool("paused") ?? false)], device: device) } catch { m.say(error.localizedDescription) }
                         await m.load(id)
                     }
                 }
@@ -443,20 +452,20 @@ struct JobView: View {
             ForEach(used.indices, id: \.self) { i in
                 let f = used[i]
                 HStack(spacing: 8) {
-                    Button(f.str("name") ?? "") { wb.openWeb("#wf-\(f.str("id") ?? "")") }.buttonStyle(.link)
+                    Button(f.str("name") ?? "") { wb.openWeb(tagDevice("#wf-\(f.str("id") ?? "")", device)) }.buttonStyle(.link)
                     Text("단계 \(f.strs("steps").joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 }
             }
         }
         if let a = d.dict("artifacts"), !a.list("list").isEmpty {
-            detailSection("마지막 성공의 결과물 (실행 #\(a.int("run") ?? 0))") { ArtifactsBlock(list: a.list("list"), say: m.say) }
+            detailSection("마지막 성공의 결과물 (실행 #\(a.int("run") ?? 0))") { ArtifactsBlock(list: a.list("list"), say: m.say, device: device) }
         }
         detailSection("최근 실행") {
             if runs.isEmpty { Text("아직 실행한 적이 없어요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3) }
             VStack(spacing: 0) {
                 ForEach(runs.indices, id: \.self) { i in
                     let r = runs[i]
-                    Button { wb.openWeb("#run-\(r.int("id") ?? 0)") } label: {
+                    Button { wb.openWeb(tagDevice("#run-\(r.int("id") ?? 0)", device)) } label: {
                         HStack(spacing: 10) {
                             runStatusPill(r.bool("waiting") == true ? "waiting" : (r.str("status") ?? ""))
                             Text("#\(r.int("id") ?? 0)\(r.str("error").map { " · \($0)" } ?? "")").font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(1)
@@ -477,15 +486,15 @@ struct JobView: View {
 
     func run() async {
         do {
-            let r = try await Server.shared.post("/api/run", ["job": id])
-            if let rid = r["id"] as? Int { wb.openWeb("#run-\(rid)") }
+            let r = try await Server.shared.post("/api/run", ["job": id], device: device)
+            if let rid = r["id"] as? Int { wb.openWeb(tagDevice("#run-\(rid)", device)) }
             await m.load(id)
         } catch { m.say(error.localizedDescription) }
     }
 
     func remove(_ name: String) async {
         guard await m.asker.ask("Job 을 지울까요?", "\"\(name)\" Job 을 지워요. 지난 실행 기록은 남아요.", ok: "지우기", danger: true) != nil else { return }
-        do { try await Server.shared.post("/api/job/delete", ["id": id]); wb.openWeb("#jobs") } catch { m.say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/job/delete", ["id": id], device: device); wb.openWeb(tagDevice("#jobs", device)) } catch { m.say(error.localizedDescription) }
     }
 }
 

@@ -82,7 +82,10 @@
   // 워크스페이스: 사이드바에서 고른 기기 (없으면 이 Mac, 이 창에 기억). 다른 기기면 화면이 읽는 /api/… 를
   // 이 앱 서버가 그 기기로 넘긴다 (/api/peer/<id>/…, 읽기만). 나를 기다리는 일·다른 컴퓨터·설정·터미널은 늘 이 Mac 것
   let device = null
-  try { device = localStorage.getItem('hfdevice') || null } catch { /* 이 창만 */ }
+  // 네이티브 앱이 다른 Mac 의 세션·프로젝트를 칸 안에 띄울 때는 주소의 dev= 로 (이 창만, 기억하지 않음)
+  const devParam = new URLSearchParams(location.search).get('dev')
+  if (devParam) device = devParam
+  else try { device = localStorage.getItem('hfdevice') || null } catch { /* 이 창만 */ }
   const LOCAL_ONLY = /^\/api\/(waiting|remote|peer|status|settings|mcp|hook|fonts|terminal-apps|retention|pick-folder|update)\b/
   const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
   const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
@@ -1394,7 +1397,8 @@
     let v
     try { v = await api('/api/remote', null, { local: true }) } catch { return }
     devicePeers = (v.peers || []).filter((p) => p.via !== 'url')
-    if (device && !devicePeers.some((p) => p.id === device)) { switchDevice(null); return }
+    // 주소로 받은 기기(네이티브 앱의 칸)는 여기서 되돌리지 않는다 (다시 불러도 주소가 그대로라 끝없이 돈다)
+    if (device && !devParam && !devicePeers.some((p) => p.id === device)) { switchDevice(null); return }
     box.hidden = !devicePeers.length
     if (!changed('ws', JSON.stringify([devicePeers.map((p) => [p.id, p.name]), device]))) return
     const pick = h('select', { id: 'ws-select', 'aria-label': '볼 기기', onchange: (e) => switchDevice(e.target.value || null) },

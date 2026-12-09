@@ -70,12 +70,36 @@ final class Server: @unchecked Sendable {
 
     // ── 요청 ──
 
-    func request(_ path: String, method: String = "GET", body: Any? = nil, timeout: TimeInterval = 20) -> URLRequest {
-        var req = URLRequest(url: URL(string: path, relativeTo: base)!)
+    // ── 다른 Mac (연결한 기기) ──
+    // 그 Mac 의 것은 이 앱 서버가 /api/peer/<id>/… 로 넘겨 준다 (터미널은 /api/peer/<id>/term/ws).
+    // 시험: HF_FAKE_PEER="<id>|<포트>|<secret 파일>" 이면 그 id 는 이 컴퓨터의 다른 서버로 바로 보낸다
+    private lazy var fakePeer: (id: String, port: Int, secret: String)? = {
+        guard let v = ProcessInfo.processInfo.environment["HF_FAKE_PEER"] else { return nil }
+        let p = v.split(separator: "|").map(String.init)
+        guard p.count == 3, let port = Int(p[1]) else { return nil }
+        let sec = (try? String(contentsOfFile: p[2], encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (p[0], port, sec)
+    }()
+
+    /// 요청 주소·비밀 값·Origin (device 가 있으면 그 Mac 으로)
+    func target(_ path: String, device: String?) -> (url: URL, secret: String, origin: String) {
+        guard let d = device, path.hasPrefix("/api/") else { return (URL(string: path, relativeTo: base)!, secret, origin) }
+        if let f = fakePeer, f.id == d {
+            let o = "http://127.0.0.1:\(f.port)"
+            return (URL(string: path, relativeTo: URL(string: o)!)!, f.secret, o)
+        }
+        let enc = d.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? d
+        return (URL(string: "/api/peer/\(enc)" + path.dropFirst(4), relativeTo: base)!, secret, origin)
+    }
+    func originFor(_ device: String?) -> String { target("/api/status", device: device).origin }
+
+    func request(_ path: String, method: String = "GET", body: Any? = nil, timeout: TimeInterval = 20, device: String? = nil) -> URLRequest {
+        let t = target(path, device: device)
+        var req = URLRequest(url: t.url)
         req.httpMethod = method
         req.timeoutInterval = timeout
-        req.setValue(secret, forHTTPHeaderField: "X-HF-Key")
-        req.setValue(origin, forHTTPHeaderField: "Origin")
+        req.setValue(t.secret, forHTTPHeaderField: "X-HF-Key")
+        req.setValue(t.origin, forHTTPHeaderField: "Origin")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -83,21 +107,21 @@ final class Server: @unchecked Sendable {
         return req
     }
 
-    func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 20) async throws -> T {
-        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout))
+    func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 20, device: String? = nil) async throws -> T {
+        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
         try check(resp, data)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    func raw(_ path: String, timeout: TimeInterval = 20) async throws -> Data {
-        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout))
+    func raw(_ path: String, timeout: TimeInterval = 20, device: String? = nil) async throws -> Data {
+        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
         try check(resp, data)
         return data
     }
 
     @discardableResult
-    func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60) async throws -> [String: Any] {
-        let (data, resp) = try await URLSession.shared.data(for: request(path, method: "POST", body: body, timeout: timeout))
+    func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60, device: String? = nil) async throws -> [String: Any] {
+        let (data, resp) = try await URLSession.shared.data(for: request(path, method: "POST", body: body, timeout: timeout, device: device))
         try check(resp, data)
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -112,18 +136,26 @@ final class Server: @unchecked Sendable {
 
     /// 웹 화면 주소 (칸 안에 넣는 화면: ?embed=1)
     /// head: 세션 탭의 머리줄만 · body: 세션 탭의 본문(대화·입력창)만 (머리줄은 앱이 그림)
-    func webURL(_ hash: String, head: Bool = false, body: Bool = false, feed: Bool = false) -> URL {
+    func webURL(_ hash: String, head: Bool = false, body: Bool = false, feed: Bool = false, device: String? = nil) -> URL {
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+        var key = secret
+        var dev = device
+        if let d = device, let f = fakePeer, f.id == d { c.port = f.port; key = f.secret; dev = nil }
         c.path = "/"
-        c.queryItems = [URLQueryItem(name: "k", value: secret), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : []) + (body ? [URLQueryItem(name: "body", value: "1")] : []) + (feed ? [URLQueryItem(name: "feed", value: "1")] : [])
+        // dev: 그 Mac 의 화면 (웹 화면이 API 를 /api/peer/<id>/… 로 보냄)
+        c.queryItems = [URLQueryItem(name: "k", value: key), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : []) + (body ? [URLQueryItem(name: "body", value: "1")] : []) + (feed ? [URLQueryItem(name: "feed", value: "1")] : []) + (dev.map { [URLQueryItem(name: "dev", value: $0)] } ?? [])
         c.fragment = hash.hasPrefix("#") ? String(hash.dropFirst()) : hash
         return c.url!
     }
 
-    func termSocketURL(_ term: String) -> URL {
+    func termSocketURL(_ term: String, device: String? = nil) -> URL {
         var c = URLComponents()
         c.scheme = "ws"; c.host = "127.0.0.1"; c.port = port; c.path = "/api/term/ws"
-        c.queryItems = [URLQueryItem(name: "id", value: term), URLQueryItem(name: "k", value: secret)]
+        var key = secret
+        if let d = device {
+            if let f = fakePeer, f.id == d { c.port = f.port; key = f.secret } else { c.path = "/api/peer/\(d)/term/ws" }
+        }
+        c.queryItems = [URLQueryItem(name: "id", value: term), URLQueryItem(name: "k", value: key)]
         return c.url!
     }
 }

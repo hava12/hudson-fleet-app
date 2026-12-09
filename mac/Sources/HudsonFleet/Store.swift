@@ -24,6 +24,8 @@ struct Session: Decodable, Identifiable, Hashable {
     let movable: Bool?
     /// 앱 이름 (밖의 터미널 세션이면 그 터미널 앱)
     let app: String?
+    /// 다른 Mac 의 세션이면 그 기기 id (이 Mac 의 것이면 nil) — 앱이 붙인다
+    var device: String? = nil
     var id: String { sid }
     var label: String { (title?.isEmpty == false ? title : nil) ?? (name?.isEmpty == false ? name : nil) ?? String(sid.prefix(8)) }
     var isLive: Bool { live ?? false }
@@ -50,7 +52,13 @@ struct AgentUsage: Decodable, Hashable { let limits: [Limit]?; let plan: String?
 struct Usage: Decodable { let claude: AgentUsage?; let codex: AgentUsage?; let antigravity: AgentUsage? }
 struct Status: Decodable { let version: String? }
 struct UpdateState: Decodable { let phase: String? }
-struct Project: Decodable, Identifiable, Hashable { let id: Int; let name: String; let status: String? }
+struct Project: Decodable, Identifiable, Hashable {
+    let id: Int; let name: String; let status: String?
+    /// 다른 Mac 의 프로젝트면 그 기기 id
+    var device: String? = nil
+}
+/// 연결한 다른 Mac (설정 → 다른 컴퓨터에서 더한 것)
+struct PeerInfo: Decodable, Hashable, Identifiable { let id: String; let name: String; let connected: Bool?; let via: String? }
 struct Preset: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
@@ -87,6 +95,12 @@ final class Store: ObservableObject {
     @Published var usage: Usage?
     @Published var version = ""
     @Published var projects: [Project] = []
+    /// 다른 Mac: 목록과 그 Mac 의 세션·프로젝트 (닿지 않으면 비움)
+    @Published var peers: [PeerInfo] = []
+    @Published var remote: [String: [Session]] = [:]
+    @Published var remoteProjects: [String: [Project]] = [:]
+    private var peerOK: [String: Double] = [:]
+    private var tick = 0
     @Published var presets: [Preset] = []
     @Published var serverOn = false
     private var loop: Task<Void, Never>?
@@ -134,6 +148,9 @@ final class Store: ObservableObject {
             }
         }
         if NSApp.isActive { markSeen(visibleSessions()) }
+        // 다른 Mac 의 세션: 닿는 Mac 만 4초마다 (닿지 않던 Mac 은 slow 에서 다시 시도)
+        tick += 1
+        if tick % 2 == 0 { await loadRemote(full: false) }
         if let data = try? await s.raw("/api/waiting"), let w = try? JSONDecoder().decode(Waiting.self, from: data) {
             rawWaiting = w.sessions ?? []
             // 시험: HF_FAKE_WAIT="sid:제목" 이면 일을 마친 세션 하나를 더한다
@@ -159,11 +176,48 @@ final class Store: ObservableObject {
         let s = Server.shared
         if let st = try? await s.get("/api/status", as: Status.self) { version = st.version ?? "" }
         if let p = try? await s.get("/api/projects", as: [Project].self) { projects = p }
+        await loadPeers()
+        await loadRemote(full: true)
+        for p in peers where peerOK[p.id] != nil {
+            if let list = try? await s.get("/api/projects", as: [Project].self, timeout: 10, device: p.id) {
+                let tagged = list.map { x -> Project in var y = x; y.device = p.id; return y }
+                if remoteProjects[p.id] != tagged { remoteProjects[p.id] = tagged }
+            }
+        }
         await loadPresets()
         if let u = try? await s.get("/api/usage", as: Usage.self, timeout: 30) { usage = u }
     }
 
-    func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } }
+    func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } ?? remote.values.lazy.compactMap { $0.first { $0.sid == sid } }.first }
+    func peerName(_ id: String?) -> String { id.flatMap { i in peers.first { $0.id == i }?.name } ?? "다른 Mac" }
+
+    /// 다른 Mac 의 세션 (full 이면 닿지 않던 Mac 도 다시 시도 — 그때 터널이 열린다)
+    func loadRemote(full: Bool) async {
+        for p in peers where p.via != "url" {
+            if !full && peerOK[p.id] == nil { continue }
+            if let list = try? await Server.shared.get("/api/sessions", as: [Session].self, timeout: 10, device: p.id) {
+                let tagged = list.map { x -> Session in var y = x; y.device = p.id; return y }
+                if remote[p.id] != tagged { remote[p.id] = tagged }
+                peerOK[p.id] = Date().timeIntervalSince1970
+            } else {
+                peerOK[p.id] = nil
+                if remote[p.id] != nil { remote[p.id] = nil; remoteProjects[p.id] = nil }
+            }
+        }
+    }
+    func loadPeers() async {
+        // 시험: HF_FAKE_PEER 의 id 를 다른 Mac 으로 (이름은 "시험 Mac")
+        if let f = ProcessInfo.processInfo.environment["HF_FAKE_PEER"]?.split(separator: "|").first {
+            let fake = [PeerInfo(id: String(f), name: "시험 Mac", connected: true, via: nil)]
+            if peers != fake { peers = fake }
+            return
+        }
+        guard let d = try? await Server.shared.raw("/api/remote"), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let arr = o["peers"], let pd = try? JSONSerialization.data(withJSONObject: arr), let list = try? JSONDecoder().decode([PeerInfo].self, from: pd) else { return }
+        let keep = list.filter { $0.via != "url" }
+        if keep != peers { peers = keep }
+        for k in remote.keys where !keep.contains(where: { $0.id == k }) { remote[k] = nil; remoteProjects[k] = nil }
+    }
 
     func loadPresets() async {
         if let p = try? await Server.shared.get("/api/presets", as: [Preset].self), p != presets { presets = p }
@@ -212,8 +266,8 @@ final class Store: ObservableObject {
     }
 
     /// 열린 세션을 나무 차례로: (세션, 깊이). 하위·도우미는 부탁한 세션 바로 아래에
-    func liveTree() -> [(Session, Int)] {
-        let live = sessions.filter { $0.isLive && $0.kind != "auto" }
+    func liveTree(device: String? = nil) -> [(Session, Int)] {
+        let live = (device.map { remote[$0] ?? [] } ?? sessions).filter { $0.isLive && $0.kind != "auto" }
         let ids = Set(live.map(\.sid))
         var kids: [String: [Session]] = [:]
         for x in live { if let p = x.helper_of?.sid, ids.contains(p) { kids[p, default: []].append(x) } }
