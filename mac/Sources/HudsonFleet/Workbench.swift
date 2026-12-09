@@ -61,8 +61,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     // 칸 크기 (끌어서 바꾸고 기억)
     @Published var explorerWidth: CGFloat = 260
     @Published var panelHeight: CGFloat = 200
-    /// 테마: "light" 밝게(처음) · "dark" 어둡게 · "" 시스템 (웹 화면의 테마 설정과 같은 값)
-    @Published var theme = "light"
+    /// 테마: "dark" 어둡게(처음) · "light" 밝게 · "" 시스템 (웹 화면의 테마 설정과 같은 값)
+    @Published var theme = "dark"
     /// 세션 탭 머리줄: 한 줄(처음) / 펼침
     @Published var headCompact = true
     static let maxGroups = 4
@@ -88,7 +88,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         showPanel = pref("hf.panel") as? Bool ?? true
         if let w = pref("hf.explorerWidth") as? Double { explorerWidth = w }
         if let h = pref("hf.panelHeight") as? Double { panelHeight = h }
-        theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? pref("hf.theme") as? String ?? "light"
+        theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? pref("hf.theme") as? String ?? "dark"
         headCompact = pref("hf.headCompact") as? Bool ?? true
         tidy()
         if tabs.isEmpty {
@@ -311,7 +311,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     }
 
     // ── 테마 ──
-    static let themes: [(String, String)] = [("light", "밝게"), ("dark", "어둡게"), ("", "시스템")]
+    /// 처음(고른 적 없을 때)은 어둡게
+    static let themes: [(String, String)] = [("dark", "어둡게"), ("light", "밝게"), ("", "시스템")]
     var themeName: String { Self.themes.first { $0.0 == theme }?.1 ?? "시스템" }
     var isLight: Bool {
         if theme == "light" { return true }
@@ -1198,7 +1199,7 @@ struct StatusBar: View {
                 Button { wb.showPanel = true; wb.save() } label: { HStack(spacing: 5) { Circle().fill(Color.hfOrange).frame(width: 7, height: 7); Text("기다리는 일 \(store.waiting.count + store.waitOthers.count)") } }
                     .buttonStyle(.plain).foregroundStyle(Color(red: 1, green: 0.7, blue: 0.54))
             }
-            Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 밝게 → 어둡게 → 시스템")
+            Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 어둡게 → 밝게 → 시스템")
         }
         .font(.system(size: 12))
         .foregroundStyle(Color(white: 0.79))

@@ -35,7 +35,8 @@ window.HFWB = (() => {
 
   // ── 테마: 시스템 · 밝게 · 어둡게 ──
   // 처음엔 밝게 (다크는 고를 때만, 시스템은 macOS 설정을 따름)
-  const THEMES = [['light', '밝게'], ['dark', '어둡게'], ['', '시스템']]
+  // 처음(고른 적 없을 때)은 어둡게
+  const THEMES = [['dark', '어둡게'], ['light', '밝게'], ['', '시스템']]
   function applyTheme(t) {
     if (t) document.documentElement.dataset.theme = t
     else delete document.documentElement.dataset.theme
@@ -43,8 +44,8 @@ window.HFWB = (() => {
     const b = $('wbs-theme')
     if (b) b.textContent = `테마 ${THEMES.find((x) => x[0] === t)?.[1] || '시스템'}`
   }
-  const nextTheme = () => { const i = THEMES.findIndex((x) => x[0] === store.get('hftheme', 'light')); applyTheme(THEMES[(i + 1) % THEMES.length][0]) }
-  applyTheme(store.get('hftheme', 'light'))
+  const nextTheme = () => { const i = THEMES.findIndex((x) => x[0] === store.get('hftheme', 'dark')); applyTheme(THEMES[(i + 1) % THEMES.length][0]) }
+  applyTheme(store.get('hftheme', 'dark'))
   // 혼자 띄운 창·네이티브 앱 칸 안에는 옆 묶음이 없다: side 를 주지 않아 바뀐 내용 같은 것은 창(dialog)으로 연다
   if (solo) return { sideHas: () => false }
   // 네이티브 앱의 칸 안 (?embed=1): 틀은 앱이 그린다. 세션·다른 화면으로 가는 길은 앱에 넘겨 앱의 탭으로 연다
@@ -642,7 +643,7 @@ window.HFWB = (() => {
       { label: '아래 패널: 나를 기다리는 일', run: () => panelShow('wait') },
       { label: '아래 패널: 실행 기록', run: () => panelShow('runs') },
       { label: '아래 패널: 알림', run: () => panelShow('note') },
-      { label: '테마 바꾸기 (밝게 · 어둡게 · 시스템)', run: nextTheme },
+      { label: '테마 바꾸기 (어둡게 · 밝게 · 시스템)', run: nextTheme },
       { label: '테마: 어둡게', run: () => applyTheme('dark') },
       { label: '테마: 밝게', run: () => applyTheme('light') },
       { label: '옆 묶음 닫기', run: () => { for (const d of [...side.docs]) sideClose(d.key) } },
