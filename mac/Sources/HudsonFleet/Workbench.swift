@@ -64,6 +64,9 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var palette = false
     @Published var showClosed = false
     @Published var showPresets = true
+    /// 탐색의 열린 세션·프로젝트 묶음을 펼쳐 둘지 (머리를 누르면 접고 편다)
+    @Published var showLive = true
+    @Published var showProjects = true
     @Published var answering: String?
     // 칸 크기 (끌어서 바꾸고 기억)
     @Published var explorerWidth: CGFloat = 260
@@ -97,6 +100,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if let h = pref("hf.panelHeight") as? Double { panelHeight = h }
         theme = ProcessInfo.processInfo.environment["HF_THEME"] ?? pref("hf.theme") as? String ?? "dark"
         headCompact = pref("hf.headCompact") as? Bool ?? true
+        showLive = pref("hf.showLive") as? Bool ?? true
+        showProjects = pref("hf.showProjects") as? Bool ?? true
+        showClosed = pref("hf.showClosed") as? Bool ?? false
+        showPresets = pref("hf.showPresets") as? Bool ?? true
         tidy()
         if tabs.isEmpty {
             tabs = [WTab(id: "web:live", kind: .web("#live"), title: "현황")]
@@ -113,6 +120,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         d.set(showExplorer, forKey: "hf.explorer")
         d.set(showPanel, forKey: "hf.panel")
         d.set(headCompact, forKey: "hf.headCompact")
+        d.set(showLive, forKey: "hf.showLive")
+        d.set(showProjects, forKey: "hf.showProjects")
+        d.set(showClosed, forKey: "hf.showClosed")
+        d.set(showPresets, forKey: "hf.showPresets")
         d.set(Double(explorerWidth), forKey: "hf.explorerWidth")
         d.set(Double(panelHeight), forKey: "hf.panelHeight")
     }
@@ -644,14 +655,16 @@ struct Explorer: View {
             .background(WindowDragArea())
             ScrollView {
                 VStack(alignment: .leading, spacing: 1) {
-                    section("열린 세션", count: store.liveTree().count)
-                    ForEach(store.liveTree(), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) }
+                    section("열린 세션", count: store.liveTree().count, toggle: $wb.showLive)
+                    if wb.showLive { ForEach(store.liveTree(), id: \.0.sid) { pair in sessionRow(pair.0, depth: pair.1) } }
                     section("최근 끝난 세션", count: closed.count, toggle: $wb.showClosed)
                     if wb.showClosed { ForEach(closed) { s in sessionRow(s, depth: 0) } }
-                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count)
-                    ForEach(store.projects.filter { $0.status != "archived" }) { p in
-                        row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
-                            .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
+                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count, toggle: $wb.showProjects)
+                    if wb.showProjects {
+                        ForEach(store.projects.filter { $0.status != "archived" }) { p in
+                            row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
+                                .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
+                        }
                     }
                     section("프리셋", count: store.presets.count, toggle: $wb.showPresets)
                     if wb.showPresets {
@@ -706,9 +719,10 @@ struct Explorer: View {
 
     var closed: [Session] { Array(store.sessions.filter { !$0.isLive && $0.kind != "auto" }.prefix(12)) }
 
-    func section(_ title: String, count: Int, toggle: Binding<Bool>? = nil) -> some View {
-        HStack(spacing: 6) {
-            if let toggle { Image(systemName: toggle.wrappedValue ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)) }
+    /// 묶음 머리: 누르면 접고 편다 (toggle 이 있으면 단추)
+    @ViewBuilder func section(_ title: String, count: Int, toggle: Binding<Bool>? = nil) -> some View {
+        let head = HStack(spacing: 6) {
+            if let toggle { Image(systemName: toggle.wrappedValue ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).frame(width: 10) }
             Text(title).font(.system(size: 11.5, weight: .medium))
             Spacer()
             Text("\(count)").font(.system(size: 11)).padding(.horizontal, 6).background(Color.primary.opacity(0.06), in: Capsule())
@@ -716,7 +730,13 @@ struct Explorer: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 6).padding(.top, 10).padding(.bottom, 3)
         .contentShape(Rectangle())
-        .onTapGesture { toggle?.wrappedValue.toggle() }
+        if let t = toggle {
+            Button { t.wrappedValue.toggle(); wb.save() } label: { head }
+                .buttonStyle(.plain)
+                .help(t.wrappedValue ? "\(title) 접기" : "\(title) 펴기")
+        } else {
+            head
+        }
     }
 
     func sessionRow(_ s: Session, depth: Int) -> some View {
