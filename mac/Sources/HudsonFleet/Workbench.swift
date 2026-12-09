@@ -928,6 +928,9 @@ struct TabGroup: View {
             // 현황은 네이티브 화면 (맡긴 일 #assign-… 은 아직 웹 현황에서). 비교용 HF_WEB_LIVE=1 이면 웹
             if (h == "#live" || h.isEmpty), ProcessInfo.processInfo.environment["HF_WEB_LIVE"] == nil {
                 OverviewView()
+            } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
+                // Tasks 도 네이티브 (비교용 HF_WEB_TASKS=1 이면 웹)
+                TasksView(hash: h)
             } else {
                 WebPane(link: wb.webLink(t, hash: h))
             }
