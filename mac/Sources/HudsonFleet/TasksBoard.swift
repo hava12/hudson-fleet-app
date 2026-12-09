@@ -1,5 +1,6 @@
 // Tasks (네이티브): 웹 #tasks 와 같은 칸반 — 머리 띠(거르기: 프로젝트 · 찾기 · 끝남 기간) · 상태 칸 다섯 · 카드 끌어 옮기기 · 옆 칸(자세히·옮기기·요청·맡기기).
 // 데이터: /api/board?days= (3초마다). 옮기기 규칙과 묻는 말은 웹(ui/fleet.js moveTask·requestTask·assignTask·decideAssign)과 같다.
+// 연결한 다른 Mac 의 작업도 같은 보드에 Mac 이름 표와 함께 (6초마다). 그 카드의 옮기기·요청·맡기기·고치기는 그 Mac 에서 일어난다.
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -33,6 +34,10 @@ struct BoardTask: Decodable, Identifiable, Hashable {
     let req_live: Bool
     let req_sid: String?
     let req_title: String?
+    /// 다른 Mac 의 작업이면 그 기기 id (보기·옮기기·요청·맡기기가 그 Mac 으로 간다)
+    var device: String? = nil
+    /// 카드 열쇠: 번호는 Mac 마다 따로 매기므로 기기와 함께 ("12" · "12@<기기>")
+    var key: String { device.map { "\(id)@\($0)" } ?? "\(id)" }
 
     enum K: String, CodingKey {
         case id, text, col, status, tag, note, brief, details, flow, project, project_id, sid, title, name, live, source, created_at, updated_at
@@ -118,12 +123,14 @@ func dayText(_ iso: String?) -> String {
 // ── 모델 ──
 
 @MainActor final class BoardModel: ObservableObject {
+    /// 이 Mac 의 작업 + 다른 Mac 의 작업 (Mac 순서대로)
     @Published var tasks: [BoardTask]?
-    @Published var sel: Int?
+    /// 고른 카드 열쇠 ("12" · "12@<기기>")
+    @Published var sel: String?
     @Published var q = (pref("hf.boardQ") as? String) ?? "" { didSet { prefs.set(q, forKey: "hf.boardQ") } }
-    /// nil 모든 프로젝트 · 0 프로젝트 없음
-    @Published var project: Int? = pref("hf.boardProject") as? Int {
-        didSet { if let p = project { prefs.set(p, forKey: "hf.boardProject") } else { prefs.removeObject(forKey: "hf.boardProject") } }
+    /// nil 모든 프로젝트 · "0" 프로젝트 없음 · "<번호>" 이 Mac 의 프로젝트 · "<번호>@<기기>" 다른 Mac 의 프로젝트
+    @Published var project: String? = pref("hf.boardProjectKey") as? String {
+        didSet { if let p = project { prefs.set(p, forKey: "hf.boardProjectKey") } else { prefs.removeObject(forKey: "hf.boardProjectKey") } }
     }
     @Published var days = (pref("hf.boardDays") as? Int) ?? 7 { didSet { prefs.set(days, forKey: "hf.boardDays"); Task { await refresh() } } }
     @Published var toast: String?
@@ -132,10 +139,35 @@ func dayText(_ iso: String?) -> String {
     @Published var dropOver: String?
     let asker = Asker()
     weak var wb: WB?
+    weak var store: Store?
     private var toastClear: DispatchWorkItem?
+    private var local: [BoardTask]?
+    private var remote: [String: [BoardTask]] = [:]
 
-    func refresh() async {
-        if let d = try? await Server.shared.get("/api/board?days=\(days)", as: BoardData.self), d.tasks != tasks { tasks = d.tasks }
+    /// remoteToo: 다른 Mac 의 작업도 다시 읽는다 (닿는 Mac 만. 잠깐 못 읽으면 지난 것을 그대로 둔다)
+    func refresh(remoteToo: Bool = true) async {
+        if let d = try? await Server.shared.get("/api/board?days=\(days)", as: BoardData.self) { local = d.tasks }
+        let peers = (store?.peers ?? []).filter { store?.remote[$0.id] != nil }
+        if remoteToo {
+            for p in peers {
+                if let d = try? await Server.shared.get("/api/board?days=\(days)", as: BoardData.self, timeout: 10, device: p.id) {
+                    remote[p.id] = d.tasks.map { var t = $0; t.device = p.id; return t }
+                }
+            }
+        }
+        for k in remote.keys where !peers.contains(where: { $0.id == k }) { remote[k] = nil }
+        guard let l = local else { return }
+        let all = l + peers.flatMap { remote[$0.id] ?? [] }
+        if all != tasks { tasks = all }
+    }
+
+    func task(_ key: String) -> BoardTask? { tasks?.first { $0.key == key } }
+
+    /// 거르기용 프로젝트 열쇠 (숨긴·없는 프로젝트는 "0")
+    func pkey(_ t: BoardTask, _ names: [String: String]) -> String {
+        guard let p = t.project_id else { return "0" }
+        let k = t.device.map { "\(p)@\($0)" } ?? "\(p)"
+        return names[k] != nil ? k : "0"
     }
 
     func say(_ t: String) {
@@ -146,12 +178,12 @@ func dayText(_ iso: String?) -> String {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
     }
 
-    func shown(_ names: [Int: String]) -> [BoardTask] {
+    func shown(_ names: [String: String]) -> [BoardTask] {
         let words = q.lowercased().split(separator: " ").map(String.init)
         return (tasks ?? []).filter { t in
-            let pk = t.project_id.flatMap { names[$0] != nil ? $0 : nil } ?? 0
-            guard project == nil || pk == project else { return false }
-            let hay = "#\(t.id) \(t.text) \(t.project ?? "") \(t.title ?? "") \(t.tag ?? "") \(t.note ?? "")".lowercased()
+            guard project == nil || pkey(t, names) == project else { return false }
+            let mac = t.device.map { store?.peerName($0) ?? $0 } ?? ""
+            let hay = "#\(t.id) \(t.text) \(t.project ?? "") \(t.title ?? "") \(t.tag ?? "") \(t.note ?? "") \(mac)".lowercased()
             return words.allSatisfy { hay.contains($0) }
         }
     }
@@ -174,7 +206,7 @@ func dayText(_ iso: String?) -> String {
             let action = ["todo": "cancel", "doing": "return", "done": "approve"][to] ?? ""
             await decide(t, aid, action)
         } else if to == "doing" {
-            guard let r = await asker.ask("어떻게 넘길까요?", "#\(t.id) \(t.text)", ok: "다음", fields: [AskField(label: "방법", value: "request", kind: .options([
+            guard let r = await asker.ask("어떻게 넘길까요?", "\(where_(t))#\(t.id) \(t.text)", ok: "다음", fields: [AskField(label: "방법", value: "request", kind: .options([
                 ("request", "세션에 요청: 고른 세션이 이어서 하고 스스로 기록", false), ("assign", "맡기기: 뒤에서 돌리고 결과를 내가 확인·승인", false),
             ]))]) else { return }
             _ = r[0] == "request" ? await request(t) : await assign(t)
@@ -197,7 +229,7 @@ func dayText(_ iso: String?) -> String {
         var body: [String: Any] = ["id": t.id, "status": status]
         if let n = note, !n.trimmingCharacters(in: .whitespaces).isEmpty { body["note"] = n }
         do {
-            try await Server.shared.post("/api/task", body)
+            try await Server.shared.post("/api/task", body, device: t.device)
             say("#\(t.id) 을 \(["rejected": "반려", "done": "완료", "stopped": "멈춤"][status] ?? "남은 일")로 옮겼어요")
         } catch { say(error.localizedDescription) }
     }
@@ -205,20 +237,20 @@ func dayText(_ iso: String?) -> String {
     func update(_ t: BoardTask, _ patch: [String: Any], ok: String? = nil) async {
         var body = patch
         body["id"] = t.id
-        do { try await Server.shared.post("/api/task", body); if let ok { say(ok) } } catch { say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/task", body, device: t.device); if let ok { say(ok) } } catch { say(error.localizedDescription) }
         await refresh()
     }
 
-    private func json(_ path: String) async -> [String: Any]? {
+    private func json(_ path: String, device: String?) async -> [String: Any]? {
         do {
-            let d = try await Server.shared.raw(path)
+            let d = try await Server.shared.raw(path, device: device)
             return try JSONSerialization.jsonObject(with: d) as? [String: Any]
         } catch { say(error.localizedDescription); return nil }
     }
 
     // 세션에 요청: 고른 세션이 이어서 하고 끝나면 스스로 기록
     @discardableResult func request(_ t: BoardTask) async -> Bool {
-        guard let pv = await json("/api/request/preview?task_id=\(t.id)") else { return false }
+        guard let pv = await json("/api/request/preview?task_id=\(t.id)", device: t.device) else { return false }
         if pv["active"] as? Bool == true || (pv["active"] as? Int) != nil { say("맡겨서 도는 중이에요. 맡긴 일을 그만둔 뒤 요청하세요"); return false }
         let why = ["left": "이 일을 남긴 세션", "project": "같은 프로젝트", "live": "같은 폴더에서 열려 있음"]
         let how = ["term": "앱 터미널에 입력", "outside": "앱 밖에서 열림, 옮겨서", "closed": "앱 터미널로 이어 열기"]
@@ -235,7 +267,7 @@ func dayText(_ iso: String?) -> String {
         let models: [(value: String, label: String, disabled: Bool)] = [("", "그대로", false), ("opus", "Opus", false), ("sonnet", "Sonnet", false), ("haiku", "Haiku", false), ("fable", "Fable", false)]
         let efforts: [(value: String, label: String, disabled: Bool)] = [("", "그대로", false), ("low", "low (가볍게)", false), ("medium", "medium", false), ("high", "high", false), ("xhigh", "xhigh", false), ("max", "max (가장 깊게)", false)]
         guard let r = await asker.ask("이 일을 세션에 요청할까요?",
-            "#\(t.id) \(t.text)\n고른 세션이 앱 터미널에서 이 일을 이어서 하고, 끝나면 스스로 작업을 완료로 기록해요. 자세한 내용(남은 일 형식)도 함께 보내요. 일하는 모습을 그 세션에서 보며 묻고 답할 수 있어요.\n모델·effort 는 새로 여는 세션에만 써요 (비우면 그 세션이 쓰던 것, 새 세션은 기본값).",
+            "\(where_(t))#\(t.id) \(t.text)\n고른 세션이 앱 터미널에서 이 일을 이어서 하고, 끝나면 스스로 작업을 완료로 기록해요. 자세한 내용(남은 일 형식)도 함께 보내요. 일하는 모습을 그 세션에서 보며 묻고 답할 수 있어요.\n모델·effort 는 새로 여는 세션에만 써요 (비우면 그 세션이 쓰던 것, 새 세션은 기본값).",
             ok: "요청하기", fields: [
                 AskField(label: "어느 세션에", value: opts[0].value, kind: .options(opts)),
                 AskField(label: "덧붙일 말 (선택)", value: "", kind: .multiline, placeholder: "예: 표 2 도 같이 봐 줘"),
@@ -247,12 +279,12 @@ func dayText(_ iso: String?) -> String {
         if !r[2].isEmpty { body["model"] = r[2] }
         if !r[3].isEmpty { body["effort"] = r[3] }
         do {
-            var q = try await Server.shared.post("/api/request", body, timeout: 90)
+            var q = try await Server.shared.post("/api/request", body, timeout: 90, device: t.device)
             if q["need"] as? String == "outside" {
                 guard q["movable"] as? Bool == true else { say("\(q["app"] as? String ?? "다른 앱")에서 열린 세션이라 옮길 수 없어요. 그 앱에서 닫은 뒤 다시 요청하세요"); return false }
                 guard await asker.ask("앱 터미널로 옮겨서 요청할까요?", "이 세션은 \(q["app"] as? String ?? "앱 밖")에서 열려 있어 그 창에는 입력할 수 없어요. 그 세션을 끝내고 같은 대화를 앱 터미널에서 이어 연 뒤 요청해요 (대화는 그대로예요).", ok: "옮기고 요청") != nil else { return false }
                 body["outside"] = "move"
-                q = try await Server.shared.post("/api/request", body, timeout: 90)
+                q = try await Server.shared.post("/api/request", body, timeout: 90, device: t.device)
             }
             say(["term": "앱 터미널의 그 세션에 입력했어요", "move": "앱 터미널로 옮겨 이어 열고 요청했어요", "continue": "앱 터미널로 이어 열고 요청했어요", "new": "앱 터미널에 새 세션을 열고 요청했어요"][q["kind"] as? String ?? ""] ?? "요청했어요")
             await refresh()
@@ -262,7 +294,7 @@ func dayText(_ iso: String?) -> String {
 
     // 맡기기: 뒤에서 돌리고 끝나면 확인 대기로
     @discardableResult func assign(_ t: BoardTask) async -> Bool {
-        guard let pv = await json("/api/assign/preview?task_id=\(t.id)") else { return false }
+        guard let pv = await json("/api/assign/preview?task_id=\(t.id)", device: t.device) else { return false }
         if pv["active"] is Int || pv["active"] as? Bool == true { say("이미 맡긴 일이에요"); return false }
         func opt(_ k: String, _ label: String) -> (value: String, label: String, disabled: Bool) {
             let p = pv[k] as? [String: Any] ?? [:]
@@ -275,13 +307,13 @@ func dayText(_ iso: String?) -> String {
         guard let first = modes.first(where: { !$0.disabled }) else { say(((pv["fresh"] as? [String: Any])?["error"] as? String) ?? "맡길 수 없어요"); return false }
         let copy = ((pv["continue"] as? [String: Any])?["copy"] as? Bool ?? false) || ((pv["fresh"] as? [String: Any])?["copy"] as? Bool ?? false)
         guard let r = await asker.ask("이 일을 Claude 에게 맡길까요?",
-            "#\(t.id) \(t.text)\n뒤에서 돌고, 끝나면 \"나를 기다리는 일\"에 확인 대기로 올라와요.\(copy ? "\n고치기는 프로젝트 복사본에서 해요. 원래 폴더는 승인할 때만 바뀌고, 같은 폴더의 다른 세션 작업과 섞이지 않아요." : "")\n명령은 샌드박스 안에서 돌아요: 조사는 어디에도 쓰지 못하고, 고치기는 복사본(과 빌드 캐시)에만 써요. 열쇠·토큰 폴더는 읽지 못하고, 네트워크는 패키지 저장소만 돼요.\n커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.",
+            "\(where_(t))#\(t.id) \(t.text)\n뒤에서 돌고, 끝나면 \"나를 기다리는 일\"에 확인 대기로 올라와요.\(copy ? "\n고치기는 프로젝트 복사본에서 해요. 원래 폴더는 승인할 때만 바뀌고, 같은 폴더의 다른 세션 작업과 섞이지 않아요." : "")\n명령은 샌드박스 안에서 돌아요: 조사는 어디에도 쓰지 못하고, 고치기는 복사본(과 빌드 캐시)에만 써요. 열쇠·토큰 폴더는 읽지 못하고, 네트워크는 패키지 저장소만 돼요.\n커밋·push 는 막아 두니, 바뀐 내용을 보고 승인한 뒤 직접 커밋하세요.",
             ok: "맡기기", fields: [
                 AskField(label: "어떻게", value: first.value, kind: .options(modes)),
                 AskField(label: "권한", value: "edit", kind: .options([("edit", "고치기: 파일 수정과 명령 실행", false), ("read", "조사만: 파일을 바꾸지 않음", false)])),
             ]) else { return false }
         do {
-            let a = try await Server.shared.post("/api/assign", ["task_id": t.id, "mode": r[0], "power": r[1]], timeout: 90)
+            let a = try await Server.shared.post("/api/assign", ["task_id": t.id, "mode": r[0], "power": r[1]], timeout: 90, device: t.device)
             say(a["note"] as? String ?? "맡겼어요. 끝나면 알려 드려요")
             await refresh()
             return true
@@ -307,19 +339,22 @@ func dayText(_ iso: String?) -> String {
         do {
             var body: [String: Any] = ["action": action]
             if let f = feedback { body["feedback"] = f }
-            var r = try await Server.shared.post("/api/assignments/\(aid)/decide", body, timeout: 90)
+            var r = try await Server.shared.post("/api/assignments/\(aid)/decide", body, timeout: 90, device: t.device)
             var act = action
             if r["conflict"] as? Bool == true {
                 let files = (r["files"] as? [String] ?? []).joined(separator: ", ")
                 guard await branchAsk("그사이 원래 폴더에서 같은 곳이 바뀌어 바뀐 내용을 넣지 못했어요\(files.isEmpty ? "" : " (\(files))"). 아무것도 바꾸지 않았어요.\n\n") else { return }
                 act = "branch"
-                r = try await Server.shared.post("/api/assignments/\(aid)/decide", ["action": "branch"], timeout: 90)
+                r = try await Server.shared.post("/api/assignments/\(aid)/decide", ["action": "branch"], timeout: 90, device: t.device)
             }
             say(["approve": (r["applied"] as? Int).map { "승인했어요. 바뀐 파일 \($0)개를 원래 폴더에 넣고 작업을 완료로 닫았어요" } ?? "승인했어요. 작업을 완료로 닫았어요",
                  "branch": "브랜치 \(r["branch"] as? String ?? "") 로 남기고 작업을 완료로 닫았어요", "return": "돌려보냈어요. 다시 돌아요", "cancel": "그만뒀어요"][act] ?? "")
         } catch { say(error.localizedDescription) }
         await refresh()
     }
+
+    /// 다른 Mac 의 작업이면 "<Mac> 의 작업 · " (묻는 창 맨 앞에: 어느 Mac 에서 일어나는지)
+    func where_(_ t: BoardTask) -> String { t.device.map { "\(store?.peerName($0) ?? "다른 Mac") 의 작업 · " } ?? "" }
 
     func editBrief(_ t: BoardTask) async {
         guard let r = await asker.ask("#\(t.id) 자세히 적기", "다섯 제목(## 왜 · ## 할 일 · ## 완료 조건 · ## 지금 상태 · ## 참고) 아래에 적어요. 완료 조건은 \"- [ ] \" 로 쓰면 체크할 수 있어요. 모두 지우면 형식도 지워져요.",
@@ -337,8 +372,15 @@ struct TasksView: View {
     let hash: String
     @StateObject private var m = BoardModel()
 
+    /// 프로젝트 이름: 이 Mac 은 "<번호>", 다른 Mac 은 "<번호>@<기기>" (이름 뒤에 Mac 이름)
+    var projectNames: [String: String] {
+        var names = Dictionary(store.projects.map { ("\($0.id)", $0.name) }, uniquingKeysWith: { a, _ in a })
+        for (dev, list) in store.remoteProjects { for p in list { names["\(p.id)@\(dev)"] = "\(p.name) · \(store.peerName(dev))" } }
+        return names
+    }
+
     var body: some View {
-        let names = Dictionary(store.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let names = projectNames
         let shown = m.shown(names)
         let by = Dictionary(grouping: shown, by: \.col)
         VStack(spacing: 0) {
@@ -355,9 +397,9 @@ struct TasksView: View {
                         .frame(height: geo.size.height, alignment: .top)
                     }
                 }
-                if let id = m.sel {
+                if let key = m.sel {
                     Divider()
-                    detail(id, names: names).frame(width: 420)
+                    detail(key, names: names).frame(width: 420)
                 }
             }
         }
@@ -372,29 +414,34 @@ struct TasksView: View {
         .asker(m.asker)
         .task {
             m.wb = wb
+            m.store = store
             pick(hash)
+            var n = 0
             while !Task.isCancelled {
-                await m.refresh()
+                // 이 Mac 은 3초마다, 다른 Mac 은 6초마다 (중계가 느려도 이 Mac 의 보드가 늦지 않게)
+                await m.refresh(remoteToo: n % 2 == 0)
+                n += 1
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
         .onChange(of: hash) { _, h in pick(h) }
     }
 
+    /// #task-12 → "12" · #task-12@<기기> → "12@<기기>" · #tasks → 고르지 않음
     func pick(_ h: String) {
-        if let r = h.range(of: "\\d+$", options: .regularExpression), h.hasPrefix("#task") { m.sel = Int(h[r]) } else if h == "#tasks" { m.sel = nil }
+        if let r = h.range(of: "^#task-\\d+(@.+)?$", options: .regularExpression) { m.sel = String(h[r].dropFirst(6)) } else if h == "#tasks" { m.sel = nil }
     }
-    func select(_ id: Int?) {
-        m.sel = id
+    func select(_ key: String?) {
+        m.sel = key
         // 탭 주소도 맞춘다 (다시 켜도 그 카드)
-        wb.openWeb(id.map { "#task-\($0)" } ?? "#tasks")
+        wb.openWeb(key.map { "#task-\($0)" } ?? "#tasks")
     }
 
     // 머리 띠: 영역 색 + 요약 + 거르기
-    func band(all: [BoardTask], by: [String: [BoardTask]], names: [Int: String]) -> some View {
+    func band(all: [BoardTask], by: [String: [BoardTask]], names: [String: String]) -> some View {
         let daysText = m.days == 1 ? "오늘" : "최근 \(m.days)일"
         let sum = boardCols.filter { $0.k != "done" }.map { "\($0.name) \(by[$0.k]?.count ?? 0)" }.joined(separator: " · ") + " · \(daysText) 끝남 \(by["done"]?.count ?? 0)"
-        let counts = Dictionary(grouping: all, by: { t in t.project_id.flatMap { names[$0] != nil ? $0 : nil } ?? 0 }).mapValues(\.count)
+        let counts = Dictionary(grouping: all, by: { t in m.pkey(t, names) }).mapValues(\.count)
         return HStack(spacing: 10) {
             Image(systemName: "checklist").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: 30, height: 30).background(Color(nsColor: NSColor(hex: 0x0F766E)), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -402,9 +449,9 @@ struct TasksView: View {
             Text(sum).font(.system(size: 13)).foregroundStyle(Color.dyn(0x115E59, 0x99F6E4).opacity(0.9)).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 8)
             Picker("", selection: $m.project) {
-                Text("모든 프로젝트 \(all.count)").tag(Int?.none)
-                ForEach(counts.keys.filter { $0 != 0 }.sorted { (names[$0] ?? "") < (names[$1] ?? "") }, id: \.self) { k in Text("\(names[k] ?? "") \(counts[k] ?? 0)").tag(Int?.some(k)) }
-                if let n = counts[0] { Text("프로젝트 없음 \(n)").tag(Int?.some(0)) }
+                Text("모든 프로젝트 \(all.count)").tag(String?.none)
+                ForEach(counts.keys.filter { $0 != "0" }.sorted { (names[$0] ?? "") < (names[$1] ?? "") }, id: \.self) { k in Text("\(names[k] ?? "") \(counts[k] ?? 0)").tag(String?.some(k)) }
+                if let n = counts["0"] { Text("프로젝트 없음 \(n)").tag(String?.some("0")) }
             }
             .labelsHidden().fixedSize().controlSize(.small)
             HStack(spacing: 5) {
@@ -453,7 +500,7 @@ struct TasksView: View {
                     if cards.isEmpty {
                         Text(c.k == "done" ? "\(daysText) 끝낸 일이 없어요." : c.empty).font(.system(size: 12)).foregroundStyle(Color.uiInk3).padding(.vertical, 4)
                     }
-                    ForEach(cards) { t in card(t) }
+                    ForEach(cards, id: \.key) { t in card(t) }
                     if list.count > cards.count { Text("최근 60개만 보여요.").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3) }
                 }
                 .padding(10)
@@ -463,14 +510,14 @@ struct TasksView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(over ? c.dot : Color.uiLine, lineWidth: over ? 2 : 1))
         .dropDestination(for: String.self) { items, _ in
-            guard let s = items.first, let id = Int(s), let t = m.tasks?.first(where: { $0.id == id }) else { return false }
+            guard let s = items.first, let t = m.task(s) else { return false }
             Task { await m.move(t, to: c.k) }
             return true
         } isTargeted: { on in m.dropOver = on ? c.k : (m.dropOver == c.k ? nil : m.dropOver) }
     }
 
     func card(_ t: BoardTask) -> some View {
-        let sel = m.sel == t.id
+        let sel = m.sel == t.key
         return VStack(alignment: .leading, spacing: 7) {
             Text(t.text).font(.system(size: 13)).foregroundStyle(t.col == "done" ? Color.uiInk2 : Color.uiInk).lineLimit(4).multilineTextAlignment(.leading)
             if let st = cardState(t) { pill(st.0, dot: st.1, bg: st.2, ink: st.3) }
@@ -478,7 +525,7 @@ struct TasksView: View {
                 Text(n).font(.system(size: 12)).foregroundStyle(t.col == "stopped" ? Color.dyn(0xB91C1C, 0xFCA5A5) : Color.uiInk3).lineLimit(2)
             }
             HStack(spacing: 6) {
-                Text("#\(t.id)").font(.system(size: 12, weight: .bold)).monospacedDigit().foregroundStyle(Color.tasksC)
+                Text("#\(t.id)").font(.system(size: 12, weight: .bold)).monospacedDigit().foregroundStyle(Color.tasksC).fixedSize()
                 if let g = t.tag, !g.isEmpty { chip(g) }
                 if t.status == "rejected" { chip("반려") }
                 if let p = t.progress {
@@ -491,6 +538,7 @@ struct TasksView: View {
                 }
             }
             HStack(spacing: 6) {
+                if let d = t.device { macChip(store.peerName(d)) }
                 Circle().fill(t.live ? Color.workC : Color.idleC.opacity(0.6)).frame(width: 6, height: 6)
                 Text(t.sessName).font(.system(size: 11.5)).foregroundStyle(Color.uiInk3).lineLimit(1).help(t.live ? "열려 있는 세션" : "끝난 세션")
                 Spacer(minLength: 0)
@@ -502,13 +550,13 @@ struct TasksView: View {
         .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(sel ? Color.uiInk : Color.uiLine, lineWidth: sel ? 2 : 1))
         .contentShape(Rectangle())
-        .onTapGesture { select(sel ? nil : t.id) }
-        .draggable(String(t.id)) {
+        .onTapGesture { select(sel ? nil : t.key) }
+        .draggable(t.key) {
             Text("#\(t.id) \(t.text)").font(.system(size: 12.5)).lineLimit(2).padding(8).frame(width: 220, alignment: .leading)
                 .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 8))
         }
         .contextMenu {
-            Button("자세히") { select(t.id) }
+            Button("자세히") { select(t.key) }
             if let s = t.req_sid ?? t.sid { Button("대화로 이동") { wb.openSession(s) } }
             Divider()
             ForEach(boardCols.filter { $0.k != t.col && $0.k != "review" }, id: \.k) { c in
@@ -533,6 +581,18 @@ struct TasksView: View {
         .foregroundStyle(ink).padding(.horizontal, 8).padding(.vertical, 2).background(bg, in: Capsule())
     }
 
+    /// 다른 Mac 의 작업 표 (탐색의 원격 표와 같은 모양)
+    func macChip(_ name: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "network").font(.system(size: 9, weight: .semibold))
+            Text(name).font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+        }
+        .padding(.horizontal, 5).padding(.vertical, 1)
+        .background(Color.accentColor.opacity(0.14), in: Capsule())
+        .foregroundStyle(Color.accentColor)
+        .help("\(name) 의 작업 (원격) — 옮기기·요청·맡기기·고치기가 그 Mac 에서 일어나요")
+    }
+
     func chip(_ t: String) -> some View {
         Text(t).font(.system(size: 11)).padding(.horizontal, 6).padding(.vertical, 1)
             .background(Color.uiChip, in: RoundedRectangle(cornerRadius: 5)).foregroundStyle(Color.uiInk2)
@@ -540,12 +600,13 @@ struct TasksView: View {
 
     // ── 옆 칸: 고른 카드 ──
 
-    @ViewBuilder func detail(_ id: Int, names: [Int: String]) -> some View {
-        if let t = m.tasks?.first(where: { $0.id == id }) {
+    @ViewBuilder func detail(_ key: String, names: [String: String]) -> some View {
+        if let t = m.task(key) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text("작업 #\(t.id)").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
+                        if let d = t.device { macChip(store.peerName(d)) }
                         Spacer()
                         Button("닫기") { select(nil) }.controlSize(.small)
                     }
@@ -587,8 +648,8 @@ struct TasksView: View {
             .background(Color.uiPanel)
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                HStack { Text("작업 #\(id)").font(.system(size: 15, weight: .semibold)); Spacer(); Button("닫기") { select(nil) }.controlSize(.small) }
-                Text(m.tasks == nil ? "불러오는 중…" : "이 작업은 지금 보드에 없어요. 끝난 지 오래됐거나 숨긴 프로젝트의 일일 수 있어요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
+                HStack { Text("작업 #\(key.split(separator: "@").first.map(String.init) ?? key)").font(.system(size: 15, weight: .semibold)); Spacer(); Button("닫기") { select(nil) }.controlSize(.small) }
+                Text(m.tasks == nil || (key.contains("@") && m.tasks?.contains(where: { $0.device != nil }) != true) ? "불러오는 중…" : "이 작업은 지금 보드에 없어요. 끝난 지 오래됐거나 숨긴 프로젝트의 일일 수 있어요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
                 Spacer()
             }
             .padding(18).background(Color.uiPanel)
@@ -603,13 +664,13 @@ struct TasksView: View {
         FlowLayout(spacing: 6) {
             if let aid = t.asg_id {
                 if t.asg_state == "review" && !t.asg_asks.isEmpty {
-                    Button("답하기") { wb.openWeb("#assign-\(aid)") }.buttonStyle(.borderedProminent).controlSize(.small)
+                    Button("답하기") { wb.openWeb(tagDevice("#assign-\(aid)", t.device)) }.buttonStyle(.borderedProminent).controlSize(.small)
                     mv("done", "승인", false); mv("todo", "그만두기", false)
                 } else if t.asg_state == "review" {
                     mv("done", "승인", true); mv("doing", "돌려보내기", false); mv("todo", "그만두기", false)
-                    Button("바뀐 내용 보기") { wb.openWeb("#assign-\(aid)") }.buttonStyle(.bordered).controlSize(.small)
+                    Button("바뀐 내용 보기") { wb.openWeb(tagDevice("#assign-\(aid)", t.device)) }.buttonStyle(.bordered).controlSize(.small)
                 } else {
-                    Button("맡긴 일 보기") { wb.openWeb("#assign-\(aid)") }.buttonStyle(.bordered).controlSize(.small)
+                    Button("맡긴 일 보기") { wb.openWeb(tagDevice("#assign-\(aid)", t.device)) }.buttonStyle(.bordered).controlSize(.small)
                     mv("todo", "멈추고 그만두기", false)
                 }
             } else if t.col == "done" {
@@ -654,16 +715,18 @@ struct TasksView: View {
         }
     }
 
-    func meta(_ t: BoardTask, names: [Int: String]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    func meta(_ t: BoardTask, names: [String: String]) -> some View {
+        let projects = t.device.map { store.remoteProjects[$0] ?? [] } ?? store.projects
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text("프로젝트").font(.system(size: 12)).foregroundStyle(Color.uiInk3).frame(width: 64, alignment: .leading)
                 Picker("", selection: Binding(get: { t.project_id ?? 0 }, set: { v in Task { await m.update(t, ["project": v]) } })) {
                     Text("프로젝트 없음").tag(0)
-                    ForEach(store.projects.filter { $0.status != "done" || $0.id == t.project_id }) { p in Text(p.name).tag(p.id) }
+                    ForEach(projects.filter { $0.status != "done" || $0.id == t.project_id }) { p in Text(p.name).tag(p.id) }
                 }
                 .labelsHidden().fixedSize().controlSize(.small)
             }
+            if let d = t.device { metaRow("Mac", "\(store.peerName(d)) (원격)") }
             metaRow("세션", "\(t.sessName)\(t.live ? " (열려 있음)" : "")")
             metaRow("만든 때", dayText(t.created_at))
             metaRow("바뀐 때", dayText(t.updated_at))
