@@ -969,6 +969,11 @@ struct TabGroup: View {
             } else if h == "#flows" || h == "#jobs", ProcessInfo.processInfo.environment["HF_WEB_FLOWS"] == nil {
                 // Workflows 목록도 네이티브 (편집기·자세히·실행 보기는 웹 탭)
                 WorkflowsView(hash: h)
+            } else if let r = h.range(of: "^#run-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(5)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
+                // Job 실행 하나·Job 자세히도 네이티브
+                RunView(id: n)
+            } else if h.hasPrefix("#job-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
+                JobView(id: String(h.dropFirst(5)).removingPercentEncoding ?? String(h.dropFirst(5)))
             } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
                 // 프리셋도 네이티브 (주소의 동작 #presets-new·sub·edit·run 도)
                 PresetsView(hash: h)
