@@ -34,6 +34,8 @@ import WebKit
     /// 대화 터미널(?feed): 웹이 만든 대화 글(ANSI)과 그 열 수 · 알림 글
     var onScreen: ((String, Int) -> Void)?
     var onToast: ((String) -> Void)?
+    /// 웹 화면이 이 탭을 닫아 달라고 할 때 (Job 편집을 마침 등)
+    var onClose: (() -> Void)?
 
     init(hash: String, theme: String, head: Bool = false, body: Bool = false, feed: Bool = false) {
         self.startHash = hash
@@ -59,6 +61,7 @@ import WebKit
         guard let v = message.body as? [String: Any] else { return }
         if let to = v["open"] as? String { onOpen?(to) }
         if let s = v["screen"] as? String { onScreen?(s, v["cols"] as? Int ?? 0) }
+        if v["close"] != nil { onClose?() }
         if let t = v["toast"] as? String, !t.isEmpty, let cb = onToast { cb(t); return }
         if v["focus"] != nil { onFocus?() }
         if let id = v["newSession"] as? String { onNewSession?(id) }

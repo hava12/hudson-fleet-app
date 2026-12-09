@@ -443,6 +443,8 @@
     else if ((m = hash.match(/^#flow-(\d+)$/))) Object.assign(sel, { view: 'flows', flowRun: Number(m[1]) })
     else if ((m = hash.match(/^#run-(\d+)$/))) Object.assign(sel, { view: 'jobs', run: Number(m[1]) })
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
+    // 네이티브 앱의 Workflows 에서 [+ 새 Job]·[고치기] (#jobedit · #jobedit-<id>): Job 화면에서 편집 창을 연다
+    else if ((m = hash.match(/^#jobedit(?:-(.+))?$/))) Object.assign(sel, { view: 'jobs', run: null, jobEdit: m[1] ? decodeURIComponent(m[1]) : '' })
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
     else if (hash === '#settings' || hash === '#settings-remote') Object.assign(sel, { view: 'settings' })
@@ -453,6 +455,22 @@
     else if ((m = hash.match(/^#sessions?(?:-([0-9a-f-]{36}))?$/))) Object.assign(sel, { view: 'sessions', session: m[1] || null })
     else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
     else Object.assign(sel, { view: 'live', assign: null })
+    if (sel.jobEdit != null) {
+      const id = sel.jobEdit || null
+      sel.jobEdit = null
+      // 한 번만 연다 (화면을 다시 그려도 창이 겹치지 않게)
+      if (!window.hfJobEditing) {
+        window.hfJobEditing = true
+        setTimeout(async () => {
+          try { await window.HFEdit?.editJob(id) } finally {
+            window.hfJobEditing = false
+            // 네이티브 앱의 편집 탭이면: Job 목록(네이티브)으로 돌아가고 이 탭은 닫는다
+            const native = window.webkit?.messageHandlers?.hf
+            if (native && document.documentElement.classList.contains('embed')) { native.postMessage({ open: '#jobs' }); native.postMessage({ close: 1 }) } else go('#jobs')
+          }
+        }, 300)
+      }
+    }
     // 네이티브 앱 설정에서 연 [다른 컴퓨터] (#settings-remote): 그 카드만 보인다
     document.documentElement.classList.toggle('only-remote', hash === '#settings-remote')
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) {

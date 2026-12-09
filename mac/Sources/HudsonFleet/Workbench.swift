@@ -31,6 +31,7 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     if let id = m("^#para-\\d+$") { return ("web:\(id)", "프로젝트 \(id.dropFirst(6))", "folder") }
     if hash == "#para" { return ("web:para", "Projects", "folder") }
     if let id = m("^#run-\\d+$") { return ("web:\(id)", "실행 \(id.dropFirst(5))", "play.rectangle") }
+    if hash.hasPrefix("#jobedit") { return ("web:\(hash)", hash == "#jobedit" ? "새 Job" : "Job 고치기", "play.rectangle") }
     if hash == "#jobs" || hash.hasPrefix("#job-") { return ("web:\(hash)", hash == "#jobs" ? "Job" : "Job · \(hash.dropFirst(5))", "play.rectangle") }
     if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
@@ -444,6 +445,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
+        w.onClose = { [weak self] in DispatchQueue.main.async { self?.close(tid) } }
         w.onOpen = { [weak self] to in
             if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
             self?.open(to)
@@ -944,6 +946,9 @@ struct TabGroup: View {
             } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
                 // Tasks 도 네이티브 (비교용 HF_WEB_TASKS=1 이면 웹)
                 TasksView(hash: h)
+            } else if h == "#flows" || h == "#jobs", ProcessInfo.processInfo.environment["HF_WEB_FLOWS"] == nil {
+                // Workflows 목록도 네이티브 (편집기·자세히·실행 보기는 웹 탭)
+                WorkflowsView(hash: h)
             } else if h == "#settings", ProcessInfo.processInfo.environment["HF_WEB_SETTINGS"] == nil {
                 // 설정도 네이티브 (다른 컴퓨터 잇기는 #settings-remote 웹 화면)
                 SettingsView()
