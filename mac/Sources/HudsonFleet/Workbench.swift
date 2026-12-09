@@ -1393,7 +1393,12 @@ struct NewSessionSheet: View {
                     if panel.runModal() == .OK, let u = panel.url { folder = u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
                 }
             }
-            Toggle("새 작업 공간에서 (저장소 복사본, git 저장소만)", isOn: $m.workspace)
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle("새 작업 공간에서 (저장소 복사본, git 저장소만)", isOn: $m.workspace)
+                // 무엇을 하는지 바로 보이게 (웹의 새 세션 창과 같은 설명)
+                Text("원래 폴더는 그대로 두고 복사본(git worktree)에서 일해요. 끝나면 세션의 [바뀐 내용]에서 원래 폴더에 넣거나, 브랜치로 남기거나, 버려요. 같은 저장소에서 세션 여러 개를 서로 부딪치지 않게 돌릴 때 좋아요.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if presetId != "__shell__" {
                 TextField("첫 마디 (선택)", text: $m.text, axis: .vertical).lineLimit(2...4)
             }
