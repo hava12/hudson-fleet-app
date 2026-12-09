@@ -80,6 +80,17 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var groups: [TabGroupModel] = [TabGroupModel()]
     /// 초점이 있는 칸 (새 탭이 열리는 곳, 단축키가 다루는 곳)
     @Published var focused = 0
+    /// 따로 띄운 창들 (탭을 창 밖 빈 곳으로 끌어 놓으면 생김). 저장하지 않는다: 앱을 다시 켜면 그 탭들은 작업대로 돌아온다
+    @Published var windows: [TabGroupModel] = []
+    /// 앞에 있는(키) 따로 띄운 창 — 단축키(탭 닫기·다음 탭)가 그 창의 탭을 다룬다. nil 이면 작업대 창
+    @Published var focusedWin: String?
+    /// 따로 띄운 창 열기 (Root 가 채운다: openWindow) · 창을 놓을 자리(놓은 곳) · 창 번호
+    var openTabWindow: ((String) -> Void)?
+    var winAt: [String: NSPoint] = [:]
+    var winNumbers: [String: Int] = [:]
+    private var dragWatch: Timer?
+    private var dragging: String?
+    private var keyWatch: NSObjectProtocol?
     @Published var showExplorer = true
     @Published var showPanel = true
     @Published var newSession = false
@@ -132,6 +143,16 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
             groups = [TabGroupModel(tabs: ["web:live"], active: "web:live")]
             focused = 0
         }
+        // 앞에 온 창이 따로 띄운 창이면 단축키가 그 창의 탭을 다루게 (설정 창은 그대로)
+        keyWatch = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] n in
+            guard let w = n.object as? NSWindow else { return }
+            let num = w.windowNumber, title = w.title
+            MainActor.assumeIsolated {
+                guard let self, title != "설정" else { return }
+                let id = self.winNumbers.first { $0.value == num }?.key
+                if self.focusedWin != id { self.focusedWin = id }
+            }
+        }
     }
 
     func save() {
@@ -154,6 +175,11 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     private func tidy() {
         let ids = Set(tabs.map(\.id))
         var seen = Set<String>()
+        // 따로 띄운 창: 없는 탭은 빼고, 빈 창은 없앤다 (창은 스스로 닫힌다)
+        for i in windows.indices { windows[i].tabs = windows[i].tabs.filter { ids.contains($0) && seen.insert($0).inserted } }
+        windows.removeAll { $0.tabs.isEmpty }
+        for i in windows.indices where !(windows[i].active.map { windows[i].tabs.contains($0) } ?? false) { windows[i].active = windows[i].tabs.first }
+        if let w = focusedWin, !windows.contains(where: { $0.id == w }) { focusedWin = nil }
         for i in groups.indices {
             groups[i].tabs = groups[i].tabs.filter { ids.contains($0) && seen.insert($0).inserted }
         }
@@ -169,11 +195,24 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     /// 초점 칸의 고른 탭
     var active: String? {
-        get { groups.indices.contains(focused) ? groups[focused].active : nil }
+        get {
+            if let w = focusedWin, let win = windows.first(where: { $0.id == w }) { return win.active }
+            return groups.indices.contains(focused) ? groups[focused].active : nil
+        }
         set {
             guard let id = newValue else { return }
-            if let gi = group(of: id) { focused = gi; groups[gi].active = id }
+            if let wi = win(of: id) {
+                windows[wi].active = id
+                if focusedWin != windows[wi].id { focusedWin = windows[wi].id; front(windows[wi].id) }
+            } else if let gi = group(of: id) { focusedWin = nil; focused = gi; groups[gi].active = id }
         }
+    }
+    /// 그 탭이 있는 따로 띄운 창
+    func win(of id: String) -> Int? { windows.firstIndex { $0.tabs.contains(id) } }
+    /// 따로 띄운 창을 앞으로
+    func front(_ w: String) {
+        guard let n = winNumbers[w], let nsw = NSApp.windows.first(where: { $0.windowNumber == n }) else { return }
+        nsw.makeKeyAndOrderFront(nil)
     }
     func group(of id: String) -> Int? { groups.firstIndex { $0.tabs.contains(id) } }
     func select(_ id: String) { active = id; save() }
@@ -183,10 +222,14 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if let i = tabs.firstIndex(where: { $0.id == t.id }) { tabs[i].title = t.title } else { tabs.append(t) }
         if toSide {
             split(t.id, from: group(of: t.id) ?? focused)
+        } else if win(of: t.id) != nil {
+            active = t.id
         } else if let gi = group(of: t.id) {
+            focusedWin = nil
             focused = gi
             groups[gi].active = t.id
         } else {
+            focusedWin = nil
             var g = groups[focused]
             let at = (g.active.flatMap { g.tabs.firstIndex(of: $0) } ?? (g.tabs.count - 1)) + 1
             g.tabs.insert(t.id, at: min(max(at, 0), g.tabs.count))
@@ -200,6 +243,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func split(_ id: String, from gi: Int) {
         let from = group(of: id)
         if let from { groups[from].tabs.removeAll { $0 == id } }
+        for i in windows.indices { windows[i].tabs.removeAll { $0 == id } }
+        focusedWin = nil
         let base = min(max(from ?? gi, 0), groups.count - 1)
         if groups.count < Self.maxGroups {
             groups.insert(TabGroupModel(tabs: [id], active: id), at: base + 1)
@@ -221,6 +266,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         guard tabs.contains(where: { $0.id == id }), groups.indices.contains(gi) else { return }
         let keep = groups[gi].id
         for i in groups.indices { groups[i].tabs.removeAll { $0 == id } }
+        for i in windows.indices { windows[i].tabs.removeAll { $0 == id } }
+        focusedWin = nil
         guard let to = groups.firstIndex(where: { $0.id == keep }) else { return }
         let at = before.flatMap { groups[to].tabs.firstIndex(of: $0) } ?? groups[to].tabs.count
         groups[to].tabs.insert(id, at: at)
@@ -233,8 +280,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     /// 칸 하나로 합치기
     func joinAll() {
-        let all = groups.flatMap(\.tabs)
+        let all = groups.flatMap(\.tabs) + windows.flatMap(\.tabs)
         let act = active
+        windows = []
+        focusedWin = nil
         groups = [TabGroupModel(tabs: all, active: act)]
         focused = 0
         tidy()
@@ -329,6 +378,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         webs[t.id] = nil
         webs["\(t.id)#body"] = nil
         if case .session(let sid) = t.kind { convs[sid]?.close(); convs[sid] = nil }
+        if let wi = win(of: id) {
+            let w = windows[wi]
+            let j = w.tabs.firstIndex(of: id) ?? 0
+            windows[wi].tabs.remove(at: j)
+            if w.active == id, !windows[wi].tabs.isEmpty { windows[wi].active = windows[wi].tabs[max(0, min(j, windows[wi].tabs.count - 1))] }
+        }
         if let gi = group(of: id) {
             let g = groups[gi]
             let j = g.tabs.firstIndex(of: id) ?? 0
@@ -345,7 +400,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     func closeActive() { if let a = active { close(a) } }
 
-    var mainTabs: [WTab] { groups.indices.contains(focused) ? groups[focused].tabs.compactMap { id in tabs.first { $0.id == id } } : [] }
+    var mainTabs: [WTab] {
+        if let w = focusedWin, let win = windows.first(where: { $0.id == w }) { return win.tabs.compactMap { id in tabs.first { $0.id == id } } }
+        return groups.indices.contains(focused) ? groups[focused].tabs.compactMap { id in tabs.first { $0.id == id } } : []
+    }
     func step(_ n: Int) {
         let list = mainTabs
         guard !list.isEmpty else { return }
@@ -370,7 +428,78 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     func tab(_ id: String) -> WTab? { tabs.first { $0.id == id } }
     /// 칸마다 보이고 있는 세션 탭의 세션
-    var visibleSessionIds: [String] { groups.compactMap { g in g.active.flatMap { $0.hasPrefix("session:") ? String($0.dropFirst(8)) : nil } } }
+    var visibleSessionIds: [String] { (groups + windows).compactMap { g in g.active.flatMap { $0.hasPrefix("session:") ? String($0.dropFirst(8)) : nil } } }
+
+    // ── 따로 띄운 창 ──
+
+    /// 탭을 따로 띄운 창으로 (그 창의 탭 줄에 끌어 놓기). before 가 있으면 그 탭 앞에
+    func moveToWindow(_ id: String, _ w: String, before: String? = nil) {
+        guard tabs.contains(where: { $0.id == id }), windows.contains(where: { $0.id == w }) else { return }
+        for i in groups.indices { groups[i].tabs.removeAll { $0 == id } }
+        for i in windows.indices { windows[i].tabs.removeAll { $0 == id } }
+        guard let wi = windows.firstIndex(where: { $0.id == w }) else { return }
+        let at = before.flatMap { windows[wi].tabs.firstIndex(of: $0) } ?? windows[wi].tabs.count
+        windows[wi].tabs.insert(id, at: at)
+        windows[wi].active = id
+        focusedWin = w
+        tidy()
+        save()
+    }
+
+    /// 탭을 새 창으로 (창 밖 빈 곳에 놓은 자리 p, 화면 좌표). 따로 띄운 창의 하나뿐인 탭이면 그 창만 옮긴다
+    func detach(_ id: String, at p: NSPoint) {
+        guard tabs.contains(where: { $0.id == id }) else { return }
+        if let w = windows.first(where: { $0.tabs == [id] }), let n = winNumbers[w.id], let nsw = NSApp.windows.first(where: { $0.windowNumber == n }) {
+            place(nsw, at: p)
+            return
+        }
+        for i in groups.indices { groups[i].tabs.removeAll { $0 == id } }
+        for i in windows.indices { windows[i].tabs.removeAll { $0 == id } }
+        let g = TabGroupModel(tabs: [id], active: id)
+        windows.append(g)
+        focusedWin = g.id
+        winAt[g.id] = p
+        tidy()
+        save()
+        openTabWindow?(g.id)
+    }
+
+    /// 따로 띄운 창을 닫으면: 그 창의 탭들을 작업대의 초점 칸으로 돌려놓는다 (탭이 닫히지 않는다)
+    func dock(_ w: String) {
+        winNumbers[w] = nil
+        winAt[w] = nil
+        guard let wi = windows.firstIndex(where: { $0.id == w }) else { return }
+        let ts = windows[wi].tabs, act = windows[wi].active
+        windows.remove(at: wi)
+        if focusedWin == w { focusedWin = nil }
+        if groups.indices.contains(focused) {
+            groups[focused].tabs += ts.filter { !groups[focused].tabs.contains($0) }
+            if let a = act { groups[focused].active = a }
+        }
+        tidy()
+        save()
+    }
+
+    /// 탭을 끌기 시작함: 마우스를 뗄 때 이 앱의 창 밖이면 그 탭을 새 창으로 (탭 줄에 놓은 것은 놓은 곳이 처리)
+    /// 끄는 동안은 이벤트 추적 모드라 타이머를 common 모드로 돌린다
+    func dragStarted(_ id: String) {
+        dragging = id
+        dragWatch?.invalidate()
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.dragTick() } }
+        RunLoop.main.add(t, forMode: .common)
+        dragWatch = t
+    }
+    private func dragTick() {
+        guard let id = dragging else { dragWatch?.invalidate(); dragWatch = nil; return }
+        if NSEvent.pressedMouseButtons & 1 != 0 { return }
+        dragWatch?.invalidate()
+        dragWatch = nil
+        dragging = nil
+        let p = NSEvent.mouseLocation
+        // 이 앱의 창(작업대·따로 띄운 창·설정) 안이면 그대로. 보이지 않게 떠 있는 도우미 창은 세지 않는다
+        if NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain && $0.frame.contains(p) }) { return }
+        detach(id, at: p)
+    }
     /// 탭 안을 눌렀을 때 그 탭의 칸으로 초점
     func focusTab(_ id: String) { if let gi = group(of: id), gi != focused { focused = gi; save() } }
 
@@ -894,9 +1023,19 @@ struct TabGroup: View {
     @EnvironmentObject var wb: WB
     @EnvironmentObject var store: Store
     let gi: Int
+    /// 따로 띄운 창의 탭 묶음이면 그 창 id (작업대 칸이 아님)
+    var win: String? = nil
 
-    var model: TabGroupModel { wb.groups.indices.contains(gi) ? wb.groups[gi] : TabGroupModel() }
-    var isFocused: Bool { wb.focused == gi }
+    var model: TabGroupModel {
+        if let w = win { return wb.windows.first { $0.id == w } ?? TabGroupModel() }
+        return wb.groups.indices.contains(gi) ? wb.groups[gi] : TabGroupModel()
+    }
+    var isFocused: Bool { win.map { wb.focusedWin == $0 } ?? (wb.focused == gi) }
+
+    /// 탭 줄에 끌어 놓은 탭을 이 칸(또는 이 창)으로
+    func take(_ id: String, before: String? = nil) {
+        if let w = win { wb.moveToWindow(id, w, before: before) } else { wb.move(id, to: gi, before: before) }
+    }
 
     var body: some View {
         let ids = model.tabs
@@ -904,23 +1043,27 @@ struct TabGroup: View {
         let list = ids.compactMap { wb.tab($0) }
         VStack(spacing: 0) {
             // 탭이 많으면 좁아진다 (이름은 말줄임). 남는 빈 곳은 창 끌기. 탭을 끌어 다른 칸의 탭 줄에 놓으면 그 칸으로
+            // 탭을 창 밖 빈 곳으로 끌어 놓으면 새 창으로 (wb.dragStarted 가 마우스를 뗄 때를 지켜본다)
             HStack(spacing: 0) {
-                if !wb.showExplorer && gi == 0 { Color.clear.frame(width: 12) }
+                if win != nil { Color.clear.frame(width: 78) } else if !wb.showExplorer && gi == 0 { Color.clear.frame(width: 12) }
                 ForEach(list) { t in
                     tabButton(t, selected: selected)
                         .frame(minWidth: 70, maxWidth: 230)
-                        .draggable(t.id)
+                        .onDrag {
+                            wb.dragStarted(t.id)
+                            return NSItemProvider(object: t.id as NSString)
+                        }
                         .dropDestination(for: String.self) { items, _ in
                             guard let id = items.first, id != t.id else { return false }
-                            wb.move(id, to: gi, before: t.id); return true
+                            take(id, before: t.id); return true
                         }
                 }
                 WindowDragArea().frame(minWidth: 24, maxWidth: .infinity)
                     .dropDestination(for: String.self) { items, _ in
                         guard let id = items.first else { return false }
-                        wb.move(id, to: gi); return true
+                        take(id); return true
                     }
-                splitButton(selected: selected)
+                if win == nil { splitButton(selected: selected) }
             }
             .frame(height: 38)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -977,8 +1120,16 @@ struct TabGroup: View {
         .contentShape(Rectangle())
         .onTapGesture { wb.select(t.id) }
         .contextMenu {
-            Button("오른쪽으로 나누기") { wb.split(t.id, from: gi) }
-            if wb.groups.count > 1 {
+            if win != nil {
+                Button("작업대로 돌려놓기") { wb.move(t.id, to: wb.focused) }
+            } else {
+                Button("새 창으로 띄우기") {
+                    let f = NSApp.keyWindow?.frame ?? .zero
+                    wb.detach(t.id, at: NSPoint(x: f.midX - 300, y: f.maxY - 60))
+                }
+                Button("오른쪽으로 나누기") { wb.split(t.id, from: gi) }
+            }
+            if win == nil, wb.groups.count > 1 {
                 ForEach(Array(wb.groups.indices).filter { $0 != gi }, id: \.self) { to in
                     Button("\(to + 1)번째 칸으로 옮기기") { wb.move(t.id, to: to) }
                 }

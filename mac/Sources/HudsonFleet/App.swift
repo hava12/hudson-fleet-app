@@ -59,10 +59,19 @@ struct HudsonFleetApp: App {
                 ForEach(1..<9) { n in Button("\(n)번째 탭") { wb.goTab(n) }.keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command) }
                 Button("마지막 탭") { wb.goTab(9) }.keyboardShortcut("9", modifiers: .command)
                 Divider()
-                Button("탭 닫기") { wb.closeActive() }.keyboardShortcut("w")
+                // 설정 창이 앞이면 그 창을 닫는다 (작업대의 탭을 닫지 않게)
+                Button("탭 닫기") { if NSApp.keyWindow?.title == "설정" { NSApp.keyWindow?.performClose(nil) } else { wb.closeActive() } }.keyboardShortcut("w")
                 Button("창 닫기") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut("w", modifiers: [.command, .shift])
             }
         }
+        // 따로 띄운 탭 창 (탭을 창 밖 빈 곳으로 끌어 놓으면)
+        WindowGroup("hudson-fleet", id: "tabwin", for: String.self) { $wid in
+            TabWindowView(winId: wid ?? "")
+                .environmentObject(store)
+                .environmentObject(wb)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 980, height: 680)
         // 설정 창: 작업대와 따로 (IntelliJ Settings 처럼 왼쪽 목록·찾기, 오른쪽 내용)
         Window("설정", id: "settings") {
             SettingsWindow()
@@ -103,6 +112,7 @@ struct Root: View {
                 openWindow(id: "settings")
             }
             if wb.tab("web:settings") != nil { wb.close("web:settings") }
+            wb.openTabWindow = { [openWindow] id in openWindow(id: "tabwin", value: id) }
             store.visibleSessions = { [weak wb] in wb?.visibleSessionIds ?? [] }
             // 알림을 누르면 그 화면으로 (세션 알림은 그 세션 탭)
             Notifier.shared.open = { [weak wb] t in wb?.open(t) }
@@ -125,6 +135,11 @@ struct Root: View {
                     else if s.hasPrefix("web:") { wb.openWeb(String(s.dropFirst(4))) }
                     else if s.hasPrefix("splitsession:") { wb.openSession(String(s.dropFirst(13)), side: true) }
                     else if s == "palette" { wb.palette = true }
+                    // detach:<탭 id>: 그 탭을 새 창으로 (끌어 놓기와 같은 길, 작업대 창 오른쪽 아래에)
+                    else if s.hasPrefix("detach:") {
+                        let f = NSApp.windows.first { $0.isVisible }?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+                        wb.detach(String(s.dropFirst(7)), at: NSPoint(x: f.midX, y: f.midY))
+                    }
                     // settings · settings:<항목> (mcp·term·remote …): 설정 창
                     else if s.hasPrefix("settings") { wb.openSettings?(SetPane(rawValue: String(s.dropFirst(9)))) }
                 }
@@ -162,7 +177,10 @@ struct Root: View {
             let ats = (env["HF_KEYS_AT"] ?? "").split(separator: ";").compactMap { Double($0) }
             for (n, at) in (ats.isEmpty ? [base] : ats).enumerated() {
                 DispatchQueue.main.asyncAfter(deadline: .now() + at) {
-                    guard let w = NSApp.windows.first(where: { $0.isVisible }) else { return }
+                    // HF_KEYS_WIN=<번호>: 보이는 창 중 그 번호의 창으로 (0 작업대, 1 따로 띄운 창 …)
+                    let wins = NSApp.windows.filter { $0.isVisible && $0.sheetParent == nil }
+                    let wi = Int(env["HF_KEYS_WIN"] ?? "") ?? 0
+                    guard let w = wins.indices.contains(wi) ? wins[wi] : wins.first else { return }
                     FileHandle.standardError.write("HF_KEYS \(n): firstResponder=\(w.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")\n".data(using: .utf8)!)
                     let keys = Array(text.replacingOccurrences(of: "#", with: "\(n)")).map { (String($0), UInt16(0)) } + [("\r", UInt16(36))]
                     for (i, k) in keys.enumerated() {
@@ -173,6 +191,26 @@ struct Root: View {
                         }
                     }
                 }
+            }
+        }
+        // HF_SNAPSHOT_ALL=<앞 이름> · HF_SNAPSHOT_ALL_AT=<초>: 보이는 창마다 <앞 이름>-<번호>.png (따로 띄운 탭 창 확인용), 창 위치·탭도 적는다
+        if let pre = env["HF_SNAPSHOT_ALL"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (Double(env["HF_SNAPSHOT_ALL_AT"] ?? "") ?? 10)) {
+                var log = "main groups=\(wb.groups.map(\.tabs)) windows=\(wb.windows.map(\.tabs)) focusedWin=\(wb.focusedWin ?? "-")\n"
+                for (i, w) in NSApp.windows.filter({ $0.isVisible && $0.sheetParent == nil }).enumerated() {
+                    log += "\(i): \(w.title) frame=\(w.frame)\n"
+                    if let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                        v.cacheDisplay(in: v.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(pre)-\(i).png"))
+                    }
+                }
+                try? log.write(toFile: "\(pre).txt", atomically: true, encoding: .utf8)
+            }
+        }
+        // HF_DOCK_AT=<초>: 따로 띄운 탭 창을 닫는다 (탭이 작업대로 돌아오는지)
+        if let at = Double(env["HF_DOCK_AT"] ?? "") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                for n in wb.winNumbers.values { NSApp.windows.first { $0.windowNumber == n }?.performClose(nil) }
             }
         }
         // HF_KEY="13:ㅈ;…": ⌘+그 키(키 자리:글자)를 앱에 보낸다 (한글 입력 상태 흉내)
