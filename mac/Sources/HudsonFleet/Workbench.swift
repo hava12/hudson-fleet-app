@@ -925,7 +925,12 @@ struct TabGroup: View {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
         case .web(let h):
-            WebPane(link: wb.webLink(t, hash: h))
+            // 현황은 네이티브 화면 (맡긴 일 #assign-… 은 아직 웹 현황에서). 비교용 HF_WEB_LIVE=1 이면 웹
+            if (h == "#live" || h.isEmpty), ProcessInfo.processInfo.environment["HF_WEB_LIVE"] == nil {
+                OverviewView()
+            } else {
+                WebPane(link: wb.webLink(t, hash: h))
+            }
         }
     }
 }
