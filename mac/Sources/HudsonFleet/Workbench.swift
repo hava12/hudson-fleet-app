@@ -26,6 +26,7 @@ struct WTab: Identifiable, Codable, Hashable {
 /// 웹 주소 → 탭 열쇠 (웹 작업대와 같은 규칙: Tasks·현황·Projects·설정은 하나, 프로젝트·실행·Job·워크플로우는 하나씩)
 func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     func m(_ p: String) -> String? { hash.range(of: p, options: .regularExpression).map { String(hash[$0]) } }
+    if let id = m("^#assign-\\d+$") { return ("web:\(id)", "맡긴 일 \(id.dropFirst(8))", "tray.full") }
     if hash.isEmpty || hash == "#live" || hash.hasPrefix("#assign-") { return ("web:live", "현황", "square.grid.2x2") }
     if m("^#tasks?(-\\d+)?$") != nil { return ("web:tasks", "Tasks", "checklist") }
     if let id = m("^#para-\\d+$") { return ("web:\(id)", "프로젝트 \(id.dropFirst(6))", "folder") }
@@ -960,7 +961,7 @@ struct TabGroup: View {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
         case .web(let h):
-            // 현황은 네이티브 화면 (맡긴 일 #assign-… 은 아직 웹 현황에서). 비교용 HF_WEB_LIVE=1 이면 웹
+            // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
             if (h == "#live" || h.isEmpty), ProcessInfo.processInfo.environment["HF_WEB_LIVE"] == nil {
                 OverviewView()
             } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
@@ -972,6 +973,9 @@ struct TabGroup: View {
             } else if let r = h.range(of: "^#run-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(5)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 // Job 실행 하나·Job 자세히도 네이티브
                 RunView(id: n)
+            } else if let r = h.range(of: "^#assign-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(8)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
+                // 맡긴 일 하나도 네이티브 (자기 탭으로)
+                AssignView(id: n)
             } else if let r = h.range(of: "^#flow-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(6)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 // 워크플로우 실행·자세히도 네이티브 (그래프 편집기 #flowedit 은 웹)
                 FlowRunView(id: n)
