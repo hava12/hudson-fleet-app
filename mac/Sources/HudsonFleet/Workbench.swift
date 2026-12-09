@@ -205,6 +205,30 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         store?.markSeen([sid])
         let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
         put(WTab(id: "session:\(sid)", kind: .session(sid), title: name), side: side)
+        // 끝난 Claude Code 세션을 열면 앱 터미널에서 같은 세션으로 이어 연다 → 앱 세션과 똑같이 쓴다
+        if let s = store?.session(sid), !s.isLive, (s.agent ?? "claude") == "claude", s.kind != "auto" { Task { await resume(sid) } }
+    }
+
+    /// 끝난 세션을 앱 터미널에서 이어 여는 중인 세션들 (그동안 탭에는 "이어 여는 중")
+    @Published var resuming: Set<String> = []
+
+    /// 끝난 세션을 앱 터미널에서 이어 연다 (claude --resume, 같은 세션 번호). 15초 안에 앱 터미널로 안 보이면 대화 보기로
+    func resume(_ sid: String) async {
+        guard !resuming.contains(sid) else { return }
+        resuming.insert(sid)
+        defer { resuming.remove(sid) }
+        do {
+            try await Server.shared.post("/api/term/start", ["resume": sid])
+        } catch {
+            headLink(sid).flash("앱 터미널로 이어 열지 못했어요: \(error.localizedDescription)")
+            return
+        }
+        for _ in 0..<30 {
+            await store?.fast()
+            if let s = store?.session(sid), s.isLive, s.term != nil { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        headLink(sid).flash("앱 터미널로 이어 열지 못했어요. 대화 보기로 보여 줘요")
     }
 
     func openWeb(_ hash: String, side: Bool = false) {
@@ -848,6 +872,14 @@ struct TabGroup: View {
         case .session(let sid):
             if let s = store.session(sid), let term = s.term, s.isLive {
                 SessionTerminal(sid: sid, term: term, visible: t.id == selected, focus: t.id == selected && isFocused)
+            } else if wb.resuming.contains(sid) {
+                SessionBody(sid: sid, head: wb.headLink(sid)) { _ in
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text("앱 터미널에서 이어 여는 중…").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if store.session(sid) != nil {
                 // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 앱 세션과 같은 머리줄 + 대화를 터미널 모양으로
                 SessionBody(sid: sid, head: wb.headLink(sid)) { _ in WebPane(link: wb.convLink(t, sid: sid)) }
@@ -974,6 +1006,7 @@ struct SessionHeadBar: View {
 
     @ViewBuilder func actions(_ s: Session?, labels: Bool) -> some View {
         HStack(spacing: labels ? 2 : 0) {
+            if head.acts.contains("move-in") { act("square.and.arrow.down", "앱으로 옮기기", "밖의 터미널에서 도는 이 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열어요 — 그다음부터는 앱 세션과 똑같이 써요", labels) { head.act("move-in") } }
             if head.acts.contains("resume") { act("terminal", "터미널로 이어 열기", "Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요", labels) { head.act("resume") } }
             if head.acts.contains("rename") { act("pencil", "이름 바꾸기", "이 세션의 이름 바꾸기", labels) { head.act("rename") } }
             if head.acts.contains("diff") { act("plus.forwardslash.minus", "바뀐 내용", "이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요", labels) { head.act("diff") } }

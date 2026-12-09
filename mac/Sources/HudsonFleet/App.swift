@@ -81,6 +81,8 @@ struct Root: View {
         .onAppear {
             wb.store = store
             store.visibleSessions = { [weak wb] in wb?.visibleSessionIds ?? [] }
+            // 알림을 누르면 그 화면으로 (세션 알림은 그 세션 탭)
+            Notifier.shared.open = { [weak wb] t in wb?.open(t) }
             wb.applyTheme()
             installKeys(wb)
             store.connect()

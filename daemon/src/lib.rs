@@ -37,6 +37,7 @@ use tokio::{
 
 mod ext;
 mod github;
+mod notes;
 mod helper;
 pub mod hook;
 mod remote;
@@ -128,8 +129,10 @@ struct AppState {
     /// 앱 업데이트 (설정 → 업데이트)
     update: Arc<update::Updater>,
     watcher: std::sync::Mutex<Watcher>,
-    /// 세션이 입력을 기다리거나 끝났을 때 알림
+    /// 세션이 입력을 기다리거나 끝났을 때 알림 (앱이 가져가지 않을 때 쓰는 osascript)
     on_session: Option<ApprovalHook>,
+    /// 알림 우체통: 네이티브 앱이 가져가 앱 이름으로 띄운다 (누르면 그 화면으로)
+    notes: Arc<notes::Notes>,
     /// [MCP 연결]: 작업 기록 도구를 Claude Code 에 등록
     mcp_link: mcp_link::McpLink,
     /// [도우미 알림]: Claude Code 훅으로 말할 때마다 연결된 도우미를 알림
@@ -137,6 +140,22 @@ struct AppState {
 }
 
 type S = State<Arc<AppState>>;
+
+impl AppState {
+    /// 알림 하나: 네이티브 앱이 가져가면 앱이 띄우고(누르면 target 으로), 아니면 osascript 로
+    fn notify(&self, title: &str, body: &str, target: Option<&str>) {
+        if !self.notes.push(title, body, target)
+            && let Some(h) = &self.on_session
+        {
+            h(title, body);
+        }
+    }
+}
+
+/// 네이티브 앱이 알림을 가져간다 `?after=<번호>` → `{last, notes: [{id, title, body, target, at}]}`
+async fn notes_take(State(st): S, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    Json(st.notes.take(q.get("after").and_then(|a| a.parse().ok())))
+}
 
 /// 이 앱을 띄운 Claude Code 세션의 표시(SESSION_VARS)를 이 프로세스에서 지운다.
 /// Claude Code 세션이 설치 스크립트로 앱을 다시 켜면 앱이 그 세션의 환경을 물려받는데, 그대로 두면 앱이 띄우는 프로그램
@@ -240,6 +259,17 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     db.recover().map_err(|e| format!("실행 기록 DB 를 정리하지 못했습니다: {e}"))?;
     let runner = Arc::new(Runner::new(db.clone(), cfg.data_dir.clone()));
     let on_session = hooks.on_session.clone();
+    // 승인 필요 알림도 우체통으로: 앱이 가져가면 앱이 띄우고(누르면 현황), 아니면 원래 알림으로
+    let notes = Arc::new(notes::Notes::default());
+    let mut hooks = hooks;
+    if let Some(orig) = hooks.on_approval.take() {
+        let n = notes.clone();
+        hooks.on_approval = Some(Arc::new(move |t: &str, b: &str| {
+            if !n.push(t, b, Some("#live")) {
+                orig(t, b);
+            }
+        }));
+    }
     // 꺼질 때 확인 대기로 남은 맡긴 일이 있으면 처음부터 배지에 보인다
     if let Some(h) = &hooks.on_waiting_count {
         h(db.waiting_count());
@@ -289,6 +319,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         update,
         watcher,
         on_session,
+        notes,
         mcp_link,
         hook_link,
     });
@@ -407,11 +438,7 @@ impl Server {
             loop {
                 let st = watch_state.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let notify = |title: &str, body: &str| {
-                        if let Some(h) = &st.on_session {
-                            h(title, body);
-                        }
-                    };
+                    let notify = |title: &str, body: &str, sid: &str| st.notify(title, body, Some(&format!("#session-{sid}")));
                     st.watcher.lock().unwrap_or_else(|e| e.into_inner()).tick(&st.live, &st.db, &notify);
                     // 앱 터미널 Codex 가 쓰는 대화와 그 이름을 읽어 둔다 (목록 제목·다시 켤 때 이어 열 대화)
                     refresh_codex(&st);
@@ -495,6 +522,7 @@ impl Server {
             .route("/api/extensions/skill", get(extensions_skill))
             .route("/api/extensions/action", post(extensions_action))
             .route("/api/github", get(github_view))
+            .route("/api/notes", get(notes_take))
             .route("/api/github/issue-task", post(github_issue_task))
             .route("/api/github/login", get(github_login_status).post(github_login_start))
             .route("/api/github/login/cancel", post(github_login_cancel))
@@ -1033,11 +1061,7 @@ fn schedule_tick(st: &AppState) {
     let now = fleet_core::now();
     let (jobs, _) = job::load_all(&st.jobs_dir);
     let (flows, _) = flow::load_all(&st.jobs_dir, &jobs);
-    let notify = |title: &str, body: &str| {
-        if let Some(h) = &st.on_session {
-            h(title, body);
-        }
-    };
+    let notify = |title: &str, body: &str| st.notify(title, body, Some("#flows"));
     let mut items: Vec<(String, String, String)> = Vec::new();
     for j in &jobs {
         if let Some(s) = &j.schedule {

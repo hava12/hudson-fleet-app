@@ -3150,6 +3150,7 @@ ${parts.join('\n')}
           hostAct('stop', '세션을 닫았어요')
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
+        d.live && !app && !termId && x.movable ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'move-in', title: '밖의 터미널에서 도는 이 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열어요', onclick: () => moveSession({ ...x, group: d.group }) }, '앱으로 옮기기') : null,
         d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'sess-close', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId && !HEAD ? lookCtl() : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-close', onclick: async () => {

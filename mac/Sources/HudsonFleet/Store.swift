@@ -143,6 +143,8 @@ final class Store: ObservableObject {
             let label = n > 0 ? "\(n)" : nil
             if NSApp.dockTile.badgeLabel != label { NSApp.dockTile.badgeLabel = label }
         }
+        // 알림: 서버의 알림을 앱 이름으로 띄운다 (시험 때는 알림 권한을 묻지 않게 빼 둔다)
+        if ProcessInfo.processInfo.environment["HF_PREFS"] == nil || ProcessInfo.processInfo.environment["HF_NOTES"] != nil { await Notifier.shared.poll() }
         // 업데이트: 이 앱이 띄운 서버가 새 앱을 받아 놓고 restarting 이 되면 이 앱이 꺼진다 (도우미가 바꿔 끼우고 다시 켬)
         if s.owns, let u = try? await s.get("/api/update", as: UpdateState.self, timeout: 5), u.phase == "restarting" {
             NSApp.terminate(nil)

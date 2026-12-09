@@ -15,6 +15,14 @@ import WebKit
     @Published var height: CGFloat = 0
     @Published var cover = false
     @Published var toast: String?
+    /// 앱이 직접 알림 글을 잠깐 띄운다 (머리줄 아래)
+    func flash(_ t: String) {
+        toast = t
+        toastClear?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.toast = nil }
+        toastClear = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: w)
+    }
     // 한 줄 머리줄에 쓰는 것: 고친 파일 수·안 본 수, 도우미 연결 수, 진행 중인 부탁 수, 머리줄에 있는 단추
     @Published var files = 0
     @Published var unseen = 0

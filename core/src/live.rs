@@ -818,8 +818,8 @@ impl Watcher {
         Self { prev, shown: HashMap::new(), pids: HashMap::new(), primed: false }
     }
 
-    /// 한 번 확인한다. notify(제목, 내용) 은 입력 대기로 바뀌거나 끝난 세션을 알릴 때 불린다.
-    pub fn tick(&mut self, live: &Live, db: &Db, notify: &dyn Fn(&str, &str)) {
+    /// 한 번 확인한다. notify(제목, 내용, 세션 id) 는 입력 대기로 바뀌거나 끝난 세션을 알릴 때 불린다.
+    pub fn tick(&mut self, live: &Live, db: &Db, notify: &dyn Fn(&str, &str, &str)) {
         let g = live.graph(db);
         let home_dir = home().to_string_lossy().into_owned();
         let sessions: Vec<&Value> = g["nodes"].as_array().map(|a| a.iter().filter(|n| n["type"] == "session").collect()).unwrap_or_default();
@@ -838,9 +838,9 @@ impl Watcher {
                 let name = p["title"].as_str().filter(|t| !t.is_empty()).or_else(|| p["label"].as_str()).unwrap_or("세션");
                 let cwd = p["cwd"].as_str().unwrap_or("").replacen(&home_dir, "~", 1);
                 match shown.get(sid) {
-                    None => notify(&format!("{name} 끝났습니다"), &cwd),
+                    None => notify(&format!("{name} 끝났습니다"), &cwd, sid),
                     Some(n) if group(n["status"].as_str().unwrap_or("")) == "wait" && group(p["status"].as_str().unwrap_or("")) != "wait" => {
-                        notify(&format!("{name} 입력을 기다립니다"), &cwd)
+                        notify(&format!("{name} 입력을 기다립니다"), &cwd, sid)
                     }
                     _ => {}
                 }
