@@ -136,6 +136,26 @@ struct Root: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait + Double(i) * 1.5) { wb.runJS(js) }
             }
         }
+        // HF_KEYS="글자": 그 글자들을 키보드처럼 창에 보내고 엔터 (창 → 초점을 가진 칸. 터미널이 초점을 못 가지면 가지 않는다)
+        // HF_KEYS_AT="초;초": 보낼 때 (기본 HF_CLICK_WAIT 한 번). 글자 안의 # 은 몇 번째인지로 바뀐다
+        if let text = env["HF_KEYS"] {
+            let base = Double(env["HF_CLICK_WAIT"] ?? "") ?? 5
+            let ats = (env["HF_KEYS_AT"] ?? "").split(separator: ";").compactMap { Double($0) }
+            for (n, at) in (ats.isEmpty ? [base] : ats).enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + at) {
+                    guard let w = NSApp.windows.first(where: { $0.isVisible }) else { return }
+                    FileHandle.standardError.write("HF_KEYS \(n): firstResponder=\(w.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")\n".data(using: .utf8)!)
+                    let keys = Array(text.replacingOccurrences(of: "#", with: "\(n)")).map { (String($0), UInt16(0)) } + [("\r", UInt16(36))]
+                    for (i, k) in keys.enumerated() {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.03) {
+                            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                                if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, characters: k.0, charactersIgnoringModifiers: k.0, isARepeat: false, keyCode: k.1) { w.sendEvent(e) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // HF_KEY="13:ㅈ;…": ⌘+그 키(키 자리:글자)를 앱에 보낸다 (한글 입력 상태 흉내)
         if let keys = env["HF_KEY"] {
             let wait = Double(env["HF_CLICK_WAIT"] ?? "") ?? 5

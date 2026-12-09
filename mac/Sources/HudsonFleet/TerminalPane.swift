@@ -83,22 +83,43 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     func setVisible(_ on: Bool)
 }
 
-/// 터미널 하나와 그 웹소켓 (탭이 살아 있는 동안 붙들어 둔다)
+extension TermSurface {
+    /// 창에 초점을 가진 칸이 없을 때만 초점을 가져온다 (크기는 건드리지 않는다: 쉬고 있는 다른 Mac 이 크기를 뺏지 않게)
+    func takeKeysIfOrphaned() {
+        guard let w = view.window, w.firstResponder === w || w.firstResponder == nil else { return }
+        w.makeFirstResponder(view)
+    }
+}
+
+/// 터미널 하나와 그 웹소켓 (탭이 살아 있는 동안 붙들어 둔다).
+/// 연결이 끊기면(네트워크가 바뀜·앱 서버가 다시 켜짐·다른 Mac 으로 가는 길이 끊김) 스스로 다시 잇고 지난 출력부터 다시 그린다
 @MainActor final class TermLink: ObservableObject, TermSurface {
     let termId: String
     let session: InMemoryTerminalSession
     let view: TermView
     let controller: TerminalController
     let links = TermLinks()
+    /// 다시 잇기를 그만둠 (프로세스가 끝났거나 2분 넘게 못 이음) → "다시 잇기" 단추
     @Published var ended = false
+    /// 끊겨서 다시 잇는 중
+    @Published var retrying = false
     var onFocus: (() -> Void)? { didSet { view.focusHook = onFocus } }
     private var socket: URLSessionWebSocketTask?
     private var replaying = false
     private var lastSize: (UInt16, UInt16)?
     /// 서버(그 PTY)에 마지막으로 보낸 크기 · 모아 보내기 대기
     private var sentSize: (UInt16, UInt16)?
+    /// 지금 PTY 크기 (다른 화면 — 다른 Mac 의 같은 세션 — 이 바꾸면 서버가 알려 준다)
+    private var ptySize: (UInt16, UInt16)?
     private var pendingSize: DispatchWorkItem?
     private var typed = false
+    private var exited = false
+    private var closed = false
+    /// 한 번이라도 붙었는지 (다시 이을 때 화면을 지우고 지난 출력부터 그린다)
+    private var everLive = false
+    private var dropAt: Date?
+    private var tries = 0
+    private var pinger: Timer?
 
     /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
     let device: String?
@@ -119,7 +140,7 @@ func termConfig(light: Bool) -> TerminalConfiguration {
         view.delegate = links
         view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
         view.autoresizingMask = [.width, .height]
-        sendRef = { [weak self] s in self?.sendJSON(["t": "i", "d": s]) }
+        sendRef = { [weak self] s in self?.typedInput(s) }
         // 크기 바뀜은 잠깐(0.15초) 모았다가 진짜로 달라졌을 때만 한 번 보낸다.
         // (자주 보내면 Claude Code 가 그때마다 화면을 다시 그려 윗줄이 겹치거나 밀린다)
         sizeRef = { [weak self] c, r in
@@ -136,25 +157,35 @@ func termConfig(light: Bool) -> TerminalConfiguration {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
         }
         connect()
+        // 소리 없이 끊긴 연결을 알아채려고 20초마다 핑 (15초 안에 답이 없으면 다시 잇는다)
+        pinger = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] t in
+            DispatchQueue.main.async {
+                guard let self else { t.invalidate(); return }
+                self.ping()
+            }
+        }
     }
 
     func connect() {
+        guard !closed else { return }
         var req = URLRequest(url: Server.shared.termSocketURL(termId, device: device))
         req.setValue(Server.shared.originFor(device), forHTTPHeaderField: "Origin")
         let ws = URLSession.shared.webSocketTask(with: req)
         socket = ws
+        replaying = false
         ws.resume()
-        receive()
-        if let (c, r) = lastSize { sentSize = (c, r); sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
+        receive(ws)
+        if let (c, r) = lastSize { sentSize = (c, r); ptySize = (c, r); sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
     }
 
-    private func receive() {
-        socket?.receive { [weak self] result in
+    private func receive(_ ws: URLSessionWebSocketTask) {
+        ws.receive { [weak self] result in
             DispatchQueue.main.async {
-                guard let self else { return }
+                // 다시 이은 뒤에 예전 연결에서 늦게 온 것은 버린다
+                guard let self, ws === self.socket else { return }
                 switch result {
                 case .failure:
-                    self.ended = true
+                    self.dropped()
                 case .success(let msg):
                     switch msg {
                     case .data(let d):
@@ -162,18 +193,87 @@ func termConfig(light: Bool) -> TerminalConfiguration {
                     case .string(let s):
                         if let v = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any], let t = v["t"] as? String {
                             switch t {
-                            case "replay": self.replaying = true
-                            case "live": self.replaying = false; self.fit(); self.testType()
-                            case "exit", "gone": self.ended = true
+                            // 처음 오는 것은 지금 PTY 크기 (붙었다는 뜻)
+                            case "size":
+                                if let c = v["c"] as? Int, let r = v["r"] as? Int, c > 0, r > 0 { self.ptySize = (UInt16(c), UInt16(r)) }
+                                self.connected()
+                            case "replay":
+                                // 다시 이었으면 화면을 지우고 지난 출력부터 다시 그린다 (겹쳐 그려지지 않게)
+                                if self.everLive { self.session.receiveReplay(Data("\u{1b}c".utf8)) }
+                                self.replaying = true
+                            case "live": self.replaying = false; self.connected(); self.fit(); self.testType()
+                            case "exit": self.exited = true; self.retrying = false; self.ended = true
+                            case "gone":
+                                if self.exited { self.ended = true } else { self.dropped() }
+                                return
                             default: break
                             }
                         }
                     @unknown default: break
                     }
-                    self.receive()
+                    self.receive(ws)
                 }
             }
         }
+    }
+
+    private func connected() {
+        everLive = true
+        tries = 0
+        dropAt = nil
+        if retrying { retrying = false }
+        if ended && !exited { ended = false }
+    }
+
+    /// 끊김: 잠깐 뒤 다시 잇는다 (1·2·4·8초, 그 뒤 10초마다). 2분 넘게 못 이으면 그만두고 "다시 잇기" 단추를 보인다
+    private func dropped() {
+        guard !closed, !exited else { return }
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        let start = dropAt ?? Date()
+        dropAt = start
+        if Date().timeIntervalSince(start) > 120 {
+            retrying = false
+            ended = true
+            return
+        }
+        retrying = true
+        let wait = min(pow(2, Double(tries)), 10)
+        tries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self, !self.closed, self.socket == nil else { return }
+            self.connect()
+        }
+    }
+
+    private final class Flag { var on = false }
+    private func ping() {
+        guard let ws = socket, !closed else { return }
+        let answered = Flag()
+        ws.sendPing { [weak self] err in
+            DispatchQueue.main.async {
+                answered.on = true
+                guard err != nil, let self, ws === self.socket else { return }
+                self.dropped()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard !answered.on, let self, ws === self.socket else { return }
+            self.dropped()
+        }
+    }
+
+    /// 키 입력. 입력하는 화면이 크기를 갖는다: 다른 화면(다른 Mac 의 같은 세션)이 PTY 크기를 바꿔 놨으면 이 칸 크기로 먼저 돌려놓는다
+    private func typedInput(_ s: String) {
+        claimSize()
+        sendJSON(["t": "i", "d": s])
+    }
+
+    private func claimSize() {
+        guard let my = lastSize, let p = ptySize, p != my else { return }
+        sentSize = my
+        ptySize = my
+        sendJSON(["t": "r", "c": Int(my.0), "r": Int(my.1)])
     }
 
     private func sendJSON(_ v: [String: Any]) {
@@ -199,9 +299,25 @@ func termConfig(light: Bool) -> TerminalConfiguration {
 
     func setLight(_ light: Bool) { _ = controller.setTerminalConfiguration(termConfig(light: light)) }
     func fit() { view.fitToSize() }
-    func focus() { view.window?.makeFirstResponder(view) }
+    /// 초점: 이 칸이 키 입력을 받는다 (창에 아직 안 붙었으면 잠깐 뒤 다시) · 이 칸 크기로
+    func focus() { focusTry(0) }
+    private func focusTry(_ n: Int) {
+        claimSize()
+        guard let w = view.window else {
+            if n < 10 { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.focusTry(n + 1) } }
+            return
+        }
+        if w.firstResponder !== view { w.makeFirstResponder(view) }
+    }
     func setVisible(_ on: Bool) { view.setSurfaceVisible(on) }
-    func close() { socket?.cancel(with: .goingAway, reason: nil); socket = nil; view.setSurfaceVisible(false) }
+    func close() {
+        closed = true
+        pinger?.invalidate()
+        pinger = nil
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        view.setSurfaceVisible(false)
+    }
 }
 
 /// SwiftUI 칸에 터미널 뷰를 그대로 (칸 크기를 따라 늘고 준다)
@@ -242,6 +358,9 @@ struct TerminalPane<L: TermSurface>: NSViewRepresentable {
         c.focused = visible && focus
         if becameVisible || becameFocused {
             DispatchQueue.main.async { if becameVisible { link.fit() }; if focus { link.focus() } }
+        } else if visible && focus {
+            // 초점이 아무 데도 없으면(창 자신 — 잡고 있던 칸이 사라짐 등) 이 터미널이 다시 받는다. 입력칸 등 다른 곳에 있으면 그대로
+            DispatchQueue.main.async { link.takeKeysIfOrphaned() }
         }
     }
 }

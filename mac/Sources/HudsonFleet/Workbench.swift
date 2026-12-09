@@ -366,9 +366,11 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func focusTab(_ id: String) { if let gi = group(of: id), gi != focused { focused = gi; save() } }
 
     func termLink(_ sid: String, term: String) -> TermLink {
-        if let t = terms[sid], t.termId == term { return t }
+        // 같은 터미널·같은 Mac 이면 그대로 (세션 목록을 늦게 읽어 처음에 어느 Mac 인지 몰랐으면 새로 잇는다)
+        let dev = store?.session(sid)?.device
+        if let t = terms[sid], t.termId == term, t.device == dev { return t }
         terms[sid]?.close()
-        let t = TermLink(termId: term, light: isLight, device: store?.session(sid)?.device)
+        let t = TermLink(termId: term, light: isLight, device: dev)
         t.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         terms[sid] = t
         return t
@@ -1164,6 +1166,17 @@ struct TermBanner: View {
                 Button("다시 잇기", action: retry)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .padding(10)
+        } else if link.retrying {
+            // 네트워크가 바뀌었거나 앱 서버가 다시 켜지는 중: 스스로 다시 잇는다 (그동안 친 글자는 가지 않는다)
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("연결이 끊겨 다시 잇는 중이에요")
+                Button("지금 다시", action: retry)
+            }
+            .font(.system(size: 12.5))
+            .padding(.horizontal, 12).padding(.vertical, 7)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
             .padding(10)
         }

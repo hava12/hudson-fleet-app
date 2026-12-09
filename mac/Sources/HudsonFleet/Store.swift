@@ -105,11 +105,13 @@ final class Store: ObservableObject {
     @Published var peers: [PeerInfo] = []
     @Published var remote: [String: [Session]] = [:]
     @Published var remoteProjects: [String: [Project]] = [:]
+    /// 그 Mac 에 마지막으로 닿은 때 (없으면 닿지 않는 Mac)
     private var peerOK: [String: Double] = [:]
-    private var tick = 0
     @Published var presets: [Preset] = []
     @Published var serverOn = false
     private var loop: Task<Void, Never>?
+    /// 다른 Mac 읽기는 따로 돈다 (중계가 느려도 이 Mac 의 목록·기다리는 일이 늦어지지 않게)
+    private var remoteLoop: Task<Void, Never>?
     /// 서버가 몇 번 이어서 안 보였나 (붙어 있던 서버가 꺼지면 이 앱이 서버를 다시 띄운다)
     private var missed = 0
     private var reviving = false
@@ -135,6 +137,20 @@ final class Store: ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
+        // 다른 Mac: 닿는 Mac 은 4초마다, 20초마다 Mac 목록과 닿지 않던 Mac·그 Mac 의 프로젝트까지
+        remoteLoop?.cancel()
+        remoteLoop = Task { [weak self] in
+            var n = 0
+            while !Task.isCancelled {
+                guard let self else { return }
+                let full = n % 5 == 0
+                if full { await self.loadPeers() }
+                await self.loadRemote(full: full)
+                if full { await self.loadRemoteProjects() }
+                n += 1
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+            }
+        }
     }
 
     func fast() async {
@@ -154,9 +170,6 @@ final class Store: ObservableObject {
             }
         }
         if NSApp.isActive { markSeen(visibleSessions()) }
-        // 다른 Mac 의 세션: 닿는 Mac 만 4초마다 (닿지 않던 Mac 은 slow 에서 다시 시도)
-        tick += 1
-        if tick % 2 == 0 { await loadRemote(full: false) }
         if let data = try? await s.raw("/api/waiting"), let w = try? JSONDecoder().decode(Waiting.self, from: data) {
             rawWaiting = w.sessions ?? []
             // 시험: HF_FAKE_WAIT="sid:제목" 이면 일을 마친 세션 하나를 더한다
@@ -182,20 +195,21 @@ final class Store: ObservableObject {
         let s = Server.shared
         if let st = try? await s.get("/api/status", as: Status.self) { version = st.version ?? "" }
         if let p = try? await s.get("/api/projects", as: [Project].self) { projects = p }
-        await loadPeers()
-        await loadRemote(full: true)
-        for p in peers where peerOK[p.id] != nil {
-            if let list = try? await s.get("/api/projects", as: [Project].self, timeout: 10, device: p.id) {
-                let tagged = list.map { x -> Project in var y = x; y.device = p.id; return y }
-                if remoteProjects[p.id] != tagged { remoteProjects[p.id] = tagged }
-            }
-        }
         await loadPresets()
         if let u = try? await s.get("/api/usage", as: Usage.self, timeout: 30) { usage = u }
     }
 
     func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } ?? remote.values.lazy.compactMap { $0.first { $0.sid == sid } }.first }
     func peerName(_ id: String?) -> String { id.flatMap { i in peers.first { $0.id == i }?.name } ?? "다른 Mac" }
+
+    func loadRemoteProjects() async {
+        for p in peers where peerOK[p.id] != nil {
+            if let list = try? await Server.shared.get("/api/projects", as: [Project].self, timeout: 10, device: p.id) {
+                let tagged = list.map { x -> Project in var y = x; y.device = p.id; return y }
+                if remoteProjects[p.id] != tagged { remoteProjects[p.id] = tagged }
+            }
+        }
+    }
 
     /// 다른 Mac 의 세션 (full 이면 닿지 않던 Mac 도 다시 시도 — 그때 터널이 열린다)
     func loadRemote(full: Bool) async {
@@ -210,7 +224,9 @@ final class Store: ObservableObject {
                     remoteWaiting[p.id] = (w.sessions ?? []).map { var y = $0; y.device = p.id; return y }
                     remoteOthers[p.id] = Self.otherItems(data).map { WaitItem(id: "\(p.id):\($0.id)", title: $0.title, sub: $0.sub, hash: tagDevice($0.hash, p.id), device: p.id) }
                 }
-            } else {
+            } else if Date().timeIntervalSince1970 - (peerOK[p.id] ?? 0) > 45 {
+                // 45초 넘게 닿지 않으면 목록에서 뺀다. 그보다 짧게 안 닿은 것(공용 와이파이·중계가 잠깐 느림)은
+                // 목록을 그대로 두고 계속 시도한다 (열어 둔 그 Mac 의 세션 탭이 "찾는 중"으로 바뀌지 않게)
                 peerOK[p.id] = nil
                 if remote[p.id] != nil { remote[p.id] = nil; remoteProjects[p.id] = nil }
                 remoteWaiting[p.id] = nil; remoteOthers[p.id] = nil

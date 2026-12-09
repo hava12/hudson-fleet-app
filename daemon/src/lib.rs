@@ -2919,15 +2919,28 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
         let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
         return;
     };
+    // 그 기기로 가는 길이 소리 없이 끊기면(네트워크가 바뀜) 읽기가 한참 멈춘다: 10초마다 핑을 보내고
+    // 35초 넘게 아무것도(퐁 포함) 오지 않으면 끊긴 것으로 보고 화면에 알린다 (화면이 다시 잇는다)
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    tick.tick().await;
+    let mut seen = std::time::Instant::now();
     loop {
         tokio::select! {
+            _ = tick.tick() => {
+                if seen.elapsed() > std::time::Duration::from_secs(35) || futures_util::SinkExt::send(&mut up, T::Ping(Default::default())).await.is_err() {
+                    let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+                    break;
+                }
+            }
             m = up.next() => match m {
                 Some(Ok(T::Binary(b))) => {
+                    seen = std::time::Instant::now();
                     if socket.send(M::Binary(b.to_vec().into())).await.is_err() {
                         break;
                     }
                 }
                 Some(Ok(T::Text(t))) => {
+                    seen = std::time::Instant::now();
                     if socket.send(M::Text(t.as_str().to_owned().into())).await.is_err() {
                         break;
                     }
@@ -2936,7 +2949,8 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
                     let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
                     break;
                 }
-                _ => {}
+                // 퐁·핑도 살아 있다는 표시
+                Some(Ok(_)) => seen = std::time::Instant::now(),
             },
             // 화면의 키 입력·크기를 그 기기로
             m = socket.recv() => match m {
