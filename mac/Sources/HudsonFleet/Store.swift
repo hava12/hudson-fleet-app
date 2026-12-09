@@ -41,11 +41,13 @@ struct WaitSession: Decodable, Identifiable, Hashable {
     let since: Double?
     let menu: WaitMenu?
     let helper: Bool?
+    /// 다른 Mac 의 세션이면 그 기기 id
+    var device: String? = nil
     var id: String { sid }
 }
 struct Waiting: Decodable { let sessions: [WaitSession]? }
 /// 세션 말고 기다리는 일: 워크플로우 승인 · 맡긴 일 확인 · 예약·연계 실행 실패 (누르면 그 화면을 연다)
-struct WaitItem: Identifiable, Hashable { let id: String; let title: String; let sub: String; let hash: String }
+struct WaitItem: Identifiable, Hashable { let id: String; let title: String; let sub: String; let hash: String; var device: String? = nil }
 
 struct Limit: Decodable, Hashable { let label: String; let used: Double; let resets: String?; let resets_at: Double? }
 struct AgentUsage: Decodable, Hashable { let limits: [Limit]?; let plan: String? }
@@ -90,6 +92,10 @@ final class Store: ObservableObject {
     private var seen: [String: Double] = (pref("hf.seen") as? [String: Double]) ?? [:]
     private var lastSeenSave = 0.0
     private var rawWaiting: [WaitSession] = []
+    /// 다른 Mac 의 기다리는 일 (그 Mac 이 닿을 때 4초마다)
+    private var remoteWaiting: [String: [WaitSession]] = [:]
+    private var remoteOthers: [String: [WaitItem]] = [:]
+    private var localOthers: [WaitItem] = []
     /// 지금 보이는 세션 탭들 (앱이 앞에 있을 때 본 것으로 친다)
     var visibleSessions: () -> [String] = { [] }
     @Published var usage: Usage?
@@ -156,8 +162,8 @@ final class Store: ObservableObject {
             // 시험: HF_FAKE_WAIT="sid:제목" 이면 일을 마친 세션 하나를 더한다
             if let f = ProcessInfo.processInfo.environment["HF_FAKE_WAIT"], let fake = try? JSONDecoder().decode(WaitSession.self, from: Data("{\"sid\":\"\(f.split(separator: ":")[0])\",\"title\":\"\(f.split(separator: ":").dropFirst().joined())\",\"group\":\"idle\",\"since\":\(Date().timeIntervalSince1970 - 60)}".utf8)) { rawWaiting.append(fake) }
             refilter()
-            let others = Self.otherItems(data)
-            if others != waitOthers { waitOthers = others }
+            localOthers = Self.otherItems(data)
+            mergeOthers()
             let list = waiting
             // Dock 아이콘: 답을 기다리는 세션 수
             let n = list.filter { $0.group == "wait" }.count
@@ -199,10 +205,17 @@ final class Store: ObservableObject {
                 let tagged = list.map { x -> Session in var y = x; y.device = p.id; return y }
                 if remote[p.id] != tagged { remote[p.id] = tagged }
                 peerOK[p.id] = Date().timeIntervalSince1970
+                // 그 Mac 의 기다리는 일 (답을 기다림·일을 마침·승인·맡긴 일 확인·실행 실패)
+                if let data = try? await Server.shared.raw("/api/waiting", timeout: 10, device: p.id), let w = try? JSONDecoder().decode(Waiting.self, from: data) {
+                    remoteWaiting[p.id] = (w.sessions ?? []).map { var y = $0; y.device = p.id; return y }
+                    remoteOthers[p.id] = Self.otherItems(data).map { WaitItem(id: "\(p.id):\($0.id)", title: $0.title, sub: $0.sub, hash: tagDevice($0.hash, p.id), device: p.id) }
+                }
             } else {
                 peerOK[p.id] = nil
                 if remote[p.id] != nil { remote[p.id] = nil; remoteProjects[p.id] = nil }
+                remoteWaiting[p.id] = nil; remoteOthers[p.id] = nil
             }
+            refilter(); mergeOthers()
         }
     }
     func loadPeers() async {
@@ -239,9 +252,14 @@ final class Store: ObservableObject {
     }
 
     /// 기다리는 세션: 답을 기다리면 늘, 일을 마쳤으면 그 뒤로 이 앱에서 아직 안 봤을 때만 (12시간 안)
+    private func mergeOthers() {
+        let all = localOthers + peers.flatMap { remoteOthers[$0.id] ?? [] }
+        if all != waitOthers { waitOthers = all }
+    }
+
     private func refilter() {
         let now = Date().timeIntervalSince1970
-        let list = rawWaiting
+        let list = (rawWaiting + peers.flatMap { remoteWaiting[$0.id] ?? [] })
             .filter { $0.group == "wait" || ($0.group == "idle" && !($0.helper ?? false) && session($0.sid)?.helper_of == nil && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
             .sorted { ($0.group == "wait" ? 0 : 1, -($0.since ?? 0)) < ($1.group == "wait" ? 0 : 1, -($1.since ?? 0)) }
         if list != waiting { waiting = list }

@@ -95,6 +95,9 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     private var socket: URLSessionWebSocketTask?
     private var replaying = false
     private var lastSize: (UInt16, UInt16)?
+    /// 서버(그 PTY)에 마지막으로 보낸 크기 · 모아 보내기 대기
+    private var sentSize: (UInt16, UInt16)?
+    private var pendingSize: DispatchWorkItem?
     private var typed = false
 
     /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
@@ -117,7 +120,21 @@ func termConfig(light: Bool) -> TerminalConfiguration {
         view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
         view.autoresizingMask = [.width, .height]
         sendRef = { [weak self] s in self?.sendJSON(["t": "i", "d": s]) }
-        sizeRef = { [weak self] c, r in self?.lastSize = (c, r); self?.sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
+        // 크기 바뀜은 잠깐(0.15초) 모았다가 진짜로 달라졌을 때만 한 번 보낸다.
+        // (자주 보내면 Claude Code 가 그때마다 화면을 다시 그려 윗줄이 겹치거나 밀린다)
+        sizeRef = { [weak self] c, r in
+            guard let self else { return }
+            self.lastSize = (c, r)
+            self.pendingSize?.cancel()
+            let w = DispatchWorkItem { [weak self] in
+                guard let self, let (c, r) = self.lastSize else { return }
+                if let s = self.sentSize, s == (c, r) { return }
+                self.sentSize = (c, r)
+                self.sendJSON(["t": "r", "c": Int(c), "r": Int(r)])
+            }
+            self.pendingSize = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
+        }
         connect()
     }
 
@@ -128,7 +145,7 @@ func termConfig(light: Bool) -> TerminalConfiguration {
         socket = ws
         ws.resume()
         receive()
-        if let (c, r) = lastSize { sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
+        if let (c, r) = lastSize { sentSize = (c, r); sendJSON(["t": "r", "c": Int(c), "r": Int(r)]) }
     }
 
     private func receive() {
@@ -195,6 +212,10 @@ struct TerminalPane<L: TermSurface>: NSViewRepresentable {
     /// 초점 칸의 고른 탭이라 키 입력을 받음
     var focus: Bool
 
+    /// 보이기 시작했는지 알려고 (그때만 크기를 맞춘다)
+    final class Coordinator { var shown = false; var focused = false }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> NSView {
         let box = NSView(frame: .zero)
         link.view.frame = box.bounds
@@ -211,6 +232,16 @@ struct TerminalPane<L: TermSurface>: NSViewRepresentable {
             box.addSubview(link.view)
         }
         link.setVisible(visible)
-        if visible { DispatchQueue.main.async { link.fit(); if focus { link.focus() } } }
+        // 크기 맞추기·초점은 보이기 시작할 때(또는 초점을 막 받을 때)만.
+        // 예전에는 화면이 다시 그려질 때마다(목록이 바뀌기만 해도) 맞춰서 크기가 흔들리고 Claude Code 화면이 조금씩 깨졌다.
+        // 칸 크기가 바뀌는 것은 뷰가 스스로 따라간다 (autoresizing)
+        let c = context.coordinator
+        let becameVisible = visible && !c.shown
+        let becameFocused = visible && focus && !c.focused
+        c.shown = visible
+        c.focused = visible && focus
+        if becameVisible || becameFocused {
+            DispatchQueue.main.async { if becameVisible { link.fit() }; if focus { link.focus() } }
+        }
     }
 }

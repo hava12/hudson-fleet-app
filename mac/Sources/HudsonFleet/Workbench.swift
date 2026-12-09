@@ -1325,6 +1325,8 @@ struct BottomPanel: View {
                                 HStack(spacing: 8) {
                                     Circle().fill(Color.hfOrange).frame(width: 8, height: 8)
                                     Text(it.title).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                                    Spacer(minLength: 0)
+                                    if let d = it.device { panelRemoteChip(store.peerName(d)) }
                                 }
                                 Text(it.sub).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                             }
@@ -1345,6 +1347,8 @@ struct BottomPanel: View {
                 HStack(spacing: 8) {
                     Circle().fill(w.menu != nil || w.group == "wait" ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
                     Text(w.menu != nil ? (w.menu?.question ?? "허락·답을 기다려요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                    Spacer(minLength: 0)
+                    if let d = w.device { panelRemoteChip(store.peerName(d)) }
                 }
                 Text(w.title ?? String(w.sid.prefix(8))).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -1359,10 +1363,22 @@ struct BottomPanel: View {
     func answer(_ w: WaitSession, _ m: WaitMenu, _ i: Int) {
         wb.answering = w.sid
         Task {
-            _ = try? await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": i + 1])
+            _ = try? await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": i + 1], device: w.device)
             wb.answering = nil
             await store.fast()
+            if w.device != nil { await store.loadRemote(full: false) }
         }
+    }
+
+    /// 다른 Mac 의 것이라는 표
+    func panelRemoteChip(_ name: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "network").font(.system(size: 9, weight: .semibold))
+            Text(name).font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+        }
+        .padding(.horizontal, 5).padding(.vertical, 1)
+        .background(Color.accentColor.opacity(0.14), in: Capsule())
+        .foregroundStyle(Color.accentColor)
     }
 }
 
