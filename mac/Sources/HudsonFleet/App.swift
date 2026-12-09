@@ -160,10 +160,15 @@ struct Root: View {
         if let path = env["HF_SNAPSHOT"] {
             let wait = Double(env["HF_SNAPSHOT_WAIT"] ?? "") ?? 6
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
-                if let w = NSApp.windows.first(where: { $0.isVisible }), let v = w.contentView {
+                if let w = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil }), let v = w.contentView {
                     if let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
                         v.cacheDisplay(in: v.bounds, to: rep)
                         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+                    }
+                    // HF_SNAPSHOT_SHEET=<png>: 떠 있는 창(시트)도 찍는다 (묻는 창·편집 창 확인용)
+                    if let sp = env["HF_SNAPSHOT_SHEET"], let sv = w.attachedSheet?.contentView, let rep = sv.bitmapImageRepForCachingDisplay(in: sv.bounds) {
+                        sv.cacheDisplay(in: sv.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: sp))
                     }
                 }
                 NSApp.terminate(nil)

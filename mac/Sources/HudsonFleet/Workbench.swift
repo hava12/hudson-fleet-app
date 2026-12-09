@@ -949,6 +949,13 @@ struct TabGroup: View {
             } else if h == "#flows" || h == "#jobs", ProcessInfo.processInfo.environment["HF_WEB_FLOWS"] == nil {
                 // Workflows 목록도 네이티브 (편집기·자세히·실행 보기는 웹 탭)
                 WorkflowsView(hash: h)
+            } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
+                // 프리셋도 네이티브 (주소의 동작 #presets-new·sub·edit·run 도)
+                PresetsView(hash: h)
+            } else if h == "#extensions", ProcessInfo.processInfo.environment["HF_WEB_EXT"] == nil {
+                ExtensionsView()
+            } else if h == "#github", ProcessInfo.processInfo.environment["HF_WEB_GH"] == nil {
+                GitHubView()
             } else if h == "#settings", ProcessInfo.processInfo.environment["HF_WEB_SETTINGS"] == nil {
                 // 설정도 네이티브 (다른 컴퓨터 잇기는 #settings-remote 웹 화면)
                 SettingsView()
