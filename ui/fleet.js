@@ -6071,17 +6071,15 @@ ${parts.join('\n')}
     if (!d) { body.replaceChildren(h('p', { class: 'sub' }, ghs.busy ? '저장소를 찾고 PR·이슈를 읽는 중…' : '불러오지 못했어요. [새로 읽기] 를 눌러 주세요.')); return }
     const sum = $('gh-sum')
     const prN = d.repos.reduce((a, r) => a + r.prs.length, 0), isN = d.repos.reduce((a, r) => a + r.issues.length, 0)
-    const how = d.source === 'app' ? '앱으로 로그인' : 'gh 의 로그인을 빌려 씀'
-    if (sum) sum.textContent = d.login ? `${d.login} · ${how} · 저장소 ${d.repos.length} · 열린 PR ${prN} · 열린 이슈 ${isN}` : 'GitHub 에 로그인되어 있지 않아요'
+    if (sum) sum.textContent = d.login ? `${d.login} · 저장소 ${d.repos.length} · 열린 PR ${prN} · 열린 이슈 ${isN}` : 'GitHub 에 로그인되어 있지 않아요'
     const f = ghl.flow
-    // 머리 띠의 계정 단추: 앱 로그인이면 [로그아웃], gh 를 빌려 쓰면 [앱으로 로그인]
+    // 머리 띠의 [로그아웃]: 앱으로 로그인했을 때만 (gh 의 로그인을 쓰고 있으면 앱이 지울 것이 없다)
     const acct = $('gh-acct')
     if (acct) {
-      const mode = d.login && d.source === 'app' ? 'out' : d.login && d.source === 'gh' && d.can_login ? 'in' : ''
-      acct.hidden = !mode || f?.phase === 'wait'
-      acct.textContent = mode === 'out' ? '로그아웃' : '앱으로 로그인'
-      acct.title = mode === 'out' ? '이 Mac 키체인에 둔 GitHub 토큰을 지워요' : '지금은 gh 의 로그인을 빌려 써요. 앱으로 따로 로그인해 두면 gh 없이도 돼요'
-      acct.onclick = mode === 'out' ? ghLogout : ghLogin
+      acct.hidden = !(d.login && d.source === 'app') || f?.phase === 'wait'
+      acct.textContent = '로그아웃'
+      acct.title = '이 Mac 키체인에 둔 GitHub 토큰을 지워요'
+      acct.onclick = ghLogout
     }
     if (f?.phase === 'wait') { body.replaceChildren(ghCodeCard(f)); return }
     if (!d.login) {

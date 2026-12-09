@@ -31,7 +31,7 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
     if hash.hasPrefix("#presets") { return ("web:presets", "프리셋", "square.stack.3d.up") }
     if hash == "#extensions" { return ("web:extensions", "확장", "puzzlepiece.extension") }
-    if hash == "#github" { return ("web:github", "GitHub", "arrow.triangle.branch") }
+    if hash == "#github" { return ("web:github", "GitHub", "hf.github") }
     if hash.hasPrefix("#session-") { return ("web:\(hash)", "대화", "bubble.left.and.bubble.right") }
     return ("web:\(hash)", hash, "doc")
 }
@@ -386,6 +386,40 @@ extension Color {
     }
 }
 
+// ── 아이콘: "hf.github" 는 GitHub 화면 머리의 가지 그림(ui/index.html band-ic SVG, 24 칸 기준)을 직접 그리고, 나머지 이름은 SF Symbols ──
+
+struct HFGlyph: Shape {
+    let name: String
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+        switch name {
+        case "hf.github":
+            for (x, y) in [(6.0, 5.0), (6, 19), (18, 8)] { p.addEllipse(in: CGRect(x: x - 2, y: y - 2, width: 4, height: 4)) }
+            p.move(to: pt(6, 7)); p.addLine(to: pt(6, 17))
+            p.move(to: pt(18, 10)); p.addCurve(to: pt(8, 17), control1: pt(18, 14), control2: pt(12, 13))
+        default: break
+        }
+        let k = min(r.width, r.height) / 24
+        return p.applying(CGAffineTransform(translationX: r.minX + (r.width - 24 * k) / 2, y: r.minY + (r.height - 24 * k) / 2).scaledBy(x: k, y: k))
+    }
+}
+
+/// 아이콘 하나: hf.* 는 웹과 같은 선 그림, 아니면 SF Symbol. size 는 글자 크기 기준
+struct HFIcon: View {
+    let name: String
+    var size: CGFloat = 13
+    var body: some View {
+        if name.hasPrefix("hf.") {
+            // SF Symbol 과 눈대중 크기를 맞춘다 (선 굵기는 웹의 1.9/24)
+            let box = size * 1.18
+            HFGlyph(name: name).stroke(style: StrokeStyle(lineWidth: max(1, box * 1.9 / 24), lineCap: .round, lineJoin: .round)).frame(width: box, height: box)
+        } else {
+            Image(systemName: name).font(.system(size: size))
+        }
+    }
+}
+
 // ── 전체 ──
 
 struct Workbench: View {
@@ -482,7 +516,7 @@ struct ActivityBar: View {
             }
             item("point.3.connected.trianglepath.dotted", "Workflows", on: wb.active?.hasPrefix("web:#flow") == true || wb.active?.hasPrefix("web:#wf") == true) { wb.openWeb("#flows") }
             item("folder", "Projects", on: wb.active?.hasPrefix("web:para") == true || wb.active?.hasPrefix("web:#para") == true) { wb.openWeb("#para") }
-            item("arrow.triangle.branch", "GitHub", on: wb.active == "web:github") { wb.openWeb("#github") }
+            item("hf.github", "GitHub", on: wb.active == "web:github") { wb.openWeb("#github") }
             Spacer()
             item("puzzlepiece.extension", "확장", on: wb.active == "web:extensions") { wb.openWeb("#extensions") }
             item("sidebar.left", "탐색", on: false) { withAnimation(.easeOut(duration: 0.15)) { wb.showExplorer.toggle() }; wb.save() }
@@ -496,7 +530,7 @@ struct ActivityBar: View {
     func item(_ icon: String, _ label: String, on: Bool, _ run: @escaping () -> Void) -> some View {
         Button(action: run) {
             VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 17, weight: .regular))
+                HFIcon(name: icon, size: 17).frame(height: 20)
                 Text(label).font(.system(size: 10))
             }
             .frame(width: 56, height: 48)
@@ -770,7 +804,7 @@ struct TabGroup: View {
         return HStack(spacing: 6) {
             switch t.kind {
             case .session(let sid): Circle().fill(Color.agent(store.session(sid)?.agent)).frame(width: 7, height: 7)
-            case .web(let h): Image(systemName: webKey(h).icon).font(.system(size: 11)).foregroundStyle(.secondary)
+            case .web(let h): HFIcon(name: webKey(h).icon, size: 11).foregroundStyle(.secondary)
             }
             Text(tabTitle(t)).font(.system(size: 12.5)).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 0)

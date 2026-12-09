@@ -23,7 +23,7 @@ struct PaletteView: View {
 
     var items: [PItem] {
         var out: [PItem] = []
-        let screens: [(String, String, String)] = [("현황", "#live", "square.grid.2x2"), ("Tasks", "#tasks", "checklist"), ("Workflows", "#flows", "point.3.connected.trianglepath.dotted"), ("Projects", "#para", "folder"), ("Job", "#jobs", "play.rectangle"), ("프리셋", "#presets", "square.stack.3d.up"), ("GitHub", "#github", "arrow.triangle.branch"), ("확장 — 플러그인·스킬·MCP", "#extensions", "puzzlepiece.extension"), ("설정", "#settings", "gearshape")]
+        let screens: [(String, String, String)] = [("현황", "#live", "square.grid.2x2"), ("Tasks", "#tasks", "checklist"), ("Workflows", "#flows", "point.3.connected.trianglepath.dotted"), ("Projects", "#para", "folder"), ("Job", "#jobs", "play.rectangle"), ("프리셋", "#presets", "square.stack.3d.up"), ("GitHub", "#github", "hf.github"), ("확장 — 플러그인·스킬·MCP", "#extensions", "puzzlepiece.extension"), ("설정", "#settings", "gearshape")]
         for (n, h, i) in screens { out.append(PItem(id: "s\(h)", icon: i, title: n, sub: "화면", run: { [wb] in wb.openWeb(h) })) }
         for (s, _) in store.liveTree() {
             out.append(PItem(id: "x\(s.sid)", icon: s.agent == "shell" ? "terminal" : "bubble.left.and.text.bubble.right", title: s.label, sub: ["열린 세션", s.model_name, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }].compactMap { $0 }.joined(separator: " · "), run: { [wb] in wb.openSession(s.sid, title: s.label) }))
@@ -75,7 +75,7 @@ struct PaletteView: View {
                             ForEach(Array(list.prefix(80).enumerated()), id: \.element.id) { i, it in
                                 Button { run(list, i) } label: {
                                     HStack(spacing: 10) {
-                                        Image(systemName: it.icon).frame(width: 18).foregroundStyle(i == sel ? Color.white : Color.secondary)
+                                        HFIcon(name: it.icon, size: 13).frame(width: 18).foregroundStyle(i == sel ? Color.white : Color.secondary)
                                         Text(it.title).lineLimit(1)
                                         Spacer(minLength: 8)
                                         Text(it.sub).font(.system(size: 11.5)).lineLimit(1).truncationMode(.middle).foregroundStyle(i == sel ? Color.white.opacity(0.85) : Color.secondary)
