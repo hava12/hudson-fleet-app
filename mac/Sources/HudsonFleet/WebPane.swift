@@ -23,7 +23,7 @@ import WebKit
     @Published var acts: [String] = []
     private var toastClear: DispatchWorkItem?
 
-    init(hash: String, theme: String, head: Bool = false) {
+    init(hash: String, theme: String, head: Bool = false, body: Bool = false) {
         self.startHash = hash
         let cfg = WKWebViewConfiguration()
         let uc = WKUserContentController()
@@ -39,7 +39,7 @@ import WebKit
         uc.add(self, name: "hf")
         view.navigationDelegate = self
         view.setValue(false, forKey: "drawsBackground")
-        view.load(URLRequest(url: Server.shared.webURL(hash, head: head)))
+        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body)))
     }
 
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {

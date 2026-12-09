@@ -249,6 +249,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let t = tabs.remove(at: i)
         if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil; heads[sid] = nil }
         webs[t.id] = nil
+        webs["\(t.id)#body"] = nil
         if let gi = group(of: id) {
             let g = groups[gi]
             let j = g.tabs.firstIndex(of: id) ?? 0
@@ -360,9 +361,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         return w
     }
 
-    func webLink(_ tab: WTab, hash: String) -> WebLink {
-        if let w = webs[tab.id] { return w }
-        let w = WebLink(hash: hash, theme: theme)
+    /// 앱 밖에서 만든 세션·끝난 세션의 본문 (대화를 터미널 모양으로 · 입력창) — 머리줄은 앱 세션과 같은 것을 앱이 그린다
+    func convLink(_ tab: WTab, sid: String) -> WebLink { webLink(tab, hash: "#session-\(sid)", key: "\(tab.id)#body", body: true) }
+
+    func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false) -> WebLink {
+        if let w = webs[key ?? tab.id] { return w }
+        let w = WebLink(hash: hash, theme: theme, body: body)
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
@@ -370,7 +374,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
             if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("web open \(to) from \(tab.id)\n".data(using: .utf8)!) }
             self?.open(to)
         }
-        webs[tab.id] = w
+        webs[key ?? tab.id] = w
         return w
     }
 }
@@ -845,8 +849,8 @@ struct TabGroup: View {
             if let s = store.session(sid), let term = s.term, s.isLive {
                 SessionTerminal(sid: sid, term: term, visible: t.id == selected, focus: t.id == selected && isFocused)
             } else if store.session(sid) != nil {
-                // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 웹의 대화 보기로
-                WebPane(link: wb.webLink(t, hash: "#session-\(sid)"))
+                // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 앱 세션과 같은 머리줄 + 대화를 터미널 모양으로
+                SessionBody(sid: sid, head: wb.headLink(sid)) { _ in WebPane(link: wb.convLink(t, sid: sid)) }
             } else {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
@@ -863,20 +867,23 @@ struct SessionTerminal: View {
     let visible: Bool
     let focus: Bool
     var body: some View {
-        SessionBody(sid: sid, head: wb.headLink(sid), link: wb.termLink(sid, term: term), visible: visible, focus: focus) { wb.reconnect(sid) }
+        let link = wb.termLink(sid, term: term)
+        SessionBody(sid: sid, head: wb.headLink(sid)) { covered in
+            ZStack(alignment: .top) {
+                TerminalPane(link: link, visible: visible && !covered, focus: focus && !covered)
+                TermBanner(link: link) { wb.reconnect(sid) }
+            }
+        }
     }
 }
 
-/// 세션 탭: 위에 세션 머리줄(웹: 이름 바꾸기·바뀐 내용·도우미·닫기), 아래 네이티브 터미널.
-/// 머리줄에서 창이 뜨면 머리줄이 칸 전체를 덮었다가 창을 닫으면 돌아온다
-struct SessionBody: View {
+/// 세션 탭: 위에 세션 머리줄(웹: 이름 바꾸기·바뀐 내용·도우미·닫기), 아래 본문(앱 터미널 세션은 네이티브 터미널, 아니면 대화).
+/// 머리줄에서 창이 뜨면 머리줄이 칸 전체를 덮었다가 창을 닫으면 돌아온다. content 에는 덮였는지가 온다
+struct SessionBody<Content: View>: View {
     @EnvironmentObject var wb: WB
     let sid: String
     @ObservedObject var head: WebLink
-    @ObservedObject var link: TermLink
-    let visible: Bool
-    let focus: Bool
-    let retry: () -> Void
+    @ViewBuilder let content: (Bool) -> Content
     var body: some View {
         // 한 줄이면 네이티브 머리줄(30)만 보이고 웹 머리줄은 숨겨 둔다 (창을 띄울 때만 칸 전체로)
         let compact = wb.headCompact
@@ -885,10 +892,7 @@ struct SessionBody: View {
             VStack(spacing: 0) {
                 if compact { SessionHeadBar(sid: sid, head: head) } else { Color.clear.frame(height: h) }
                 if compact || h > 0 { Divider() }
-                ZStack(alignment: .top) {
-                    TerminalPane(link: link, visible: visible && !head.cover, focus: focus && !head.cover)
-                    TermBanner(link: link, retry: retry)
-                }
+                content(head.cover)
             }
             WebPane(link: head)
                 .frame(maxWidth: .infinity)
@@ -970,6 +974,7 @@ struct SessionHeadBar: View {
 
     @ViewBuilder func actions(_ s: Session?, labels: Bool) -> some View {
         HStack(spacing: labels ? 2 : 0) {
+            if head.acts.contains("resume") { act("terminal", "터미널로 이어 열기", "Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요", labels) { head.act("resume") } }
             if head.acts.contains("rename") { act("pencil", "이름 바꾸기", "이 세션의 이름 바꾸기", labels) { head.act("rename") } }
             if head.acts.contains("diff") { act("plus.forwardslash.minus", "바뀐 내용", "이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요", labels) { head.act("diff") } }
             if head.files > 0 {
@@ -989,6 +994,7 @@ struct SessionHeadBar: View {
                     Button("폴더 경로 복사") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) }
                 }
                 if head.acts.contains("term-close") { Divider(); Button("터미널 닫기…") { head.act("term-close") } }
+                if head.acts.contains("sess-close") { Divider(); Button("세션 닫기…") { head.act("sess-close") } }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "ellipsis").font(.system(size: 11.5))

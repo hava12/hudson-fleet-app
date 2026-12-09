@@ -3118,7 +3118,7 @@ ${parts.join('\n')}
     const d = sst.data
     const el = chatShell()
     const box = $('sess-chat')
-    if (!d) { termDetach(); logDetach(); box.classList.remove('chatterm'); if (HEAD) box.replaceChildren(el.head); else if (!box.contains(el.msgs)) box.replaceChildren(el.head, el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
+    if (!d) { termDetach(); logDetach(); box.classList.remove('chatterm'); if (HEAD) box.replaceChildren(el.head); else if (!box.contains(el.msgs)) box.replaceChildren(...(BODY ? [] : [el.head]), el.msgs, el.asks, el.form); el.head.replaceChildren(h('h2', {}, '불러오는 중…')); return }
     const x = sst.list.find((s) => s.sid === sst.sid) || {}
     const app = d.kind === 'app'
     // 앱 안 터미널에서 도는 세션은 늘 터미널 화면 그대로, 나머지는 대화(말풍선)와 입력창
@@ -3150,14 +3150,14 @@ ${parts.join('\n')}
           hostAct('stop', '세션을 닫았어요')
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
-        d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
+        d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'sess-close', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId && !HEAD ? lookCtl() : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-close', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : agy ? '터미널 창을 닫을 때처럼 Antigravity 를 끝내요. 대화는 Antigravity 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-move', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
-        !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
+        !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'resume', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
     // 네이티브 앱의 머리줄: 머리줄·도우미 줄만
     if (HEAD) {
@@ -3180,17 +3180,19 @@ ${parts.join('\n')}
     }
     termDetach()
     // 밖의 터미널 세션: 대화 기록을 터미널 화면에 Claude Code 처럼 (입력창은 아래 그대로, 말은 메시지로)
-    const lo = outside(d)
+    // 네이티브 앱의 본문(?body)에서는 끝난 세션도 같은 터미널 모양으로 (앱 세션과 같은 생김새, 머리줄은 앱이 그림)
+    const lo = outside(d) || (BODY && !d.live && d.agent !== 'shell')
+    const top = BODY ? [] : [el.head]
     box.classList.toggle('chatterm', lo)
     if (lo) {
       const lt = logView(sst.sid)
-      if (!box.contains(lt.box) || !box.contains(el.form) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, lt.box, el.asks, el.form)
+      if (!box.contains(lt.box) || !box.contains(el.form) || !box.contains(el.help)) box.replaceChildren(...top, el.help, lt.box, el.asks, el.form)
       renderHelpers(el.help, d)
       renderChatBody(sst, d, lt)
       return
     }
     logDetach()
-    if (!box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(el.head, el.help, el.msgs, el.asks, el.form)
+    if (!box.contains(el.msgs) || !box.contains(el.help)) box.replaceChildren(...top, el.help, el.msgs, el.asks, el.form)
     renderHelpers(el.help, d)
     renderChatBody(sst, d)
   }
@@ -3746,7 +3748,9 @@ ${parts.join('\n')}
     return `@font-face { font-family: ${q(faceName(l))}; src: ${src(k.ps)}; font-weight: 400; size-adjust: ${l.koPct}%; ${range} }\n`
       + `@font-face { font-family: ${q(faceName(l))}; src: ${src(k.bold || k.ps)}; font-weight: 700; size-adjust: ${l.koPct}%; ${range} }`
   }
-  const termFont = (l) => `${enCss(l)}, ${q(faceName(l))}, monospace`
+  // 한글 맞춤 글꼴을 맨 앞에: 한글 범위(unicode-range)만 맡아 다른 글자는 뒤의 고정폭 글꼴로 간다.
+  // 뒤에 두면 WebKit(Mac 앱 창·Safari)은 ui-monospace(SF Mono)의 대체 글꼴로 한글을 그려 크기 맞춤이 빠지고 한글 사이가 벌어진다
+  const termFont = (l) => `${q(faceName(l))}, ${enCss(l)}, monospace`
   // 대화창처럼 흐르는 줄의 글꼴: 고른 글꼴, 한글은 고른 한글 글꼴 (크기를 키우지 않은 것), 없으면 대화 보기와 같은 시스템 글꼴
   const flowCss = (l) => [l.flow ? q(l.flow.family) : null, l.ko ? q(l.ko.family) : null, SYS].filter(Boolean).join(', ')
   // 글꼴 정의를 바꾸고 고른 글꼴을 먼저 불러 둔다: xterm 은 글자 폭을 처음 잴 때 기억해 두고 글꼴이 늦게 와도 다시 재지 않는다
@@ -4410,7 +4414,9 @@ ${parts.join('\n')}
     }
     me.render = (d, pend) => { me.last = { d, pend }; draw() }
     T.onResize(() => { me.text = null; draw() })
-    me.restyle = (l) => { gpu(l.font === 'mono'); Object.assign(T.options, lookOpts(l)); refit(); me.text = null; draw(); free() }
+    // WebKit(Mac 앱 창·Safari)에서는 읽기 전용 대화 터미널을 일반 그리기로 (한글 맞춤 글꼴이 그대로 보이는 것을 확인한 방식)
+    const useGpu = (l) => l.font === 'mono' && !wkIme()
+    me.restyle = (l) => { gpu(useGpu(l)); Object.assign(T.options, lookOpts(l)); refit(); me.text = null; draw(); free() }
     me.focus = () => {}
     me.dispose = () => {
       terms.delete(me)
@@ -4421,7 +4427,7 @@ ${parts.join('\n')}
     faceReady.then(() => requestAnimationFrame(() => {
       if (me.gone) return
       T.open(inner)
-      gpu(termLook().font === 'mono')
+      gpu(useGpu(termLook()))
       refit()
       me.ro = new ResizeObserver(refit)
       me.ro.observe(inner)
@@ -4537,6 +4543,8 @@ ${parts.join('\n')}
   const SOLO = new URLSearchParams(location.search).has('solo') || document.documentElement.classList.contains('embed')
   // 네이티브 앱의 세션 탭 머리줄 (?head): 머리줄·도우미 줄만 그리고 터미널·대화는 그리지 않는다
   const HEAD = document.documentElement.classList.contains('embedhead')
+  // 네이티브 앱의 세션 탭 본문 (?body): 머리줄 없이 대화(터미널 모양)·입력창만. 끝난 세션도 터미널 모양으로
+  const BODY = document.documentElement.classList.contains('embedbody')
   const lay = {
     kind: SOLO ? '1' : LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
     panes: readJSON('spanes', []), // 칸마다 세션 id (빈 칸은 null)

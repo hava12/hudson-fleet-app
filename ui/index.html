@@ -45,6 +45,8 @@
   if (new URLSearchParams(location.search).has('embed')) document.documentElement.classList.add('embed')
   // 네이티브 앱의 세션 탭 머리줄 (?embed=1&head=1): 세션 머리줄·도우미 줄만 (터미널은 앱이 그린다)
   if (new URLSearchParams(location.search).has('head')) document.documentElement.classList.add('embedhead')
+  // 네이티브 앱 세션 탭의 본문(?body): 앱 밖에서 만든 세션·끝난 세션의 대화(터미널 모양)와 입력창만 — 머리줄은 앱이 그린다
+  if (new URLSearchParams(location.search).has('body')) document.documentElement.classList.add('embedbody')
 </script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">
