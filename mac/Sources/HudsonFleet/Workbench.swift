@@ -931,6 +931,9 @@ struct TabGroup: View {
             } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
                 // Tasks 도 네이티브 (비교용 HF_WEB_TASKS=1 이면 웹)
                 TasksView(hash: h)
+            } else if h == "#para", ProcessInfo.processInfo.environment["HF_WEB_PARA"] == nil {
+                // Projects 목록도 네이티브 (프로젝트 화면 #para-<번호> 는 아직 웹)
+                ProjectsView()
             } else {
                 WebPane(link: wb.webLink(t, hash: h))
             }

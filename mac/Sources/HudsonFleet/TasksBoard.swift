@@ -120,12 +120,12 @@ func dayText(_ iso: String?) -> String {
 @MainActor final class BoardModel: ObservableObject {
     @Published var tasks: [BoardTask]?
     @Published var sel: Int?
-    @Published var q = UserDefaults.standard.string(forKey: "hf.boardQ") ?? "" { didSet { UserDefaults.standard.set(q, forKey: "hf.boardQ") } }
+    @Published var q = (pref("hf.boardQ") as? String) ?? "" { didSet { prefs.set(q, forKey: "hf.boardQ") } }
     /// nil 모든 프로젝트 · 0 프로젝트 없음
-    @Published var project: Int? = UserDefaults.standard.object(forKey: "hf.boardProject") as? Int {
-        didSet { if let p = project { UserDefaults.standard.set(p, forKey: "hf.boardProject") } else { UserDefaults.standard.removeObject(forKey: "hf.boardProject") } }
+    @Published var project: Int? = pref("hf.boardProject") as? Int {
+        didSet { if let p = project { prefs.set(p, forKey: "hf.boardProject") } else { prefs.removeObject(forKey: "hf.boardProject") } }
     }
-    @Published var days = (UserDefaults.standard.object(forKey: "hf.boardDays") as? Int) ?? 7 { didSet { UserDefaults.standard.set(days, forKey: "hf.boardDays"); Task { await refresh() } } }
+    @Published var days = (pref("hf.boardDays") as? Int) ?? 7 { didSet { prefs.set(days, forKey: "hf.boardDays"); Task { await refresh() } } }
     @Published var toast: String?
     @Published var busy = false
     /// 끌고 있는 카드가 올라간 칸

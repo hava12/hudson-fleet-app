@@ -120,8 +120,8 @@ private let deadStatus: Set<String> = ["stopped", "completed", "done", "failed"]
     @Published var assigned: [Int: Assignment] = [:]
     @Published var usageBusy = false
     /// 남은 작업 프로젝트 거르기: nil 전체 · 0 프로젝트 없음 · 그 밖 프로젝트 번호
-    @Published var projectFilter: Int? = UserDefaults.standard.object(forKey: "hf.todoProject") as? Int {
-        didSet { if let p = projectFilter { UserDefaults.standard.set(p, forKey: "hf.todoProject") } else { UserDefaults.standard.removeObject(forKey: "hf.todoProject") } }
+    @Published var projectFilter: Int? = pref("hf.todoProject") as? Int {
+        didSet { if let p = projectFilter { prefs.set(p, forKey: "hf.todoProject") } else { prefs.removeObject(forKey: "hf.todoProject") } }
     }
 
     var sessions: [LiveNode] {
