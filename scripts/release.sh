@@ -25,7 +25,9 @@ mac/build.sh >/dev/null
 [ "$(defaults read "$NAPP/Contents/Info.plist" CFBundleShortVersionString)" = "$VER" ] || { echo "네이티브 앱 버전이 $VER 가 아니에요" >&2; exit 1; }
 codesign --verify --deep --strict "$NAPP"
 # 고정 서명이어야 한다: 깔린 앱은 같은 인증서로 서명된 새 앱만 업데이트로 받는다 (임시 서명으로 올리면 업데이트가 막힘)
-codesign -dvv "$NAPP" 2>&1 | grep -qx "Authority=hudson-fleet Code Signing" || { echo "네이티브 앱이 \"hudson-fleet Code Signing\" 인증서로 서명되지 않았어요 (키체인에 인증서가 있는지 봐 주세요)" >&2; exit 1; }
+# (pipefail 이라 grep -q 가 일찍 끝나면 파이프가 실패로 보이므로 먼저 받아 둔다)
+SIGNINFO=$(codesign -dvv "$NAPP" 2>&1)
+grep -qx "Authority=hudson-fleet Code Signing" <<< "$SIGNINFO" || { echo "네이티브 앱이 \"hudson-fleet Code Signing\" 인증서로 서명되지 않았어요 (키체인에 인증서가 있는지 봐 주세요)" >&2; exit 1; }
 
 OUT="$ROOT/target/release/dist-$VER"
 rm -rf "$OUT" && mkdir -p "$OUT"
