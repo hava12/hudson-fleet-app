@@ -2561,7 +2561,7 @@ ${parts.join('\n')}
     const items = []
     if (x.live && x.term) items.push(['터미널로 옮기기', () => moveToTerminal(x.term)])
     if (x.live && x.movable) items.push(['앱 터미널로 옮기기', () => moveSession(x)])
-    if (x.live && x.closable) items.push(['세션 닫기', () => closeSession(x)])
+    if (x.live && x.closable && !HF.device) items.push(['세션 닫기', () => closeSession(x)])
     if (!x.live && x.kind !== 'auto') items.push(['앱 터미널로 이어 열기', () => openClosedInTerm(x.sid)])
     if (x.kind !== 'auto' && !SOLO) items.push(['새 창으로 열기', () => openWindow(x.sid)])
     showMenu(e, x.title || x.name || '세션', items)
@@ -3153,19 +3153,20 @@ ${parts.join('\n')}
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
-        app ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
+        app && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return
           hostAct('stop', '세션을 닫았어요')
         } }, '세션 닫기') : null,
         // 밖의 터미널(Ghostty 등)·뒤에서 도는 세션도 여기서 닫는다
         d.live && !app && !termId && x.movable ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'move-in', title: '밖의 터미널에서 도는 이 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열어요', onclick: () => moveSession({ ...x, group: d.group }) }, '앱으로 옮기기') : null,
-        d.live && !app && !termId && x.closable ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'sess-close', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
+        // 다른 Mac 의 세션(원격)은 여기서 닫거나 그 Mac 의 밖의 터미널로 옮기지 않는다 (그 Mac 에서만)
+        d.live && !app && !termId && x.closable && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'sess-close', onclick: () => closeSession({ ...x, group: d.group }) }, '세션 닫기') : null,
         termId && !HEAD ? lookCtl() : null,
-        termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-close', onclick: async () => {
+        termId && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-close', onclick: async () => {
           if (!(await HF.ask({ title: '이 터미널을 닫을까요?', body: d.agent === 'shell' ? '터미널 창을 닫을 때처럼 셸을 끝내요. 그 안에서 돌던 것도 끝나요.' : codex ? '터미널 창을 닫을 때처럼 Codex 를 끝내요. 대화는 Codex 에 남아요.' : agy ? '터미널 창을 닫을 때처럼 Antigravity 를 끝내요. 대화는 Antigravity 에 남아요.' : '터미널 창을 닫을 때처럼 Claude Code 를 끝내요. 대화는 남아서, 다시 이어 열 수 있어요.', ok: '터미널 닫기', danger: true }))) return
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
-        termId ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-move', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
+        termId && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-move', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
         !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'resume', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
     // 네이티브 앱의 머리줄: 머리줄·도우미 줄만

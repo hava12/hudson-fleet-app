@@ -1253,6 +1253,9 @@ impl Remote {
         if !peer_path_ok(path) {
             return Err("다른 기기에는 보낼 수 없는 것이에요 (설정·다른 컴퓨터·업데이트는 그 Mac 에서)".into());
         }
+        if peer_closes(path) {
+            return Err(PEER_NO_CLOSE.into());
+        }
         let (local, secret) = self.peer_link(id)?;
         match http_req(local, "POST", path, &secret, Some(body)) {
             Ok((401, _, _)) | Err((true, _)) => {
@@ -1451,6 +1454,15 @@ fn peer_path_ok(path: &str) -> bool {
     let bad = ["/api/peer/", "/api/remote", "/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/pick-folder", "/api/term/ws"];
     path.starts_with("/api/") && !path.contains("..") && !path.contains(['\r', '\n', ' ']) && !bad.iter().any(|b| path.starts_with(b))
 }
+
+/// 다른 Mac 의 세션·터미널을 끝내는 요청 (원격에서는 막는다: 그 Mac 에서 하던 일을 실수로 끝내지 않게, 그 Mac 에서만)
+/// 앱 세션 닫기 · 앱 터미널 닫기 · 밖의 터미널 세션 닫기 · 앱 터미널을 그 Mac 의 밖의 터미널로 옮기기(앱 터미널이 닫힘)
+pub fn peer_closes(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path);
+    ["/api/host/stop", "/api/term/close", "/api/stop", "/api/session/to-terminal"].contains(&p)
+}
+
+pub const PEER_NO_CLOSE: &str = "다른 Mac 의 세션과 터미널은 원격에서 닫을 수 없어요 (그 Mac 에서 닫아 주세요)";
 
 /// 터널 끝 앱에 GET (HTTP/1.0 이라 내용은 끝까지 읽으면 됨). → (상태, 내용 종류, 내용)
 fn http_get(port: u16, path: &str, key: &str) -> Result<(u16, String, Vec<u8>), String> {

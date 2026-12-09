@@ -36,7 +36,11 @@ func tagDevice(_ to: String, _ dev: String?) -> String {
     return "\(to)@\(dev)"
 }
 
+/// Tasks 주소 (#tasks · #task-<번호> · 다른 Mac 의 작업 #task-<번호>@<기기>): 다른 Mac 의 작업도 이 앱의 Tasks 탭 하나에서 본다
+func isTasksHash(_ h: String) -> Bool { h.range(of: "^#tasks?(-\\d+)?(@.+)?$", options: .regularExpression) != nil }
+
 func webKey(_ hash0: String) -> (id: String, title: String, icon: String) {
+    if isTasksHash(hash0) { return ("web:tasks", "Tasks", "checklist") }
     let (hash, dev) = splitDevice(hash0)
     if let dev {
         let k = webKey(hash)
@@ -1011,7 +1015,7 @@ struct TabGroup: View {
             } else {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
-        case .web(let h0) where splitDevice(h0).1 != nil:
+        case .web(let h0) where splitDevice(h0).1 != nil && !isTasksHash(h0):
             // 다른 Mac 의 화면 ("#…@<기기>"): 프로젝트 화면은 네이티브로, 나머지는 그 Mac 의 웹 화면을 칸 안에
             let (h, dev) = splitDevice(h0)
             let num = { (pre: String) -> Int? in h.range(of: "^\(pre)\\d+$", options: .regularExpression).flatMap { Int(h[$0].dropFirst(pre.count)) } }
@@ -1027,7 +1031,7 @@ struct TabGroup: View {
             // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
             if (h == "#live" || h.isEmpty), ProcessInfo.processInfo.environment["HF_WEB_LIVE"] == nil {
                 OverviewView()
-            } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
+            } else if isTasksHash(h), ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
                 // Tasks 도 네이티브 (비교용 HF_WEB_TASKS=1 이면 웹)
                 TasksView(hash: h)
             } else if h == "#flows" || h == "#jobs", ProcessInfo.processInfo.environment["HF_WEB_FLOWS"] == nil {
@@ -1231,13 +1235,15 @@ struct SessionHeadBar: View {
             }
             Menu {
                 if head.acts.contains("helper-link") { Button("도우미 연결…") { head.act("helper-link") } }
-                if head.acts.contains("term-move") { Button("밖의 터미널로 옮기기") { head.act("term-move") } }
+                // 다른 Mac 의 세션은 여기서 닫거나 옮기지 않는다 (그 Mac 에서만)
+                let mine = s?.device == nil
+                if mine && head.acts.contains("term-move") { Button("밖의 터미널로 옮기기") { head.act("term-move") } }
                 if let c = s?.cwd {
                     Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: c)]) }
                     Button("폴더 경로 복사") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) }
                 }
-                if head.acts.contains("term-close") { Divider(); Button("터미널 닫기…") { head.act("term-close") } }
-                if head.acts.contains("sess-close") { Divider(); Button("세션 닫기…") { head.act("sess-close") } }
+                if mine && head.acts.contains("term-close") { Divider(); Button("터미널 닫기…") { head.act("term-close") } }
+                if mine && head.acts.contains("sess-close") { Divider(); Button("세션 닫기…") { head.act("sess-close") } }
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "ellipsis").font(.system(size: 11.5))

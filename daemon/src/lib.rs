@@ -707,8 +707,13 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
             // 이름이 hf_key 로 시작하는 것 중 이 서버의 값 (다른 서버의 쿠키도 같이 올 수 있다)
             (k.starts_with(fleet_core::secret::COOKIE) && good(v)).then(|| v.to_string())
         });
-        if !by_header.or(by_cookie).is_some_and(|k| good(&k)) {
+        let key = by_header.or(by_cookie);
+        if !key.as_deref().is_some_and(good) {
             return err(StatusCode::UNAUTHORIZED, "앱 비밀 값이 없거나 맞지 않아요. 앱에서 창을 다시 열거나, 기록 폴더의 secret 을 X-HF-Key 머리글로 보내 주세요");
+        }
+        // 원격용 값으로 들어온 것(중계·입구로 붙은 다른 기기, 휴대폰 주소)은 세션·터미널을 끝내지 못한다 (이 Mac 에서만)
+        if req.method() == Method::POST && key.as_deref().is_some_and(|k| !fleet_core::secret::same(k, &st.secret)) && remote::peer_closes(&path) {
+            return err(StatusCode::FORBIDDEN, remote::PEER_NO_CLOSE);
         }
     }
     next.run(req).await
