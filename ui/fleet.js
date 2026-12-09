@@ -3182,7 +3182,7 @@ ${parts.join('\n')}
     termDetach()
     // 밖의 터미널 세션: 대화 기록을 터미널 화면에 Claude Code 처럼 (입력창은 아래 그대로, 말은 메시지로)
     // 네이티브 앱의 본문(?body)에서는 끝난 세션도 같은 터미널 모양으로 (앱 세션과 같은 생김새, 머리줄은 앱이 그림)
-    const lo = outside(d) || (BODY && !d.live && d.agent !== 'shell')
+    const lo = FEED || outside(d) || (BODY && !d.live && d.agent !== 'shell')
     const top = BODY ? [] : [el.head]
     box.classList.toggle('chatterm', lo)
     if (lo) {
@@ -4438,10 +4438,33 @@ ${parts.join('\n')}
   }
   // 한 칸 보기의 대화 기록 터미널 (세션을 바꾸면 새로)
   let ltv = null
+  // 네이티브 앱의 대화 터미널 (?feed): 대화 기록을 Claude Code 모양의 글(ANSI)로 만들어 앱에 넘긴다 — 앱이 앱 세션과 같은 Ghostty 터미널에 그린다.
+  // 앱이 열 수·밝기를 알려 주면(window.hfFeed) 그 폭으로 다시 만들고, 앱의 입력 줄에서 친 말은 window.hfSay 로 받아 보내기와 같은 길로 보낸다
+  const feed = { cols: 100, light: false }
+  function mkFeed() {
+    const box = HF.h('div', { class: 'sterm slog', hidden: true })
+    const me = { box, last: null, text: null, gone: false }
+    const post = () => {
+      if (!me.last || me.gone) return
+      const text = logText(me.last.d, me.last.pend, feed.cols, feed.light)
+      if (text === me.text) return
+      me.text = text
+      try { window.webkit.messageHandlers.hf.postMessage({ screen: text, cols: feed.cols }) } catch { /* 앱 밖 */ }
+    }
+    me.render = (d, pend) => { me.last = { d, pend }; post() }
+    me.post = (force) => { if (force) me.text = null; post() }
+    me.restyle = () => {}
+    me.focus = () => {}
+    me.dispose = () => { me.gone = true }
+    return me
+  }
+  window.hfFeed = (cols, light) => { feed.cols = Math.max(20, cols | 0); feed.light = !!light; ltv?.post?.(true) }
+  window.hfSay = (text) => { const c = sst; if (!c.el || !c.sid) return false; c.el.ta.value = String(text || ''); sendSay(c); return true }
+
   function logView(sid) {
     if (ltv?.sid === sid) return ltv
     logDetach()
-    ltv = mkLogTerm()
+    ltv = FEED ? mkFeed() : mkLogTerm()
     ltv.sid = sid
     return ltv
   }
@@ -4546,6 +4569,8 @@ ${parts.join('\n')}
   const HEAD = document.documentElement.classList.contains('embedhead')
   // 네이티브 앱의 세션 탭 본문 (?body): 머리줄 없이 대화(터미널 모양)·입력창만. 끝난 세션도 터미널 모양으로
   const BODY = document.documentElement.classList.contains('embedbody')
+  // 앱의 대화 터미널 (?feed): 대화를 앱 세션과 같은 Ghostty 터미널에 그리도록 글만 넘긴다 (xterm 을 띄우지 않음)
+  const FEED = document.documentElement.classList.contains('embedfeed')
   const lay = {
     kind: SOLO ? '1' : LAYOUTS[store.get('slayout', '1')] ? store.get('slayout', '1') : '1',
     panes: readJSON('spanes', []), // 칸마다 세션 id (빈 칸은 null)

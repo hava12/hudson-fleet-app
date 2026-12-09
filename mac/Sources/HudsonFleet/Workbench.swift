@@ -205,31 +205,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         store?.markSeen([sid])
         let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
         put(WTab(id: "session:\(sid)", kind: .session(sid), title: name), side: side)
-        // 끝난 Claude Code 세션을 열면 앱 터미널에서 같은 세션으로 이어 연다 → 앱 세션과 똑같이 쓴다
-        if let s = store?.session(sid), !s.isLive, (s.agent ?? "claude") == "claude", s.kind != "auto" { Task { await resume(sid) } }
     }
 
-    /// 끝난 세션을 앱 터미널에서 이어 여는 중인 세션들 (그동안 탭에는 "이어 여는 중")
+    /// 앱 터미널로 옮기는 중인 세션들 (그동안 탭에는 "이어 여는 중")
     @Published var resuming: Set<String> = []
-
-    /// 끝난 세션을 앱 터미널에서 이어 연다 (claude --resume, 같은 세션 번호). 15초 안에 앱 터미널로 안 보이면 대화 보기로
-    func resume(_ sid: String) async {
-        guard !resuming.contains(sid) else { return }
-        resuming.insert(sid)
-        defer { resuming.remove(sid) }
-        do {
-            try await Server.shared.post("/api/term/start", ["resume": sid])
-        } catch {
-            headLink(sid).flash("앱 터미널로 이어 열지 못했어요: \(error.localizedDescription)")
-            return
-        }
-        for _ in 0..<30 {
-            await store?.fast()
-            if let s = store?.session(sid), s.isLive, s.term != nil { return }
-            try? await Task.sleep(nanoseconds: 500_000_000)
-        }
-        headLink(sid).flash("앱 터미널로 이어 열지 못했어요. 대화 보기로 보여 줘요")
-    }
 
     func openWeb(_ hash: String, side: Bool = false) {
         let k = webKey(hash)
@@ -263,6 +242,36 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         Task { _ = try? await Server.shared.post("/api/preset/delete", ["id": p.id]); await store?.loadPresets() }
     }
 
+    /// 밖의 터미널(또는 뒤에서) 도는 세션을 앱 터미널로 옮긴다: 묻고 → 그 claude 를 끝내고 같은 세션을 앱 터미널에서 이어 엶 → 그 탭으로
+    func moveIn(_ s: Session) {
+        let a = NSAlert()
+        a.messageText = "이 세션을 앱으로 옮길까요?"
+        let busy = s.group == "work" || s.group == "wait"
+        a.informativeText = "\(s.app ?? "다른 터미널")에서 도는 Claude Code 를 끝내고, 같은 세션을 앱 터미널에서 이어 열어요. 대화는 그대로 이어져요."
+            + (busy ? "\n지금 일하는 중(또는 답을 기다리는 중)이라 하던 일은 멈춰요." : "")
+            + (s.kind == "background" ? "" : "\n\(s.app ?? "그 터미널") 창은 셸로 돌아가요. 창은 직접 닫아 주세요.")
+        a.addButton(withTitle: "옮기기")
+        a.addButton(withTitle: "취소")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let sid = s.sid
+        let title = s.label
+        openSession(sid, title: title)
+        resuming.insert(sid)
+        Task {
+            defer { resuming.remove(sid) }
+            do {
+                try await Server.shared.post("/api/session/move", ["sid": sid], timeout: 40)
+                for _ in 0..<30 {
+                    await store?.fast()
+                    if let x = store?.session(sid), x.isLive, x.term != nil { return }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            } catch {
+                headLink(sid).flash("앱으로 옮기지 못했어요: \(error.localizedDescription)")
+            }
+        }
+    }
+
     /// 웹 화면이 알려 준 주소를 탭으로
     func open(_ hash: String) {
         if let r = hash.range(of: "[0-9a-f-]{36}$", options: .regularExpression), hash.hasPrefix("#session") { openSession(String(hash[r])) } else { openWeb(hash) }
@@ -274,6 +283,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil; heads[sid] = nil }
         webs[t.id] = nil
         webs["\(t.id)#body"] = nil
+        if case .session(let sid) = t.kind { convs[sid]?.close(); convs[sid] = nil }
         if let gi = group(of: id) {
             let g = groups[gi]
             let j = g.tabs.firstIndex(of: id) ?? 0
@@ -359,10 +369,11 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         for w in heads.values { w.setTheme(theme) }
         let light = isLight
         for t in terms.values { t.setLight(light) }
+        for c in convs.values { c.setLight(light) }
         if appearanceWatch == nil {
             // 시스템 테마일 때 macOS 가 밝게·어둡게를 바꾸면 터미널도 따라간다
             appearanceWatch = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
-                DispatchQueue.main.async { guard let self, self.theme.isEmpty else { return }; let l = self.isLight; for t in self.terms.values { t.setLight(l) } }
+                DispatchQueue.main.async { guard let self, self.theme.isEmpty else { return }; let l = self.isLight; for t in self.terms.values { t.setLight(l) }; for c in self.convs.values { c.setLight(l) } }
             }
         }
     }
@@ -385,12 +396,38 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         return w
     }
 
-    /// 앱 밖에서 만든 세션·끝난 세션의 본문 (대화를 터미널 모양으로 · 입력창) — 머리줄은 앱 세션과 같은 것을 앱이 그린다
-    func convLink(_ tab: WTab, sid: String) -> WebLink { webLink(tab, hash: "#session-\(sid)", key: "\(tab.id)#body", body: true) }
+    /// 앱 밖에서 만든 세션·끝난 세션: 웹 본문(?feed)이 대화를 Claude Code 모양의 글로 만들어 넘긴다 (보이지 않게 둔다)
+    func feedLink(_ tab: WTab, sid: String) -> WebLink { webLink(tab, hash: "#session-\(sid)", key: "\(tab.id)#body", body: true, feed: true) }
 
-    func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false) -> WebLink {
+    /// 대화 터미널: 앱 세션과 같은 Ghostty 뷰에 그 글을 그리고, 입력 줄의 말은 웹 본문의 보내기로
+    var convs: [String: ConvLink] = [:]
+    func convTerm(_ sid: String, feed: WebLink) -> ConvLink {
+        if let c = convs[sid] { return c }
+        let c = ConvLink(light: isLight)
+        c.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
+        c.onLayout = { [weak feed] cols, light in feed?.view.evaluateJavaScript("window.hfFeed && window.hfFeed(\(cols), \(light))") }
+        c.onSend = { [weak feed] t in feed?.view.evaluateJavaScript("window.hfSay && window.hfSay(\(WB.jsString(t)))") }
+        feed.onScreen = { [weak c, weak feed, weak self] text, cols in
+            guard let c else { return }
+            // 웹이 다른 폭으로 만든 글이면 이 폭으로 다시 만들어 달라고 한다
+            if c.cols > 0, cols != c.cols { feed?.view.evaluateJavaScript("window.hfFeed && window.hfFeed(\(c.cols), \(self?.isLight ?? false))"); return }
+            c.setScreen(text)
+        }
+        feed.onToast = { [weak self] t in self?.headLink(sid).flash(t) }
+        convs[sid] = c
+        return c
+    }
+    /// 대화 터미널 입력 줄 아래 안내
+    func convHint(_ s: Session?) -> String {
+        guard let s else { return "" }
+        if s.isLive { return "\(s.app ?? "다른 터미널")에서 도는 세션 · 보낸 말은 그 세션에 메시지로 가요" }
+        if s.agent == "codex" { return "끝난 Codex 세션 · 이어 열기는 아직 안 돼요" }
+        return "끝난 세션 · 말을 보내면 앱 터미널에서 같은 세션으로 이어 열려요"
+    }
+
+    func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false, feed: Bool = false) -> WebLink {
         if let w = webs[key ?? tab.id] { return w }
-        let w = WebLink(hash: hash, theme: theme, body: body)
+        let w = WebLink(hash: hash, theme: theme, body: body, feed: feed)
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
@@ -676,6 +713,7 @@ struct Explorer: View {
         .contextMenu {
             Button("열기") { wb.openSession(s.sid, title: s.label) }
             Button("오른쪽에 나란히 열기") { wb.openSession(s.sid, title: s.label, side: true) }
+            if s.isLive, s.term == nil, s.movable == true { Divider(); Button("앱으로 옮기기…") { wb.moveIn(s) } }
             if let cwd = s.cwd { Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: cwd)]) } }
         }
         .help([s.label, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }, s.workspace != nil ? "작업 공간" : nil].compactMap { $0 }.joined(separator: "\n"))
@@ -881,14 +919,36 @@ struct TabGroup: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else if store.session(sid) != nil {
-                // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 앱 세션과 같은 머리줄 + 대화를 터미널 모양으로
-                SessionBody(sid: sid, head: wb.headLink(sid)) { _ in WebPane(link: wb.convLink(t, sid: sid)) }
+                // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 앱 세션과 같은 머리줄 + 같은 Ghostty 터미널에 대화와 입력 줄
+                SessionConv(tab: t, sid: sid, visible: t.id == selected, focus: t.id == selected && isFocused)
             } else {
                 Text("세션을 찾는 중…").foregroundStyle(.secondary)
             }
         case .web(let h):
             WebPane(link: wb.webLink(t, hash: h))
         }
+    }
+}
+
+struct SessionConv: View {
+    @EnvironmentObject var wb: WB
+    @EnvironmentObject var store: Store
+    let tab: WTab
+    let sid: String
+    let visible: Bool
+    let focus: Bool
+    var body: some View {
+        let feed = wb.feedLink(tab, sid: sid)
+        let conv = wb.convTerm(sid, feed: feed)
+        let hint = wb.convHint(store.session(sid))
+        SessionBody(sid: sid, head: wb.headLink(sid)) { covered in
+            ZStack {
+                // 웹 본문은 글만 만들어 넘긴다 (터미널 뒤에 두어 보이지 않게, 멈추지 않게)
+                WebPane(link: feed).opacity(0.01).allowsHitTesting(false)
+                TerminalPane(link: conv, visible: visible && !covered, focus: focus && !covered)
+            }
+        }
+        .task(id: hint) { conv.hint = hint }
     }
 }
 

@@ -31,7 +31,11 @@ import WebKit
     @Published var acts: [String] = []
     private var toastClear: DispatchWorkItem?
 
-    init(hash: String, theme: String, head: Bool = false, body: Bool = false) {
+    /// 대화 터미널(?feed): 웹이 만든 대화 글(ANSI)과 그 열 수 · 알림 글
+    var onScreen: ((String, Int) -> Void)?
+    var onToast: ((String) -> Void)?
+
+    init(hash: String, theme: String, head: Bool = false, body: Bool = false, feed: Bool = false) {
         self.startHash = hash
         let cfg = WKWebViewConfiguration()
         let uc = WKUserContentController()
@@ -47,13 +51,15 @@ import WebKit
         uc.add(self, name: "hf")
         view.navigationDelegate = self
         view.setValue(false, forKey: "drawsBackground")
-        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body)))
+        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body, feed: feed)))
     }
 
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
         dbg("msg \(message.name) \(message.body) onOpen=\(onOpen != nil)")
         guard let v = message.body as? [String: Any] else { return }
         if let to = v["open"] as? String { onOpen?(to) }
+        if let s = v["screen"] as? String { onScreen?(s, v["cols"] as? Int ?? 0) }
+        if let t = v["toast"] as? String, !t.isEmpty, let cb = onToast { cb(t); return }
         if v["focus"] != nil { onFocus?() }
         if let id = v["newSession"] as? String { onNewSession?(id) }
         if let h = v["height"] as? Double { height = CGFloat(h) }

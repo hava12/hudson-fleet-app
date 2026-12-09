@@ -112,10 +112,10 @@ final class Server: @unchecked Sendable {
 
     /// 웹 화면 주소 (칸 안에 넣는 화면: ?embed=1)
     /// head: 세션 탭의 머리줄만 · body: 세션 탭의 본문(대화·입력창)만 (머리줄은 앱이 그림)
-    func webURL(_ hash: String, head: Bool = false, body: Bool = false) -> URL {
+    func webURL(_ hash: String, head: Bool = false, body: Bool = false, feed: Bool = false) -> URL {
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         c.path = "/"
-        c.queryItems = [URLQueryItem(name: "k", value: secret), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : []) + (body ? [URLQueryItem(name: "body", value: "1")] : [])
+        c.queryItems = [URLQueryItem(name: "k", value: secret), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : []) + (body ? [URLQueryItem(name: "body", value: "1")] : []) + (feed ? [URLQueryItem(name: "feed", value: "1")] : [])
         c.fragment = hash.hasPrefix("#") ? String(hash.dropFirst()) : hash
         return c.url!
     }

@@ -47,6 +47,8 @@
   if (new URLSearchParams(location.search).has('head')) document.documentElement.classList.add('embedhead')
   // 네이티브 앱 세션 탭의 본문(?body): 앱 밖에서 만든 세션·끝난 세션의 대화(터미널 모양)와 입력창만 — 머리줄은 앱이 그린다
   if (new URLSearchParams(location.search).has('body')) document.documentElement.classList.add('embedbody')
+  // 본문을 앱의 Ghostty 터미널이 그릴 때(?feed): 웹은 대화 기록을 글(ANSI)로 만들어 앱에 넘기기만 한다
+  if (new URLSearchParams(location.search).has('feed')) document.documentElement.classList.add('embedfeed')
 </script>
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/style.css">

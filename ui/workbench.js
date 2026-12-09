@@ -63,6 +63,11 @@ window.HFWB = (() => {
       }
     })
     // 세션 탭 머리줄(?head): 높이를 앱에 알리고, 창(dialog)이 뜨면 칸 전체를 덮게 하고, 알림 글은 앱이 보인다
+    // 세션 탭 본문(?body): 알림 글은 앱이 머리줄 아래에 보인다
+    if (native && document.documentElement.classList.contains('embedbody')) {
+      const t = $('toast')
+      if (t) new MutationObserver(() => { if (!t.hidden && t.textContent) native.postMessage({ toast: t.textContent }) }).observe(t, { attributes: true, childList: true, characterData: true, subtree: true })
+    }
     if (native && document.documentElement.classList.contains('embedhead')) {
       const chat = $('sess-chat')
       let last = ''

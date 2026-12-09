@@ -20,6 +20,10 @@ struct Session: Decodable, Identifiable, Hashable {
     let helper_of: HelperOf?
     let waiting_on: WaitRef?
     let workspace: WorkspaceRef?
+    /// 밖의 터미널(또는 뒤에서) 도는 세션이라 앱 터미널로 옮길 수 있나
+    let movable: Bool?
+    /// 앱 이름 (밖의 터미널 세션이면 그 터미널 앱)
+    let app: String?
     var id: String { sid }
     var label: String { (title?.isEmpty == false ? title : nil) ?? (name?.isEmpty == false ? name : nil) ?? String(sid.prefix(8)) }
     var isLive: Bool { live ?? false }

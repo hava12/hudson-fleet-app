@@ -61,8 +61,16 @@ func termConfig(light: Bool) -> TerminalConfiguration {
     }
 }
 
+/// 칸에 넣는 터미널 (앱 터미널 · 대화 터미널)
+@MainActor protocol TermSurface: ObservableObject {
+    var view: TermView { get }
+    func fit()
+    func focus()
+    func setVisible(_ on: Bool)
+}
+
 /// 터미널 하나와 그 웹소켓 (탭이 살아 있는 동안 붙들어 둔다)
-@MainActor final class TermLink: ObservableObject {
+@MainActor final class TermLink: ObservableObject, TermSurface {
     let termId: String
     let session: InMemoryTerminalSession
     let view: TermView
@@ -162,8 +170,8 @@ func termConfig(light: Bool) -> TerminalConfiguration {
 }
 
 /// SwiftUI 칸에 터미널 뷰를 그대로 (칸 크기를 따라 늘고 준다)
-struct TerminalPane: NSViewRepresentable {
-    @ObservedObject var link: TermLink
+struct TerminalPane<L: TermSurface>: NSViewRepresentable {
+    @ObservedObject var link: L
     /// 칸에서 고른 탭이라 보임 (그리기)
     var visible: Bool
     /// 초점 칸의 고른 탭이라 키 입력을 받음
