@@ -165,6 +165,16 @@
         <p class="lead">Claude Code 연결, 기록 보관, 이 앱이 쓰는 폴더</p>
       </header>
       <section id="settings-update" class="card" aria-labelledby="settings-update-title"></section>
+      <section id="settings-perm" class="card" aria-labelledby="settings-perm-title">
+        <h2 id="settings-perm-title">macOS 권한</h2>
+        <p class="mcp-text">터미널이 문서·데스크탑·다운로드 폴더를 처음 건드리면 macOS 가 hudson-fleet 이름으로 허용할지 물어요. 한 번 허용하면 다시 묻지 않아요. 0.5.25 부터는 앱이 늘 같은 서명이라 업데이트해도 허용한 것이 그대로예요.</p>
+        <details class="tmore">
+          <summary>아예 묻지 않게 하려면 (선택)</summary>
+          <p>시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한에서 hudson-fleet 을 켜면 폴더마다 묻지 않아요. 대신 이 앱과 터미널에서 도는 에이전트(Claude Code·Codex), 그리고 그들이 실행하는 명령이 메일·메시지·사파리 기록까지 모든 파일을 묻지 않고 읽을 수 있게 돼요. 꼭 필요할 때만 켜 주세요.</p>
+          <p>목록에 hudson-fleet 이 없으면 [+] 를 눌러 응용 프로그램 폴더의 hudson-fleet 을 더하고, 켠 뒤 앱을 다시 켜요.</p>
+          <div class="acts"><a class="btn ghost" href="x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles">전체 디스크 접근 설정 열기</a></div>
+        </details>
+      </section>
       <section id="settings-mcp" class="card" aria-labelledby="settings-mcp-title"></section>
       <section id="settings-term" class="card" aria-labelledby="settings-term-title"></section>
       <section id="settings-out" class="card" aria-labelledby="settings-out-title"></section>

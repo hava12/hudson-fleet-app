@@ -5,6 +5,8 @@
 #   mac/build.sh --install   → 묶은 뒤 /Applications/hudson-fleet.app 에 깐다. 그 자리에 예전 앱(Tauri, 번들 ID dev.hudson.fleet)이 있으면
 #                              지우지 않고 'hudson-fleet 예전.app' 으로 옮겨 둔다 (켜져 있으면 깔지 않음)
 # 시험: HF_VERSION(번들 버전) · HF_BUNDLE_ID(번들 ID) 로 바꿔 묶을 수 있다
+# 서명: 이 Mac 키체인에 "hudson-fleet Code Signing" 인증서(자체 서명, 코드 서명 전용)가 있으면 늘 그 인증서로 서명한다 —
+#   서명이 같아야 macOS 가 한 번 허용한 권한(문서·데스크탑 폴더 등)을 업데이트해도 다시 묻지 않는다. 없으면 임시 서명(-). HF_SIGN_ID 로 바꿈
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
@@ -47,7 +49,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+SIGN_ID="${HF_SIGN_ID:-hudson-fleet Code Signing}"
+if [ "$SIGN_ID" != "-" ] && security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID\""; then
+  codesign --force --deep -s "$SIGN_ID" "$APP" >/dev/null 2>&1 || { echo "\"$SIGN_ID\" 인증서로 서명하지 못했어요 (키체인이 잠겼는지 봐 주세요)" >&2; exit 1; }
+else
+  codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+fi
 codesign --verify --deep --strict "$APP"
 if [ "$INSTALL" = 1 ]; then
   DEST="/Applications/hudson-fleet.app"

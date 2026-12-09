@@ -167,6 +167,13 @@ fn plist(app: &Path, key: &str) -> Option<String> {
 }
 
 /// 실행해서 성공했는지와 오류 말
+/// 앱의 지정 요구 사항 (codesign -d -r-): 고정 서명이면 `identifier "…" and certificate leaf = H"…"`
+fn designated(app: &std::path::Path) -> Option<String> {
+    let o = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app).stdin(Stdio::null()).output().ok()?;
+    let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    text.lines().find_map(|l| l.trim().strip_prefix("designated => ").map(|r| r.trim().to_string()))
+}
+
 fn run(cmd: &mut Command) -> Result<String, String> {
     let o = cmd.stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
@@ -371,6 +378,12 @@ impl Updater {
             return Err(format!("zip 안에 {app_name} 이 없어요"));
         }
         run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app)).map_err(|e| format!("새 앱의 서명이 온전하지 않아 설치하지 않았어요: {e}"))?;
+        // 지금 앱이 고정 서명(인증서)이면 새 앱도 같은 인증서로 서명돼 있어야 깐다 — 릴리스 파일이 바꿔치기돼도 깔지 않게.
+        // 임시 서명 앱(0.5.24 까지)은 확인할 인증서가 없어 처음 한 번은 넘어간다
+        if let Some(req) = designated(&target).filter(|r| r.contains("certificate leaf")) {
+            run(Command::new("/usr/bin/codesign").args(["--verify", "-R"]).arg(format!("={req}")).arg(&new_app))
+                .map_err(|_| "새 앱의 서명이 지금 앱과 달라 설치하지 않았어요 (릴리스 파일이 바뀌었을 수 있어요)".to_string())?;
+        }
         let (want_id, got_id) = (plist(&target, "CFBundleIdentifier"), plist(&new_app, "CFBundleIdentifier"));
         if want_id.is_none() || want_id != got_id {
             return Err("새 앱이 이 앱과 다른 앱이라 설치하지 않았어요".into());
