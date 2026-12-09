@@ -42,7 +42,7 @@ enum SetPane: String, CaseIterable, Identifiable {
         case .mcp: "claude code 작업 기록 도구 서버 설치 연결"
         case .hook: "훅 hook 알림 도우미 부탁 답"
         case .out: "ghostty 기본 터미널 밖의 터미널 옮기기 앱"
-        case .remote: "원격 중계 relay 맥북 연결 코드 ssh 입구"
+        case .remote: "원격 중계 relay 맥북 연결 코드 ssh 입구 잠자기 sleep"
         case .update: "버전 새 버전 릴리스 github 받기"
         case .perm: "권한 전체 디스크 문서 데스크탑 다운로드 허용"
         case .keep: "보관 기간 지우기 로그 용량 일"

@@ -574,7 +574,7 @@ pub fn not_public(ip: IpAddr) -> bool {
 }
 
 /// 그 주소로 나갈 때 쓰는 이 Mac 의 주소 (UDP 를 이어만 보고 보내지는 않는다)
-fn lan_ip_toward(ip: IpAddr) -> Option<IpAddr> {
+pub(super) fn lan_ip_toward(ip: IpAddr) -> Option<IpAddr> {
     let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let s = UdpSocket::bind(bind).ok()?;
     s.connect(SocketAddr::new(ip, 9)).ok()?;

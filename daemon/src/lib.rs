@@ -2899,17 +2899,24 @@ async fn peer_term_ws(
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
     let link = {
-        let st = st.clone();
+        let (st, id) = (st.clone(), id.clone());
         blocking(move || st.remote.peer_link(&id)).await
     };
     let (local, key) = match link {
         Ok(x) => x,
         Err(e) => return err(StatusCode::BAD_GATEWAY, &e),
     };
-    ws.on_upgrade(move |socket| peer_term_socket(socket, local, key, q.id))
+    let peer = id;
+    ws.on_upgrade(move |socket| async move {
+        // 그 기기와의 연결이 끊겨 끝났으면 터널이 죽었는지 보고, 죽었으면 닫는다 (화면이 다시 이을 때 새 터널로)
+        if peer_term_socket(socket, local, key, q.id).await {
+            let _ = blocking(move || st.remote.tunnel_broken(&peer)).await;
+        }
+    })
 }
 
-async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) {
+/// → 그 기기 쪽 연결이 실패하거나 끊겨 끝났는지 (화면이 닫아 끝난 것은 false)
+async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) -> bool {
     use axum::extract::ws::Message as M;
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::{Message as T, client::IntoClientRequest};
@@ -2918,21 +2925,24 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
         let mut req = format!("ws://127.0.0.1:{local}/api/term/ws?id={term}&k={key}").into_client_request().ok()?;
         // 그 기기 서버는 웹소켓을 같은 출처에서 온 것만 받는다 (Origin = 그 기기 쪽에서 본 주소)
         req.headers_mut().insert(header::ORIGIN, header::HeaderValue::from_str(&format!("http://127.0.0.1:{local}")).ok()?);
-        tokio_tungstenite::connect_async(req).await.ok().map(|(s, _)| s)
+        // 죽은 터널은 이어지지도 끊기지도 않고 멈춘다: 15초 안에 안 붙으면 실패로
+        tokio::time::timeout(std::time::Duration::from_secs(15), tokio_tungstenite::connect_async(req)).await.ok()?.ok().map(|(s, _)| s)
     };
     let Some(mut up) = up.await else {
         let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
-        return;
+        return true;
     };
+    let mut broke = false;
     // 그 기기로 가는 길이 소리 없이 끊기면(네트워크가 바뀜) 읽기가 한참 멈춘다: 10초마다 핑을 보내고
-    // 35초 넘게 아무것도(퐁 포함) 오지 않으면 끊긴 것으로 보고 화면에 알린다 (화면이 다시 잇는다)
+    // 25초 넘게 아무것도(퐁 포함) 오지 않으면 끊긴 것으로 보고 화면에 알린다 (화면이 다시 잇는다)
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
     tick.tick().await;
     let mut seen = std::time::Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if seen.elapsed() > std::time::Duration::from_secs(35) || futures_util::SinkExt::send(&mut up, T::Ping(Default::default())).await.is_err() {
+                if seen.elapsed() > std::time::Duration::from_secs(25) || futures_util::SinkExt::send(&mut up, T::Ping(Default::default())).await.is_err() {
+                    broke = true;
                     let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
                     break;
                 }
@@ -2951,6 +2961,7 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
                     }
                 }
                 Some(Ok(T::Close(_))) | Some(Err(_)) | None => {
+                    broke = true;
                     let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
                     break;
                 }
@@ -2962,6 +2973,7 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
                 Some(Ok(M::Text(t))) => {
                     let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64()));
                     if ok && futures_util::SinkExt::send(&mut up, T::Text(t.as_str().to_owned().into())).await.is_err() {
+                        broke = true;
                         break;
                     }
                 }
@@ -2971,6 +2983,7 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
         }
     }
     let _ = up.close(None).await;
+    broke
 }
 
 /// 앱 업데이트: 지금·최신 버전, 변경 내용, 진행
@@ -3027,7 +3040,7 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
     reply(
         blocking(move || {
             let s = |k: &str| b[k].as_str().unwrap_or("").to_string();
-            match b["op"].as_str().unwrap_or("") {
+            let r = match b["op"].as_str().unwrap_or("") {
                 "key" => st.remote.my_key().map(|k| json!({ "key": k })),
                 "allow" => st.remote.allow(&s("key"), &s("name")).map(|_| json!({ "ok": true })),
                 "disallow" => st.remote.disallow(&s("key")).map(|_| json!({ "ok": true })),
@@ -3056,8 +3069,18 @@ async fn remote_op(State(st): S, Json(b): Json<Value>) -> Response {
                 "visits_clear" => st.remote.visits_clear().map(|_| json!({ "ok": true })),
                 "update" => st.remote.peer_update(&s("id"), &s("target")).map(|p| json!(p)),
                 "open_sharing" => remote::Remote::open_sharing().map(|_| json!({ "ok": true })),
+                "awake_on" => st.remote.awake_set(true).map(|_| json!({ "ok": true })),
+                "awake_off" => st.remote.awake_set(false).map(|_| json!({ "ok": true })),
+                // 잠들었다 깼을 때처럼 다른 Mac 으로 가는 터널·중계 연결을 새로 잇게
+                "relink" => {
+                    st.remote.relink();
+                    Ok(json!({ "ok": true }))
+                }
                 o => Err(format!("모르는 명령: {o}")),
-            }
+            };
+            // 중계·입구를 켜고 끌 때마다 잠자기 막기를 맞춘다
+            st.remote.awake_sync();
+            r
         })
         .await,
     )

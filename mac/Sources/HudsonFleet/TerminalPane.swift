@@ -4,7 +4,37 @@
 //   앱 → 서버: {"t":"i","d":"키 입력"} · {"t":"r","c":열,"r":줄}
 import AppKit
 import GhosttyTerminal
+import Network
 import SwiftUI
+
+/// 깨어남·네트워크 바뀜 알림: Mac 이 잠들었다 깨거나 와이파이·테더링이 바뀌면 열린 터미널들이 바로 다시 잇게 한다
+/// (그냥 두면 다시 잇기를 그만둔 터미널은 그대로 멈춰 있고, 다시 잇는 중인 것도 다음 차례까지 기다린다)
+@MainActor final class NetKick {
+    static let shared = NetKick()
+    static let name = Notification.Name("hf.netKick")
+    private let monitor = NWPathMonitor()
+    private var seen: String?
+
+    private init() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
+            NotificationCenter.default.post(name: NetKick.name, object: nil)
+        }
+        monitor.pathUpdateHandler = { path in
+            // 망이 있고, 쓰는 망(와이파이·유선·테더링)이 바뀌었을 때만 (처음 한 번은 그냥 기억)
+            let sig = path.status == .satisfied ? path.availableInterfaces.map(\.name).joined(separator: ",") : ""
+            Task { @MainActor in
+                let k = NetKick.shared
+                defer { k.seen = sig }
+                guard let old = k.seen, !sig.isEmpty, sig != old else { return }
+                NotificationCenter.default.post(name: NetKick.name, object: nil)
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "hf.netkick"))
+    }
+
+    /// 지켜보기 시작 (처음 부를 때 한 번)
+    func start() {}
+}
 
 final class TermView: AppTerminalView {
     /// 이 터미널을 누르면(초점을 받으면): 그 칸에 초점을 옮긴다
@@ -172,9 +202,11 @@ extension TermSurface {
     private var closed = false
     /// 한 번이라도 붙었는지 (다시 이을 때 화면을 지우고 지난 출력부터 그린다)
     private var everLive = false
-    private var dropAt: Date?
+    /// 끊긴 때 (깨어 있던 시간으로 센다: 잠든 동안은 2분에 넣지 않는다)
+    private var dropAt: TimeInterval?
     private var tries = 0
     private var pinger: Timer?
+    private var kickWatch: NSObjectProtocol?
 
     /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
     let device: String?
@@ -219,6 +251,24 @@ extension TermSurface {
                 self.ping()
             }
         }
+        // 깨어나거나 네트워크가 바뀌면 바로 다시 잇는다
+        NetKick.shared.start()
+        kickWatch = NotificationCenter.default.addObserver(forName: NetKick.name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.kick() }
+        }
+    }
+
+    /// 깨어남·네트워크 바뀜: 다시 잇는 중이거나 그만뒀으면 지금 바로 다시 (2분도 새로 센다). 붙어 있으면 핑으로 바로 확인
+    func kick() {
+        guard !closed, !exited else { return }
+        guard ended || retrying || socket == nil else { ping(); return }
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        tries = 0
+        dropAt = nil
+        ended = false
+        retrying = true
+        connect()
     }
 
     func connect() {
@@ -285,9 +335,10 @@ extension TermSurface {
         guard !closed, !exited else { return }
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
-        let start = dropAt ?? Date()
+        let now = ProcessInfo.processInfo.systemUptime
+        let start = dropAt ?? now
         dropAt = start
-        if Date().timeIntervalSince(start) > 120 {
+        if now - start > 120 {
             retrying = false
             ended = true
             return
@@ -370,6 +421,8 @@ extension TermSurface {
         closed = true
         pinger?.invalidate()
         pinger = nil
+        if let k = kickWatch { NotificationCenter.default.removeObserver(k) }
+        kickWatch = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         view.setSurfaceVisible(false)

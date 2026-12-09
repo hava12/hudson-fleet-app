@@ -24,10 +24,11 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant, SystemTime},
 };
 
+mod awake;
 mod gate;
 mod mux;
 
@@ -162,11 +163,13 @@ struct RelayLive {
     /// 다시 붙을 시각 (unix 초)
     retry_at: Option<u64>,
     child: Option<Child>,
+    /// 잠들었다 깼거나 네트워크가 바뀌어 일부러 끊었음: 기다리지 않고 바로 다시 잇는다
+    quick: bool,
 }
 
 impl Default for RelayLive {
     fn default() -> Self {
-        Self { generation: 0, state: "off", since: None, error: None, retry_at: None, child: None }
+        Self { generation: 0, state: "off", since: None, error: None, retry_at: None, child: None, quick: false }
     }
 }
 
@@ -175,7 +178,8 @@ pub struct Remote {
     port: u16,
     /// ~/.ssh (시험에서는 바꿀 수 있게)
     ssh_dir: PathBuf,
-    tunnels: Mutex<HashMap<String, Tunnel>>,
+    /// 다른 Mac 으로 가는 터널 (잠들었다 깨면 지키미 스레드가 닫는다)
+    tunnels: Arc<Mutex<HashMap<String, Tunnel>>>,
     /// 워크스페이스 읽기가 한꺼번에 와도 터널을 하나만 열게
     linking: Mutex<()>,
     last_error: Mutex<HashMap<String, String>>,
@@ -188,6 +192,10 @@ pub struct Remote {
     pub gate: gate::Gate,
     /// 중계 받는 곳: 중계에서 들어온 연결을 SSH(입구로)·HTTP(도메인 쓸 때만 앱으로)로 가른다
     mux: Mutex<Option<mux::Mux>>,
+    /// 원격(중계·입구)을 켜 둔 동안 잠자기 막기 (remote/awake.json, 처음은 켬)
+    awake_on: Mutex<bool>,
+    /// 지금 든 잠자기 막기 (macOS 전원 약속 번호)
+    awake_id: Mutex<Option<u32>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -468,7 +476,7 @@ impl Remote {
             data: data.to_path_buf(),
             port,
             ssh_dir: home.join(".ssh"),
-            tunnels: Mutex::default(),
+            tunnels: Arc::default(),
             linking: Mutex::default(),
             last_error: Mutex::default(),
             relay: Mutex::default(),
@@ -476,14 +484,60 @@ impl Remote {
             visits: Mutex::default(),
             gate: gate::Gate::new(&data.join("remote").join("gate"), port),
             mux: Mutex::default(),
+            awake_on: Mutex::new(true),
+            awake_id: Mutex::default(),
         };
         *lock(&r.relay) = std::fs::read_to_string(r.relay_path()).ok().and_then(|t| serde_json::from_str(&t).ok());
         *lock(&r.visits) = std::fs::read_to_string(r.visits_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if let Some(on) = std::fs::read_to_string(r.awake_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["on"].as_bool()) {
+            *lock(&r.awake_on) = on;
+        }
         // 켜 두었던 중계는 앱이 켜지면 다시 잇는다
         if let Some(c) = lock(&r.relay).clone().filter(|c| c.on) {
             r.relay_start(&c);
         }
+        r.awake_sync();
+        // 잠들었다 깨거나 네트워크가 바뀌면 터널·중계 연결을 바로 새로 (그냥 두면 죽은 연결을 한참 쓴다)
+        let (t, l) = (Arc::downgrade(&r.tunnels), Arc::downgrade(&r.relay_live));
+        std::thread::spawn(move || link_watch(t, l));
         r
+    }
+
+    fn awake_path(&self) -> PathBuf {
+        self.dir().join("awake.json")
+    }
+
+    /// 중계나 입구가 켜져 있나 (밖에서 이 Mac 에 들어올 수 있게 열어 둔 상태)
+    fn hosting(&self) -> bool {
+        lock(&self.relay).as_ref().is_some_and(|c| c.on) || self.gate.conf().on
+    }
+
+    /// 잠자기 막기 켜기·끄기 (켜 두면 원격을 켜 둔 동안만 막는다)
+    pub fn awake_set(&self, on: bool) -> Result<(), String> {
+        std::fs::create_dir_all(self.dir()).map_err(|e| e.to_string())?;
+        write_private(&self.awake_path(), &json!({ "on": on }).to_string())?;
+        *lock(&self.awake_on) = on;
+        self.awake_sync();
+        Ok(())
+    }
+
+    /// 원격을 켜 둔 동안만 잠자기를 막는다 (원격 설정이 바뀔 때마다 부른다). 화면은 꺼져도 되고, 앱이 꺼지면 저절로 풀린다
+    pub fn awake_sync(&self) {
+        let need = *lock(&self.awake_on) && self.hosting();
+        let mut id = lock(&self.awake_id);
+        match (need, *id) {
+            (true, None) => *id = awake::hold("hudson-fleet: remote access (relay / LAN gate) is on"),
+            (false, Some(x)) => {
+                awake::release(x);
+                *id = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// 잠들었다 깼을 때처럼 다른 Mac 으로 가는 터널과 중계 연결을 모두 새로 잇게 한다
+    pub fn relink(&self) {
+        relink(&self.tunnels, &self.relay_live);
     }
 
     fn dir(&self) -> PathBuf {
@@ -708,7 +762,7 @@ impl Remote {
     fn relay_args(&self, c: &RelayConf, local: u16) -> Vec<String> {
         let mut a = self.ssh_base(c.ssh_port, &self.key_path());
         a.extend(
-            ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-R"]
+            ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-R"]
                 .map(String::from),
         );
         a.push(format!("127.0.0.1:{}:127.0.0.1:{local}", c.relay_port));
@@ -1045,7 +1099,7 @@ impl Remote {
     fn relay_e2e_args(&self, p: &Peer, e: &E2e, local: u16) -> Vec<String> {
         let mut outer = vec!["/usr/bin/ssh".to_string()];
         outer.extend(self.ssh_base(p.ssh_port, &self.ident_of(p)));
-        outer.extend(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-W"].map(String::from));
+        outer.extend(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-W"].map(String::from));
         outer.push(format!("127.0.0.1:{}", p.app_port));
         outer.push(p.target.clone());
         // ProxyCommand 는 셸이 실행하고 %h 같은 것을 바꾼다 → 낱낱이 따옴표로 묶고 % 는 %% 로
@@ -1061,7 +1115,7 @@ impl Remote {
             "CheckHostIP=no".into(),
             format!("UserKnownHostsFile={}", self.known_path(&p.id).display()),
             "ConnectTimeout=20".into(),
-            "ServerAliveInterval=15".into(),
+            "ServerAliveInterval=5".into(),
             "ServerAliveCountMax=3".into(),
             "ExitOnForwardFailure=yes".into(),
             format!("ProxyCommand={proxy}"),
@@ -1322,7 +1376,7 @@ impl Remote {
                     }
                     None => {
                         c.args(self.ssh_base(p.ssh_port, &self.ident_of(p)))
-                            .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L"])
+                            .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-L"])
                             .arg(format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port))
                             .arg(&p.target);
                     }
@@ -1406,14 +1460,51 @@ impl Remote {
         }
         let (local, secret) = self.peer_link(id)?;
         match http_get(local, path, &secret) {
-            // 그 기기 앱이 다시 켜져 비밀 값이 바뀌었거나 터널이 죽었으면 한 번 다시 잇는다
-            Ok((401, _, _)) | Err(_) => {
+            // 그 기기 앱이 다시 켜져 비밀 값이 바뀌었으면 한 번 다시 잇는다
+            Ok((401, _, _)) => {
                 self.disconnect(id);
+                let (local, secret) = self.peer_link(id)?;
+                http_get(local, path, &secret)
+            }
+            // 실패: 터널이 정말 죽었을 때만 다시 잇는다. 살아 있으면(그 요청만 느렸음) 터널을 그대로 둔다
+            // (터널을 닫으면 같은 터널로 붙어 있던 터미널까지 끊긴다)
+            Err(e) => {
+                if !self.tunnel_broken(id) {
+                    return Err(e);
+                }
                 let (local, secret) = self.peer_link(id)?;
                 http_get(local, path, &secret)
             }
             Ok(r) => Ok(r),
         }
+    }
+
+    /// 그 기기로 가는 터널로 보낸 것이 실패했을 때: 터널이 죽었으면(ssh 가 끝났거나 끝의 앱이 답하지 않음) 닫고 true.
+    /// 살아 있으면 그대로 두고 false
+    pub fn tunnel_broken(&self, id: &str) -> bool {
+        let local = {
+            let mut t = lock(&self.tunnels);
+            let Some(tu) = t.get_mut(id) else { return true };
+            if !matches!(tu.child.try_wait(), Ok(None)) {
+                if let Some(mut tu) = t.remove(id) {
+                    let _ = tu.child.wait();
+                }
+                return true;
+            }
+            tu.local
+        };
+        if app_status(local).is_some() {
+            return false;
+        }
+        let mut t = lock(&self.tunnels);
+        // 그새 다른 요청이 새 터널을 열었으면 그것은 두고
+        if t.get(id).is_some_and(|tu| tu.local == local)
+            && let Some(mut tu) = t.remove(id)
+        {
+            let _ = tu.child.kill();
+            let _ = tu.child.wait();
+        }
+        true
     }
 
     /// 기기 고르기: 그 기기에 보내는 것 (만들기·고치기·지우기·실행·터미널 열기 … 이 Mac 에서처럼). 설정·연결 관리·업데이트·폴더 고르기 창은 안 넘김
@@ -1452,6 +1543,9 @@ impl Remote {
         }
         self.relay_stop();
         self.gate.stop();
+        if let Some(x) = lock(&self.awake_id).take() {
+            awake::release(x);
+        }
     }
 
     /// 화면용: 이 Mac 에 연결한 기기·중계 상태와 붙는 컴퓨터 목록·연결 상태
@@ -1501,6 +1595,8 @@ impl Remote {
             "peers": peers,
             "relay": relay,
             "gate": self.gate.view(),
+            // 잠자기 막기: on 설정 · need 원격을 켜 둠 · held 지금 막는 중
+            "awake": { "on": *lock(&self.awake_on), "need": self.hosting(), "held": lock(&self.awake_id).is_some() },
             "now": now(),
         })
     }
@@ -1576,9 +1672,12 @@ fn relay_loop(live: Arc<Mutex<RelayLive>>, generation: u64, args: Vec<String>, r
                 }
             }
         }
-        // 오래 붙어 있다 끊겼으면 처음부터 짧게 기다린다
+        // 오래 붙어 있다 끊겼으면 처음부터 짧게 기다린다. 잠들었다 깨서 일부러 끊었으면 바로
         if t0.elapsed() > Duration::from_secs(60) {
             wait = 2;
+        }
+        if std::mem::take(&mut lock(&live).quick) {
+            wait = 1;
         }
         let err = lock(&errbuf).trim().to_string();
         let msg = relay_error(&err, relay_port).unwrap_or_else(|| match err.lines().last() {
@@ -1603,6 +1702,47 @@ fn relay_loop(live: Arc<Mutex<RelayLive>>, generation: u64, args: Vec<String>, r
             }
         }
         wait = (wait * 2).min(60);
+    }
+}
+
+/// 잠들었다 깬 것으로 보나: 벽시계는 잠든 동안에도 가고 Instant(macOS 의 깨어 있는 시간)는 멈춘다
+fn slept(wall: Duration, awake: Duration) -> bool {
+    wall.saturating_sub(awake) > Duration::from_secs(20)
+}
+
+/// 지금 바깥으로 나갈 때 쓰는 이 Mac 의 주소 (와이파이·테더링이 바뀌면 달라진다. 망이 없으면 None)
+fn net_sig() -> Option<std::net::IpAddr> {
+    gate::lan_ip_toward(std::net::IpAddr::from([1, 1, 1, 1]))
+}
+
+/// 터널·중계 지키미: 5초마다 잠들었다 깼는지, 나가는 주소가 바뀌었는지 본다. 그랬으면 새로 잇게 한다.
+/// (그냥 두면 ssh 가 죽은 연결을 알아챌 때까지 멈춘 터널을 계속 쓰고, 그동안 세션 목록·터미널이 멈춘다)
+fn link_watch(tunnels: Weak<Mutex<HashMap<String, Tunnel>>>, live: Weak<Mutex<RelayLive>>) {
+    let (mut wall, mut mono, mut net) = (SystemTime::now(), Instant::now(), net_sig());
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let (Some(t), Some(l)) = (tunnels.upgrade(), live.upgrade()) else { return };
+        let (w, m, n) = (SystemTime::now(), Instant::now(), net_sig());
+        let woke = slept(w.duration_since(wall).unwrap_or_default(), m.duration_since(mono));
+        // 망이 없어진 것은 그대로 (다시 생기면 그때 새로)
+        let moved = n.is_some() && n != net;
+        (wall, mono, net) = (w, m, n);
+        if woke || moved {
+            relink(&t, &l);
+        }
+    }
+}
+
+/// 다른 Mac 으로 가는 터널을 모두 닫고(다음 요청·터미널이 새 터널을 연다), 중계 연결은 끊어 바로 다시 잇게 한다
+fn relink(tunnels: &Mutex<HashMap<String, Tunnel>>, live: &Mutex<RelayLive>) {
+    for (_, mut tu) in lock(tunnels).drain() {
+        let _ = tu.child.kill();
+        let _ = tu.child.wait();
+    }
+    let mut l = lock(live);
+    if let Some(c) = l.child.as_mut() {
+        let _ = c.kill();
+        l.quick = true;
     }
 }
 
@@ -1959,6 +2099,61 @@ mod tests {
             assert_eq!(pct_decode(&pct_encode(s)), s);
         }
         assert_eq!(pct_encode("동엽의\u{a0}Mac Studio"), "동엽의+Mac+Studio", "빈칸(줄바꿈 없는 빈칸 포함)은 +");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 가짜 터널: 오래 도는 프로세스 + 그 로컬 포트 (answer 면 HTTP 로 답하는 가짜 앱)
+    fn fake_tunnel(answer: bool) -> Tunnel {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = l.local_addr().unwrap().port();
+        if answer {
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut b = [0u8; 512];
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+            });
+        } else {
+            drop(l);
+        }
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        Tunnel { child, local, secret: "s".into(), route: None }
+    }
+
+    #[test]
+    fn keeps_live_tunnels_and_drops_dead_ones() {
+        assert!(slept(Duration::from_secs(600), Duration::from_secs(5)), "10분 잠듦");
+        assert!(!slept(Duration::from_secs(6), Duration::from_secs(5)), "그냥 5초");
+        assert!(!slept(Duration::from_secs(0), Duration::from_secs(5)), "시계를 뒤로 돌려도 잠든 것 아님");
+
+        let d = tmp("tunnels");
+        let r = Remote::new(&d.join("a"), 8770);
+        // 살아 있고 끝의 앱이 답함 → 그대로 (느린 요청 하나로 같은 터널의 터미널까지 끊지 않음)
+        lock(&r.tunnels).insert("live".into(), fake_tunnel(true));
+        assert!(!r.tunnel_broken("live"));
+        assert!(lock(&r.tunnels).contains_key("live"));
+        // ssh 는 돌지만 끝이 답하지 않음 → 닫음
+        lock(&r.tunnels).insert("mute".into(), fake_tunnel(false));
+        assert!(r.tunnel_broken("mute"));
+        assert!(!lock(&r.tunnels).contains_key("mute"));
+        // ssh 가 끝남 → 닫음
+        let mut t = fake_tunnel(true);
+        let _ = t.child.kill();
+        let _ = t.child.wait();
+        lock(&r.tunnels).insert("dead".into(), t);
+        assert!(r.tunnel_broken("dead"));
+        assert!(r.tunnel_broken("none"), "없는 터널");
+
+        // 깨어남: 터널을 모두 닫는다
+        lock(&r.tunnels).insert("x".into(), fake_tunnel(true));
+        r.relink();
+        assert!(lock(&r.tunnels).is_empty());
+
+        // 잠자기 막기: 원격을 켜 두지 않았으면 들지 않고, 설정은 남는다
+        assert_eq!(r.view()["awake"], json!({ "on": true, "need": false, "held": false }));
+        r.awake_set(false).unwrap();
+        assert_eq!(Remote::new(&d.join("a"), 8770).view()["awake"]["on"], false);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

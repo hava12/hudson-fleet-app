@@ -5631,7 +5631,7 @@ ${parts.join('\n')}
     const sig = JSON.stringify([{ ...v, now: Math.floor(v.now / 60) }, remoteBusy])
     if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', sig)) && box.childElementCount) return
     HF.changed('settings-remote', sig)
-    const R = v.relay, rs = relayState(R, v.now), G = v.gate || {}
+    const R = v.relay, rs = relayState(R, v.now), G = v.gate || {}, A = v.awake
     const devices = [...v.allowed.map((a) => ({ name: a.name, via: '직접 SSH', revoke: () => remoteOp({ op: 'disallow', key: a.key }) })),
       ...v.visits.map((x) => ({ name: x.name, via: x.kind === 'gate' ? '같은 망' : '중계 서버', revoke: () => remoteOp({ op: 'visit_revoke', id: x.id }) }))]
     const pill = G.on && G.state === 'retry' ? ['warn', '입구 다시 켜는 중']
@@ -5683,7 +5683,10 @@ ${parts.join('\n')}
           h('dt', {}, '같은 망'), h('dd', { class: `rst ${G.state === 'on' ? 'on' : G.state === 'retry' ? 'warn' : 'off'}` }, gateText),
           v.allowed.length ? h('dt', {}, '원격 로그인') : null, v.allowed.length ? h('dd', {}, v.remote_login ? '켜짐 (직접 SSH 로 들어올 수 있음)' : '꺼짐') : null,
           h('dt', {}, '중계 서버'), h('dd', { class: rs ? `rst ${rs[0]}` : '' }, R ? `${R.on ? rs[1] : '꺼짐'} · ${R.target.split('@').pop()}${R.domain ? ` · ${R.domain}` : ''}` : '쓰지 않음'),
-          R ? h('dt', {}, '중계 암호화') : null, R ? h('dd', {}, R.e2e_only ? '종단 간 암호화만 받음 (중계 서버는 내용을 못 봐요)' : '노트북 앱은 종단 간 암호화 · 휴대폰·브라우저 주소는 중계 서버에서 https 가 끝나요') : null),
+          R ? h('dt', {}, '중계 암호화') : null, R ? h('dd', {}, R.e2e_only ? '종단 간 암호화만 받음 (중계 서버는 내용을 못 봐요)' : '노트북 앱은 종단 간 암호화 · 휴대폰·브라우저 주소는 중계 서버에서 https 가 끝나요') : null,
+          // 원격을 켜 둔 동안 이 Mac 이 잠들면 밖에서 붙을 수 없다
+          A ? h('dt', {}, '잠자기 막기') : null,
+          A ? h('dd', { class: `rst ${A.held ? 'on' : 'off'}` }, !A.on ? '꺼짐 · 원격을 켜 둬도 이 Mac 이 잠들 수 있어요' : A.held ? '막는 중 · 원격을 켜 둔 동안 이 Mac 이 잠들지 않아요 (화면은 꺼져요)' : '켜짐 · 중계나 같은 망을 켜면 이 Mac 이 잠들지 않게 해요') : null),
         R?.on && R.state === 'retry' && R.error ? h('p', { class: 'rerr' }, R.error) : null,
         G.on && G.state === 'retry' && G.error ? h('p', { class: 'rerr' }, G.error) : null,
         h('div', { class: 'acts' },
@@ -5693,13 +5696,16 @@ ${parts.join('\n')}
           } }, '같은 망 끄기') : null,
           !G.on && v.visits.some((x) => x.kind === 'gate') ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('gon', () => remoteOp({ op: 'gate_on' })) }, '같은 망 켜기') : null,
           R && !R.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('on', () => remoteOp({ op: 'relay_on' })) }, '중계 켜기') : null,
-          R?.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('off', () => remoteOp({ op: 'relay_off' })) }, '중계 끄기') : null)),
+          R?.on ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('off', () => remoteOp({ op: 'relay_off' })) }, '중계 끄기') : null,
+          A ? h('button', { class: 'btn quiet', type: 'button', onclick: () => act('aw', () => remoteOp({ op: A.on ? 'awake_off' : 'awake_on' })) }, A.on ? '잠자기 막기 끄기' : '잠자기 막기 켜기') : null)),
       h('details', { class: 'tmore' }, h('summary', {}, '무엇을 하나요'),
         h('ul', {},
           h('li', {}, '이 Mac 에서 [기기 연결하기] 로 연결 코드를 만들어 그 기기의 [다른 Mac 더하기] 에 붙여 넣으면 이어져요. [열기] 하면 그 Mac 의 hudson-fleet 화면을 새 창으로 열어요 (세션·터미널·작업 그대로).'),
           h('li', {}, '같은 망: 같은 와이파이·회사망 안에서 이 앱이 직접 여는 입구(포트 ' + (G.port || 8722) + ')로 붙어요. 원격 로그인도 공유기 설정도 필요 없어요. 연결 코드에는 그 기기 전용 열쇠와 입구 지문이 담기고, 그 열쇠로는 셸이 열리지 않고 이 앱으로 가는 터널만 돼요.'),
           h('li', {}, '중계 서버: 밖(카페·핫스팟·회사)에서도. 이 Mac 이 밖의 서버(AWS 등)로 나가는 연결을 열어 두고, 다른 기기는 그 서버를 거쳐 들어와요. 공유기를 건드리지 않고, 휴대폰도 돼요.'),
           h('li', {}, '중계의 종단 간 암호화: 노트북 앱은 중계 서버를 지나 이 Mac 의 입구까지 SSH 를 하나 더 이어요. 그 SSH 는 이 Mac 에서 끝나고 연결 코드에 담긴 이 Mac 의 열쇠만 믿어서, 중계 서버는 오가는 내용을 볼 수도 가로챌 수도 없어요. 예전 연결 코드로 더한 기기는 새 코드를 받아야 해요.'),
+          h('li', {}, '잠자기 막기: 중계나 같은 망을 켜 둔 동안 이 Mac 이 저절로 잠들지 않게 해요 (화면은 꺼지고, 덮개를 닫으면 잠들어요). 잠들면 밖에서 붙을 수 없어요.'),
+          h('li', {}, '붙는 쪽이 잠들었다 깨거나 와이파이·테더링이 바뀌면 그 Mac 으로 가는 길을 바로 새로 이어요. 열어 둔 터미널도 저절로 다시 붙어요.'),
           h('li', {}, '연결 코드는 그 Mac 에 들어오는 열쇠예요. 기기 목록에서 [거두기] 하면 그 기기만 끊겨요.'))))
   }
   // 설정 → 터미널로 옮기기: [터미널로 옮기기] 로 열 밖의 터미널 앱 (이 창에 기억)

@@ -500,6 +500,7 @@ struct SettingsView: View {
         let visits = (v["visits"] as? [[String: Any]]) ?? []
         let gate = (v["gate"] as? [String: Any]) ?? [:]
         let relay = v["relay"] as? [String: Any]
+        let awake = (v["awake"] as? [String: Any]) ?? [:]
         let devices = allowed.count + visits.count
         let gateOn = gate["state"] as? String == "on"
         let relayOn = relay?["on"] as? Bool == true
@@ -523,6 +524,22 @@ struct SettingsView: View {
                     row("같은 망") { Text(gateOn ? "켜짐" : gate["state"] as? String == "retry" ? "다시 켜는 중" : "꺼짐").font(.system(size: 12.5)) }
                     row("중계 서버") {
                         Text(relay.map { r in "\((r["on"] as? Bool ?? false) ? "켜짐" : "꺼짐") · \(((r["target"] as? String) ?? "").split(separator: "@").last.map(String.init) ?? "")\((r["e2e_only"] as? Bool ?? false) ? " · 종단 간 암호화만 받음" : "")" } ?? "쓰지 않음").font(.system(size: 12.5))
+                    }
+                    if !awake.isEmpty {
+                        // 원격을 켜 둔 동안 이 Mac 이 잠들면 밖에서 붙을 수 없다
+                        let on = awake["on"] as? Bool ?? true
+                        row("잠자기 막기") {
+                            HStack(spacing: 8) {
+                                Toggle("", isOn: Binding(get: { on }, set: { want in
+                                    Task { await m.run("awake") { _ = try await Server.shared.post("/api/remote/op", ["op": want ? "awake_on" : "awake_off"]) } }
+                                }))
+                                .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(m.busy == "awake")
+                                Text(!on ? "꺼짐 · 원격을 켜 둬도 이 Mac 이 잠들 수 있어요"
+                                     : awake["held"] as? Bool == true ? "막는 중 · 원격을 켜 둔 동안 이 Mac 이 잠들지 않아요 (화면은 꺼져요)"
+                                     : "켜짐 · 중계나 같은 망을 켜면 이 Mac 이 잠들지 않게 해요")
+                                    .font(.system(size: 12.5))
+                            }
+                        }
                     }
                 }
             }
