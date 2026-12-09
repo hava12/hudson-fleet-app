@@ -209,21 +209,30 @@ let runEventKind = ["start": "시작", "text": "에이전트", "tool": "도구",
 }
 
 struct RunView: View {
+    let id: Int
+    var body: some View {
+        ScrollView {
+            RunBody(id: id)
+                .padding(.horizontal, 22).padding(.vertical, 18)
+                .frame(maxWidth: 1100, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color.uiGround)
+    }
+}
+
+/// 실행 하나의 내용 (실행 화면과 워크플로우 실행의 단계 아래에 같이 쓴다). title 이 있으면 단계 안에 들어간 것
+struct RunBody: View {
     @EnvironmentObject var wb: WB
     let id: Int
+    var title: String? = nil
     @StateObject private var m = RunModel()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let e = m.error { Text(e).foregroundStyle(.red).font(.system(size: 13)) }
-                if let r = m.run { content(r) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
-            }
-            .padding(.horizontal, 22).padding(.vertical, 18)
-            .frame(maxWidth: 1100, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 16) {
+            if let e = m.error { Text(e).foregroundStyle(.red).font(.system(size: 13)) }
+            if let r = m.run { content(r) } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
         }
-        .background(Color.uiGround)
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .task(id: id) {
             await m.load(id)
@@ -237,18 +246,18 @@ struct RunView: View {
     @ViewBuilder func content(_ r: [String: Any]) -> some View {
         let status = r.str("status") ?? ""
         let denied = deniedItems(r)
-        HStack(spacing: 8) {
+        if title == nil {
             Button("← Job 목록") { wb.openWeb("#jobs") }.buttonStyle(.link).font(.system(size: 12.5))
-            Spacer()
         }
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(r.str("job_name") ?? r.str("job_id") ?? "실행").font(.system(size: 22, weight: .bold)).foregroundStyle(Color.uiInk)
+            Text(title ?? r.str("job_name") ?? r.str("job_id") ?? "실행").font(.system(size: title == nil ? 22 : 17, weight: .bold)).foregroundStyle(Color.uiInk)
             runStatusPill(status)
             if !denied.isEmpty { smallChip("권한 막힘 \(denied.count)").help("권한이 없어 막힌 도구가 있어요") }
             Spacer()
             if status == "running" {
                 Button("멈추기") { Task { do { try await Server.shared.post("/api/runs/\(id)/stop", [:]) } catch { m.say(error.localizedDescription) }; await m.load(id) } }
             }
+            if title != nil { Button("Job 화면에서 보기") { wb.openWeb("#run-\(id)") } }
             if let j = r.str("job_id") { Button("Job 자세히") { wb.openWeb("#job-\(j.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? j)") } }
         }
         uiCard {
@@ -409,7 +418,7 @@ struct JobView: View {
                 .controlSize(.mini)
             }
         }
-        detailSection("최근 30번") { stats(d.dict("stats")) }
+        detailSection("최근 30번") { statTiles(d.dict("stats")) }
         detailSection("어떻게 도나") {
             uiCard {
                 let session = d.dict("session")
@@ -466,38 +475,6 @@ struct JobView: View {
         }
     }
 
-    @ViewBuilder func stats(_ s: [String: Any]?) -> some View {
-        if let s, let n = s.int("runs"), n > 0 {
-            let ok = s.int("success") ?? 0
-            let rate = Int((Double(ok) / Double(n) * 100).rounded())
-            let failed = s.int("failed") ?? 0
-            HStack(spacing: 10) {
-                tile("실행", "\(n)번", nil)
-                tile("성공", "\(ok)번 (\(rate)%)", rate < 80 ? Color.waitInk : Color.dyn(0x15803D, 0x86EFAC))
-                tile("실패·멈춤", "\(failed)번", failed > 0 ? Color.waitInk : nil)
-                tile("평균 걸린 시간", secsText(s.num("avg_secs")), nil)
-                tile("비용 합", usd(s.num("cost")) ?? "-", nil)
-            }
-        } else { Text("아직 끝난 실행이 없어요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3) }
-    }
-
-    func tile(_ k: String, _ v: String, _ tint: Color?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(k).font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
-            Text(v).font(.system(size: 16, weight: .bold)).foregroundStyle(tint ?? Color.uiInk).monospacedDigit()
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
-    }
-
-    func secsText(_ v: Double?) -> String {
-        guard let v else { return "-" }
-        let t = Int(v.rounded())
-        return t < 60 ? "\(t)초" : t < 3600 ? "\(t / 60)분 \(t % 60)초" : "\(t / 3600)시간 \(t % 3600 / 60)분"
-    }
-
     func run() async {
         do {
             let r = try await Server.shared.post("/api/run", ["job": id])
@@ -510,4 +487,37 @@ struct JobView: View {
         guard await m.asker.ask("Job 을 지울까요?", "\"\(name)\" Job 을 지워요. 지난 실행 기록은 남아요.", ok: "지우기", danger: true) != nil else { return }
         do { try await Server.shared.post("/api/job/delete", ["id": id]); wb.openWeb("#jobs") } catch { m.say(error.localizedDescription) }
     }
+}
+
+/// 최근 실행 요약 타일 (Job·워크플로우 자세히)
+@ViewBuilder func statTiles(_ s: [String: Any]?) -> some View {
+    if let s, let n = s.int("runs"), n > 0 {
+        let ok = s.int("success") ?? 0
+        let rate = Int((Double(ok) / Double(n) * 100).rounded())
+        let failed = s.int("failed") ?? 0
+        HStack(spacing: 10) {
+            statTile("실행", "\(n)번", nil)
+            statTile("성공", "\(ok)번 (\(rate)%)", rate < 80 ? Color.waitInk : Color.dyn(0x15803D, 0x86EFAC))
+            statTile("실패·멈춤", "\(failed)번", failed > 0 ? Color.waitInk : nil)
+            statTile("평균 걸린 시간", secsText(s.num("avg_secs")), nil)
+            statTile("비용 합", usd(s.num("cost")) ?? "-", nil)
+        }
+    } else { Text("아직 끝난 실행이 없어요.").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3) }
+}
+
+func statTile(_ k: String, _ v: String, _ tint: Color?) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(k).font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
+        Text(v).font(.system(size: 16, weight: .bold)).foregroundStyle(tint ?? Color.uiInk).monospacedDigit()
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
+}
+
+func secsText(_ v: Double?) -> String {
+    guard let v else { return "-" }
+    let t = Int(v.rounded())
+    return t < 60 ? "\(t)초" : t < 3600 ? "\(t / 60)분 \(t % 60)초" : "\(t / 3600)시간 \(t % 3600 / 60)분"
 }

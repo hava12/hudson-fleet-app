@@ -972,6 +972,11 @@ struct TabGroup: View {
             } else if let r = h.range(of: "^#run-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(5)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 // Job 실행 하나·Job 자세히도 네이티브
                 RunView(id: n)
+            } else if let r = h.range(of: "^#flow-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(6)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
+                // 워크플로우 실행·자세히도 네이티브 (그래프 편집기 #flowedit 은 웹)
+                FlowRunView(id: n)
+            } else if h.hasPrefix("#wf-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
+                FlowInfoView(id: String(h.dropFirst(4)).removingPercentEncoding ?? String(h.dropFirst(4)))
             } else if h.hasPrefix("#job-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 JobView(id: String(h.dropFirst(5)).removingPercentEncoding ?? String(h.dropFirst(5)))
             } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
