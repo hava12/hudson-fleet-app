@@ -511,14 +511,18 @@ struct SettingsView: View {
             if !v.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     row("붙는 컴퓨터") {
-                        Text(peers.isEmpty ? "없음" : peers.map { "\($0["name"] as? String ?? "")\(($0["connected"] as? Bool ?? false) ? " (연결됨)" : "")" }.joined(separator: ", ")).font(.system(size: 12.5))
+                        Text(peers.isEmpty ? "없음" : peers.map { p in
+                            // 중계로 붙는데 예전 코드면 중계 서버 안에서 평문 → 새 코드가 필요
+                            let old = p["via"] as? String == "relay" && p["e2e"] as? Bool != true
+                            return "\(p["name"] as? String ?? "")\((p["connected"] as? Bool ?? false) ? " (연결됨)" : "")\(old ? " · 예전 코드, 새 연결 코드 필요" : "")"
+                        }.joined(separator: ", ")).font(.system(size: 12.5))
                     }
                     row("이 Mac 에 연결한 기기") {
                         Text(devices == 0 ? "없음" : (allowed.compactMap { $0["name"] as? String } + visits.compactMap { $0["name"] as? String }).joined(separator: ", ")).font(.system(size: 12.5))
                     }
                     row("같은 망") { Text(gateOn ? "켜짐" : gate["state"] as? String == "retry" ? "다시 켜는 중" : "꺼짐").font(.system(size: 12.5)) }
                     row("중계 서버") {
-                        Text(relay.map { r in "\((r["on"] as? Bool ?? false) ? "켜짐" : "꺼짐") · \(((r["target"] as? String) ?? "").split(separator: "@").last.map(String.init) ?? "")" } ?? "쓰지 않음").font(.system(size: 12.5))
+                        Text(relay.map { r in "\((r["on"] as? Bool ?? false) ? "켜짐" : "꺼짐") · \(((r["target"] as? String) ?? "").split(separator: "@").last.map(String.init) ?? "")\((r["e2e_only"] as? Bool ?? false) ? " · 종단 간 암호화만 받음" : "")" } ?? "쓰지 않음").font(.system(size: 12.5))
                     }
                 }
             }

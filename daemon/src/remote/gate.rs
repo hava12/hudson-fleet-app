@@ -93,6 +93,8 @@ pub struct Gate {
     /// 관리자 깨우기 (설정을 바꾸거나 [다시 확인])
     wake: Arc<(Mutex<u64>, Condvar)>,
     keeper: Mutex<bool>,
+    /// 중계가 이 입구를 쓴다 (종단 간 암호화: 중계로 온 SSH 가 여기서 끝난다). 입구를 꺼 두었어도 이 Mac 안(127.0.0.1)에서만 띄운다
+    relay: Mutex<bool>,
 }
 
 impl Gate {
@@ -105,6 +107,7 @@ impl Gate {
             nat: Arc::default(),
             wake: Arc::default(),
             keeper: Mutex::new(false),
+            relay: Mutex::new(false),
         };
         if let Some(c) = std::fs::read_to_string(g.conf_path()).ok().and_then(|t| serde_json::from_str::<GateConf>(&t).ok()) {
             *lock(&g.conf) = c;
@@ -166,13 +169,15 @@ impl Gate {
         }
     }
 
-    /// sshd 설정: 열쇠로만, 셸·TTY·역방향·다른 포트 없이 이 앱 포트로 가는 터널만
+    /// sshd 설정: 열쇠로만, 셸·TTY·역방향·다른 포트 없이 이 앱 포트로 가는 터널만.
+    /// 입구를 켰으면 모든 주소에서, 중계만 쓰면 이 Mac 안(127.0.0.1)에서만 받는다
     fn config(&self, c: &GateConf) -> String {
         let user = std::env::var("USER").unwrap_or_default();
         let listen = std::env::var("HUDSON_FLEET_GATE_LISTEN").ok().filter(|s| !s.is_empty());
         let listen = match listen {
             Some(a) => format!("ListenAddress {a}\n"),
-            None => "ListenAddress 0.0.0.0\nListenAddress ::\n".into(),
+            None if c.on => "ListenAddress 0.0.0.0\nListenAddress ::\n".into(),
+            None => "ListenAddress 127.0.0.1\n".into(),
         };
         let q = |p: PathBuf| format!("\"{}\"", p.display());
         format!(
@@ -293,18 +298,40 @@ impl Gate {
         }
     }
 
-    /// 켜기·끄기 (켜 두면 앱을 다시 켜도 다시 띄운다)
+    /// 켜기·끄기 (켜 두면 앱을 다시 켜도 다시 띄운다). 끄더라도 중계가 쓰면 이 Mac 안에서만 받게 다시 띄운다
     pub fn set_on(&self, on: bool) -> Result<(), String> {
         let mut c = self.conf();
         c.on = on;
         self.save(&c)?;
-        if on {
+        if on || *lock(&self.relay) {
             self.start()?;
         } else {
             self.stop();
         }
         self.nat_kick();
         Ok(())
+    }
+
+    /// 중계가 이 입구를 쓰는지 (중계를 켜고 끌 때). 입구가 꺼져 있으면 이 Mac 안에서만 띄우거나 끈다
+    pub fn set_relay(&self, need: bool) -> Result<(), String> {
+        let was = std::mem::replace(&mut *lock(&self.relay), need);
+        if self.conf().on {
+            return Ok(());
+        }
+        let running = matches!(lock(&self.live).state, "starting" | "on" | "retry");
+        if need && (!running || !was) {
+            self.start()
+        } else {
+            if !need && was {
+                self.stop();
+            }
+            Ok(())
+        }
+    }
+
+    /// 입구 sshd 포트 (중계로 온 SSH 를 넘길 곳)
+    pub fn port(&self) -> u16 {
+        self.conf().port
     }
 
     /// 꺼져 있으면 켠다 (연결 코드를 만들 때)
@@ -390,8 +417,11 @@ impl Gate {
             (if l.state.is_empty() { "off" } else { l.state }, l.since, l.error.clone())
         };
         let n = lock(&self.nat).clone();
+        // 입구를 꺼 두고 중계만 쓰면(이 Mac 안에서만 뜸) 입구는 꺼짐으로 보이고, 중계용으로 도는지는 따로
+        let relay = *lock(&self.relay);
+        let (state, since, error) = if c.on { (state, since, error) } else { ("off", None, None) };
         json!({
-            "on": c.on, "port": c.port, "state": state, "since": since, "error": error,
+            "on": c.on, "port": c.port, "state": state, "since": since, "error": error, "for_relay": relay && !c.on,
             "upnp": c.upnp, "wan_host": c.wan_host, "wan_port": c.wan_port,
             // 적어 둔 바깥 주소가 안쪽 주소면 그 까닭 (예전에 받아 둔 0.0.0.0 등. 길에는 쓰지 않는다)
             "wan_host_problem": c.wan_host.as_deref().and_then(outside_host_problem),

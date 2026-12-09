@@ -29,6 +29,7 @@ use std::{
 };
 
 mod gate;
+mod mux;
 
 /// 허락한 줄에 붙이는 표시 (이 앱이 더한 줄만 보이고 지운다)
 const MARK: &str = "hudson-fleet-app:";
@@ -66,6 +67,20 @@ pub struct Peer {
     /// 입구로 붙기: 그 Mac 입구의 호스트 열쇠 ("ssh-ed25519 AAAA…"). 이 열쇠가 아니면 붙지 않는다
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostkey: Option<String>,
+    /// 중계 종단 간 암호화: 중계 서버를 지나 그 Mac 의 입구 sshd 까지 SSH 를 하나 더 잇는다 (hostkey 가 그 입구의 열쇠)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub e2e: Option<E2e>,
+}
+
+/// 중계를 지나 그 Mac 의 입구까지 가는 안쪽 SSH
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct E2e {
+    /// 그 Mac 의 사용자 이름 (입구 sshd 의 AllowUsers)
+    pub user: String,
+    /// 그 Mac 의 앱 포트 (입구 안에서 갈 곳)
+    pub port: u16,
+    /// 이 기기 전용 입구 키 (remote/peers/ 안의 파일 이름)
+    pub ident: String,
 }
 
 /// 입구로 가는 길 하나
@@ -171,6 +186,8 @@ pub struct Remote {
     visits: Mutex<Vec<Visit>>,
     /// 입구: 공유기 포트포워딩이 오는 이 앱의 SSH 서버
     pub gate: gate::Gate,
+    /// 중계 받는 곳: 중계에서 들어온 연결을 SSH(입구로)·HTTP(도메인 쓸 때만 앱으로)로 가른다
+    mux: Mutex<Option<mux::Mux>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -297,6 +314,16 @@ struct Pairing {
     ident: String,
     key: Option<String>,
     name: String,
+    /// 중계 종단 간 암호화: (그 Mac 사용자, 그 Mac 앱 포트, 이 기기 전용 입구 키(담은 것))
+    e2e: Option<(String, u16, String)>,
+}
+
+fn good_user(u: &str) -> bool {
+    !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn good_hostkey(h: &str) -> bool {
+    h.starts_with("ssh-") && h.split_whitespace().count() == 2
 }
 
 fn parse_pairing(s: &str) -> Result<Pairing, String> {
@@ -319,14 +346,24 @@ fn parse_pairing(s: &str) -> Result<Pairing, String> {
     let key = if relay || gate { Some(m.get("k").cloned().filter(|k| good_key(k)).ok_or("연결 코드의 원격용 값이 맞지 않아요")?) } else { None };
     let name = m.get("name").cloned().unwrap_or_default();
     if gate {
-        let user = m.get("user").cloned().filter(|u| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).ok_or("연결 코드의 사용자 이름이 맞지 않아요")?;
+        let user = m.get("user").cloned().filter(|u| good_user(u)).ok_or("연결 코드의 사용자 이름이 맞지 않아요")?;
         let routes: Vec<Route> = [("lan", m.get("lan")), ("wan", m.get("wan"))].into_iter().filter_map(|(k, v)| parse_route(k, v?)).collect();
         let first = routes.first().cloned().ok_or("연결 코드에 그 Mac 의 주소가 없어요")?;
-        let hostkey = m.get("hk").cloned().filter(|h| h.starts_with("ssh-") && h.split_whitespace().count() == 2).ok_or("연결 코드의 입구 열쇠가 맞지 않아요")?;
-        return Ok(Pairing { relay, gate, routes, hostkey: Some(hostkey), target: format!("{user}@{}", first.host), ssh_port: Some(first.port), port, ident, key, name });
+        let hostkey = m.get("hk").cloned().filter(|h| good_hostkey(h)).ok_or("연결 코드의 입구 열쇠가 맞지 않아요")?;
+        return Ok(Pairing { relay, gate, routes, hostkey: Some(hostkey), target: format!("{user}@{}", first.host), ssh_port: Some(first.port), port, ident, key, name, e2e: None });
     }
     let (target, ssh_port) = split_target(m.get("ssh").map(String::as_str).unwrap_or(""))?;
-    Ok(Pairing { relay, gate, routes: Vec::new(), hostkey: None, target, ssh_port, port, ident, key, name })
+    // 중계 종단 간 암호화 (0.5.31~): 그 Mac 입구의 열쇠·사용자·앱 포트와 이 기기 전용 입구 키. 없으면 예전 코드(중계 서버에서 평문)
+    let (mut hostkey, mut e2e) = (None, None);
+    if relay && m.contains_key("gid") {
+        let user = m.get("user").cloned().filter(|u| good_user(u)).ok_or("연결 코드의 사용자 이름이 맞지 않아요")?;
+        let hk = m.get("hk").cloned().filter(|h| good_hostkey(h)).ok_or("연결 코드의 그 Mac 열쇠가 맞지 않아요")?;
+        let ap: u16 = m.get("ap").and_then(|p| p.parse().ok()).filter(|p| *p > 0).ok_or("연결 코드의 앱 포트가 맞지 않아요")?;
+        let gid = m.get("gid").cloned().filter(|i| unpack_private(i).is_some()).ok_or("연결 코드가 잘렸어요. 끝까지 복사해 붙여 넣어 주세요")?;
+        hostkey = Some(hk);
+        e2e = Some((user, ap, gid));
+    }
+    Ok(Pairing { relay, gate, routes: Vec::new(), hostkey, target, ssh_port, port, ident, key, name, e2e })
 }
 
 /// https://도메인/?k=… (주소로 붙기) → (https://도메인, 값)
@@ -438,6 +475,7 @@ impl Remote {
             relay_live: Arc::default(),
             visits: Mutex::default(),
             gate: gate::Gate::new(&data.join("remote").join("gate"), port),
+            mux: Mutex::default(),
         };
         *lock(&r.relay) = std::fs::read_to_string(r.relay_path()).ok().and_then(|t| serde_json::from_str(&t).ok());
         *lock(&r.visits) = std::fs::read_to_string(r.visits_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -598,9 +636,8 @@ impl Remote {
 
     /// 중계로 연결한 기기 하나를 끊는다 (그 원격용 값만 지움)
     pub fn visit_revoke(&self, id: &str) -> Result<(), String> {
-        if id.starts_with('g') {
-            self.gate.remove_key(id)?;
-        }
+        // 입구 기기(g…)도, 종단 간 암호화로 중계를 지나 입구까지 오는 기기(v…)도 입구 열쇠가 있다
+        self.gate.remove_key(id)?;
         let mut v = lock(&self.visits);
         v.retain(|x| x.id != id);
         self.save_visits(&v)
@@ -653,6 +690,10 @@ impl Remote {
     pub fn relay_clear(&self) -> Result<(), String> {
         self.relay_stop();
         *lock(&self.relay) = None;
+        // 중계로 붙던 기기들의 입구 키도 (종단 간 암호화용)
+        for v in lock(&self.visits).iter().filter(|v| v.id.starts_with('v')) {
+            self.gate.remove_key(&v.id)?;
+        }
         lock(&self.visits).clear();
         let v = self.visitor_path();
         for p in [self.relay_path(), self.visits_path(), v.clone(), v.with_extension("pub")] {
@@ -663,19 +704,46 @@ impl Remote {
         Ok(())
     }
 
-    fn relay_args(&self, c: &RelayConf) -> Vec<String> {
+    /// 중계 연결 인자: 중계 서버의 중계 포트로 온 것을 이 Mac 의 중계 받는 곳(local)으로 (ssh -R)
+    fn relay_args(&self, c: &RelayConf, local: u16) -> Vec<String> {
         let mut a = self.ssh_base(c.ssh_port, &self.key_path());
         a.extend(
             ["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-R"]
                 .map(String::from),
         );
-        a.push(format!("127.0.0.1:{}:127.0.0.1:{}", c.relay_port, self.port));
+        a.push(format!("127.0.0.1:{}:127.0.0.1:{local}", c.relay_port));
         a.push(c.target.clone());
         a
     }
 
+    /// 중계 받는 곳을 띄우고(이미 있으면 넘길 곳만 고침) 그 포트. SSH 는 입구로, HTTP 는 중계 도메인을 쓸 때만 앱으로
+    fn relay_mux(&self, c: &RelayConf) -> Result<u16, String> {
+        let t = mux::Targets { ssh: self.gate.port(), http: c.domain.as_ref().map(|_| self.port) };
+        let mut m = lock(&self.mux);
+        if let Some(m) = m.as_ref() {
+            m.set(t);
+            return Ok(m.port);
+        }
+        let started = mux::Mux::start(t)?;
+        let port = started.port;
+        *m = Some(started);
+        Ok(port)
+    }
+
     fn relay_start(&self, c: &RelayConf) {
-        let args = self.relay_args(c);
+        // 종단 간 암호화: 중계로 온 SSH 가 끝날 입구 sshd 를 띄운다 (입구를 꺼 두었으면 이 Mac 안에서만)
+        let ready = self.gate.set_relay(true).and_then(|_| self.relay_mux(c));
+        let local = match ready {
+            Ok(p) => p,
+            Err(e) => {
+                let mut l = lock(&self.relay_live);
+                l.generation += 1;
+                l.state = "retry";
+                l.error = Some(e);
+                return;
+            }
+        };
+        let args = self.relay_args(c, local);
         let relay_port = c.relay_port;
         let generation = {
             let mut l = lock(&self.relay_live);
@@ -695,16 +763,19 @@ impl Remote {
     }
 
     fn relay_stop(&self) {
-        let mut l = lock(&self.relay_live);
-        l.generation += 1;
-        if let Some(mut ch) = l.child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
+        {
+            let mut l = lock(&self.relay_live);
+            l.generation += 1;
+            if let Some(mut ch) = l.child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            l.state = "off";
+            l.since = None;
+            l.error = None;
+            l.retry_at = None;
         }
-        l.state = "off";
-        l.since = None;
-        l.error = None;
-        l.retry_at = None;
+        let _ = self.gate.set_relay(false);
     }
 
     /// 중계 서버에 넣을 것: 서버 터미널에 한 번 붙여 넣는 명령(이 Mac 줄 + 방문 줄) · Caddy · sshd 설정
@@ -726,23 +797,50 @@ impl Remote {
         })
     }
 
-    /// 중계 연결 코드: 그 기기의 원격용 값을 새로 만들고, 공용 방문 키와 함께 담는다. 도메인이 있으면 휴대폰용 주소와 QR(SVG)도
+    /// 중계 연결 코드: 그 기기의 원격용 값을 새로 만들고, 공용 방문 키와 함께 담는다. 도메인이 있으면 휴대폰용 주소와 QR(SVG)도.
+    /// 종단 간 암호화: 그 기기 전용 입구 키 쌍(공개 키는 입구에, 개인 키는 코드에만)과 이 Mac 입구의 열쇠도 담는다
+    /// → 그 기기는 중계 서버를 지나 이 Mac 의 입구 sshd 까지 SSH 를 잇고, 중계 서버는 암호문만 넘긴다
     pub fn pair_relay(&self, name: &str) -> Result<Value, String> {
         let c = lock(&self.relay).clone().ok_or("중계 서버를 먼저 저장해 주세요")?;
         let visitor = std::fs::read_to_string(self.visitor_path()).map_err(|_| "중계 방문 키가 없어요. 중계 서버를 다시 저장해 주세요")?;
         let packed = pack_private(&visitor).ok_or("중계 방문 키를 담지 못했어요")?;
         let name = label(name, "기기");
         let k = random_key()?;
+        let id = format!("v{}", &k[..10]);
+        let tmp = self.dir().join(format!("pair-{}", &random_key()?[..12]));
+        let made = (|| {
+            let kp = tmp.join("k");
+            keygen(&kp, "hf")?;
+            let pubk = pub_of(&kp).ok_or("키를 읽지 못했어요")?;
+            let gid = pack_private(&std::fs::read_to_string(&kp).map_err(|e| e.to_string())?).ok_or("키를 담지 못했어요")?;
+            Ok::<_, String>((pubk, gid))
+        })();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (pubk, gid) = made?;
+        let hk = self.gate.host_key()?;
+        let user = std::env::var("USER").unwrap_or_default();
+        if !good_user(&user) {
+            return Err("이 Mac 의 사용자 이름을 읽지 못했어요".into());
+        }
+        self.gate.add_key(&pubk, &id)?;
         {
             let mut v = lock(&self.visits);
-            v.push(Visit { id: format!("v{}", &k[..10]), name: name.clone(), key: k.clone(), created: now() });
+            v.push(Visit { id, name: name.clone(), key: k.clone(), created: now() });
             self.save_visits(&v)?;
         }
         let ssh = match c.ssh_port {
             Some(p) => format!("{}:{p}", c.target),
             None => c.target.clone(),
         };
-        let text = format!("{PAIR}via=relay&ssh={}&port={}&id={packed}&k={k}&name={}", pct_encode(&ssh), c.relay_port, pct_encode(&computer_name()));
+        let text = format!(
+            "{PAIR}via=relay&ssh={}&port={}&id={packed}&k={k}&name={}&user={}&hk={}&ap={}&gid={gid}",
+            pct_encode(&ssh),
+            c.relay_port,
+            pct_encode(&computer_name()),
+            pct_encode(&user),
+            pct_encode(&hk),
+            self.port
+        );
         let url = c.domain.as_ref().map(|d| format!("https://{d}/?k={k}&hfr=1"));
         let qr = url.as_ref().and_then(|u| {
             let code = qrcode::QrCode::with_error_correction_level(u.as_bytes(), qrcode::EcLevel::M).ok()?;
@@ -830,17 +928,34 @@ impl Remote {
             }
             let fallback = if p.name.is_empty() { p.target.clone() } else { p.name.clone() };
             let via = if p.gate { Some("gate".to_string()) } else { p.relay.then(|| "relay".to_string()) };
+            // 종단 간 암호화: 이 기기 전용 입구 키
+            let e2e = match &p.e2e {
+                Some((user, port, gid)) => {
+                    let file = unpack_private(gid).ok_or("연결 코드가 잘렸어요. 끝까지 복사해 붙여 넣어 주세요")?;
+                    let inner = format!("{id}.inner.key");
+                    let ipath = self.ident_path(&inner);
+                    write_private(&ipath, &file)?;
+                    let ok = Command::new("ssh-keygen").arg("-y").arg("-f").arg(&ipath).stdin(Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
+                    if !ok {
+                        let _ = std::fs::remove_file(&ipath);
+                        let _ = std::fs::remove_file(&path);
+                        return Err("연결 코드가 잘렸거나 깨졌어요. 그 Mac 에서 연결 코드를 다시 복사해 주세요".into());
+                    }
+                    Some(E2e { user: user.clone(), port: *port, ident: inner })
+                }
+                None => None,
+            };
             if let Some(hk) = &p.hostkey {
                 write_private(&self.known_path(&id), &format!("hf-gate-{id} {hk}\n"))?;
             }
-            Peer { id, name: label(name, &fallback), target: p.target, ssh_port: p.ssh_port, app_port: p.port, via, key: p.key, url: None, ident: Some(ident), routes: p.routes, hostkey: p.hostkey }
+            Peer { id, name: label(name, &fallback), target: p.target, ssh_port: p.ssh_port, app_port: p.port, via, key: p.key, url: None, ident: Some(ident), routes: p.routes, hostkey: p.hostkey, e2e }
         } else if t.contains("://") {
             let (url, key) = parse_visit_url(t)?;
             let host = url.split_once("://").map(|(_, h)| h.to_string()).unwrap_or_default();
-            Peer { id, name: label(name, &host), target: String::new(), ssh_port: None, app_port: 0, via: Some("url".into()), key: Some(key), url: Some(url), ident: None, routes: Vec::new(), hostkey: None }
+            Peer { id, name: label(name, &host), target: String::new(), ssh_port: None, app_port: 0, via: Some("url".into()), key: Some(key), url: Some(url), ident: None, routes: Vec::new(), hostkey: None, e2e: None }
         } else {
             let (host, ssh_port) = split_target(t)?;
-            Peer { id, name: label(name, &host), target: host, ssh_port, app_port: app_port.unwrap_or(8770), via: None, key: None, url: None, ident: None, routes: Vec::new(), hostkey: None }
+            Peer { id, name: label(name, &host), target: host, ssh_port, app_port: app_port.unwrap_or(8770), via: None, key: None, url: None, ident: None, routes: Vec::new(), hostkey: None, e2e: None }
         };
         let mut list = self.peers();
         list.push(peer.clone());
@@ -886,8 +1001,10 @@ impl Remote {
     pub fn remove_peer(&self, id: &str) -> Result<(), String> {
         self.disconnect(id);
         let all = self.peers();
-        if let Some(ident) = all.iter().find(|p| p.id == id).and_then(|p| p.ident.clone()) {
-            let _ = std::fs::remove_file(self.ident_path(&ident));
+        if let Some(p) = all.iter().find(|p| p.id == id) {
+            for f in p.ident.iter().chain(p.e2e.as_ref().map(|e| &e.ident)) {
+                let _ = std::fs::remove_file(self.ident_path(f));
+            }
         }
         let _ = std::fs::remove_file(self.known_path(id));
         let list: Vec<Peer> = all.into_iter().filter(|p| p.id != id).collect();
@@ -920,6 +1037,38 @@ impl Remote {
             a.extend(o(opt));
         }
         a.extend(["-N".into(), "-p".into(), r.port.to_string(), "-L".into(), format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port), format!("{user}@{}", r.host)]);
+        a
+    }
+
+    /// 중계 종단 간 암호화 ssh: 바깥 SSH(중계 서버까지, -W 로 중계 포트에 잇기)를 ProxyCommand 로 두고,
+    /// 그 안에서 그 Mac 의 입구 sshd 까지 안쪽 SSH 를 잇는다. 안쪽은 연결 코드에 담겨 온 그 Mac 입구의 열쇠만 믿는다
+    fn relay_e2e_args(&self, p: &Peer, e: &E2e, local: u16) -> Vec<String> {
+        let mut outer = vec!["/usr/bin/ssh".to_string()];
+        outer.extend(self.ssh_base(p.ssh_port, &self.ident_of(p)));
+        outer.extend(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "LogLevel=ERROR", "-W"].map(String::from));
+        outer.push(format!("127.0.0.1:{}", p.app_port));
+        outer.push(p.target.clone());
+        // ProxyCommand 는 셸이 실행하고 %h 같은 것을 바꾼다 → 낱낱이 따옴표로 묶고 % 는 %% 로
+        let proxy = outer.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ").replace('%', "%%");
+        let o = |s: String| ["-o".to_string(), s];
+        let mut a = vec!["-i".to_string(), self.ident_path(&e.ident).to_string_lossy().into_owned()];
+        for opt in [
+            "IdentitiesOnly=yes".to_string(),
+            "IdentityAgent=none".into(),
+            "BatchMode=yes".into(),
+            format!("HostKeyAlias=hf-gate-{}", p.id),
+            "StrictHostKeyChecking=yes".into(),
+            "CheckHostIP=no".into(),
+            format!("UserKnownHostsFile={}", self.known_path(&p.id).display()),
+            "ConnectTimeout=20".into(),
+            "ServerAliveInterval=15".into(),
+            "ServerAliveCountMax=3".into(),
+            "ExitOnForwardFailure=yes".into(),
+            format!("ProxyCommand={proxy}"),
+        ] {
+            a.extend(o(opt));
+        }
+        a.extend(["-N".into(), "-L".into(), format!("127.0.0.1:{local}:127.0.0.1:{}", e.port), format!("{}@127.0.0.1", e.user)]);
         a
     }
 
@@ -1164,16 +1313,24 @@ impl Remote {
             }
             None => {
                 let local = free_port().ok_or("빈 포트를 찾지 못했어요")?;
+                let e2e = p.e2e.as_ref().filter(|_| relay);
                 let mut c = Command::new("ssh");
-                c.args(self.ssh_base(p.ssh_port, &self.ident_of(p)))
-                    .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L"])
-                    .arg(format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port))
-                    .arg(&p.target)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped());
+                match e2e {
+                    // 중계 종단 간 암호화: 중계 서버를 지나 그 Mac 의 입구까지 SSH 를 하나 더
+                    Some(e) => {
+                        c.args(self.relay_e2e_args(p, e, local));
+                    }
+                    None => {
+                        c.args(self.ssh_base(p.ssh_port, &self.ident_of(p)))
+                            .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-L"])
+                            .arg(format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port))
+                            .arg(&p.target);
+                    }
+                }
+                c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
                 let mut child = c.spawn().map_err(|e| format!("ssh 를 실행하지 못했어요: {e}"))?;
-                // 터널이 열릴 때까지 (길어야 15초)
+                // 터널이 열릴 때까지 (길어야 15초, 안쪽 SSH 를 더 잇는 종단 간 암호화는 25초)
+                let limit = Duration::from_secs(if e2e.is_some() { 25 } else { 15 });
                 let t0 = Instant::now();
                 loop {
                     if port_open(local) {
@@ -1184,20 +1341,31 @@ impl Remote {
                         if let Some(mut e) = child.stderr.take() {
                             let _ = e.read_to_string(&mut err);
                         }
-                        let nice = if relay { relay_visit_error(err.trim()) } else { ssh_error(err.trim()) };
+                        let nice = if e2e.is_some() {
+                            relay_e2e_error(err.trim())
+                        } else if relay {
+                            relay_visit_error(err.trim())
+                        } else {
+                            ssh_error(err.trim())
+                        };
                         return Err(nice.unwrap_or_else(|| format!("터널을 열지 못했어요: {}", err.trim())));
                     }
-                    if t0.elapsed() > Duration::from_secs(15) {
+                    if t0.elapsed() > limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err("터널이 15초 안에 열리지 않았어요".into());
+                        return Err(format!("터널이 {}초 안에 열리지 않았어요", limit.as_secs()));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 // 터널 끝에 그 Mac 의 앱이 있는지 (터널은 열려도 앱이 꺼졌거나 중계가 끊겼을 수 있다)
-                if !reaches_app(local) {
+                let status = app_status(local);
+                if status != Some(200) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // 그 Mac 이 평문 중계를 거절함 (예전 연결 코드): 새 코드를 받아야 한다
+                    if relay && status == Some(426) {
+                        return Err("그 Mac 이 이제 암호화된 연결만 받아요. 그 Mac 에서 연결 코드를 새로 만들어 이 기기에 다시 붙여 넣어 주세요".into());
+                    }
                     return Err(if relay {
                         "그 Mac 이 중계 서버에 붙어 있지 않아요 (그 Mac 앱의 설정 → 다른 컴퓨터에서 중계 연결을 확인해 주세요)".into()
                     } else {
@@ -1307,13 +1475,20 @@ impl Remote {
                     None => p.target.clone(),
                 };
                 let routes: Vec<Value> = p.routes.iter().map(|r| json!({ "kind": r.kind, "addr": route_text(r) })).collect();
-                json!({ "id": p.id, "name": p.name, "addr": addr, "via": p.via, "url": p.url, "route": route, "routes": routes,
+                // 종단 간 암호화: 입구·직접 SSH 는 원래 그 Mac 에서 SSH 가 끝나고, 중계는 새 연결 코드(안쪽 SSH)일 때만
+                let e2e = match p.via.as_deref() {
+                    Some("relay") => p.e2e.is_some(),
+                    Some("url") => false,
+                    _ => true,
+                };
+                json!({ "id": p.id, "name": p.name, "addr": addr, "via": p.via, "url": p.url, "route": route, "routes": routes, "e2e": e2e,
                         "connected": local.is_some_and(port_open), "local": local, "error": errors.get(&p.id) })
             })
             .collect();
         let relay = lock(&self.relay).clone().map(|c| {
             let l = lock(&self.relay_live);
-            json!({ "target": c.target, "ssh_port": c.ssh_port, "relay_port": c.relay_port, "domain": c.domain, "on": c.on,
+            // e2e_only: 중계로는 암호화된 연결(SSH)만 받음. 도메인(휴대폰·브라우저 주소)을 쓰면 평문 HTTP 도 받는다
+            json!({ "target": c.target, "ssh_port": c.ssh_port, "relay_port": c.relay_port, "domain": c.domain, "on": c.on, "e2e_only": c.domain.is_none(),
                     "state": l.state, "since": l.since, "error": l.error, "retry_at": l.retry_at, "lines": self.relay_lines(&c) })
         });
         let visits: Vec<Value> = lock(&self.visits).iter().map(|v| json!({ "id": v.id, "name": v.name, "created": v.created, "kind": if v.id.starts_with('g') { "gate" } else { "relay" } })).collect();
@@ -1437,16 +1612,27 @@ fn port_open(port: u16) -> bool {
 
 /// 터널 끝에 hudson-fleet 앱이 답하는지 (GET /api/status → 200)
 fn reaches_app(port: u16) -> bool {
-    let Ok(mut s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)) else { return false };
+    app_status(port) == Some(200)
+}
+
+/// 터널 끝의 GET /api/status 응답 코드 (200: 앱 · 426: 그 Mac 이 평문 중계를 거절 · None: 답 없음)
+fn app_status(port: u16) -> Option<u16> {
+    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-    if s.write_all(format!("GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
-        return false;
-    }
+    s.write_all(format!("GET /api/status HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
     let mut buf = [0u8; 32];
     let n = s.read(&mut buf).unwrap_or(0);
     let head = String::from_utf8_lossy(&buf[..n]);
-    head.starts_with("HTTP/1.") && head.split_whitespace().nth(1) == Some("200")
+    if !head.starts_with("HTTP/1.") {
+        return None;
+    }
+    head.split_whitespace().nth(1).and_then(|c| c.parse().ok())
+}
+
+/// 셸 낱말 하나로 (작은따옴표)
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// 기기 고르기에서 그 기기로 넘기는 주소: 그 기기의 설정·다른 컴퓨터 연결·업데이트·폴더 고르기 창(그 Mac 화면에 뜸)·터미널 웹소켓(따로 넘김)은 빼고 다
@@ -1592,6 +1778,26 @@ fn relay_visit_error(err: &str) -> Option<String> {
     ssh_error(err).map(|m| m.replace("그 Mac", "중계 서버"))
 }
 
+/// 중계 종단 간 암호화로 붙을 때(노트북 → 중계 서버 → 그 Mac 입구) 오류 → 쉬운 말.
+/// 안쪽(그 Mac 입구, user@127.0.0.1)의 오류를 먼저 보고, 나머지는 바깥(중계 서버)의 것으로
+fn relay_e2e_error(err: &str) -> Option<String> {
+    let e = err.to_lowercase();
+    if e.contains("stdio forwarding failed") || e.contains("open failed") || e.contains("connect failed") {
+        return Some("그 Mac 이 중계 서버에 붙어 있지 않아요 (그 Mac 앱의 설정 → 다른 컴퓨터에서 중계 연결을 확인해 주세요)".into());
+    }
+    if e.contains("host key verification failed") || e.contains("remote host identification has changed") || e.contains("host key for hf-gate-") {
+        return Some("그 Mac 의 열쇠가 연결 코드와 달라요. 중간에서 가로채려는 것일 수 있어 붙지 않았어요".into());
+    }
+    if e.contains("@127.0.0.1: permission denied") {
+        return Some("그 Mac 이 이 기기의 연결을 받지 않았어요. 거둬졌을 수 있어요. 그 Mac 에서 연결 코드를 새로 만들어 붙여 넣어 주세요".into());
+    }
+    // 중계 포트 끝이 SSH 가 아님: 그 Mac 이 예전 버전(중계 포트가 앱으로 바로 감)이거나 그 Mac 의 입구 sshd 가 떠 있지 않음
+    if e.contains("banner") || e.contains("protocol version") || e.contains("invalid ssh identification") || e.contains("kex_exchange_identification") || e.contains("connection closed by unknown port") {
+        return Some("그 Mac 이 암호화 연결을 받지 못했어요. 그 Mac 의 hudson-fleet 이 예전 버전이면 업데이트해 주세요 (업데이트했다면 그 Mac 에서 중계를 껐다 켜 보세요)".into());
+    }
+    relay_visit_error(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1703,17 +1909,36 @@ mod tests {
         let p = b.add_peer("", c1["text"].as_str().unwrap(), None).unwrap();
         assert_eq!((p.via.as_deref(), p.target.as_str(), p.ssh_port, p.app_port, p.key.as_deref()), (Some("relay"), "me@relay.example.com", Some(2200), 18770, Some(k1.as_str())));
         assert!(b.ident_of(&p).exists());
+        // 종단 간 암호화: 그 Mac 입구의 열쇠만 믿고, 이 기기 전용 입구 키로 그 Mac 앱 포트까지
+        let e = p.e2e.clone().expect("새 중계 코드는 종단 간 암호화");
+        assert_eq!((e.user.as_str(), e.port), (std::env::var("USER").unwrap().as_str(), 8770));
+        assert_eq!(mode(&b.ident_path(&e.ident)), 0o600);
+        let hk = r.gate.host_key().unwrap();
+        assert_eq!(p.hostkey.as_deref(), Some(hk.as_str()));
+        assert_eq!(std::fs::read_to_string(b.known_path(&p.id)).unwrap(), format!("hf-gate-{} {hk}\n", p.id));
+        let gate_keys = std::fs::read_to_string(d.join("a/remote/gate/keys")).unwrap();
+        let id1 = lock(&r.visits).iter().find(|v| v.name == "노트북").unwrap().id.clone();
+        assert!(gate_keys.lines().any(|l| l.ends_with(&format!(" hf-gate:{id1}")) && l.starts_with("restrict,port-forwarding,permitopen=\"127.0.0.1:8770\"")), "{gate_keys}");
+        let args = b.relay_e2e_args(&p, &e, 40001).join(" ");
+        assert!(args.contains("StrictHostKeyChecking=yes") && args.contains(&format!("HostKeyAlias=hf-gate-{}", p.id)), "{args}");
+        assert!(args.contains("-W' '127.0.0.1:18770' 'me@relay.example.com'") && args.contains("'-p' '2200'"), "{args}");
+        assert!(args.ends_with(&format!("-N -L 127.0.0.1:40001:127.0.0.1:8770 {}@127.0.0.1", e.user)), "{args}");
+        // 예전 중계 코드(안쪽 SSH 없음)도 받는다 (예전 Mac · 도메인을 쓰는 Mac)
+        let old = c1["text"].as_str().unwrap().split("&user=").next().unwrap().to_string();
+        let po = b.add_peer("예전", &old, None).unwrap();
+        assert!(po.e2e.is_none() && po.hostkey.is_none());
         let u = b.add_peer("폰", c2["url"].as_str().unwrap(), None).unwrap();
         assert_eq!((u.via.as_deref(), u.url.as_deref(), u.key.as_deref()), (Some("url"), Some("https://studio.example.com"), Some(k2.as_str())));
         assert_eq!(b.connect(&u.id).unwrap()["url"].as_str().unwrap(), format!("https://studio.example.com/?k={k2}&hfr=1"));
         assert!(b.add_peer("", "http://evil.example.com/?k=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None).is_err(), "http 는 이 컴퓨터 주소만");
         assert_eq!(mode(&b.peers_path()), 0o600, "원격용 값이 든 목록은 나만 읽기");
-        // 한 기기만 끊기
-        let id1 = lock(&r.visits).iter().find(|v| v.name == "노트북").unwrap().id.clone();
+        // 한 기기만 끊기 (그 기기의 입구 키도)
         r.visit_revoke(&id1).unwrap();
         assert!(!r.visit_ok(&k1) && r.visit_ok(&k2));
+        assert!(!std::fs::read_to_string(d.join("a/remote/gate/keys")).unwrap().contains(&format!("hf-gate:{id1}")));
         r.relay_clear().unwrap();
         assert!(!r.visit_ok(&k2) && r.relay_domain().is_none() && !r.relay_path().exists() && !r.visitor_path().exists());
+        assert!(!std::fs::read_to_string(d.join("a/remote/gate/keys")).unwrap().contains("hf-gate:v"), "중계 기기의 입구 키도 지움");
         let _ = std::fs::remove_dir_all(&d);
     }
 
