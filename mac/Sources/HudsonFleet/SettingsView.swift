@@ -37,6 +37,7 @@ struct TermApps: Decodable { let apps: [TermApp]? }
     @Published var fontSize = TermLook.size
     @Published var font = TermLook.font
     @Published var ko = TermLook.ko
+    @Published var termTheme = TermLook.themeId
     @Published var outTerm = (livePref("hf.outTerm") as? String) ?? "default"
     let asker = Asker()
     weak var wb: WB?
@@ -73,11 +74,12 @@ struct TermApps: Decodable { let apps: [TermApp]? }
         await refresh()
     }
 
-    /// 터미널 글자를 바꾸고 열린 터미널에 바로
+    /// 터미널 글자·색을 바꾸고 열린 터미널에 바로
     func applyLook() {
         prefs.set(fontSize, forKey: "hf.termSize")
         prefs.set(font, forKey: "hf.termFont")
         prefs.set(ko, forKey: "hf.termKo")
+        prefs.set(termTheme, forKey: "hf.termTheme")
         prefs.synchronize()
         wb?.applyTermLook()
     }
@@ -114,7 +116,12 @@ struct SettingsView: View {
     @ViewBuilder func paneView(_ p: SetPane) -> some View {
         switch p {
         case .look: appearance
-        case .term: termCard
+        case .term:
+            VStack(alignment: .leading, spacing: 22) {
+                section("글자") { termCard }
+                Divider()
+                section("색") { termColorCard }
+            }
         case .mcp: mcpCard
         case .hook: hookCard
         case .out: outCard
@@ -146,6 +153,7 @@ struct SettingsView: View {
                 mcpCard
                 hookCard
                 termCard.id("term")
+                termColorCard
                 outCard
                 remoteCard
                 keepCard
@@ -212,6 +220,13 @@ struct SettingsView: View {
             .foregroundStyle(ink).padding(.horizontal, 8).padding(.vertical, 2).background(bg, in: Capsule())
     }
 
+    /// 설정 창의 한 항목 안 작은 묶음 제목 (터미널 → 글자 · 색)
+    func section<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.uiInk)
+            c()
+        }
+    }
     func text(_ s: String) -> some View { Text(s).font(.system(size: 13)).foregroundStyle(Color.uiInk2).fixedSize(horizontal: false, vertical: true) }
     func sub(_ s: String) -> some View { Text(s).font(.system(size: 12)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true) }
 
@@ -435,6 +450,25 @@ struct SettingsView: View {
         }
     }
 
+    // ── 터미널 색 ──
+
+    var termColorCard: some View {
+        card("터미널 색") {
+            text("앱 터미널 화면의 바탕·글자·16색이에요. 앱 모양(밝게·어둡게)과 따로 정하고, 고르면 열린 터미널에 바로 적용돼요.")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 12)], alignment: .leading, spacing: 12) {
+                ForEach(TermTheme.all) { th in
+                    TermThemeTile(theme: th, on: m.termTheme == th.id) {
+                        m.termTheme = th.id
+                        m.applyLook()
+                    }
+                }
+            }
+            sub(TermLook.theme.light
+                ? "밝은 바탕에서는 어두운 화면에 맞춘 색도 읽히게 글자 대비를 올려요. Claude Code 화면 색은 Claude Code 의 /theme 에서 밝은 쪽으로 맞추면 더 또렷해요."
+                : "처음 값은 기본 어둡게예요 (지금까지 앱 터미널의 어두운 색).")
+        }
+    }
+
     // ── 터미널로 옮기기 ──
 
     var outCard: some View {
@@ -560,3 +594,57 @@ struct SettingsView: View {
 }
 
 extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
+
+/// 터미널 색 고르기 타일: 그 테마의 바탕에 Claude Code 화면처럼 몇 줄을 그려 보인다
+struct TermThemeTile: View {
+    let theme: TermTheme
+    let on: Bool
+    let pick: () -> Void
+
+    var body: some View {
+        let p = theme.palette.map(Color.hex)
+        let fg = Color.hex(theme.fg)
+        Button(action: pick) {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    (Text("❯ ").foregroundColor(p[4]) + Text("claude").foregroundColor(fg))
+                    (Text("● ").foregroundColor(p[2]) + Text("고친 파일 2개").foregroundColor(fg))
+                    Text("+ 더한 줄").foregroundColor(p[2])
+                    Text("- 지운 줄").foregroundColor(p[1])
+                    HStack(spacing: 0) {
+                        Text("! 확인 ").foregroundColor(p[3])
+                        Rectangle().fill(Color.hex(theme.cursor)).frame(width: 6, height: 12)
+                    }
+                }
+                .font(.system(size: 11, design: .monospaced))
+                .lineLimit(1)
+                .padding(.horizontal, 10).padding(.vertical, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.hex(theme.bg), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.uiLine.opacity(theme.light ? 1 : 0.4)))
+                // 16색 띠
+                HStack(spacing: 0) {
+                    ForEach(0..<16, id: \.self) { i in p[i].frame(height: 6) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 2))
+                HStack(spacing: 5) {
+                    Text(theme.name).font(.system(size: 12.5, weight: on ? .semibold : .regular)).foregroundStyle(Color.uiInk)
+                    if theme.id == TermTheme.defaultId { Text("처음 값").font(.system(size: 11)).foregroundStyle(Color.uiInk3) }
+                    Spacer(minLength: 0)
+                    if on { Image(systemName: "checkmark.circle.fill").font(.system(size: 12.5)).foregroundStyle(Color.accentColor) }
+                }
+            }
+            .padding(8)
+            .background(on ? Color.accentColor.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(on ? Color.accentColor : Color.uiLine, lineWidth: on ? 2 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("터미널 색: \(theme.name)")
+    }
+}
+
+extension Color {
+    /// "#rrggbb" → 색 (터미널 테마 미리보기)
+    static func hex(_ s: String) -> Color { Color(nsColor: NSColor(hex: UInt32(s.dropFirst(), radix: 16) ?? 0)) }
+}

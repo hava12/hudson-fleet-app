@@ -109,7 +109,6 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     /// 세션 탭 머리줄: 한 줄(처음) / 펼침
     @Published var headCompact = true
     static let maxGroups = 4
-    private var appearanceWatch: NSKeyValueObservation?
     private var terms: [String: TermLink] = [:]
     private var webs: [String: WebLink] = [:]
     /// 세션 탭 머리줄 (세션마다 하나)
@@ -508,7 +507,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let dev = store?.session(sid)?.device
         if let t = terms[sid], t.termId == term, t.device == dev { return t }
         terms[sid]?.close()
-        let t = TermLink(termId: term, light: isLight, device: dev)
+        let t = TermLink(termId: term, device: dev)
         t.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         terms[sid] = t
         return t
@@ -525,11 +524,6 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     /// 처음(고른 적 없을 때)은 어둡게
     static let themes: [(String, String)] = [("dark", "어둡게"), ("light", "밝게"), ("", "시스템")]
     var themeName: String { Self.themes.first { $0.0 == theme }?.1 ?? "시스템" }
-    var isLight: Bool {
-        if theme == "light" { return true }
-        if theme == "dark" { return false }
-        return NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != .darkAqua
-    }
     func setTheme(_ t: String) {
         theme = t
         prefs.set(t, forKey: "hf.theme")
@@ -539,10 +533,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let i = Self.themes.firstIndex { $0.0 == theme } ?? 0
         setTheme(Self.themes[(i + 1) % Self.themes.count].0)
     }
-    /// 터미널 글자를 바꾼 뒤 열린 터미널(앱 터미널·대화 터미널)에 바로
+    /// 터미널 바탕이 밝은지 (터미널 색은 앱 모양과 따로 정한다: 설정 → 터미널 → 색)
+    var termLight: Bool { TermLook.theme.light }
+    /// 터미널 글자·색을 바꾼 뒤 열린 터미널(앱 터미널·대화 터미널)에 바로
     func applyTermLook() {
-        let l = isLight
-        for t in terms.values { t.setLight(l) }
+        let l = termLight
+        for t in terms.values { t.relook() }
         for c in convs.values { c.setLight(l) }
     }
 
@@ -550,15 +546,6 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         NSApp.appearance = theme == "light" ? NSAppearance(named: .aqua) : theme == "dark" ? NSAppearance(named: .darkAqua) : nil
         for w in webs.values { w.setTheme(theme) }
         for w in heads.values { w.setTheme(theme) }
-        let light = isLight
-        for t in terms.values { t.setLight(light) }
-        for c in convs.values { c.setLight(light) }
-        if appearanceWatch == nil {
-            // 시스템 테마일 때 macOS 가 밝게·어둡게를 바꾸면 터미널도 따라간다
-            appearanceWatch = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
-                DispatchQueue.main.async { guard let self, self.theme.isEmpty else { return }; let l = self.isLight; for t in self.terms.values { t.setLight(l) }; for c in self.convs.values { c.setLight(l) } }
-            }
-        }
     }
 
     /// 시험: 지금 탭의 웹 화면 (그림으로 찍기)
@@ -587,14 +574,14 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     var convs: [String: ConvLink] = [:]
     func convTerm(_ sid: String, feed: WebLink) -> ConvLink {
         if let c = convs[sid] { return c }
-        let c = ConvLink(light: isLight)
+        let c = ConvLink(light: termLight)
         c.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         c.onLayout = { [weak feed] cols, light in feed?.view.evaluateJavaScript("window.hfFeed && window.hfFeed(\(cols), \(light))") }
         c.onSend = { [weak feed] t in feed?.view.evaluateJavaScript("window.hfSay && window.hfSay(\(WB.jsString(t)))") }
         feed.onScreen = { [weak c, weak feed, weak self] text, cols in
             guard let c else { return }
             // 웹이 다른 폭으로 만든 글이면 이 폭으로 다시 만들어 달라고 한다
-            if c.cols > 0, cols != c.cols { feed?.view.evaluateJavaScript("window.hfFeed && window.hfFeed(\(c.cols), \(self?.isLight ?? false))"); return }
+            if c.cols > 0, cols != c.cols { feed?.view.evaluateJavaScript("window.hfFeed && window.hfFeed(\(c.cols), \(self?.termLight ?? false))"); return }
             c.setScreen(text)
         }
         feed.onToast = { [weak self] t in self?.headLink(sid).flash(t) }

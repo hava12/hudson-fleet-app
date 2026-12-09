@@ -9,7 +9,7 @@ enum SetPane: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .look: "화면"
-        case .term: "터미널 글자"
+        case .term: "터미널"
         case .mcp: "MCP 연결"
         case .hook: "도우미 알림 (훅)"
         case .out: "터미널로 옮기기"
@@ -23,7 +23,7 @@ enum SetPane: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .look: "paintpalette"
-        case .term: "textformat.size"
+        case .term: "terminal"
         case .mcp: "point.3.connected.trianglepath.dotted"
         case .hook: "bell"
         case .out: "arrow.up.forward.app"
@@ -38,7 +38,7 @@ enum SetPane: String, CaseIterable, Identifiable {
     var words: String {
         switch self {
         case .look: "테마 어둡게 밝게 시스템 다크 라이트 색"
-        case .term: "글꼴 폰트 크기 한글 고정폭 ghostty"
+        case .term: "글자 글꼴 폰트 크기 한글 고정폭 ghostty 색 컬러 테마 배경 바탕 어둡게 밝게 팔레트 color theme"
         case .mcp: "claude code 작업 기록 도구 서버 설치 연결"
         case .hook: "훅 hook 알림 도우미 부탁 답"
         case .out: "ghostty 기본 터미널 밖의 터미널 옮기기 앱"

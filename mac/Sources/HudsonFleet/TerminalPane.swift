@@ -38,16 +38,66 @@ final class TermView: AppTerminalView {
     }
 }
 
-/// 터미널 글자 (설정 → 터미널 글자): 크기 · 글꼴(비면 시스템 고정폭) · 한글 글꼴
+/// 터미널 색 (설정 → 터미널 → 색). 앱 모양(밝게·어둡게)과 따로 정한다.
+/// 기본 어둡게·밝게는 지금까지 앱 터미널이 실제로 그리던 색이다 (Ghostty 라이브러리의 기본 테마 Afterglow·Alabaster —
+/// 예전에는 앱 모양에 따라 이 테마가 앱이 정한 바탕색 위에 덮였다)
+struct TermTheme: Identifiable {
+    let id: String
+    let name: String
+    let light: Bool
+    let bg: String
+    let fg: String
+    let cursor: String
+    let selBg: String
+    var selFg: String? = nil
+    let palette: [String]
+
+    static let all: [TermTheme] = [
+        TermTheme(id: "dark", name: "기본 어둡게", light: false, bg: "#212121", fg: "#d0d0d0", cursor: "#d0d0d0", selBg: "#303030",
+                  palette: ["#151515", "#ac4142", "#7e8e50", "#e4b567", "#6c99bb", "#9f4e86", "#7dd5cf", "#d0d0d0",
+                            "#505050", "#ac4142", "#7e8e50", "#e4b567", "#6c99bb", "#9f4e86", "#7dd5cf", "#f5f5f5"]),
+        TermTheme(id: "light", name: "밝게", light: true, bg: "#f7f7f7", fg: "#000000", cursor: "#007acc", selBg: "#c9d0d9",
+                  palette: ["#000000", "#aa3731", "#448c27", "#cb8800", "#325cc0", "#7a3e9d", "#0083b2", "#f7f7f7",
+                            "#777777", "#f03e31", "#60cb00", "#ffbc5d", "#007acc", "#e64ce6", "#00aacb", "#f7f7f7"]),
+        TermTheme(id: "night", name: "푸른 밤", light: false, bg: "#0e1726", fg: "#d5dceb", cursor: "#7fb4ff", selBg: "#26406a", selFg: "#eef2fa",
+                  palette: ["#1b2638", "#f2777a", "#8fd19e", "#f5c97a", "#74a8f5", "#c49cf0", "#6fd3d8", "#c9d2e3",
+                            "#4a5a75", "#ff8f8f", "#a6e3b3", "#ffd98f", "#94bdff", "#d6b5ff", "#8fe6ea", "#eef2fa"]),
+        TermTheme(id: "paper", name: "종이", light: true, bg: "#f6f1e5", fg: "#2a2620", cursor: "#b4532a", selBg: "#e2d6b8", selFg: "#2a2620",
+                  palette: ["#2a2620", "#b23a2f", "#4c7a2e", "#946508", "#2f5d9e", "#8a3f8f", "#1f7672", "#d9d1bf",
+                            "#7d7466", "#c94f3f", "#5e8f3a", "#a87810", "#3f72b8", "#a052a5", "#2a8a86", "#fbf8f0"]),
+    ]
+    static let defaultId = "dark"
+    static func find(_ id: String) -> TermTheme { all.first { $0.id == id } ?? all[0] }
+
+    /// Ghostty 에 넘기는 색 설정. 라이브러리의 테마 자리(설정보다 나중에 적용된다)에 밝게·어둡게 모두 이것을 넣는다
+    var ghostty: TerminalTheme {
+        let c = TerminalConfiguration { b in
+            b.withBackground(bg)
+            b.withForeground(fg)
+            b.withCursorColor(cursor)
+            b.withSelectionBackground(selBg)
+            if let f = selFg { b.withSelectionForeground(f) }
+            for (i, col) in palette.enumerated() { b.withPalette(i, color: col) }
+            // 밝은 바탕: 어두운 화면용 색(Claude Code 의 어두운 테마 등)도 읽히게 글자 대비를 올린다
+            if light { b.withMinimumContrast(4.5) }
+        }
+        return TerminalTheme(light: c, dark: c)
+    }
+}
+
+/// 터미널 글자·색 (설정 → 터미널): 크기 · 글꼴(비면 시스템 고정폭) · 한글 글꼴 · 색 테마
 enum TermLook {
     static let defaultSize: Double = 14
     static let defaultKo = "Apple SD Gothic Neo"
     static var size: Double { (livePref("hf.termSize") as? Double) ?? defaultSize }
     static var font: String { (livePref("hf.termFont") as? String) ?? "" }
     static var ko: String { (livePref("hf.termKo") as? String) ?? defaultKo }
+    static var themeId: String { (livePref("hf.termTheme") as? String) ?? TermTheme.defaultId }
+    static var theme: TermTheme { TermTheme.find(themeId) }
 }
 
-func termConfig(light: Bool) -> TerminalConfiguration {
+/// 터미널 글자·여백·단축키 (색은 TermTheme.ghostty — 테마 자리로 따로 넘긴다)
+func termConfig() -> TerminalConfiguration {
     let font = TermLook.font, ko = TermLook.ko, size = TermLook.size
     return TerminalConfiguration { b in
         b.withCustom("font-family", "")
@@ -60,8 +110,6 @@ func termConfig(light: Bool) -> TerminalConfiguration {
         b.withCustom("font-family", "Menlo")
         b.withCustom("font-family", ko)
         b.withFontSize(Float(size))
-        b.withBackground(light ? "#ffffff" : "#141517")
-        b.withForeground(light ? "#111214" : "#e9eaec")
         b.withCursorStyleBlink(true)
         b.withWindowPaddingX(10)
         b.withWindowPaddingY(8)
@@ -71,7 +119,14 @@ func termConfig(light: Bool) -> TerminalConfiguration {
                   "super+six", "super+seven", "super+eight", "super+nine", "super+alt+left", "super+alt+right"] {
             b.withCustom("keybind", "\(k)=unbind")
         }
-        if light { b.withMinimumContrast(4.5) }
+    }
+}
+
+extension TerminalController {
+    /// 설정 → 터미널의 글자·색을 다시 적용
+    func relook() {
+        _ = setTerminalConfiguration(termConfig())
+        _ = setTheme(TermLook.theme.ghostty)
     }
 }
 
@@ -124,7 +179,7 @@ extension TermSurface {
     /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
     let device: String?
 
-    init(termId: String, light: Bool, device: String? = nil) {
+    init(termId: String, device: String? = nil) {
         self.termId = termId
         self.device = device
         var sendRef: ((String) -> Void)?
@@ -134,7 +189,7 @@ extension TermSurface {
             resize: { vp in let c = vp.columns, r = vp.rows; DispatchQueue.main.async { sizeRef?(c, r) } },
             suppressesPixelOnlyResizes: true
         )
-        controller = TerminalController(configuration: termConfig(light: light))
+        controller = TerminalController(configuration: termConfig(), theme: TermLook.theme.ghostty)
         view = TermView(frame: .zero)
         view.controller = controller
         view.delegate = links
@@ -297,7 +352,8 @@ extension TermSurface {
         }
     }
 
-    func setLight(_ light: Bool) { _ = controller.setTerminalConfiguration(termConfig(light: light)) }
+    /// 터미널 글자·색을 바꾼 뒤 다시 적용
+    func relook() { controller.relook() }
     func fit() { view.fitToSize() }
     /// 초점: 이 칸이 키 입력을 받는다 (창에 아직 안 붙었으면 잠깐 뒤 다시) · 이 칸 크기로
     func focus() { focusTry(0) }

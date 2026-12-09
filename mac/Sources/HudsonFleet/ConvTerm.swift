@@ -31,7 +31,7 @@ import SwiftUI
             resize: { vp in let c = vp.columns, r = vp.rows; DispatchQueue.main.async { sizeRef?(c, r) } },
             suppressesPixelOnlyResizes: true
         )
-        controller = TerminalController(configuration: termConfig(light: light))
+        controller = TerminalController(configuration: termConfig(), theme: TermLook.theme.ghostty)
         view = TermView(frame: .zero)
         view.controller = controller
         view.delegate = links
@@ -141,9 +141,10 @@ import SwiftUI
         redrawInput()
     }
 
+    /// 터미널 글자·색을 바꾼 뒤 (l: 터미널 바탕이 밝은지 — 웹이 만드는 글의 색을 그 바탕에 맞춘다)
     func setLight(_ l: Bool) {
         light = l
-        _ = controller.setTerminalConfiguration(termConfig(light: l))
+        controller.relook()
         onLayout?(cols, l)
     }
     func fit() { view.fitToSize() }
