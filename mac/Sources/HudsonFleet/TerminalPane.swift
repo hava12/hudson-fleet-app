@@ -38,14 +38,28 @@ final class TermView: AppTerminalView {
     }
 }
 
+/// 터미널 글자 (설정 → 터미널 글자): 크기 · 글꼴(비면 시스템 고정폭) · 한글 글꼴
+enum TermLook {
+    static let defaultSize: Double = 14
+    static let defaultKo = "Apple SD Gothic Neo"
+    static var size: Double { (livePref("hf.termSize") as? Double) ?? defaultSize }
+    static var font: String { (livePref("hf.termFont") as? String) ?? "" }
+    static var ko: String { (livePref("hf.termKo") as? String) ?? defaultKo }
+}
+
 func termConfig(light: Bool) -> TerminalConfiguration {
-    TerminalConfiguration { b in
+    let font = TermLook.font, ko = TermLook.ko, size = TermLook.size
+    return TerminalConfiguration { b in
         b.withCustom("font-family", "")
-        b.withFontFamily(".AppleSystemUIFontMonospaced")
-        b.withCustom("font-family", "SF Mono")
+        if font.isEmpty {
+            b.withFontFamily(".AppleSystemUIFontMonospaced")
+            b.withCustom("font-family", "SF Mono")
+        } else {
+            b.withFontFamily(font)
+        }
         b.withCustom("font-family", "Menlo")
-        b.withCustom("font-family", "Apple SD Gothic Neo")
-        b.withFontSize(14)
+        b.withCustom("font-family", ko)
+        b.withFontSize(Float(size))
         b.withBackground(light ? "#ffffff" : "#141517")
         b.withForeground(light ? "#111214" : "#e9eaec")
         b.withCursorStyleBlink(true)

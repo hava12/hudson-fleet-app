@@ -95,7 +95,10 @@ import WebKit
 
     static func themeJS(_ t: String) -> String {
         let v = t.replacingOccurrences(of: "'", with: "")
-        return "try{localStorage.setItem('hftheme','\(v)')}catch(e){};if('\(v)')document.documentElement.dataset.theme='\(v)';else delete document.documentElement.dataset.theme;"
+        // 터미널로 옮길 앱(설정 → 터미널로 옮기기)도 웹 화면이 쓰는 자리에 넣는다
+        // (앱에서 고른 적이 없으면 웹 화면에서 골라 둔 것을 그대로 둔다)
+        let out = (livePref("hf.outTerm") as? String).map { "localStorage.setItem('hfoutterm','\($0.replacingOccurrences(of: "'", with: ""))');" } ?? ""
+        return "try{localStorage.setItem('hftheme','\(v)');\(out)}catch(e){};if('\(v)')document.documentElement.dataset.theme='\(v)';else delete document.documentElement.dataset.theme;"
     }
     func setTheme(_ t: String) {
         let uc = view.configuration.userContentController

@@ -445,7 +445,7 @@
     else if (hash === '#jobs') Object.assign(sel, { view: 'jobs', run: null })
     else if (hash === '#flows') Object.assign(sel, { view: 'flows', flowRun: null })
     else if ((m = hash.match(/^#para(?:-(\d+))?$/))) Object.assign(sel, { view: 'para', paraProject: m[1] ? Number(m[1]) : null })
-    else if (hash === '#settings') Object.assign(sel, { view: 'settings' })
+    else if (hash === '#settings' || hash === '#settings-remote') Object.assign(sel, { view: 'settings' })
     else if (hash === '#extensions') Object.assign(sel, { view: 'extensions' })
     else if (hash === '#github') Object.assign(sel, { view: 'github' })
     else if ((m = hash.match(/^#presets(?:-(new|sub|edit|run)(?:-(.+))?)?$/))) Object.assign(sel, { view: 'presets', presetAct: m[1] || null, presetId: m[2] ? decodeURIComponent(m[2]) : null })
@@ -453,6 +453,8 @@
     else if ((m = hash.match(/^#sessions?(?:-([0-9a-f-]{36}))?$/))) Object.assign(sel, { view: 'sessions', session: m[1] || null })
     else if ((m = hash.match(/^#assign-(\d+)$/))) Object.assign(sel, { view: 'live', assign: Number(m[1]) })
     else Object.assign(sel, { view: 'live', assign: null })
+    // 네이티브 앱 설정에서 연 [다른 컴퓨터] (#settings-remote): 그 카드만 보인다
+    document.documentElement.classList.toggle('only-remote', hash === '#settings-remote')
     if (sel.view === 'flows' && sel.flowRun !== shownFlow?.id) {
       shownFlow = null; sel.step = null; shownStep = null
       // 지난 실행의 승인 버튼이 새로 고른 실행에 눌리지 않게 바로 감춘다 (새 실행을 읽으면 다시 보인다)

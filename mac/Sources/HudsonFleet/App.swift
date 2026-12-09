@@ -5,6 +5,12 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 시험(HF_PREFS) 때는 사람이 쓰는 앱의 초점을 뺏지 않는다: Dock 에 안 뜨고, 앞으로 나오지 않고, 창은 다른 창들 뒤로
+        if ProcessInfo.processInfo.environment["HF_PREFS"] != nil {
+            NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { for w in NSApp.windows { w.orderBack(nil) } }
+            return
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }

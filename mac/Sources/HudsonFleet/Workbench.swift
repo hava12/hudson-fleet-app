@@ -8,6 +8,11 @@ let prefs: UserDefaults = ProcessInfo.processInfo.environment["HF_PREFS"].flatMa
 /// 읽기: 시험(HF_PREFS)은 그 저장소에 적힌 것만 (UserDefaults(suiteName:) 는 앱 기본 저장소까지 읽어 쓰고 있는 앱의 탭이 섞인다)
 private let testDomain: [String: Any]? = ProcessInfo.processInfo.environment["HF_PREFS"].map { UserDefaults.standard.persistentDomain(forName: $0) ?? [:] }
 func pref(_ k: String) -> Any? { testDomain.map { $0[k] } ?? UserDefaults.standard.object(forKey: k) }
+/// 지금 값 (시험 중에도 이 실행에서 바꾼 값이 보이게, 실제 앱 설정은 읽지 않게)
+func livePref(_ k: String) -> Any? {
+    if let n = ProcessInfo.processInfo.environment["HF_PREFS"] { return UserDefaults.standard.persistentDomain(forName: n)?[k] }
+    return UserDefaults.standard.object(forKey: k)
+}
 
 // ── 탭 ──
 
@@ -29,6 +34,7 @@ func webKey(_ hash: String) -> (id: String, title: String, icon: String) {
     if hash == "#jobs" || hash.hasPrefix("#job-") { return ("web:\(hash)", hash == "#jobs" ? "Job" : "Job · \(hash.dropFirst(5))", "play.rectangle") }
     if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
+    if hash == "#settings-remote" { return ("web:settings-remote", "다른 컴퓨터", "network") }
     if hash.hasPrefix("#presets") { return ("web:presets", "프리셋", "square.stack.3d.up") }
     if hash == "#extensions" { return ("web:extensions", "확장", "puzzlepiece.extension") }
     if hash == "#github" { return ("web:github", "GitHub", "hf.github") }
@@ -363,6 +369,13 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let i = Self.themes.firstIndex { $0.0 == theme } ?? 0
         setTheme(Self.themes[(i + 1) % Self.themes.count].0)
     }
+    /// 터미널 글자를 바꾼 뒤 열린 터미널(앱 터미널·대화 터미널)에 바로
+    func applyTermLook() {
+        let l = isLight
+        for t in terms.values { t.setLight(l) }
+        for c in convs.values { c.setLight(l) }
+    }
+
     func applyTheme() {
         NSApp.appearance = theme == "light" ? NSAppearance(named: .aqua) : theme == "dark" ? NSAppearance(named: .darkAqua) : nil
         for w in webs.values { w.setTheme(theme) }
@@ -931,6 +944,9 @@ struct TabGroup: View {
             } else if h.range(of: "^#tasks?(-\\d+)?$", options: .regularExpression) != nil, ProcessInfo.processInfo.environment["HF_WEB_TASKS"] == nil {
                 // Tasks 도 네이티브 (비교용 HF_WEB_TASKS=1 이면 웹)
                 TasksView(hash: h)
+            } else if h == "#settings", ProcessInfo.processInfo.environment["HF_WEB_SETTINGS"] == nil {
+                // 설정도 네이티브 (다른 컴퓨터 잇기는 #settings-remote 웹 화면)
+                SettingsView()
             } else if h == "#para", ProcessInfo.processInfo.environment["HF_WEB_PARA"] == nil {
                 // Projects 목록도 네이티브 (프로젝트 화면 #para-<번호> 는 아직 웹)
                 ProjectsView()

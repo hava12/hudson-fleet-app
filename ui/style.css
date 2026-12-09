@@ -2375,6 +2375,8 @@ html.embed .wb-title, html.embed .wb-act, html.embed .wb-exp, html.embed .wb-sas
 html.embed .wb .main { padding: 18px 22px 24px; }
 html.embed #sess-bar, html.embed #sess-side { display: none !important; }
 /* 네이티브 앱의 세션 탭 머리줄: 머리줄·도우미 줄만, 높이는 내용만큼 (앱이 그 높이로 칸을 잡는다) */
+/* 네이티브 앱 설정에서 연 다른 컴퓨터 (#settings-remote): 그 카드만 */
+html.only-remote #view-settings > :not(#settings-remote) { display: none !important; }
 /* 네이티브 앱 세션 탭의 본문(?body): 머리줄은 앱이 그리고, 웹은 대화(터미널 모양)·입력창만 칸 가득 */
 html.embedbody, html.embedbody body { overflow: hidden; }
 html.embedbody .wb .main { padding: 0 !important; }
