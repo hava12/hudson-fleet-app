@@ -322,7 +322,7 @@ fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
     let wait = a["wait_seconds"].as_u64().unwrap_or(300).clamp(5, 600);
     let r = match name {
         "helper_list" => app_http(port, "GET", &format!("/api/helpers?sid={sid}"), None, 30).map(|v| (helper_list_text(&v), false)),
-        "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"] })), 30)
+        "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"], "fresh": a["fresh"].as_bool().unwrap_or(false) })), 30)
             .and_then(|v| v["id"].as_u64().ok_or_else(|| "부탁 번호를 받지 못했어요".to_string()))
             .and_then(|id| helper_wait(port, sid, id, wait)),
         "helper_wait" => match a["id"].as_u64() {
@@ -398,14 +398,14 @@ fn helper_list_text(v: &Value) -> String {
                 };
                 let state = if l["alive"].as_bool() == Some(true) { state } else { "부탁하면 띄움" };
                 let desc = l["desc"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — 맡는 일: {d}")).unwrap_or_default();
-                return format!("- role \"{}\": 하위 프리셋 ({}, {how}, {state}){desc}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("claude"));
+                return format!("- role \"{}\": 띄우는 도우미 ({}, {how}, {state}){desc}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("claude"));
             }
             format!("- role \"{}\": {} ({}, {})", l["role"].as_str().unwrap_or(""), who, l["agent"].as_str().unwrap_or("codex"), state)
         })
         .collect();
     let mut out = format!("연결된 도우미:\n{}", lines.join("\n"));
     if links.iter().any(|l| l["auto"].as_bool() == Some(true)) {
-        out.push_str("\n\n하위 프리셋은 이 세션의 일 가운데 그 역할에 맞는 부분을 helper_ask 로 맡기는 하위 세션이에요. 맡길 때는 무엇을 어디까지 해서 무엇을 돌려줘야 하는지 분명히 적고, 여러 하위에 동시에 맡긴 뒤 helper_wait 로 모아 받을 수 있어요.");
+        out.push_str("\n\n띄우는 도우미는 이 세션의 일 가운데 그 역할에 맞는 부분을 helper_ask 로 맡기는 하위 세션이에요. 맡길 때는 무엇을 어디까지 해서 무엇을 돌려줘야 하는지 분명히 적고, 여러 하위에 동시에 맡긴 뒤 helper_wait 로 모아 받을 수 있어요. 대화를 이어 가는 도우미라도 앞 부탁과 상관없는 일이면 helper_ask 의 fresh: true 로 새로 시작하게 할 수 있어요.");
     }
     out
 }

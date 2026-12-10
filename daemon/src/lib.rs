@@ -553,6 +553,7 @@ impl Server {
             .route("/api/helper/image", get(helper_image))
             .route("/api/preset/save", post(preset_save))
             .route("/api/preset/delete", post(preset_delete))
+            .route("/api/preset/from-session", post(preset_from_session))
             .route("/api/term/start", post(term_start))
             .route("/api/term/close", post(term_close))
             .route("/api/term/ws", get(term_ws))
@@ -1947,14 +1948,22 @@ struct HelperLinkBody {
     sid: Option<String>,
     #[serde(default)]
     preset: Option<String>,
+    /// 꺼져 있을 때 띄울 일하는 방식·관계(run·workspace·once)·그 아래 도우미. 없고 preset 만 주면 그 프리셋의 사본을 담는다
+    #[serde(default)]
+    spec: Option<fleet_core::preset::Preset>,
 }
 
 async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
     reply(
         blocking(move || {
+            let preset = b.preset.filter(|p| !p.trim().is_empty());
+            let spec = match b.spec {
+                Some(s) => Some(fleet_core::preset::checked_node(s)?),
+                None => preset.as_deref().and_then(|id| st.presets.list().into_iter().find(|p| p.id == id)),
+            };
             match b.id.as_deref().filter(|i| !i.is_empty()) {
-                Some(id) => st.helpers.edit(id, &b.owner, &b.role, b.sid, b.preset),
-                None => st.helpers.link(&b.owner, &b.role, b.sid, b.preset),
+                Some(id) => st.helpers.edit(id, &b.owner, &b.role, b.sid, preset, spec),
+                None => st.helpers.link(&b.owner, &b.role, b.sid, preset, spec),
             }
             .map(|id| json!({ "id": id }))
         })
@@ -1973,6 +1982,9 @@ struct HelperAskBody {
     #[serde(default)]
     role: Option<String>,
     message: String,
+    /// 새로 시작: 앱이 띄운 도우미면 이어 온 대화를 닫고 새로 띄워서 보낸다
+    #[serde(default)]
+    fresh: bool,
 }
 
 /// 부탁 받기 → {id}. 도우미에게 보내고 답을 모으는 일은 1초마다 도는 helper::tick 이 한다
@@ -1981,7 +1993,7 @@ async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
         blocking(move || {
             let title = session_title(&st, &b.owner);
             let title = if title.is_empty() { b.owner.chars().take(8).collect() } else { fleet_core::records::cut(&title, 40) };
-            st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message).map(|id| json!({ "id": id }))
+            st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message, b.fresh).map(|id| json!({ "id": id }))
         })
         .await,
     )
@@ -2058,6 +2070,26 @@ struct PresetBody {
 /// 프리셋 저장 (id 가 없으면 새로) → {id}
 async fn preset_save(State(st): S, Json(b): Json<PresetBody>) -> Response {
     reply(blocking(move || st.presets.save(b.preset).map(|id| json!({ "id": id }))).await)
+}
+
+#[derive(Deserialize)]
+struct FromSessionBody {
+    sid: String,
+    name: String,
+}
+
+/// 구성 저장: 세션과 그 도우미들(그 아래 도우미까지)을 프리셋(저장해 둔 구성)으로 → {id}
+async fn preset_from_session(State(st): S, Json(b): Json<FromSessionBody>) -> Response {
+    reply(
+        blocking(move || {
+            if !fleet_core::records::valid_sid(&b.sid) {
+                return Err("세션 id 가 올바르지 않아요".to_string());
+            }
+            let p = helper::structure_of(&st, &b.sid, b.name.trim(), 1, &mut vec![b.sid.clone()]);
+            st.presets.save(p).map(|id| json!({ "id": id }))
+        })
+        .await,
+    )
 }
 
 async fn preset_delete(State(st): S, Json(b): Json<FileId>) -> Response {
@@ -2652,9 +2684,12 @@ struct TermStartBody {
     /// 새 작업 공간(저장소 복사본)에서 띄우기
     #[serde(default)]
     workspace: bool,
-    /// 고른 프리셋 id: 하위 프리셋이 있으면 띄운 세션에 하위들을 도우미로 붙인다 (1단계)
+    /// 고른 프리셋 id: 그 구성에 도우미 트리가 있으면 띄운 세션에 도우미로 붙인다 (1단계)
     #[serde(default)]
     preset: Option<String>,
+    /// 새 세션 창에서 짠 도우미 트리 (주면 프리셋의 트리 대신 이것을 붙인다)
+    #[serde(default)]
+    helpers: Vec<fleet_core::preset::Preset>,
 }
 
 impl TermStartBody {
@@ -2668,10 +2703,17 @@ impl TermStartBody {
 async fn term_start(State(st): S, Json(b): Json<TermStartBody>) -> Response {
     reply(
         blocking(move || {
+            // 새 세션 창에서 짠 도우미 트리는 띄우기 전에 검사한다
+            let nodes = b.helpers.iter().cloned().map(fleet_core::preset::checked_node).collect::<Result<Vec<_>, _>>()?;
             let mut v = open_term(&st, &b)?;
-            // 하위 프리셋이 있는 프리셋으로 띄우면 하위들을 도우미로 붙인다 (이 세션이 1단계)
-            if let (Some(p), Some(sid)) = (b.preset.as_deref().filter(|p| !p.is_empty()), v["sid"].as_str().map(String::from)) {
-                v["subs"] = json!(helper::attach_subs(&st, &sid, p, 1));
+            // 도우미 트리를 붙인다 (이 세션이 1단계): 창에서 짠 것, 없으면 고른 프리셋(저장해 둔 구성)의 것. 셸 터미널은 도우미를 부를 수 없어 붙이지 않는다
+            let shell = b.agent.as_deref() == Some("shell");
+            if let Some(sid) = v["sid"].as_str().map(String::from).filter(|_| !shell) {
+                if !nodes.is_empty() {
+                    v["subs"] = json!(helper::attach_helpers(&st, &sid, &nodes, 1));
+                } else if let Some(p) = b.preset.as_deref().filter(|p| !p.is_empty()) {
+                    v["subs"] = json!(helper::attach_subs(&st, &sid, p, 1));
+                }
             }
             Ok(v)
         })

@@ -77,8 +77,12 @@ struct Preset: Decodable, Identifiable, Hashable {
     let once: Bool?
     let workspace: Bool?
     let desc: String?
-    /// 하위로 불릴 때: 뒤에서 · 일회성 · 지속
-    var life: String { run == "background" ? "뒤에서" : (once ?? false) ? "일회성" : "지속" }
+    /// 도우미 트리 (줄마다 일하는 방식과 관계, 그 아래 도우미)
+    let helpers: [Preset]?
+    /// 도우미로 불릴 때: 뒤에서 · 부탁마다 새로 · 대화 이어 가기
+    var life: String { run == "background" ? "뒤에서" : (once ?? false) ? "부탁마다 새로" : "대화 이어 가기" }
+    /// 트리 안 도우미 수 (그 아래까지)
+    var helperCount: Int { (helpers ?? []).reduce(0) { $0 + 1 + $1.helperCount } }
 }
 
 @MainActor

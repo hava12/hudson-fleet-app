@@ -136,6 +136,8 @@ struct Root: View {
                     else if s.hasPrefix("web:") { wb.openWeb(String(s.dropFirst(4))) }
                     else if s.hasPrefix("splitsession:") { wb.openSession(String(s.dropFirst(13)), side: true) }
                     else if s == "palette" { wb.palette = true }
+                    // newsession · newsession:<프리셋 id>: 새 세션 창
+                    else if s.hasPrefix("newsession") { wb.newSession(preset: s.hasPrefix("newsession:") ? String(s.dropFirst(11)) : nil) }
                     else if s == "splitdown" { wb.splitActive(down: true) }
                     else if s == "splitright" { wb.splitActive() }
                     else if s.hasPrefix("close:") { wb.close(String(s.dropFirst(6))) }

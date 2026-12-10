@@ -1,4 +1,6 @@
-// 프리셋 (네이티브): 웹 #presets 와 같은 나무와 편집 — 하위 프리셋을 그 아래에 들여 쓰고(4단계까지), 줄마다 [+ 하위]·[새 세션]·[고치기]·[하위에서 빼기]·[지우기].
+// 프리셋 (네이티브): 웹 #presets 와 같은 나무와 편집. 프리셋은 "저장해 둔 구성" — 맨 위 세션의 일하는 방식과 그 아래 도우미 트리.
+// 도우미 줄마다 일하는 방식(에이전트·모델·권한·맡는 일)과 관계(보이게·뒤에서, worktree, 대화 이어 가기·부탁마다 새로)를 직접 담는다 (4단계까지).
+// 맨 위 줄 [+ 도우미]·[새 세션]·[고치기]·[지우기], 도우미 줄 [+ 도우미]·[고치기]·[빼기].
 // 주소 #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> 로 그 동작을 바로 연다 (탐색의 우클릭·[새 프리셋] 이 쓴다).
 // 편집 창은 에이전트마다 보이는 칸이 다르다: Claude Code 권한 모드·도구, Codex 샌드박스·승인, Antigravity 권한 모드만 (effort 는 모델 이름에 들어 있음).
 import AppKit
@@ -12,9 +14,18 @@ let presetAgyModeOpts: [(String, String)] = [("", "기본값"), ("accept-edits",
 let presetSandboxOpts: [(String, String)] = [("", "기본값"), ("read-only", "read-only — 읽기만"), ("workspace-write", "workspace-write — 그 폴더 안에서만 쓰기"), ("danger-full-access", "danger-full-access — 제한 없음 (위험)")]
 let presetApprovalOpts: [(String, String)] = [("", "기본값"), ("on-request", "on-request — 필요할 때 물어봄"), ("never", "never — 묻지 않음")]
 let presetRunOpts: [(String, String)] = [("", "보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요"), ("background", "뒤에서 — 화면 없이 부탁마다 새로 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)")]
+let presetKeepOpts: [(Bool, String)] = [(false, "대화 이어 가기 — 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요"), (true, "부탁마다 새로 — 부탁 하나를 마치면 닫고, 다음 부탁은 새 세션에서 받아요")]
 let effortNote = ["low": "가볍게", "max": "가장 깊게", "ultra": "가장 깊게 + 일을 나눠 맡김", "minimal": "가장 가볍게"]
 
-/// 편집 중인 프리셋 값
+/// 도우미 줄의 관계 요약
+func presetRel(_ p: [String: Any]) -> String {
+    if (p["run"] as? String) == "background" { return "뒤에서 · 부탁마다 새로" }
+    return "보이는 세션 · \((p["once"] as? Bool ?? false) ? "부탁마다 새로" : "대화 이어 가기")\((p["workspace"] as? Bool ?? false) ? " · worktree" : "")"
+}
+/// 트리 안 도우미 수 (그 아래까지)
+func presetCount(_ list: [[String: Any]]) -> Int { list.reduce(0) { $0 + 1 + presetCount($1["helpers"] as? [[String: Any]] ?? []) } }
+
+/// 편집 중인 값 (맨 위 프리셋이거나 도우미 한 줄)
 final class PresetDraft: ObservableObject {
     @Published var name: String
     @Published var agent: String
@@ -26,27 +37,36 @@ final class PresetDraft: ObservableObject {
     @Published var sandbox: String
     @Published var approval: String
     @Published var desc: String
-    @Published var subs: Set<String>
     @Published var run: String
     @Published var workspace: Bool
     @Published var once: Bool
+    /// 프리셋에서 가져오기로 고른 것 (도우미 줄일 때)
+    @Published var from = ""
     @Published var error = ""
-    let base: [String: Any]
+    var base: [String: Any]
     init(_ p: [String: Any]) {
         base = p
         func s(_ k: String) -> String { p[k] as? String ?? "" }
         name = s("name"); agent = s("agent").isEmpty ? "claude" : s("agent"); model = s("model"); effort = s("effort"); mode = s("mode")
         tools = (p["tools"] as? [String] ?? []).joined(separator: ", "); deny = (p["deny"] as? [String] ?? []).joined(separator: ", ")
-        sandbox = s("sandbox"); approval = s("approval"); desc = s("desc"); subs = Set(p["subs"] as? [String] ?? []); run = s("run")
+        sandbox = s("sandbox"); approval = s("approval"); desc = s("desc"); run = s("run")
         workspace = p["workspace"] as? Bool ?? false; once = p["once"] as? Bool ?? false
+    }
+    /// 다른 구성의 값을 가져온다 (이 줄에 도우미가 없으면 그 아래 도우미까지)
+    func fill(_ p: [String: Any]) {
+        func s(_ k: String) -> String { p[k] as? String ?? "" }
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { name = s("name") }
+        agent = s("agent").isEmpty ? "claude" : s("agent"); model = s("model"); effort = s("effort"); mode = s("mode")
+        tools = (p["tools"] as? [String] ?? []).joined(separator: ", "); deny = (p["deny"] as? [String] ?? []).joined(separator: ", ")
+        sandbox = s("sandbox"); approval = s("approval"); desc = s("desc")
+        if (base["helpers"] as? [[String: Any]] ?? []).isEmpty, let h = p["helpers"] as? [[String: Any]] { base["helpers"] = h }
     }
     var result: [String: Any] {
         let split = { (t: String) in t.split(whereSeparator: { $0 == "," || $0 == "\n" }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
         var p = base
-        p["name"] = name; p["agent"] = agent; p["model"] = model; p["effort"] = effort; p["mode"] = mode
+        p.removeValue(forKey: "subs")
+        p["name"] = name.trimmingCharacters(in: .whitespaces); p["agent"] = agent; p["model"] = model; p["effort"] = effort; p["mode"] = mode
         p["tools"] = split(tools); p["deny"] = split(deny); p["sandbox"] = sandbox; p["approval"] = approval; p["desc"] = desc
-        let order = (base["subs"] as? [String] ?? []).filter { subs.contains($0) }
-        p["subs"] = order + subs.filter { !order.contains($0) }.sorted()
         p["run"] = run
         p["workspace"] = run == "background" ? false : workspace
         p["once"] = run == "background" ? false : once
@@ -60,9 +80,14 @@ final class PresetEditRequest: Identifiable {
     let title: String
     let intro: String
     let ok: String
-    let others: [[String: Any]]
-    var cont: CheckedContinuation<String?, Never>?
-    init(draft: PresetDraft, title: String, intro: String, ok: String, others: [[String: Any]]) { self.draft = draft; self.title = title; self.intro = intro; self.ok = ok; self.others = others }
+    /// 도우미 한 줄 편집 (저장하지 않고 고친 줄을 돌려준다). 아니면 맨 위 프리셋 (저장)
+    let node: Bool
+    /// 도우미 줄일 때 값을 가져올 수 있는 구성들
+    let presets: [[String: Any]]
+    var cont: CheckedContinuation<[String: Any]?, Never>?
+    init(draft: PresetDraft, title: String, intro: String, ok: String, node: Bool, presets: [[String: Any]]) {
+        self.draft = draft; self.title = title; self.intro = intro; self.ok = ok; self.node = node; self.presets = presets
+    }
 }
 
 @MainActor final class PresetsModel: ObservableObject {
@@ -71,7 +96,7 @@ final class PresetEditRequest: Identifiable {
     @Published var loaded = false
     @Published var editing: PresetEditRequest?
     @Published var toast: String?
-    /// 보는 방식: list(목록) · compose(조합 — 노드를 끌어 놓아 하위를 짬)
+    /// 보는 방식: list(목록) · compose(조합 — 노드를 끌어 놓아 도우미를 짬)
     @Published var mode = (pref("hf.presetsMode") as? String) ?? "list" { didSet { prefs.set(mode, forKey: "hf.presetsMode") } }
     /// 끌어 놓는 중 위에 있는 노드 (조합)
     @Published var over: String?
@@ -91,47 +116,103 @@ final class PresetEditRequest: Identifiable {
     }
     func byId(_ id: String) -> [String: Any]? { list.first { $0["id"] as? String == id } }
 
-    /// 편집 창을 띄우고 저장한 프리셋 id 를 받는다 (취소면 nil). 저장하지 못하면 창에 까닭을 보이고 그대로 둔다
+    /// 맨 위 프리셋 편집 창을 띄우고 저장한 id 를 받는다 (취소면 nil). 저장하지 못하면 창에 까닭을 보이고 그대로 둔다
     func edit(_ p: [String: Any], intro: String = "", ok: String = "저장") async -> String? {
         await refresh()
-        let others = list.filter { ($0["id"] as? String) != (p["id"] as? String) || p["id"] == nil }
-        let r = PresetEditRequest(draft: PresetDraft(p), title: (p["id"] != nil) ? "프리셋 고치기: \(p["name"] as? String ?? "")" : "새 프리셋", intro: intro, ok: ok, others: others)
+        let r = PresetEditRequest(draft: PresetDraft(p), title: (p["id"] != nil) ? "프리셋 고치기: \(p["name"] as? String ?? "")" : "새 프리셋", intro: intro, ok: ok, node: false, presets: [])
+        return await withCheckedContinuation { c in r.cont = c; editing = r }?["id"] as? String
+    }
+    /// 도우미 한 줄 편집 창 → 고친 줄 (취소면 nil). 저장은 부른 쪽이 트리째로
+    func editNode(_ n: [String: Any], title: String, ok: String, presets: [[String: Any]]) async -> [String: Any]? {
+        await refresh()
+        let r = PresetEditRequest(draft: PresetDraft(n), title: title, intro: "", ok: ok, node: true, presets: presets)
         return await withCheckedContinuation { c in r.cont = c; editing = r }
     }
     func save(_ r: PresetEditRequest) async {
+        if r.node {
+            var n = r.draft.result
+            n["id"] = ""
+            finish(r, n)
+            return
+        }
         do {
             let q = try await Server.shared.post("/api/preset/save", ["preset": r.draft.result])
-            let id = q["id"] as? String
             await refresh()
-            finish(r, id)
+            finish(r, ["id": q["id"] as? String ?? ""])
         } catch { r.draft.error = error.localizedDescription }
     }
-    func finish(_ r: PresetEditRequest, _ id: String?) {
+    func finish(_ r: PresetEditRequest, _ v: [String: Any]?) {
         let c = r.cont
         r.cont = nil
         if editing?.id == r.id { editing = nil }
-        c?.resume(returning: id)
+        c?.resume(returning: v)
     }
 
-    func addSub(_ parent: [String: Any]) async {
-        let pname = parent["name"] as? String ?? ""
-        guard let id = await edit([:], intro: "\"\(pname)\" 의 하위 프리셋을 만들어요. 만들면 \"\(pname)\" 으로 띄운 세션이 필요할 때 이 프리셋으로 하위 세션을 띄워 일을 맡겨요.", ok: "만들기") else { return }
-        guard var cur = byId(parent["id"] as? String ?? "") else { return }
-        var subs = cur["subs"] as? [String] ?? []
-        if !subs.contains(id) {
-            subs.append(id); cur["subs"] = subs
-            do { try await Server.shared.post("/api/preset/save", ["preset": cur]) } catch { say("하위로 붙이지 못했어요: \(error.localizedDescription)") }
+    // ── 도우미 트리: path = [i, j, …] (맨 위 프리셋의 helpers 안 자리) ──
+    nonisolated static func node(_ root: [String: Any], _ path: [Int]) -> [String: Any]? {
+        var n: [String: Any]? = root
+        for i in path {
+            guard let hs = n?["helpers"] as? [[String: Any]], hs.indices.contains(i) else { return nil }
+            n = hs[i]
         }
-        await refresh()
+        return n
     }
-    func detach(_ parent: [String: Any], _ p: [String: Any]) async {
-        guard var cur = byId(parent["id"] as? String ?? "") else { return }
-        cur["subs"] = (cur["subs"] as? [String] ?? []).filter { $0 != (p["id"] as? String) }
-        do { try await Server.shared.post("/api/preset/save", ["preset": cur]) } catch { say(error.localizedDescription) }
-        await refresh()
+    /// path 자리를 바꾼 트리 (new 가 nil 이면 뺀다)
+    nonisolated static func replacing(_ root: [String: Any], _ path: [Int], _ new: [String: Any]?) -> [String: Any] {
+        guard let i = path.first else { return new ?? root }
+        var r = root
+        var hs = r["helpers"] as? [[String: Any]] ?? []
+        guard hs.indices.contains(i) else { return root }
+        if path.count == 1 {
+            if let new { hs[i] = new } else { hs.remove(at: i) }
+        } else {
+            hs[i] = replacing(hs[i], Array(path.dropFirst()), new)
+        }
+        r["helpers"] = hs
+        return r
+    }
+    /// path 자리 아래에 도우미를 더한 트리
+    nonisolated static func appending(_ root: [String: Any], _ path: [Int], _ child: [String: Any]) -> [String: Any] {
+        guard var parent = node(root, path) else { return root }
+        parent["helpers"] = (parent["helpers"] as? [[String: Any]] ?? []) + [child]
+        return replacing(root, path, parent)
+    }
+    /// 그 줄 아래로 몇 단계 더 있나 (도우미가 없으면 0)
+    nonisolated static func height(_ n: [String: Any]) -> Int {
+        let hs = n["helpers"] as? [[String: Any]] ?? []
+        return hs.isEmpty ? 0 : 1 + (hs.map(height).max() ?? 0)
+    }
+    func saveRoot(_ root: [String: Any]) async -> Bool {
+        do { try await Server.shared.post("/api/preset/save", ["preset": root]); await refresh(); return true } catch {
+            say("저장하지 못했어요: \(error.localizedDescription)")
+            await refresh()
+            return false
+        }
+    }
+    /// 가져올 수 있는 구성들 (자기 자신 빼고)
+    func others(_ rootId: String) -> [[String: Any]] { list.filter { ($0["id"] as? String) != rootId } }
+
+    func addHelper(_ rootId: String, _ path: [Int]) async {
+        guard let root = byId(rootId), let parent = Self.node(root, path) else { return }
+        guard var n = await editNode([:], title: "\"\(parent["name"] as? String ?? "")\" 에 도우미 더하기", ok: "더하기", presets: others(rootId)) else { return }
+        n["id"] = ""
+        guard let cur = byId(rootId) else { return }
+        if await saveRoot(Self.appending(cur, path, n)) { say("\"\(n["name"] as? String ?? "")\" 도우미를 더했어요") }
+    }
+    func editHelper(_ rootId: String, _ path: [Int]) async {
+        guard let root = byId(rootId), let n0 = Self.node(root, path) else { return }
+        guard let n = await editNode(n0, title: "도우미 고치기: \(n0["name"] as? String ?? "")", ok: "저장", presets: others(rootId)), let cur = byId(rootId) else { return }
+        _ = await saveRoot(Self.replacing(cur, path, n))
+    }
+    func removeHelper(_ rootId: String, _ path: [Int]) async {
+        guard let root = byId(rootId), let n = Self.node(root, path) else { return }
+        let below = presetCount(n["helpers"] as? [[String: Any]] ?? [])
+        guard await asker.ask("도우미를 뺄까요?", "\"\(root["name"] as? String ?? "")\" 구성에서 \"\(n["name"] as? String ?? "")\" 도우미\(below > 0 ? "와 그 아래 도우미 \(below)개" : "")를 빼요. 이 구성으로 이미 띄운 세션은 그대로예요.", ok: "빼기", danger: true) != nil else { return }
+        guard let cur = byId(rootId) else { return }
+        _ = await saveRoot(Self.replacing(cur, path, nil))
     }
     func remove(_ p: [String: Any]) async {
-        guard await asker.ask("프리셋을 지울까요?", "\"\(p["name"] as? String ?? "")\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.", ok: "지우기", danger: true) != nil else { return }
+        guard await asker.ask("프리셋을 지울까요?", "\"\(p["name"] as? String ?? "")\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로이고, 다른 구성에 가져간 사본도 그대로예요.", ok: "지우기", danger: true) != nil else { return }
         do { try await Server.shared.post("/api/preset/delete", ["id": p["id"] as? String ?? ""]) } catch { say(error.localizedDescription) }
         await refresh()
     }
@@ -149,17 +230,15 @@ final class PresetEditRequest: Identifiable {
         return ([a?.name ?? agent, model, s("effort")] + perm).compactMap { $0 }.joined(separator: " · ")
     }
 
-    /// 나무: 다른 프리셋의 하위가 아닌 것이 맨 위 (4단계까지, 돌고 도는 것은 끊는다)
-    var tree: [(key: String, p: [String: Any], depth: Int, parent: [String: Any]?)] {
-        let ids = Set(list.flatMap { $0["subs"] as? [String] ?? [] })
-        let roots = list.filter { !ids.contains($0["id"] as? String ?? "") }
-        var out: [(key: String, p: [String: Any], depth: Int, parent: [String: Any]?)] = []
-        func walk(_ p: [String: Any], _ depth: Int, _ path: [String], _ parent: [String: Any]?) {
-            out.append((path.joined(separator: "/"), p, depth, parent))
-            guard depth < 3 else { return }
-            for id in p["subs"] as? [String] ?? [] where !path.contains(id) { if let c = byId(id) { walk(c, depth + 1, path + [id], p) } }
+    /// 나무: 프리셋마다 그 도우미 트리를 들여 쓴다 (4단계까지)
+    var tree: [(key: String, rootId: String, p: [String: Any], path: [Int], depth: Int)] {
+        var out: [(key: String, rootId: String, p: [String: Any], path: [Int], depth: Int)] = []
+        func walk(_ rid: String, _ n: [String: Any], _ path: [Int]) {
+            out.append(("\(rid)/\(path.map(String.init).joined(separator: "."))", rid, n, path, path.count))
+            guard path.count < 3 else { return }
+            for (i, c) in (n["helpers"] as? [[String: Any]] ?? []).enumerated() { walk(rid, c, path + [i]) }
         }
-        for r in roots.isEmpty ? list : roots { walk(r, 0, [r["id"] as? String ?? ""], nil) }
+        for r in list { walk(r["id"] as? String ?? "", r, []) }
         return out
     }
 }
@@ -178,12 +257,12 @@ struct PresetsView: View {
                     Text("프리셋").font(.system(size: 24, weight: .bold)).foregroundStyle(Color.uiInk)
                     Picker("", selection: $m.mode) { Text("목록").tag("list"); Text("조합").tag("compose") }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 140)
-                        .help("조합: 하위 프리셋을 노드 그림으로 보고 끌어 놓아 짜요")
+                        .help("조합: 도우미 트리를 노드 그림으로 보고 끌어 놓아 짜요")
                     Spacer()
                     Button("+ 새 프리셋") { Task { _ = await m.edit([:]) } }.buttonStyle(.borderedProminent)
                 }
-                Text("새 세션·Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 하위 프리셋을 붙이면 그 프리셋으로 띄운 세션이 필요할 때 하위 세션을 띄워 일을 맡겨요 (4단계까지).")
-                    .font(.system(size: 13)).foregroundStyle(Color.uiInk3)
+                Text("새 세션·Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요: 맨 위 세션의 에이전트·모델·effort·권한과, 그 세션이 필요할 때 띄워 일을 맡길 도우미들 (4단계까지). 도우미 줄마다 띄우는 방식과 관계를 직접 담아요. 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남길 수도 있어요.")
+                    .font(.system(size: 13)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 22).padding(.top, 18)
             if m.mode == "compose" {
@@ -192,8 +271,8 @@ struct PresetsView: View {
                 ScrollView {
                     uiCard {
                         if !m.loaded { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
-                        else if m.list.isEmpty { Text("아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
-                        ForEach(m.tree, id: \.key) { item in row(item.p, depth: item.depth, parent: item.parent) }
+                        else if m.list.isEmpty { Text("아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들거나, 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남겨요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
+                        ForEach(m.tree, id: \.key) { item in row(item.rootId, item.p, path: item.path) }
                     }
                     .padding(.horizontal, 22).padding(.bottom, 24)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -210,7 +289,7 @@ struct PresetsView: View {
         .task {
             await m.refresh()
             act(hash)
-            // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (끌어 온 것은 "프리셋id|부모id", 놓은 곳이 비면 왼쪽 목록) — 끌어 놓기와 같은 처리를 차례로
+            // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (끌어 온 것은 "p:프리셋id" 나 "n:프리셋id:자리", 놓은 노드는 "프리셋id:자리", 비면 왼쪽 목록) — 끌어 놓기와 같은 처리를 차례로
             if let steps = ProcessInfo.processInfo.environment["HF_PRESET_DROP"] {
                 for st in steps.split(separator: ";") {
                     let kv = st.split(separator: ">", omittingEmptySubsequences: false).map(String.init)
@@ -239,7 +318,7 @@ struct PresetsView: View {
         Task {
             switch what {
             case "new": _ = await m.edit([:])
-            case "sub": if let p = m.byId(id) { await m.addSub(p) }
+            case "sub": if m.byId(id) != nil { await m.addHelper(id, []) }
             case "edit": if let p = m.byId(id) { _ = await m.edit(p) }
             case "run": wb.newSession(preset: id)
             default: break
@@ -250,9 +329,9 @@ struct PresetsView: View {
         }
     }
 
-    func row(_ p: [String: Any], depth: Int, parent: [String: Any]?) -> some View {
+    func row(_ rootId: String, _ p: [String: Any], path: [Int]) -> some View {
         let agent = p["agent"] as? String ?? "claude"
-        let run = p["run"] as? String ?? ""
+        let depth = path.count
         let once = p["once"] as? Bool ?? false
         return HStack(alignment: .top, spacing: 10) {
             if depth > 0 { Text("└").font(.system(size: 12)).foregroundStyle(Color.uiInk3).padding(.leading, CGFloat(depth - 1) * 18) }
@@ -261,21 +340,24 @@ struct PresetsView: View {
                 HStack(spacing: 6) {
                     Text(p["name"] as? String ?? "").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.uiInk)
                     if depth > 0 {
-                        smallChip("\(depth + 1)단계")
-                        smallChip(run == "background" ? "뒤에서 · 일회성" : once ? "일회성" : "지속")
-                            .help(run == "background" ? "화면 없이 부탁마다 새로 돌아요" : once ? "부탁 하나를 마치면 닫혀요" : "부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요")
+                        smallChip("도우미 · \(depth + 1)단계")
+                        smallChip(presetRel(p))
+                            .help((p["run"] as? String) == "background" ? "화면 없이 부탁마다 새로 돌아요" : once ? "부탁 하나를 마치면 닫혀요" : "부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요")
                     }
-                    if p["workspace"] as? Bool == true { smallChip("worktree") }
                 }
                 Text(m.line(p)).font(.system(size: 12)).foregroundStyle(Color.uiInk3)
                 if let d = p["desc"] as? String, !d.isEmpty { Text("맡는 일: \(d)").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             }
             Spacer(minLength: 6)
-            if depth < 3 { Button("+ 하위") { Task { await m.addSub(p) } }.controlSize(.small).help("이 프리셋 아래에 하위 프리셋을 새로 만들어 붙여요") }
-            Button("새 세션") { wb.newSession(preset: p["id"] as? String) }.controlSize(.small).help("이 프리셋으로 새 세션")
-            Button("고치기") { Task { _ = await m.edit(p) } }.controlSize(.small)
-            if let parent { Button("하위에서 빼기") { Task { await m.detach(parent, p) } }.controlSize(.small).help("\"\(parent["name"] as? String ?? "")\" 의 하위에서 빼요 (프리셋은 남아요)") }
-            Button("지우기") { Task { await m.remove(p) } }.controlSize(.small)
+            if depth < 3 { Button("+ 도우미") { Task { await m.addHelper(rootId, path) } }.controlSize(.small).help("이 줄 아래에 도우미를 더해요") }
+            if depth == 0 {
+                Button("새 세션") { wb.newSession(preset: rootId) }.controlSize(.small).help("이 구성으로 새 세션")
+                Button("고치기") { Task { _ = await m.edit(p) } }.controlSize(.small)
+                Button("지우기") { Task { await m.remove(p) } }.controlSize(.small)
+            } else {
+                Button("고치기") { Task { await m.editHelper(rootId, path) } }.controlSize(.small).help("이 도우미의 일하는 방식·관계를 고쳐요")
+                Button("빼기") { Task { await m.removeHelper(rootId, path) } }.controlSize(.small).help("이 구성에서 이 도우미를 빼요")
+            }
         }
         .padding(.vertical, 8)
         .overlay(alignment: .top) { Rectangle().fill(Color.uiLine2).frame(height: 1) }
@@ -285,7 +367,7 @@ struct PresetsView: View {
 /// 같은 주소의 동작을 두 번 하지 않게
 final class ActedHash: ObservableObject { var last = "" }
 
-/// 프리셋 편집 창
+/// 프리셋 편집 창 (맨 위 프리셋 또는 도우미 한 줄)
 struct PresetEditor: View {
     let req: PresetEditRequest
     @ObservedObject var draft: PresetDraft
@@ -303,11 +385,29 @@ struct PresetEditor: View {
             Text(req.title).font(.system(size: 15, weight: .semibold))
             if !draft.error.isEmpty { Text("저장하지 못했어요: \(draft.error)").font(.system(size: 12.5)).foregroundStyle(.red) }
             if !req.intro.isEmpty { Text(req.intro).font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            Text("새 세션이나 Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.")
+            Text(req.node
+                 ? "도우미가 꺼져 있을 때 띄우는 방식(에이전트·모델·권한)과, 부탁받을 때의 관계(보이게·뒤에서, 대화 이어 가기·부탁마다 새로)를 정해요. 프리셋이 없어도 되고, 있으면 값을 가져와 시작할 수 있어요."
+                 : "새 세션이나 Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요. 도우미는 프리셋 화면에서 줄마다 더하고 고쳐요.")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    field("이름") { TextField("예: 검토용 (읽기만), 빠른 수정", text: $draft.name).textFieldStyle(.roundedBorder) }
+                    field(req.node ? "역할 이름 (부탁하는 쪽에 보여요)" : "이름") { TextField(req.node ? "예: 코드 리뷰, 그림 그리기" : "예: 검토용 (읽기만), 개발 팀", text: $draft.name).textFieldStyle(.roundedBorder) }
+                    if req.node {
+                        field("프리셋에서 가져오기", note: "고르면 그 구성의 값과 (이 줄에 도우미가 없으면) 그 아래 도우미까지 가져와요. 가져온 뒤에는 따로예요.") {
+                            Picker("", selection: Binding(get: { draft.from }, set: { v in
+                                draft.from = v
+                                if let p = req.presets.first(where: { ($0["id"] as? String) == v }) { draft.fill(p) }
+                            })) {
+                                Text(req.presets.isEmpty ? "저장해 둔 구성이 없어요" : "가져오지 않음").tag("")
+                                ForEach(req.presets.indices, id: \.self) { i in
+                                    let p = req.presets[i]
+                                    let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
+                                    Text("\(p["name"] as? String ?? "")\(n > 0 ? " · 도우미 \(n)" : "")").tag(p["id"] as? String ?? "")
+                                }
+                            }
+                            .labelsHidden()
+                        }
+                    }
                     field("에이전트") {
                         Picker("", selection: Binding(get: { draft.agent }, set: { v in draft.agent = v; draft.model = ""; draft.effort = ""; draft.mode = "" })) {
                             ForEach(agents, id: \.id) { a in Text(a.ok == false ? "\(a.name) (설치 안 됨)" : a.name).tag(a.id) }
@@ -343,33 +443,18 @@ struct PresetEditor: View {
                         field("샌드박스 (Codex)") { Picker("", selection: $draft.sandbox) { ForEach(presetSandboxOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                         field("승인 (Codex)") { Picker("", selection: $draft.approval) { ForEach(presetApprovalOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                     }
-                    field("맡는 일", note: "다른 프리셋이 이 프리셋을 하위로 부를 때 보는 설명이에요. 무엇을 맡기면 좋은지 한 줄로.") { TextField("예: 코드를 고치고 테스트까지 돌림", text: $draft.desc).textFieldStyle(.roundedBorder) }
-                    field("하위 프리셋", note: "이 프리셋으로 띄운 세션이 필요할 때 이 프리셋들로 하위 세션을 띄워 일을 맡겨요 (도우미 도구 helper_ask). 하위의 하위까지 4단계.") {
-                        if req.others.isEmpty {
-                            Text("다른 프리셋이 아직 없어요. 하위로 쓸 프리셋을 먼저 만들어요.").font(.system(size: 12)).foregroundStyle(.secondary)
-                        } else {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(req.others.indices, id: \.self) { i in
-                                    let o = req.others[i]
-                                    let id = o["id"] as? String ?? ""
-                                    Toggle(isOn: Binding(get: { draft.subs.contains(id) }, set: { on in if on { draft.subs.insert(id) } else { draft.subs.remove(id) } })) {
-                                        HStack(spacing: 6) {
-                                            Text(o["name"] as? String ?? "").font(.system(size: 12.5))
-                                            Text([o["desc"] as? String, (o["run"] as? String) == "background" ? "뒤에서" : "보이는 세션", (o["workspace"] as? Bool ?? false) ? "worktree" : nil].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
-                                                .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    .toggleStyle(.checkbox)
-                                }
+                    field("맡는 일", note: req.node ? "부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요." : "이 구성을 다른 곳의 도우미로 가져갈 때 보는 설명이에요.") {
+                        TextField(req.node ? "예: 바뀐 코드를 읽고 문제를 찾아 알려 줌" : "예: 코드를 고치고 테스트까지 돌림", text: $draft.desc).textFieldStyle(.roundedBorder)
+                    }
+                    if req.node {
+                        field("띄우는 방식") { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
+                        if draft.run != "background" {
+                            Toggle("worktree로 작업", isOn: $draft.workspace).toggleStyle(.checkbox).font(.system(size: 12.5))
+                            Text("보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            field("대화", note: "부탁할 때 Claude 가 \"새로 시작\"을 골라 이번만 새 대화로 받게 할 수도 있어요.") {
+                                Picker("", selection: $draft.once) { ForEach(presetKeepOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden()
                             }
                         }
-                    }
-                    field("하위로 불릴 때") { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
-                    if draft.run != "background" {
-                        Toggle("하위로 불릴 때 worktree로 작업", isOn: $draft.workspace).toggleStyle(.checkbox).font(.system(size: 12.5))
-                        Text("보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        Toggle("일회성 — 부탁 하나를 마치면 바로 닫기", isOn: $draft.once).toggleStyle(.checkbox).font(.system(size: 12.5))
-                        Text("끄면 지속: 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요. 켜면 부탁마다 새 세션이 떴다가 답을 돌려주고 닫혀요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
                     }
                 }
                 .padding(.trailing, 8)

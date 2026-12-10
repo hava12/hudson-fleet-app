@@ -1,90 +1,102 @@
-// 프리셋 조합 (네이티브): 하위 프리셋 나무를 노드 그림으로 보고 끌어 놓아 짠다.
-// - 왼쪽 목록의 프리셋을 노드 위에 놓으면 그 노드의 하위가 된다
-// - 노드를 다른 노드 위에 놓으면 그리로 옮겨진다 (원래 부모의 하위에서 빠짐)
-// - 노드를 왼쪽 목록으로 끌어 오면 하위에서 빠진다 (프리셋은 남음)
-// 돌고 도는 연결·4단계 넘기는 놓기 전에 막고 까닭을 알린다 (서버도 같은 검사를 한다).
+// 프리셋 조합 (네이티브): 저장해 둔 구성마다 도우미 트리를 노드 그림으로 보고 끌어 놓아 짠다.
+// - 왼쪽 목록의 프리셋을 노드 위에 놓으면 그 구성의 사본이 그 노드의 도우미가 된다 (그 아래 도우미까지)
+// - 도우미 노드를 다른 노드 위에 놓으면 그리로 옮겨진다 (다른 구성으로 옮기면 사본이 가고 원래 자리에서 빠짐)
+// - 도우미 노드를 왼쪽 목록으로 끌어 오면 빠진다
+// 자기 아래로 옮기기·4단계 넘기는 놓기 전에 막고 까닭을 알린다 (서버도 단계와 겹친 역할 이름을 검사한다).
 import SwiftUI
 
 extension PresetsModel {
-    func subsOf(_ id: String) -> [String] { byId(id)?["subs"] as? [String] ?? [] }
-    func nameOf(_ id: String) -> String { byId(id)?["name"] as? String ?? id }
-    /// 그 프리셋 아래에 달린 모든 프리셋
-    func descendants(_ id: String) -> Set<String> {
-        var out = Set<String>()
-        var stack = subsOf(id)
-        while let x = stack.popLast() { if out.insert(x).inserted { stack += subsOf(x) } }
-        return out
+    /// "프리셋id:0.1" → (프리셋 id, 자리)
+    func parseKey(_ k: String) -> (String, [Int])? {
+        let parts = k.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard let rid = parts.first, byId(rid) != nil else { return nil }
+        return (rid, parsePath(parts.count > 1 ? parts[1] : ""))
     }
-    /// 아래로 몇 단계 더 있나 (하위가 없으면 0)
-    func height(_ id: String, _ seen: Set<String> = []) -> Int {
-        let s = subsOf(id).filter { !seen.contains($0) }
-        return s.isEmpty ? 0 : 1 + (s.map { height($0, seen.union([id])) }.max() ?? 0)
+    func parsePath(_ s: String) -> [Int] { s.split(separator: ".").compactMap { Int($0) } }
+    /// 같은 자리의 역할 이름과 겹치지 않게 (겹치면 뒤에 숫자)
+    func uniqueName(_ name: String, among: [[String: Any]]) -> String {
+        let used = Set(among.compactMap { $0["name"] as? String })
+        if !used.contains(name) { return name }
+        return (2...99).map { "\(name) \($0)" }.first { !used.contains($0) } ?? name
     }
-    /// 맨 위에서 가장 깊게 놓인 자리 (맨 위면 0)
-    func maxDepth(_ id: String, _ seen: Set<String> = []) -> Int {
-        let parents = list.filter { ($0["subs"] as? [String] ?? []).contains(id) }.compactMap { $0["id"] as? String }.filter { !seen.contains($0) }
-        return parents.isEmpty ? 0 : 1 + (parents.map { maxDepth($0, seen.union([id])) }.max() ?? 0)
+    /// 놓을 수 없으면 까닭 (놓아도 되면 nil). depth: 놓을 노드의 단계(맨 위 0), height: 옮길 것의 아래 단계 수
+    func whyNot(depth: Int, height: Int) -> String? {
+        depth + 1 + height > 3 ? "도우미는 4단계까지예요 — 여기 놓으면 \(depth + 2 + height)단계가 돼요" : nil
     }
 
-    /// 놓을 수 없으면 까닭 (놓아도 되면 nil)
-    func whyNotAttach(_ id: String, to target: String, from old: String?) -> String? {
-        if id == target { return "자기 자신의 하위로는 넣을 수 없어요" }
-        if old == target { return "이미 \"\(nameOf(target))\" 의 하위예요" }
-        if subsOf(target).contains(id), old == nil { return "\"\(nameOf(id))\" 은 이미 \"\(nameOf(target))\" 의 하위예요" }
-        if descendants(id).contains(target) { return "\"\(nameOf(target))\" 은 \"\(nameOf(id))\" 의 아래에 있어서, 그 밑에 넣으면 돌고 돌아요" }
-        if maxDepth(target) + 1 + height(id) > 3 { return "하위 프리셋은 4단계까지예요 — \"\(nameOf(target))\" 아래로 넣으면 \(maxDepth(target) + 2 + height(id))단계가 돼요" }
-        return nil
+    /// 구성(src)의 사본을 tRoot 의 tPath 아래 도우미로
+    func addCopy(_ src: [String: Any], to tRoot: String, _ tPath: [Int]) async {
+        guard let root = byId(tRoot), let parent = Self.node(root, tPath) else { return }
+        var n = src
+        n["id"] = ""
+        n.removeValue(forKey: "subs")
+        if let why = whyNot(depth: tPath.count, height: Self.height(n)) { say(why); return }
+        n["name"] = uniqueName(n["name"] as? String ?? "도우미", among: parent["helpers"] as? [[String: Any]] ?? [])
+        if await saveRoot(Self.appending(root, tPath, n)) { say("\"\(n["name"] as? String ?? "")\" 을 \"\(parent["name"] as? String ?? "")\" 의 도우미로 넣었어요") }
     }
 
-    /// id 를 target 의 하위로 붙인다. old 가 있으면 그 부모의 하위에서는 뺀다 (옮기기)
-    func attach(_ id: String, to target: String, from old: String?) async {
-        if let why = whyNotAttach(id, to: target, from: old) { say(why); return }
-        guard var t = byId(target) else { return }
-        var subs = t["subs"] as? [String] ?? []
-        if !subs.contains(id) {
-            subs.append(id)
-            t["subs"] = subs
-            do { try await Server.shared.post("/api/preset/save", ["preset": t]) } catch {
-                say("붙이지 못했어요: \(error.localizedDescription)")
-                await refresh()
+    /// 도우미를 옮긴다 (같은 구성 안이면 자리만, 다른 구성이면 사본을 넣고 원래 자리에서 뺀다)
+    func move(_ sRoot: String, _ sPath: [Int], to tRoot: String, _ tPath: [Int]) async {
+        guard let root = byId(sRoot), let n = Self.node(root, sPath), let troot = byId(tRoot), let target = Self.node(troot, tPath) else { return }
+        let name = n["name"] as? String ?? ""
+        if sRoot == tRoot {
+            if tPath.starts(with: sPath) { say("\"\(name)\" 자기 아래로는 옮길 수 없어요"); return }
+            if Array(sPath.dropLast()) == tPath { say("이미 \"\(target["name"] as? String ?? "")\" 아래에 있어요"); return }
+            if let why = whyNot(depth: tPath.count, height: Self.height(n)) { say(why); return }
+            var moved = n
+            moved["name"] = uniqueName(name, among: target["helpers"] as? [[String: Any]] ?? [])
+            let without = Self.replacing(root, sPath, nil)
+            // 빼낸 자리보다 뒤에 있던 형제 아래로 가면 자리 번호가 하나 당겨진다
+            var t = tPath
+            let k = sPath.count - 1
+            if t.count > k, Array(t.prefix(k)) == Array(sPath.prefix(k)), t[k] > sPath[k] { t[k] -= 1 }
+            if await saveRoot(Self.appending(without, t, moved)) { say("\"\(name)\" 을 \"\(target["name"] as? String ?? "")\" 아래로 옮겼어요") }
+        } else {
+            if let why = whyNot(depth: tPath.count, height: Self.height(n)) { say(why); return }
+            var copy = n
+            copy["name"] = uniqueName(name, among: target["helpers"] as? [[String: Any]] ?? [])
+            guard await saveRoot(Self.appending(troot, tPath, copy)), let cur = byId(sRoot) else { return }
+            if await saveRoot(Self.replacing(cur, sPath, nil)) { say("\"\(name)\" 을 \"\(troot["name"] as? String ?? "")\" 구성으로 옮겼어요") }
+        }
+    }
+
+    /// 끌어 온 것: "p:프리셋id" (왼쪽 목록) · "n:프리셋id:자리" (노드, 자리가 비면 맨 위 노드). 놓은 곳: "프리셋id:자리", nil 이면 왼쪽 목록
+    func dropped(_ payload: String, on target: String?) async {
+        let parts = payload.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 2 else { return }
+        switch parts[0] {
+        case "p":
+            guard let src = byId(parts[1]), let target, let (tr, tp) = parseKey(target) else { return }
+            await addCopy(src, to: tr, tp)
+        case "n":
+            let sr = parts[1], sp = parsePath(parts.count > 2 ? parts[2] : "")
+            if sp.isEmpty {
+                // 맨 위 노드(구성 하나)를 놓으면 그 구성의 사본을 도우미로
+                guard let src = byId(sr), let target, let (tr, tp) = parseKey(target) else { return }
+                await addCopy(src, to: tr, tp)
                 return
             }
+            guard let target else {
+                guard let root = byId(sr), Self.node(root, sp) != nil else { return }
+                let name = Self.node(root, sp)?["name"] as? String ?? ""
+                if await saveRoot(Self.replacing(root, sp, nil)) { say("\"\(name)\" 을 \"\(root["name"] as? String ?? "")\" 구성에서 뺐어요") }
+                return
+            }
+            guard let (tr, tp) = parseKey(target) else { return }
+            await move(sr, sp, to: tr, tp)
+        default: break
         }
-        if let old, !old.isEmpty, var o = byId(old) {
-            o["subs"] = (o["subs"] as? [String] ?? []).filter { $0 != id }
-            do { try await Server.shared.post("/api/preset/save", ["preset": o]) } catch { say("원래 자리에서 빼지 못했어요: \(error.localizedDescription)") }
-        }
-        await refresh()
-        say(old == nil ? "\"\(nameOf(id))\" 을 \"\(nameOf(target))\" 의 하위로 붙였어요" : "\"\(nameOf(id))\" 을 \"\(nameOf(target))\" 아래로 옮겼어요")
-    }
-
-    /// 부모의 하위에서 뺀다 (프리셋은 남음)
-    func detachId(_ id: String, from parent: String) async {
-        guard var o = byId(parent) else { return }
-        o["subs"] = (o["subs"] as? [String] ?? []).filter { $0 != id }
-        do { try await Server.shared.post("/api/preset/save", ["preset": o]) } catch { say(error.localizedDescription); return }
-        await refresh()
-        say("\"\(nameOf(id))\" 을 \"\(nameOf(parent))\" 의 하위에서 뺐어요")
-    }
-
-    /// 끌어 온 것: "프리셋id|부모id" (왼쪽 목록에서 오면 부모가 비어 있음)
-    func dropped(_ payload: String, on target: String?) async {
-        let parts = payload.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        guard let id = parts.first, byId(id) != nil else { return }
-        let old = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
-        if let target { await attach(id, to: target, from: old) }
-        else if let old { await detachId(id, from: old) }
     }
 }
 
-/// 그림 위의 노드 하나 (같은 프리셋이 여러 부모 아래에 있으면 노드도 여럿)
+/// 그림 위의 노드 하나 (구성 하나의 맨 위, 또는 그 안의 도우미 한 줄)
 struct ComposeNode: Identifiable {
-    let id: String          // 나무 속 자리 (맨 위부터 프리셋 id 를 / 로 이은 것)
-    let pid: String
+    let id: String          // "프리셋id:자리"
+    let rootId: String
+    let path: [Int]
     let p: [String: Any]
-    let depth: Int
     let parentKey: String?
-    let parentId: String?
+    var depth: Int { path.count }
     var row: CGFloat = 0
 }
 
@@ -112,33 +124,28 @@ struct PresetComposer: View {
     let rowH: CGFloat = 90
     let pad: CGFloat = 20
 
-    /// 나무를 자리 잡는다: 잎은 한 줄씩, 부모는 자식들의 가운데 (4단계까지, 돌고 도는 것은 끊음)
+    /// 나무를 자리 잡는다: 잎은 한 줄씩, 부모는 자식들의 가운데 (4단계까지)
     var layout: (nodes: [ComposeNode], rows: CGFloat, depth: Int) {
-        let ids = Set(m.list.flatMap { $0["subs"] as? [String] ?? [] })
-        let roots = m.list.filter { !ids.contains($0["id"] as? String ?? "") }
         var out: [ComposeNode] = []
         var leaf: CGFloat = 0
         var deepest = 0
-        func walk(_ p: [String: Any], _ depth: Int, _ path: [String], _ parentKey: String?, _ parentId: String?) -> CGFloat {
-            let pid = p["id"] as? String ?? ""
-            let key = path.joined(separator: "/")
+        func walk(_ rid: String, _ n: [String: Any], _ path: [Int], _ parentKey: String?) -> CGFloat {
+            let key = "\(rid):\(path.map(String.init).joined(separator: "."))"
             let at = out.count
-            out.append(ComposeNode(id: key, pid: pid, p: p, depth: depth, parentKey: parentKey, parentId: parentId))
-            deepest = max(deepest, depth)
+            out.append(ComposeNode(id: key, rootId: rid, path: path, p: n, parentKey: parentKey))
+            deepest = max(deepest, path.count)
             var rows: [CGFloat] = []
-            if depth < 3 {
-                for id in p["subs"] as? [String] ?? [] where !path.contains(id) {
-                    if let c = m.byId(id) { rows.append(walk(c, depth + 1, path + [id], key, pid)) }
-                }
+            if path.count < 3 {
+                for (i, c) in (n["helpers"] as? [[String: Any]] ?? []).enumerated() { rows.append(walk(rid, c, path + [i], key)) }
             }
             let row: CGFloat
             if rows.isEmpty { row = leaf; leaf += 1 } else { row = ((rows.first ?? 0) + (rows.last ?? 0)) / 2 }
             out[at].row = row
             return row
         }
-        for (i, r) in (roots.isEmpty ? m.list : roots).enumerated() {
+        for (i, r) in m.list.enumerated() {
             if i > 0 { leaf += 0.25 }   // 나무 사이를 조금 띄운다
-            _ = walk(r, 0, [r["id"] as? String ?? ""], nil, nil)
+            _ = walk(r["id"] as? String ?? "", r, [], nil)
         }
         return (out, leaf, deepest)
     }
@@ -150,11 +157,12 @@ struct PresetComposer: View {
         HStack(alignment: .top, spacing: 14) {
             palette
             VStack(alignment: .leading, spacing: 8) {
-                Text("왼쪽 프리셋을 노드 위에 끌어 놓으면 그 노드의 하위가 돼요. 노드를 다른 노드 위로 끌면 옮겨지고, 왼쪽 목록으로 끌어 오면 하위에서 빠져요. 노드를 두 번 누르면 고쳐요.")
+                Text("왼쪽 프리셋을 노드 위에 끌어 놓으면 그 구성의 사본이 그 노드의 도우미가 돼요. 도우미 노드를 다른 노드 위로 끌면 옮겨지고, 왼쪽 목록으로 끌어 오면 빠져요. 노드를 두 번 누르면 고쳐요.")
                     .font(.system(size: 12)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
                 ScrollView([.horizontal, .vertical]) {
                     canvas(lay)
                 }
+                .defaultScrollAnchor(.topLeading)
                 .background(Color.dyn(0xFAFAFA, 0x1B1C1F), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.uiLine))
             }
@@ -183,10 +191,14 @@ struct PresetComposer: View {
         .frame(width: max(w, 400), height: max(h, 160), alignment: .topLeading)
     }
 
+    func edit(_ n: ComposeNode) {
+        Task {
+            if n.depth == 0 { _ = await m.edit(n.p) } else { await m.editHelper(n.rootId, n.path) }
+        }
+    }
+
     func node(_ n: ComposeNode) -> some View {
         let agent = n.p["agent"] as? String ?? "claude"
-        let run = n.p["run"] as? String ?? ""
-        let once = n.p["once"] as? Bool ?? false
         let on = m.over == n.id
         return HStack(spacing: 0) {
             Rectangle().fill(Color.agent(agent)).frame(width: 4)
@@ -195,15 +207,14 @@ struct PresetComposer: View {
                     Text(n.p["name"] as? String ?? "").font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.uiInk).lineLimit(1)
                     Spacer(minLength: 0)
                     if n.depth < 3 {
-                        Button { Task { await m.addSub(n.p) } } label: { Image(systemName: "plus").font(.system(size: 10, weight: .semibold)).frame(width: 18, height: 18) }
-                            .buttonStyle(.borderless).help("이 노드 아래에 하위 프리셋을 새로 만들어 붙여요")
+                        Button { Task { await m.addHelper(n.rootId, n.path) } } label: { Image(systemName: "plus").font(.system(size: 10, weight: .semibold)).frame(width: 18, height: 18) }
+                            .buttonStyle(.borderless).help("이 노드 아래에 도우미를 더해요")
                     }
                 }
                 Text(m.line(n.p)).font(.system(size: 11)).foregroundStyle(Color.uiInk3).lineLimit(1)
                 HStack(spacing: 4) {
-                    smallChip("\(n.depth + 1)단계")
-                    if n.depth > 0 { smallChip(run == "background" ? "뒤에서" : once ? "일회성" : "지속") }
-                    if n.p["workspace"] as? Bool == true { smallChip("worktree") }
+                    smallChip(n.depth == 0 ? "구성" : "\(n.depth + 1)단계")
+                    if n.depth > 0 { smallChip(presetRel(n.p)) }
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
@@ -213,20 +224,20 @@ struct PresetComposer: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(on ? Color.accentColor : Color.uiLine, lineWidth: on ? 2 : 1))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { Task { _ = await m.edit(n.p) } }
-        .draggable("\(n.pid)|\(n.parentId ?? "")") { dragChip(n.p) }
+        .onTapGesture(count: 2) { edit(n) }
+        .draggable("n:\(n.rootId):\(n.path.map(String.init).joined(separator: "."))") { dragChip(n.p) }
         .dropDestination(for: String.self) { items, _ in
             guard let s = items.first else { return false }
-            Task { await m.dropped(s, on: n.pid) }
+            Task { await m.dropped(s, on: n.id) }
             return true
         } isTargeted: { t in m.over = t ? n.id : (m.over == n.id ? nil : m.over) }
         .contextMenu {
-            Button("고치기") { Task { _ = await m.edit(n.p) } }
-            Button("이 프리셋으로 새 세션") { wb.newSession(preset: n.pid) }
-            if n.depth < 3 { Button("하위 프리셋 새로 만들기") { Task { await m.addSub(n.p) } } }
-            if let par = n.parentId { Button("\"\(m.nameOf(par))\" 의 하위에서 빼기") { Task { await m.detachId(n.pid, from: par) } } }
+            Button("고치기") { edit(n) }
+            if n.depth == 0 { Button("이 구성으로 새 세션") { wb.newSession(preset: n.rootId) } }
+            if n.depth < 3 { Button("도우미 더하기") { Task { await m.addHelper(n.rootId, n.path) } } }
             Divider()
-            Button("지우기") { Task { await m.remove(n.p) } }
+            if n.depth == 0 { Button("지우기") { Task { await m.remove(n.p) } } }
+            else { Button("이 구성에서 빼기") { Task { await m.removeHelper(n.rootId, n.path) } } }
         }
     }
 
@@ -240,7 +251,7 @@ struct PresetComposer: View {
         .overlay(Capsule().strokeBorder(Color.uiLine))
     }
 
-    /// 왼쪽 목록: 모든 프리셋 (끌어서 노드에 놓는다). 노드를 여기로 끌어 오면 하위에서 뺀다
+    /// 왼쪽 목록: 모든 프리셋 (끌어서 노드에 놓으면 사본이 도우미로). 도우미 노드를 여기로 끌어 오면 빠진다
     var palette: some View {
         let on = m.over == "palette"
         return VStack(alignment: .leading, spacing: 6) {
@@ -254,13 +265,12 @@ struct PresetComposer: View {
                     ForEach(m.list.indices, id: \.self) { i in
                         let p = m.list[i]
                         let id = p["id"] as? String ?? ""
-                        let used = m.list.filter { ($0["subs"] as? [String] ?? []).contains(id) }.count
+                        let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
                         HStack(spacing: 7) {
                             Circle().fill(Color.agent(p["agent"] as? String ?? "claude")).frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p["name"] as? String ?? "").font(.system(size: 12.5, weight: .medium)).foregroundStyle(Color.uiInk).lineLimit(1)
-                                Text([used > 0 ? "\(used)곳의 하위" : "맨 위", m.subsOf(id).isEmpty ? nil : "하위 \(m.subsOf(id).count)"].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.system(size: 11)).foregroundStyle(Color.uiInk3)
+                                Text(n > 0 ? "도우미 \(n)" : "도우미 없음").font(.system(size: 11)).foregroundStyle(Color.uiInk3)
                             }
                             Spacer(minLength: 0)
                             Image(systemName: "line.3.horizontal").font(.system(size: 10)).foregroundStyle(Color.uiInk3)
@@ -270,12 +280,12 @@ struct PresetComposer: View {
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.uiLine))
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) { Task { _ = await m.edit(p) } }
-                        .draggable("\(id)|") { dragChip(p) }
-                        .help("끌어서 노드 위에 놓으면 그 노드의 하위가 돼요")
+                        .draggable("p:\(id)") { dragChip(p) }
+                        .help("끌어서 노드 위에 놓으면 이 구성의 사본이 그 노드의 도우미가 돼요")
                     }
                 }
             }
-            Text(on ? "놓으면 하위에서 빠져요" : "노드를 여기로 끌어 오면 하위에서 빠져요 (프리셋은 남아요)")
+            Text(on ? "놓으면 그 구성에서 빠져요" : "도우미 노드를 여기로 끌어 오면 그 구성에서 빠져요 (프리셋은 남아요)")
                 .font(.system(size: 11)).foregroundStyle(on ? Color.accentColor : Color.uiInk3).fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)
@@ -283,7 +293,7 @@ struct PresetComposer: View {
         .background(Color.uiPanel.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Color.accentColor : Color.uiLine, lineWidth: on ? 2 : 1))
         .dropDestination(for: String.self) { items, _ in
-            guard let s = items.first, s.split(separator: "|", omittingEmptySubsequences: false).count > 1, !s.hasSuffix("|") else { return false }
+            guard let s = items.first, s.hasPrefix("n:"), !s.hasSuffix(":") else { return false }
             Task { await m.dropped(s, on: nil) }
             return true
         } isTargeted: { t in m.over = t ? "palette" : (m.over == "palette" ? nil : m.over) }

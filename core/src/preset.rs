@@ -23,6 +23,8 @@ pub const MAX_LEVELS: usize = 4;
 pub struct Preset {
     #[serde(default)]
     pub id: String,
+    /// 맨 위면 구성 이름, 도우미 줄이면 역할 이름 (도우미 연결에 담을 때는 비워도 연결의 역할 이름이 들어간다)
+    #[serde(default)]
     pub name: String,
     /// claude · codex · agy (Antigravity)
     #[serde(default = "claude")]
@@ -46,19 +48,24 @@ pub struct Preset {
     /// 맡는 일: 위 세션이 하위로 부를 때 보는 설명 (예: "코드를 고치고 테스트까지 돌림")
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub desc: String,
-    /// 하위 프리셋 id: 이 프리셋으로 띄운 세션이 필요할 때 띄워 일을 맡길 수 있는 것
+    /// 예전 하위 프리셋 id 목록 (읽을 때만 — 목록을 읽을 때 아래 helpers 로 옮기고 비운다)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subs: Vec<String>,
-    /// 하위로 불릴 때 띄우는 방식: "" · "session" (보이는 앱 터미널 세션, 일 끝나고 쉬면 닫힘) · "background" (화면 없이 돌리고 답만)
+    /// 도우미로 불릴 때 띄우는 방식: "" · "session" (보이는 앱 터미널 세션) · "background" (화면 없이 돌리고 답만).
+    /// 아래 세 칸(run·workspace·once)은 이 줄이 누군가의 도우미일 때의 관계 설정이다 (맨 위 프리셋에서는 쓰지 않음)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run: String,
-    /// 하위로 불릴 때 저장소 복사본(작업 공간)에서 (보이는 세션일 때)
+    /// 도우미로 불릴 때 저장소 복사본(작업 공간)에서 (보이는 세션일 때)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace: bool,
-    /// 일회성: 하위로 불려 부탁 하나를 마치면 바로 닫는다. 끄면(지속) 부탁한 세션이 끝날 때까지 남아 맥락을 이어 쓴다.
-    /// 뒤에서(background)는 늘 부탁마다 새로 돈다
+    /// 부탁마다 새로: 부탁 하나를 마치면 바로 닫는다. 끄면(대화 이어 가기) 부탁한 세션이 끝날 때까지 남아 맥락을 이어 쓴다.
+    /// 뒤에서(background)는 늘 부탁마다 새로 돈다. 부탁할 때 helper_ask 의 fresh 로도 새로 시작할 수 있다
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// 도우미 트리: 이 구성으로 띄운 세션에 붙는 도우미들. 줄마다 일하는 방식과 관계(run·workspace·once)를 직접 담고,
+    /// name 은 그 도우미의 역할 이름이다. 그 아래로도 이어져 4단계까지 (처음 띄운 세션이 1단계)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<Preset>,
 }
 
 impl Preset {
@@ -68,7 +75,8 @@ impl Preset {
     }
 }
 
-/// 하위 프리셋이 돌고 돌거나 4단계를 넘으면 오류 (모든 프리셋을 본다)
+/// 예전 하위 프리셋(id) 목록이 돌고 돌거나 4단계를 넘으면 오류 (모든 프리셋을 본다). 옮긴 뒤에는 트리가 사본이라 쓰지 않는다
+#[allow(dead_code)]
 pub fn check_tree(all: &[Preset]) -> Result<(), String> {
     let name = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
     fn walk(all: &[Preset], id: &str, path: &mut Vec<String>) -> Result<usize, Vec<String>> {
@@ -110,13 +118,28 @@ impl Presets {
     }
 
     pub fn list(&self) -> Vec<Preset> {
-        std::fs::read_to_string(&self.file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let all: Vec<Preset> = std::fs::read_to_string(&self.file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if all.iter().any(has_subs) {
+            // 예전 모양: 하위 프리셋을 id 로 가리키던 것을 그 프리셋의 사본(트리)으로 옮긴다 (한 번만)
+            let moved: Vec<Preset> = all.iter().map(|p| expand(&all, p, 1, &mut vec![p.id.clone()])).collect();
+            let _ = self.write(&moved);
+            return moved;
+        }
+        all
     }
 
-    /// 검사해 저장한다 (id 가 없거나 모르는 id 면 새로) → id
+    /// 검사해 저장한다 (id 가 없거나 모르는 id 면 새로) → id.
+    /// 예전 화면처럼 subs(다른 프리셋 id)로 보내면 그 프리셋들의 사본을 도우미 트리로 넣는다
     pub fn save(&self, mut p: Preset) -> Result<String, String> {
-        tidy(&mut p)?;
         let mut all = self.list();
+        if has_subs(&p) {
+            if let Some(bad) = p.subs.iter().map(|s| s.trim()).find(|s| !s.is_empty() && (*s == p.id || !all.iter().any(|x| x.id == *s))) {
+                return Err(if bad == p.id { "자기 자신을 하위 프리셋으로 넣을 수는 없어요".to_string() } else { format!("하위 프리셋 \"{bad}\" 이 없어요") });
+            }
+            let mut path = vec![p.id.clone()];
+            p = expand(&all, &p, 1, &mut path);
+        }
+        tidy(&mut p)?;
         if all.iter().any(|x| x.name == p.name && x.id != p.id) {
             return Err(format!("\"{}\" 이름의 프리셋이 이미 있어요", p.name));
         }
@@ -127,11 +150,6 @@ impl Presets {
                 all.push(p.clone());
             }
         }
-        // 하위 프리셋: 있는 것만, 자기 자신은 빼고, 돌고 돌거나 4단계를 넘으면 안 됨
-        if let Some(bad) = p.subs.iter().find(|s| *s == &p.id || !all.iter().any(|x| &x.id == *s)) {
-            return Err(if bad == &p.id { "자기 자신을 하위 프리셋으로 넣을 수는 없어요".to_string() } else { format!("하위 프리셋 \"{bad}\" 이 없어요") });
-        }
-        check_tree(&all)?;
         self.write(&all)?;
         Ok(p.id)
     }
@@ -143,10 +161,7 @@ impl Presets {
         if all.len() == n {
             return Err("그런 프리셋이 없어요".into());
         }
-        // 다른 프리셋의 하위 목록에서도 뺀다
-        for x in &mut all {
-            x.subs.retain(|s| s != id);
-        }
+        // 다른 구성 안의 도우미는 사본이라 그대로 남는다
         self.write(&all)
     }
 
@@ -165,11 +180,59 @@ fn clean(v: &mut Option<String>) {
     *v = v.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 }
 
-/// 빈 값은 없앤 뒤 고를 수 있는 값인지 본다. 에이전트에 맞지 않는 칸은 비운다
+fn has_subs(p: &Preset) -> bool {
+    p.subs.iter().any(|s| !s.trim().is_empty())
+}
+
+/// 예전 하위 프리셋(id) → 그 프리셋의 사본을 도우미로 (자기를 다시 부르는 고리와 4단계 넘는 것은 뺀다). level: 이 줄의 단계 (맨 위 1)
+fn expand(all: &[Preset], p: &Preset, level: usize, path: &mut Vec<String>) -> Preset {
+    let mut out = p.clone();
+    out.subs.clear();
+    if level >= MAX_LEVELS {
+        return out;
+    }
+    for id in p.subs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if path.iter().any(|x| x == id) || out.helpers.iter().any(|h| h.name == all.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default()) {
+            continue;
+        }
+        let Some(c) = all.iter().find(|x| x.id == id) else { continue };
+        path.push(id.to_string());
+        let mut node = expand(all, c, level + 1, path);
+        path.pop();
+        node.id.clear();
+        out.helpers.push(node);
+    }
+    out
+}
+
+/// 맨 위 프리셋을 다듬는다 (도우미 트리까지)
 fn tidy(p: &mut Preset) -> Result<(), String> {
+    tidy_node(p, 1)
+}
+
+/// 도우미 연결에 담을 한 줄(그 아래 트리까지)을 검사해 다듬는다 (이름이 비면 "도우미" — 연결 쪽에서 역할 이름으로 바꿈)
+pub fn checked_node(mut p: Preset) -> Result<Preset, String> {
+    if p.name.trim().is_empty() {
+        p.name = "도우미".into();
+    }
+    tidy_node(&mut p, 2)?;
+    Ok(p)
+}
+
+/// 빈 값은 없앤 뒤 고를 수 있는 값인지 본다. 에이전트에 맞지 않는 칸은 비운다. level 1 은 맨 위(구성 이름), 그 아래는 도우미(역할 이름)
+fn tidy_node(p: &mut Preset, level: usize) -> Result<(), String> {
     p.name = p.name.trim().to_string();
     if p.agent.trim().is_empty() {
         p.agent = "claude".into();
+    }
+    if level > 1 {
+        p.id.clear();
+        if p.name.is_empty() {
+            return Err("도우미의 역할 이름을 적어 주세요 (예: 코드 리뷰)".into());
+        }
+        if p.name.chars().count() > 40 {
+            return Err(format!("도우미 역할 이름 \"{}\" 은 40자까지예요", p.name));
+        }
     }
     if p.name.is_empty() {
         return Err("이름을 적어 주세요".into());
@@ -187,13 +250,18 @@ fn tidy(p: &mut Preset) -> Result<(), String> {
     if p.desc.chars().count() > 200 {
         return Err("맡는 일은 200자까지예요".into());
     }
-    let mut subs: Vec<String> = Vec::new();
-    for x in p.subs.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        if !subs.contains(&x) {
-            subs.push(x);
-        }
+    p.subs.clear();
+    if !p.helpers.is_empty() && level >= MAX_LEVELS {
+        return Err(format!("도우미는 {MAX_LEVELS}단계까지예요 (\"{}\" 아래)", p.name));
     }
-    p.subs = subs;
+    let mut names: Vec<String> = Vec::new();
+    for h in &mut p.helpers {
+        tidy_node(h, level + 1)?;
+        if names.contains(&h.name) {
+            return Err(format!("\"{}\" 아래에 \"{}\" 역할이 둘 있어요. 역할 이름을 다르게 해 주세요", p.name, h.name));
+        }
+        names.push(h.name.clone());
+    }
     p.run = match p.run.trim() {
         "" | "session" => String::new(),
         "background" => "background".into(),
@@ -309,6 +377,56 @@ mod tests {
         assert!(ps.delete(&id).is_err());
     }
 
+    #[test]
+    fn keeps_helper_trees_and_moves_old_sub_presets() {
+        let dir = std::env::temp_dir().join(format!("fleet-preset-helpers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 예전 모양: 하위 프리셋을 id 로 가리킴 → 읽으면 사본 트리로 옮겨진다
+        let old = r#"[
+            {"id":"p1","name":"리드","agent":"claude","subs":["p2"]},
+            {"id":"p2","name":"개발","agent":"claude","workspace":true,"subs":["p3"]},
+            {"id":"p3","name":"테스트","agent":"codex","run":"background","once":true,"subs":["p1"]}
+        ]"#;
+        std::fs::write(dir.join("presets.json"), old).unwrap();
+        let ps = Presets::new(&dir);
+        let all = ps.list();
+        let lead = all.iter().find(|p| p.id == "p1").unwrap();
+        assert!(lead.subs.is_empty(), "옮긴 뒤 id 목록은 비운다");
+        assert_eq!(lead.helpers[0].name, "개발");
+        assert!(lead.helpers[0].workspace, "관계 설정도 함께");
+        assert_eq!(lead.helpers[0].helpers[0].name, "테스트");
+        assert!(lead.helpers[0].helpers[0].background() && lead.helpers[0].helpers[0].once);
+        assert!(lead.helpers[0].helpers[0].helpers.is_empty(), "자기를 다시 부르는 고리는 뺀다");
+        assert!(lead.helpers[0].id.is_empty(), "도우미 줄에는 id 가 없다");
+        assert!(!std::fs::read_to_string(dir.join("presets.json")).unwrap().contains("\"subs\""), "옮긴 모양으로 다시 적는다");
+        // 트리로 저장: 역할 이름은 같은 자리에서 겹치면 안 되고, 4단계까지
+        let node = |name: &str, helpers: Vec<Preset>| Preset { name: name.into(), agent: "claude".into(), helpers, ..Preset::default() };
+        let id = ps.save(node("팀", vec![node(" 리뷰 ", vec![]), node("그림", vec![node("색칠", vec![])])])).unwrap();
+        let team = ps.list().into_iter().find(|p| p.id == id).unwrap();
+        assert_eq!(team.helpers[0].name, "리뷰");
+        assert!(ps.save(node("팀2", vec![node("리뷰", vec![]), node("리뷰", vec![])])).unwrap_err().contains("둘"));
+        assert!(ps.save(node("팀3", vec![node("", vec![])])).unwrap_err().contains("역할 이름"));
+        let deep = node("1", vec![node("2", vec![node("3", vec![node("4", vec![node("5", vec![])])])])]);
+        assert!(ps.save(deep).unwrap_err().contains("4단계"));
+        // 예전 화면처럼 subs 로 보내도 사본으로 들어간다
+        let id2 = ps.save(Preset { name: "새 리드".into(), agent: "claude".into(), subs: vec!["p2".into()], ..Preset::default() }).unwrap();
+        let x = ps.list().into_iter().find(|p| p.id == id2).unwrap();
+        assert_eq!((x.subs.len(), x.helpers[0].name.as_str()), (0, "개발"));
+        assert!(ps.save(Preset { name: "없음".into(), subs: vec!["p99".into()], ..Preset::default() }).unwrap_err().contains("없어요"));
+        // 지워도 다른 구성 안의 사본은 남는다
+        ps.delete("p2").unwrap();
+        assert_eq!(ps.list().into_iter().find(|p| p.id == "p1").unwrap().helpers[0].name, "개발");
+    }
+
+    #[test]
+    #[allow(dead_code)]
+    fn old_sub_preset_check_still_finds_cycles() {
+        let mk = |id: &str, subs: Vec<&str>| Preset { id: id.into(), name: id.into(), subs: subs.into_iter().map(String::from).collect(), ..Preset::default() };
+        assert!(check_tree(&[mk("a", vec!["b"]), mk("b", vec!["a"])]).unwrap_err().contains("돌고"));
+    }
+
+    #[cfg(any())]
     #[test]
     fn keeps_sub_presets_in_a_tree() {
         let dir = std::env::temp_dir().join(format!("fleet-preset-tree-{}", std::process::id()));

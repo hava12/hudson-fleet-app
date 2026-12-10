@@ -876,7 +876,7 @@ struct Explorer: View {
                     }
                     section("프리셋", count: store.presets.count, toggle: $wb.showPresets)
                     if wb.showPresets {
-                        ForEach(presetTree(store.presets), id: \.key) { item in presetRow(item.preset, depth: item.depth) }
+                        ForEach(presetTree(store.presets), id: \.key) { item in presetRow(item.preset, depth: item.depth, root: item.root) }
                         if store.presets.isEmpty {
                             Button { wb.openWeb("#presets-new") } label: { Label("새 프리셋", systemImage: "plus").font(.system(size: 12)) }
                                 .buttonStyle(.plain).foregroundStyle(.secondary).padding(.leading, 8).padding(.vertical, 4)
@@ -897,32 +897,28 @@ struct Explorer: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
-    /// 프리셋 나무: 다른 프리셋의 하위가 아닌 것이 맨 위, 하위는 그 아래에 들여 쓴다 (4단계까지, 돌고 도는 것은 끊는다)
-    func presetTree(_ list: [Preset]) -> [(key: String, preset: Preset, depth: Int)] {
-        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let subIds = Set(list.flatMap { $0.subs ?? [] })
-        let roots = list.filter { !subIds.contains($0.id) }
-        var out: [(key: String, preset: Preset, depth: Int)] = []
-        func walk(_ p: Preset, _ depth: Int, _ path: [String]) {
-            out.append((key: path.joined(separator: "/"), preset: p, depth: depth))
-            guard depth < 3 else { return }
-            for id in p.subs ?? [] where !path.contains(id) { if let c = byId[id] { walk(c, depth + 1, path + [id]) } }
+    /// 프리셋 나무: 저장해 둔 구성마다 그 도우미 트리를 들여 쓴다 (4단계까지). root: 그 줄이 속한 구성
+    func presetTree(_ list: [Preset]) -> [(key: String, preset: Preset, depth: Int, root: Preset)] {
+        var out: [(key: String, preset: Preset, depth: Int, root: Preset)] = []
+        func walk(_ root: Preset, _ p: Preset, _ path: [Int]) {
+            out.append((key: "\(root.id)/\(path.map(String.init).joined(separator: "."))", preset: p, depth: path.count, root: root))
+            guard path.count < 3 else { return }
+            for (i, c) in (p.helpers ?? []).enumerated() { walk(root, c, path + [i]) }
         }
-        for r in (roots.isEmpty ? list : roots) { walk(r, 0, [r.id]) }
+        for r in list { walk(r, r, []) }
         return out
     }
 
-    func presetRow(_ p: Preset, depth: Int) -> some View {
+    func presetRow(_ p: Preset, depth: Int, root: Preset) -> some View {
         let meta = [depth > 0 ? "\(depth + 1)단계" : nil, depth > 0 ? p.life : nil].compactMap { $0 }.joined(separator: " · ")
-        return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb("#presets-edit-\(p.id)") }
+        return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : "#presets") }
             .contextMenu {
-                Button("이 프리셋으로 새 세션…") { wb.newSession(preset: p.id) }
-                if depth < 3 { Button("하위 프리셋 만들기…") { wb.openWeb("#presets-sub-\(p.id)") } }
-                Button("고치기…") { wb.openWeb("#presets-edit-\(p.id)") }
-                Divider()
-                Button("지우기…") { wb.deletePreset(p) }
+                Button("\(depth == 0 ? "이" : "\"\(root.name)\"") 구성으로 새 세션…") { wb.newSession(preset: root.id) }
+                if depth == 0 { Button("도우미 더하기…") { wb.openWeb("#presets-sub-\(root.id)") } }
+                Button(depth == 0 ? "고치기…" : "프리셋 화면에서 고치기…") { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : "#presets") }
+                if depth == 0 { Divider(); Button("지우기…") { wb.deletePreset(root) } }
             }
-            .help([p.name, (p.subs ?? []).isEmpty ? nil : "하위 \((p.subs ?? []).count)개", "누르면 고치기 · 우클릭으로 하위 만들기·새 세션"].compactMap { $0 }.joined(separator: "\n"))
+            .help([p.name, depth > 0 ? "\"\(root.name)\" 구성의 도우미" : nil, p.helperCount > 0 ? "도우미 \(p.helperCount)개" : nil, depth == 0 ? "누르면 고치기 · 우클릭으로 도우미 더하기·새 세션" : "도우미는 프리셋 화면에서 고쳐요"].compactMap { $0 }.joined(separator: "\n"))
     }
 
     var closed: [Session] { Array(store.sessions.filter { !$0.isLive && $0.kind != "auto" }.prefix(12)) }
@@ -1516,6 +1512,7 @@ struct SessionHeadBar: View {
             }
             Menu {
                 if head.acts.contains("helper-link") { Button("도우미 연결…") { head.act("helper-link") } }
+                if head.acts.contains("save-structure") { Button("구성 저장… (이 세션과 도우미들을 프리셋으로)") { head.act("save-structure") } }
                 // 다른 Mac 의 세션은 여기서 닫거나 옮기지 않는다 (그 Mac 에서만)
                 let mine = s?.device == nil
                 if mine && head.acts.contains("term-move") { Button("밖의 터미널로 옮기기") { head.act("term-move") } }
@@ -1782,6 +1779,41 @@ final class SheetModel: ObservableObject {
     @Published var workspace = false
     @Published var error: String?
     @Published var busy = false
+    /// 프리셋 원본 (도우미 트리를 사본으로 가져올 때)
+    @Published var raw: [[String: Any]] = []
+    /// 이 세션만의 도우미 구성: 고른 프리셋의 트리 사본 (프리셋은 그대로)
+    @Published var tree: [[String: Any]] = []
+    var treeFor: String?
+    @Published var note: String?
+
+    func load() async {
+        if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { raw = a }
+    }
+    /// 고른 프리셋이 바뀌면 그 도우미 트리를 사본으로
+    func pick(_ id: String) {
+        guard treeFor != id else { return }
+        treeFor = id
+        tree = raw.first { $0["id"] as? String == id }?["helpers"] as? [[String: Any]] ?? []
+    }
+    /// 자리(path)의 줄을 바꾼다 (nil 이면 뺀다)
+    func set(_ path: [Int], _ n: [String: Any]?) {
+        let r = PresetsModel.replacing(["helpers": tree], path, n)
+        tree = r["helpers"] as? [[String: Any]] ?? []
+    }
+    /// 자리 아래(빈 자리면 맨 위)에 프리셋 사본을 도우미로
+    func add(_ path: [Int], from p: [String: Any]) {
+        var n = p
+        n["id"] = ""
+        n.removeValue(forKey: "subs")
+        let parent = PresetsModel.node(["helpers": tree], path) ?? [:]
+        let siblings = parent["helpers"] as? [[String: Any]] ?? []
+        let name = n["name"] as? String ?? "도우미"
+        let used = Set(siblings.compactMap { $0["name"] as? String })
+        n["name"] = used.contains(name) ? ((2...99).map { "\(name) \($0)" }.first { !used.contains($0) } ?? name) : name
+        if path.count + 1 + PresetsModel.height(n) > 3 { note = "도우미는 4단계까지예요"; return }
+        tree = (PresetsModel.appending(["helpers": tree], path, n))["helpers"] as? [[String: Any]] ?? []
+        note = nil
+    }
 }
 
 struct NewSessionSheet: View {
@@ -1797,7 +1829,7 @@ struct NewSessionSheet: View {
             Text("새 세션").font(.title2.bold())
             Picker("프리셋", selection: $presetId) {
                 Text("터미널만 (zsh)").tag("__shell__")
-                ForEach(store.presets) { p in Text("\(p.name)\((p.subs ?? []).isEmpty ? "" : " · 하위 \(p.subs!.count)")").tag(p.id) }
+                ForEach(store.presets) { p in Text("\(p.name)\(p.helperCount == 0 ? "" : " · 도우미 \(p.helperCount)")").tag(p.id) }
             }
             HStack {
                 TextField("폴더", text: $folder, prompt: Text("~/dev/my-project"))
@@ -1814,19 +1846,99 @@ struct NewSessionSheet: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if presetId != "__shell__" {
+                helpersBox
                 TextField("첫 마디 (선택)", text: $m.text, axis: .vertical).lineLimit(2...4)
             }
             if let e = m.error { Text(e).foregroundStyle(.red).font(.callout) }
             HStack {
-                Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("하위 프리셋까지 나무로 만들고 고쳐요")
+                Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("저장해 둔 구성과 그 도우미 트리를 만들고 고쳐요")
                 Spacer()
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 560)
         .onAppear { if presetId.isEmpty || (presetId != "__shell__" && !store.presets.contains { $0.id == presetId }) { presetId = store.presets.first?.id ?? "__shell__" } }
+        .task { await m.load(); m.pick(presetId) }
+        .onChange(of: presetId) { _, v in m.pick(v) }
+    }
+
+    /// 도우미 구성: 고른 프리셋의 트리 사본을 이 세션만 고친다 (관계 바꾸기·빼기·프리셋에서 더하기). 자세한 설정은 프리셋 화면에서
+    var helpersBox: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("도우미").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Spacer()
+                addMenu([], label: "+ 도우미")
+                Button("구성으로 저장…") { saveTree() }.controlSize(.small).disabled(presetId == "__shell__").help("고른 프리셋의 설정과 지금 도우미 구성을 새 프리셋으로 남겨요")
+            }
+            let rows = flat(m.tree, [])
+            if rows.isEmpty {
+                Text("도우미 없이 시작해요. 시작한 뒤에도 세션 위쪽 [도우미 연결] 로 붙일 수 있어요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
+            ForEach(rows, id: \.key) { r in
+                HStack(spacing: 6) {
+                    Text(String(repeating: "    ", count: r.path.count - 1) + "└").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Circle().fill(Color.agent(r.n["agent"] as? String)).frame(width: 7, height: 7)
+                    Text(r.n["name"] as? String ?? "").font(.system(size: 12.5, weight: .medium))
+                    Menu(presetRel(r.n)) {
+                        Button("보이는 세션 · 대화 이어 가기") { var n = r.n; n["run"] = ""; n["once"] = false; m.set(r.path, n) }
+                        Button("보이는 세션 · 부탁마다 새로") { var n = r.n; n["run"] = ""; n["once"] = true; m.set(r.path, n) }
+                        Button("뒤에서 · 부탁마다 새로") { var n = r.n; n["run"] = "background"; n["once"] = false; n["workspace"] = false; m.set(r.path, n) }
+                    }
+                    .menuStyle(.borderlessButton).fixedSize().font(.system(size: 11.5))
+                    Spacer()
+                    if r.path.count < 3 { addMenu(r.path, label: "+ 아래") }
+                    Button("빼기") { m.set(r.path, nil) }.controlSize(.small)
+                }
+            }
+            if let n = m.note { Text(n).font(.system(size: 11.5)).foregroundStyle(.orange) }
+        }
+    }
+
+    func flat(_ list: [[String: Any]], _ path: [Int]) -> [(key: String, path: [Int], n: [String: Any])] {
+        list.enumerated().flatMap { (i, n) -> [(key: String, path: [Int], n: [String: Any])] in
+            let p = path + [i]
+            return [(key: p.map(String.init).joined(separator: "."), path: p, n: n)] + (p.count < 3 ? flat(n["helpers"] as? [[String: Any]] ?? [], p) : [])
+        }
+    }
+
+    func addMenu(_ path: [Int], label: String) -> some View {
+        Menu(label) {
+            if m.raw.isEmpty { Text("저장해 둔 구성이 없어요") }
+            ForEach(m.raw.indices, id: \.self) { i in
+                let p = m.raw[i]
+                let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
+                Button("\(p["name"] as? String ?? "")\(n > 0 ? " (도우미 \(n))" : "")") { m.add(path, from: p) }
+            }
+            Divider()
+            Button("새 도우미는 프리셋 화면에서 만들어요…") { dismiss(); wb.openWeb("#presets") }
+        }
+        .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
+        .help("저장해 둔 구성의 사본을 도우미로 더해요 (그 아래 도우미까지)")
+    }
+
+    /// 고른 프리셋의 설정 + 지금 도우미 구성 → 새 프리셋
+    func saveTree() {
+        guard var p = m.raw.first(where: { $0["id"] as? String == presetId }) else { return }
+        let a = NSAlert()
+        a.messageText = "구성으로 저장"
+        a.informativeText = "고른 프리셋의 일하는 방식과 지금 도우미 구성을 새 프리셋으로 남겨요."
+        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        tf.stringValue = "\(p["name"] as? String ?? "") 팀"
+        a.accessoryView = tf
+        a.addButton(withTitle: "저장"); a.addButton(withTitle: "취소")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        p["id"] = ""; p["name"] = tf.stringValue; p["helpers"] = m.tree
+        Task {
+            do {
+                let q = try await Server.shared.post("/api/preset/save", ["preset": p])
+                await store.loadPresets(); await m.load()
+                if let id = q["id"] as? String { m.treeFor = id; presetId = id }
+                m.note = "구성을 프리셋으로 남겼어요"
+            } catch { m.error = error.localizedDescription }
+        }
     }
 
     func start() {
@@ -1836,7 +1948,8 @@ struct NewSessionSheet: View {
         if presetId == "__shell__" { body["agent"] = "shell" } else if let p = store.presets.first(where: { $0.id == presetId }) {
             title = p.name
             body["agent"] = p.agent ?? "claude"
-            body["preset"] = p.id
+            // 도우미는 창에서 짠 트리 (프리셋의 트리를 그대로 두었으면 그 사본, 다 뺐으면 빈 트리)
+            body["helpers"] = m.tree
             for (k, v) in [("model", p.model), ("effort", p.effort), ("mode", p.mode), ("sandbox", p.sandbox), ("approval", p.approval)] { if let v, !v.isEmpty { body[k] = v } }
             if let t = p.tools, !t.isEmpty { body["tools"] = t }
             if let d = p.deny, !d.isEmpty { body["deny"] = d }

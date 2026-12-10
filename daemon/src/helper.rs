@@ -56,9 +56,16 @@ pub struct Link {
     /// 도우미 세션 (앱 터미널 세션 id). 없거나 꺼져 있으면 preset 으로 띄운다
     #[serde(default)]
     pub sid: Option<String>,
-    /// 도우미가 꺼져 있을 때 띄울 프리셋 id
+    /// 도우미가 꺼져 있을 때 띄울 프리셋 id (예전 연결, 또는 spec 을 어느 프리셋에서 가져왔는지)
     #[serde(default)]
     pub preset: Option<String>,
+    /// 이 도우미의 일하는 방식과 관계(run·workspace·once)와 그 아래 도우미 트리. 꺼져 있으면 이걸로 띄운다.
+    /// 없으면 preset 을 찾아 쓴다 (예전 연결)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<fleet_core::preset::Preset>,
+    /// 앱이 띄운 도우미 세션인가 (부탁한 세션이 끝나거나 부탁마다 새로면 앱이 닫는다)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launched: bool,
     /// 하위 프리셋 계층으로 저절로 붙은 연결 (사람이 이은 것이 아님)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto: bool,
@@ -91,6 +98,11 @@ pub struct Ask {
     pub error: Option<String>,
     /// 뒤에서 도는 하위면 그 실행 번호 (Job 화면 #run-번호)
     pub run: Option<i64>,
+    /// 새로 시작: 보내기 전에 띄워 둔 도우미 세션을 닫고 새로 띄운다 (부탁마다 대화를 새로)
+    pub fresh: bool,
+    /// fresh 로 한 번 닫았나
+    #[serde(skip)]
+    renewed: bool,
     /// 화면이 쉬는 중으로 이어서 본 횟수
     #[serde(skip)]
     calm: u32,
@@ -123,8 +135,13 @@ fn now() -> i64 {
     fleet_core::now()
 }
 
+/// 연결의 설정: 직접 담은 spec, 없으면 그 프리셋 (예전 연결)
+pub fn spec_of(presets: &[fleet_core::preset::Preset], l: &Link) -> Option<fleet_core::preset::Preset> {
+    l.spec.clone().or_else(|| l.preset.as_deref().and_then(|id| presets.iter().find(|p| p.id == id)).cloned())
+}
+
 /// 연결 값 확인 → (다듬은 역할 이름, 도우미 세션, 프리셋)
-fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<(String, Option<String>, Option<String>), String> {
+fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: bool) -> Result<(String, Option<String>, Option<String>), String> {
     let role = role.trim();
     if !fleet_core::records::valid_sid(owner) {
         return Err("부탁할 세션 id 가 올바르지 않아요".into());
@@ -134,8 +151,8 @@ fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<Strin
     }
     let sid = sid.filter(|s| !s.trim().is_empty());
     let preset = preset.filter(|s| !s.trim().is_empty());
-    if sid.is_none() && preset.is_none() {
-        return Err("도우미 세션이나 꺼져 있을 때 띄울 프리셋 중 하나는 골라 주세요".into());
+    if sid.is_none() && preset.is_none() && !spec {
+        return Err("도우미 세션을 고르거나, 꺼져 있을 때 띄울 방식(에이전트·모델 또는 프리셋)을 정해 주세요".into());
     }
     if sid.as_deref() == Some(owner) {
         return Err("자기 자신을 도우미로 연결할 수는 없어요".into());
@@ -158,20 +175,28 @@ impl Helpers {
         std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &self.file)).map_err(|e| format!("도우미 연결을 적지 못했어요: {e}"))
     }
 
-    /// 연결 (같은 세션에 같은 역할 이름이 있으면 고친다) → id
-    pub fn link(&self, owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<String, String> {
-        let (role, sid, preset) = check_link(owner, role, sid, preset)?;
+    /// 연결 (같은 세션에 같은 역할 이름이 있으면 고친다) → id. spec: 꺼져 있을 때 띄울 일하는 방식·관계·그 아래 도우미
+    pub fn link(&self, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>) -> Result<String, String> {
+        let (role, sid, preset) = check_link(owner, role, sid, preset, spec.is_some())?;
+        let spec = spec.map(|mut p| {
+            p.name = role.clone();
+            p
+        });
         let role = role.as_str();
         let mut all = self.links();
         let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role) {
             Some(l) => {
+                if l.spec != spec || l.sid != sid {
+                    l.launched = false;
+                }
                 l.sid = sid;
                 l.preset = preset;
+                l.spec = spec;
                 l.id.clone()
             }
             None => {
                 let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, auto: false, level: 0 });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0 });
                 id
             }
         };
@@ -179,24 +204,29 @@ impl Helpers {
         Ok(id)
     }
 
-    /// 하위 프리셋 계층의 연결: owner 세션(단계 level)에 하위 프리셋을 역할로 붙인다. 사람이 같은 역할 이름으로 이어 둔 연결은 그대로 둔다 → id
-    pub fn link_auto(&self, owner: &str, role: &str, preset: &str, level: u8) -> Result<String, String> {
-        let role: String = role.trim().chars().take(40).collect();
-        let (role, _, preset) = check_link(owner, &role, None, Some(preset.to_string()))?;
+    /// 도우미 트리의 연결: owner 세션(단계 level)에 트리의 한 줄(node: 역할 이름·일하는 방식·관계·그 아래)을 붙인다.
+    /// 사람이 같은 역할 이름으로 이어 둔 연결은 그대로 둔다 → id
+    pub fn link_auto(&self, owner: &str, node: &fleet_core::preset::Preset, level: u8) -> Result<String, String> {
+        let role: String = node.name.trim().chars().take(40).collect();
+        let (role, _, _) = check_link(owner, &role, None, None, true)?;
+        let mut spec = node.clone();
+        spec.name = role.clone();
         let mut all = self.links();
         let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role) {
             Some(l) if !l.auto => return Ok(l.id.clone()),
             Some(l) => {
-                if l.preset != preset {
+                if l.spec.as_ref() != Some(&spec) {
                     l.sid = None;
+                    l.launched = false;
                 }
-                l.preset = preset;
+                l.spec = Some(spec);
+                l.preset = None;
                 l.level = level;
                 l.id.clone()
             }
             None => {
                 let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset, auto: true, level });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level });
                 id
             }
         };
@@ -205,16 +235,24 @@ impl Helpers {
     }
 
     /// 만든 연결을 고친다: 역할 이름·도우미 세션·꺼져 있을 때 띄울 프리셋 (도는 부탁은 연결 id 로 이어져 그대로 간다)
-    pub fn edit(&self, id: &str, owner: &str, role: &str, sid: Option<String>, preset: Option<String>) -> Result<String, String> {
-        let (role, sid, preset) = check_link(owner, role, sid, preset)?;
+    pub fn edit(&self, id: &str, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>) -> Result<String, String> {
+        let (role, sid, preset) = check_link(owner, role, sid, preset, spec.is_some())?;
+        let spec = spec.map(|mut p| {
+            p.name = role.clone();
+            p
+        });
         let mut all = self.links();
         if all.iter().any(|l| l.owner == owner && l.role == role && l.id != id) {
             return Err(format!("이 세션에 \"{role}\" 역할의 도우미가 이미 있어요. 다른 이름을 적어 주세요"));
         }
         let l = all.iter_mut().find(|l| l.id == id && l.owner == owner).ok_or("그런 도우미 연결이 없어요")?;
+        if l.spec != spec || l.sid != sid {
+            l.launched = false;
+        }
         l.role = role;
         l.sid = sid;
         l.preset = preset;
+        l.spec = spec;
         self.write(&all)?;
         Ok(id.to_string())
     }
@@ -229,16 +267,28 @@ impl Helpers {
         self.write(&all)
     }
 
+    /// 앱이 띄운 도우미 세션을 연결에 적는다
     fn set_sid(&self, id: &str, sid: &str) {
         let mut all = self.links();
         if let Some(l) = all.iter_mut().find(|l| l.id == id) {
             l.sid = Some(sid.to_string());
+            l.launched = true;
+            let _ = self.write(&all);
+        }
+    }
+
+    /// 띄워 둔 도우미 세션을 놓는다 (새로 시작할 때)
+    fn clear_sid(&self, id: &str) {
+        let mut all = self.links();
+        if let Some(l) = all.iter_mut().find(|l| l.id == id) {
+            l.sid = None;
+            l.launched = false;
             let _ = self.write(&all);
         }
     }
 
     /// 부탁을 받는다 → 부탁 번호. role 을 비우면 연결이 하나일 때 그것
-    pub fn ask(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str) -> Result<u64, String> {
+    pub fn ask(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str, fresh: bool) -> Result<u64, String> {
         let message = message.trim();
         if message.is_empty() {
             return Err("부탁할 말이 비어 있어요".into());
@@ -277,6 +327,8 @@ impl Helpers {
             images: Vec::new(),
             error: None,
             run: None,
+            fresh,
+            renewed: false,
             calm: 0,
             launched: None,
         });
@@ -302,6 +354,8 @@ impl Helpers {
             images: Vec::new(),
             error: None,
             run: None,
+            fresh: false,
+            renewed: false,
             calm: 0,
             launched: None,
         };
@@ -438,15 +492,25 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
     let Some(link) = st.helpers.links().into_iter().find(|l| l.id == a.link) else {
         return fail(a, "도우미 연결이 없어졌어요");
     };
-    if link.auto
-        && let Some(p) = link.preset.as_deref().and_then(|id| st.presets.list().into_iter().find(|x| x.id == id))
-        && p.background()
-    {
-        return step_background(st, a, &link, &p);
+    let spec = spec_of(&st.presets.list(), &link);
+    // 뒤에서 도는 도우미 (사람이 고른 세션이 따로 없을 때)
+    if let Some(p) = spec.as_ref().filter(|p| p.background() && (link.auto || link.sid.is_none() || link.launched)) {
+        return step_background(st, a, &link, p);
     }
     // 보내기 전에는 지금 연결된 도우미(사람이 그 사이 다시 연결했을 수 있음), 보낸 뒤에는 보낸 그 도우미
     let pick = if a.sent.is_none() { link.sid.clone().or(a.helper.clone()) } else { a.helper.clone() };
     let term: Option<TermInfo> = pick.and_then(|s| st.terms.by_sid(&s)).filter(|t| t.alive);
+    // 새로 시작: 앱이 띄운 도우미면 보내기 전에 닫고 새로 띄운다 (사람이 고른 세션은 닫지 않고 그대로 보낸다)
+    if a.sent.is_none() && a.fresh && !a.renewed {
+        a.renewed = true;
+        if let Some(t) = term.as_ref().filter(|_| spec.is_some() && (link.auto || link.launched)) {
+            let _ = st.terms.close(&t.id);
+            st.helpers.clear_sid(&link.id);
+            a.helper = None;
+            a.status = "starting";
+            return a;
+        }
+    }
     if a.sent.is_none() {
         // 아직 보내기 전: 도우미를 찾거나 띄우고, 쉬는 중일 때 보낸다
         let Some(t) = term else {
@@ -456,10 +520,10 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
                 }
                 return a;
             }
-            let Some(pid) = link.preset.clone() else {
-                return fail(a, "도우미 세션이 꺼져 있어요. 앱에서 그 세션을 다시 열거나, 도우미 연결에 꺼져 있을 때 띄울 프리셋을 정해 두세요");
+            let Some(p) = spec.clone() else {
+                return fail(a, "도우미 세션이 꺼져 있어요. 앱에서 그 세션을 다시 열거나, 도우미 연결에 꺼져 있을 때 띄울 방식을 정해 두세요");
             };
-            return match launch(st, &link, &pid) {
+            return match launch(st, &link, &p) {
                 Ok(sid) => {
                     st.helpers.set_sid(&link.id, &sid);
                     a.helper = Some(sid);
@@ -610,14 +674,18 @@ fn owner_folder(st: &AppState, owner: &str) -> Result<String, String> {
     st.terms.by_sid(owner).map(|t| t.folder).or_else(|| st.live.cwd_of(owner)).ok_or_else(|| "부탁한 세션의 폴더를 찾지 못했어요".to_string())
 }
 
-/// 하위 프리셋 계층: owner 세션(단계 level)에 그 프리셋의 하위들을 도우미로 붙인다 (4단계까지) → 붙인 수
-pub fn attach_subs(st: &AppState, owner: &str, preset: &str, level: u8) -> usize {
+/// 도우미 트리: owner 세션(단계 level)에 트리의 줄들을 도우미로 붙인다 (4단계까지) → 붙인 수
+pub fn attach_helpers(st: &AppState, owner: &str, nodes: &[fleet_core::preset::Preset], level: u8) -> usize {
     if level as usize >= fleet_core::preset::MAX_LEVELS {
         return 0;
     }
-    let all = st.presets.list();
-    let Some(p) = all.iter().find(|x| x.id == preset) else { return 0 };
-    p.subs.iter().filter_map(|id| all.iter().find(|x| &x.id == id)).filter(|sp| st.helpers.link_auto(owner, &sp.name, &sp.id, level).is_ok()).count()
+    nodes.iter().filter(|n| st.helpers.link_auto(owner, n, level).is_ok()).count()
+}
+
+/// 프리셋(저장해 둔 구성)으로 띄운 세션에 그 구성의 도우미 트리를 붙인다 → 붙인 수
+pub fn attach_subs(st: &AppState, owner: &str, preset: &str, level: u8) -> usize {
+    let Some(p) = st.presets.list().into_iter().find(|x| x.id == preset) else { return 0 };
+    attach_helpers(st, owner, &p.helpers, level)
 }
 
 /// 뒤에서 도는 하위: Job 처럼 화면 없이 돌리고 마지막 답을 돌려준다 (Claude 는 프리셋의 도구로, Codex·Antigravity 는 읽기만)
@@ -691,7 +759,7 @@ pub fn tree_tick(st: &AppState) {
     if now() - st.helpers.born < tree_grace() {
         return;
     }
-    let links: Vec<Link> = st.helpers.links().into_iter().filter(|l| l.auto && l.sid.is_some()).collect();
+    let links: Vec<Link> = st.helpers.links().into_iter().filter(|l| (l.auto || l.launched) && l.sid.is_some()).collect();
     if links.is_empty() {
         return;
     }
@@ -702,7 +770,7 @@ pub fn tree_tick(st: &AppState) {
     let mut seen = lock(&st.helpers.active_at);
     for l in links {
         // 일회성이면 부탁을 마치고 잠깐 뒤 닫고, 지속이면 부탁한 세션이 끝날 때까지 둔다 (예전 프리셋은 10분 쉬면 닫던 그대로 일회성이 아니면 지속)
-        let once = l.preset.as_deref().and_then(|id| presets.iter().find(|p| p.id == id)).is_some_and(|p| p.once);
+        let once = spec_of(&presets, &l).is_some_and(|p| p.once);
         let child = l.sid.clone().unwrap_or_default();
         let Some(t) = st.terms.by_sid(&child).filter(|t| t.alive) else {
             seen.remove(&child);
@@ -727,10 +795,9 @@ pub fn tree_tick(st: &AppState) {
     }
 }
 
-/// 꺼져 있는 도우미를 프리셋으로 띄운다 (부탁한 세션의 폴더에서) → 도우미 세션 id.
-/// 계층 연결이면 그 프리셋의 작업 공간 설정을 따르고(저장소가 아니면 그냥 폴더에서), 띄운 세션에 그 프리셋의 하위를 붙인다
-fn launch(st: &AppState, link: &Link, preset: &str) -> Result<String, String> {
-    let p = st.presets.list().into_iter().find(|p| p.id == preset).ok_or("연결한 프리셋이 없어요")?;
+/// 꺼져 있는 도우미를 그 연결의 설정으로 띄운다 (부탁한 세션의 폴더에서) → 도우미 세션 id.
+/// 작업 공간 설정을 따르고(저장소가 아니면 그냥 폴더에서), 띄운 세션에 그 아래 도우미 트리를 붙인다
+fn launch(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Result<String, String> {
     let folder = owner_folder(st, &link.owner)?;
     let body = TermStartBody {
         folder: Some(folder),
@@ -742,7 +809,7 @@ fn launch(st: &AppState, link: &Link, preset: &str) -> Result<String, String> {
         deny: p.deny.clone(),
         sandbox: p.sandbox.clone(),
         approval: p.approval.clone(),
-        workspace: link.auto && p.workspace,
+        workspace: p.workspace,
         ..Default::default()
     };
     let r = match open_term(st, &body) {
@@ -750,10 +817,70 @@ fn launch(st: &AppState, link: &Link, preset: &str) -> Result<String, String> {
         r => r?,
     };
     let sid = r["sid"].as_str().map(String::from).ok_or_else(|| "도우미 세션 id 를 받지 못했어요".to_string())?;
-    if link.auto {
-        attach_subs(st, &sid, &p.id, link.level.saturating_add(1));
-    }
+    // 사람이 이은 연결(단계 0)은 부탁한 세션을 1단계로 보고 그 아래 2단계부터
+    attach_helpers(st, &sid, &p.helpers, link.level.max(1).saturating_add(1));
     Ok(sid)
+}
+
+/// 터미널을 띄울 때 넘긴 인자(이어 열 인자) → 일하는 방식 (모델·effort·권한)
+pub fn cfg_from_keep(agent: &str, extra: &[String]) -> fleet_core::preset::Preset {
+    // 셸 터미널처럼 에이전트가 아닌 것은 Claude Code 로 본다 (구성에는 에이전트만 담긴다)
+    let agent = if ["claude", "codex", "agy"].contains(&agent) { agent } else { "claude" };
+    let mut p = fleet_core::preset::Preset { agent: agent.to_string(), ..Default::default() };
+    let val = |i: usize| extra.get(i + 1).cloned();
+    for (i, a) in extra.iter().enumerate() {
+        match a.as_str() {
+            "--model" | "-m" => p.model = val(i),
+            "--effort" => p.effort = val(i),
+            "--permission-mode" | "--mode" => p.mode = val(i),
+            "-s" => p.sandbox = val(i),
+            "-a" => p.approval = val(i),
+            "-c" => {
+                if let Some(e) = val(i).and_then(|v| v.strip_prefix("model_reasoning_effort=").map(|x| x.trim_matches('"').to_string())) {
+                    p.effort = Some(e);
+                }
+            }
+            x => {
+                if let Some(t) = x.strip_prefix("--allowedTools=") {
+                    p.tools = t.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                } else if let Some(t) = x.strip_prefix("--disallowedTools=") {
+                    p.deny = t.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+                }
+            }
+        }
+    }
+    p
+}
+
+/// 세션의 구성: 그 세션의 일하는 방식과, 붙은 도우미들(살아 있는 도우미 세션이면 그 세션에 붙은 도우미까지, 4단계까지).
+/// 도우미 줄의 관계(run·workspace·once)는 연결에 담긴 것 그대로, 사람이 고른 세션이면 보이는 세션·대화 이어 가기
+pub fn structure_of(st: &AppState, sid: &str, name: &str, level: usize, seen: &mut Vec<String>) -> fleet_core::preset::Preset {
+    let cfg = |s: &str| st.terms.by_sid(s).and_then(|t| st.terms.keep_of(&t.id)).map(|k| cfg_from_keep(&k.agent, &k.extra));
+    let mut p = cfg(sid).unwrap_or_else(|| fleet_core::preset::Preset { agent: "claude".into(), ..Default::default() });
+    p.name = name.to_string();
+    if level >= fleet_core::preset::MAX_LEVELS {
+        return p;
+    }
+    let presets = st.presets.list();
+    for l in st.helpers.links().into_iter().filter(|l| l.owner == sid) {
+        let mut node = spec_of(&presets, &l).unwrap_or_else(|| {
+            let mut n = l.sid.as_deref().and_then(cfg).unwrap_or_else(|| fleet_core::preset::Preset { agent: "claude".into(), ..Default::default() });
+            n.desc = String::new();
+            n
+        });
+        node.id.clear();
+        node.name = l.role.clone();
+        // 그 도우미 세션이 살아 있으면 지금 붙은 도우미들로 (직접 더한 것까지), 아니면 담아 둔 트리 그대로
+        if let Some(h) = l.sid.as_deref().filter(|h| st.terms.by_sid(h).is_some_and(|t| t.alive) && !seen.iter().any(|x| x == h)) {
+            seen.push(h.to_string());
+            let below = structure_of(st, h, &l.role, level + 1, seen);
+            if !below.helpers.is_empty() {
+                node.helpers = below.helpers;
+            }
+        }
+        p.helpers.push(node);
+    }
+    p
 }
 
 /// 화면에 보일 도우미 정보: 이 세션의 연결과 한 부탁, 받은 부탁
@@ -774,14 +901,17 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => String::new(),
             };
             let group = t.map(|t| term_group(st, t)).unwrap_or("closed");
-            let pr = l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p));
+            let src = l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p));
+            let pr = spec_of(&presets, &l);
+            let pr = pr.as_ref();
             json!({
                 "id": l.id, "role": l.role, "sid": l.sid, "preset": l.preset,
-                "preset_name": pr.map(|x| x.name.clone()),
+                "preset_name": src.map(|x| x.name.clone()),
+                "spec": l.spec, "launched": l.launched,
                 "alive": t.is_some(), "title": title, "group": group, "agent": t.map(|t| t.agent.clone()).or_else(|| pr.map(|x| x.agent.clone())),
                 "auto": l.auto, "level": l.level, "desc": pr.map(|x| x.desc.clone()).unwrap_or_default(),
                 "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace), "once": pr.is_some_and(|x| x.once),
-                "subs": pr.map(|x| x.subs.len()).unwrap_or(0),
+                "subs": pr.map(|x| x.helpers.len()).unwrap_or(0),
             })
         })
         .collect();
@@ -810,27 +940,35 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
-        assert!(h.ask(me, "나", None, "그려 줘").unwrap_err().contains("연결된 도우미가 없어요"));
-        assert!(h.link(me, "그림", None, None).is_err());
-        assert!(h.link(me, "그림", Some(me.into()), None).is_err());
-        let id = h.link(me, " 그림 그리기 ", Some("11111111-1111-4111-8111-111111111111".into()), Some("p1".into())).unwrap();
+        assert!(h.ask(me, "나", None, "그려 줘", false).unwrap_err().contains("연결된 도우미가 없어요"));
+        assert!(h.link(me, "그림", None, None, None).is_err());
+        assert!(h.link(me, "그림", Some(me.into()), None, None).is_err());
+        let id = h.link(me, " 그림 그리기 ", Some("11111111-1111-4111-8111-111111111111".into()), Some("p1".into()), None).unwrap();
         // 같은 역할 이름이면 고친다
-        assert_eq!(h.link(me, "그림 그리기", None, Some("p2".into())).unwrap(), id);
+        assert_eq!(h.link(me, "그림 그리기", None, Some("p2".into()), None).unwrap(), id);
         assert_eq!(h.links()[0].preset.as_deref(), Some("p2"));
-        h.link(me, "코드 리뷰", None, Some("p3".into())).unwrap();
+        h.link(me, "코드 리뷰", None, Some("p3".into()), None).unwrap();
+        // 프리셋 없이 일하는 방식만 담아도 된다 (역할 이름이 그 설정의 이름이 된다)
+        let spec = fleet_core::preset::Preset { name: "아무거나".into(), agent: "codex".into(), once: true, ..Default::default() };
+        let sid_only = h.link(me, "번역", None, None, Some(spec)).unwrap();
+        let l = h.links().into_iter().find(|l| l.id == sid_only).unwrap();
+        assert_eq!((l.spec.as_ref().unwrap().name.as_str(), l.spec.as_ref().unwrap().agent.as_str(), l.spec.as_ref().unwrap().once), ("번역", "codex", true));
+        assert_eq!(spec_of(&[], &l).unwrap().agent, "codex");
+        h.unlink(&sid_only).unwrap();
         // 연결이 둘이면 role 을 정해야 하고, 비슷한 이름도 받아 준다
-        assert!(h.ask(me, "나", None, "그려 줘").unwrap_err().contains("그림 그리기"));
-        let a = h.ask(me, "나", Some("그림"), "고양이 그려 줘").unwrap();
+        assert!(h.ask(me, "나", None, "그려 줘", false).unwrap_err().contains("그림 그리기"));
+        let a = h.ask(me, "나", Some("그림"), "고양이 그려 줘", true).unwrap();
         assert_eq!(h.get(a).unwrap().role, "그림 그리기");
         assert_eq!(h.get(a).unwrap().status, "queued");
-        assert!(h.ask(me, "나", Some("그림"), "  ").is_err());
+        assert!(h.get(a).unwrap().fresh, "새로 시작");
+        assert!(h.ask(me, "나", Some("그림"), "  ", false).is_err());
         let (mine, got) = h.asks_of(me);
         assert_eq!((mine.len(), got.len()), (1, 0));
         // 고치기: 역할 이름·세션·프리셋을 바꾸고, 같은 세션의 다른 연결과 이름이 겹치면 안 된다
-        assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into())).unwrap_err().contains("이미"));
-        assert!(h.edit(&id, me, "그림", None, None).is_err());
-        assert!(h.edit("h99", me, "그림", None, Some("p1".into())).is_err());
-        assert_eq!(h.edit(&id, me, " 그림·로고 ", None, Some("p9".into())).unwrap(), id);
+        assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into()), None).unwrap_err().contains("이미"));
+        assert!(h.edit(&id, me, "그림", None, None, None).is_err());
+        assert!(h.edit("h99", me, "그림", None, Some("p1".into()), None).is_err());
+        assert_eq!(h.edit(&id, me, " 그림·로고 ", None, Some("p9".into()), None).unwrap(), id);
         let l = h.links().into_iter().find(|l| l.id == id).unwrap();
         assert_eq!((l.role.as_str(), l.sid.as_deref(), l.preset.as_deref()), ("그림·로고", None, Some("p9")));
         h.unlink(&id).unwrap();
@@ -844,21 +982,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
-        let manual = h.link(me, "리뷰", None, Some("p9".into())).unwrap();
-        let a = h.link_auto(me, "개발", "p2", 1).unwrap();
-        assert_eq!(h.link_auto(me, "리뷰", "p3", 1).unwrap(), manual, "사람이 이은 같은 역할은 그대로");
+        let node = |name: &str, agent: &str| fleet_core::preset::Preset { name: name.into(), agent: agent.into(), ..Default::default() };
+        let manual = h.link(me, "리뷰", None, Some("p9".into()), None).unwrap();
+        let a = h.link_auto(me, &node("개발", "claude"), 1).unwrap();
+        assert_eq!(h.link_auto(me, &node("리뷰", "codex"), 1).unwrap(), manual, "사람이 이은 같은 역할은 그대로");
         let l = |id: &str| h.links().into_iter().find(|l| l.id == id).unwrap();
-        assert_eq!((l(&a).auto, l(&a).level, l(&a).preset.as_deref()), (true, 1, Some("p2")));
+        assert_eq!((l(&a).auto, l(&a).level, l(&a).spec.as_ref().map(|s| s.agent.clone())), (true, 1, Some("claude".to_string())));
         assert_eq!((l(&manual).auto, l(&manual).preset.as_deref()), (false, Some("p9")));
-        // 다시 붙이면 같은 연결, 프리셋이 바뀌면 띄워 둔 세션은 놓는다
+        // 다시 붙이면 같은 연결, 설정이 바뀌면 띄워 둔 세션은 놓는다
         h.set_sid(&a, "11111111-1111-4111-8111-111111111111");
-        assert_eq!(h.link_auto(me, "개발", "p2", 1).unwrap(), a);
+        assert!(l(&a).launched, "앱이 띄운 도우미");
+        assert_eq!(h.link_auto(me, &node("개발", "claude"), 1).unwrap(), a);
         assert!(l(&a).sid.is_some());
-        h.link_auto(me, "개발", "p4", 1).unwrap();
-        assert_eq!((l(&a).preset.as_deref(), l(&a).sid.as_deref()), (Some("p4"), None));
+        h.link_auto(me, &node("개발", "codex"), 1).unwrap();
+        assert_eq!((l(&a).spec.as_ref().map(|s| s.agent.clone()), l(&a).sid.as_deref(), l(&a).launched), (Some("codex".to_string()), None, false));
         // 역할 이름은 40자로 자른다
-        let long = h.link_auto(me, &"가".repeat(60), "p5", 2).unwrap();
+        let long = h.link_auto(me, &node(&"가".repeat(60), "claude"), 2).unwrap();
         assert_eq!(l(&long).role.chars().count(), 40);
+        // 새로 시작할 때 놓는다
+        h.set_sid(&a, "11111111-1111-4111-8111-111111111111");
+        h.clear_sid(&a);
+        assert!(l(&a).sid.is_none() && !l(&a).launched);
     }
 
     #[test]
@@ -868,15 +1012,26 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         let (a, b, c) = ("aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222", "cccccccc-3333-4333-8333-333333333333");
-        h.link(b, "리뷰", Some(a.into()), None).unwrap(); // B 가 A 를 도우미로
-        h.link(c, "그림", Some(b.into()), None).unwrap(); // C 가 B 를 도우미로
+        h.link(b, "리뷰", Some(a.into()), None, None).unwrap(); // B 가 A 를 도우미로
+        h.link(c, "그림", Some(b.into()), None, None).unwrap(); // C 가 B 를 도우미로
         // A 가 B 를 기다리는 중 (A → B 부탁이 도는 중)
         h.push_test(a, b);
         // B 가 A 에게 부탁하면 서로 기다림
-        assert!(h.ask(b, "B", Some("리뷰"), "봐 줘").unwrap_err().contains("기다리는 중"));
+        assert!(h.ask(b, "B", Some("리뷰"), "봐 줘", false).unwrap_err().contains("기다리는 중"));
         // C 가 B 에게 부탁하는 것은 괜찮다 (B 는 C 를 기다리지 않음)
-        assert!(h.ask(c, "C", Some("그림"), "그려 줘").is_ok());
+        assert!(h.ask(c, "C", Some("그림"), "그려 줘", false).is_ok());
         assert!(!waits_on(&lock(&h.asks), b, c));
+    }
+
+    #[test]
+    fn reads_launch_args_back_into_a_config() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let c = cfg_from_keep("claude", &s(&["--model", "opus", "--effort", "high", "--permission-mode", "plan", "--allowedTools=Read,Bash(git log:*)", "--disallowedTools=Bash(git push:*)"]));
+        assert_eq!((c.model.as_deref(), c.effort.as_deref(), c.mode.as_deref()), (Some("opus"), Some("high"), Some("plan")));
+        assert_eq!((c.tools.len(), c.deny.len()), (2, 1));
+        let x = cfg_from_keep("codex", &s(&["-m", "gpt-5", "-c", "model_reasoning_effort=\"low\"", "-s", "read-only", "-a", "never"]));
+        assert_eq!((x.agent.as_str(), x.model.as_deref(), x.effort.as_deref(), x.sandbox.as_deref(), x.approval.as_deref()), ("codex", Some("gpt-5"), Some("low"), Some("read-only"), Some("never")));
+        assert_eq!(cfg_from_keep("", &[]).agent, "claude");
     }
 
     #[test]

@@ -2833,10 +2833,16 @@ ${parts.join('\n')}
   }
 
   const RUN_OPTS = [['', '보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요'], ['background', '뒤에서 — 화면 없이 부탁마다 새로 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)']]
-  async function editPreset(p, agents, intro = '', ok = '저장', all = null) {
+  const KEEP_OPTS = [['', '대화 이어 가기 — 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요'], ['once', '부탁마다 새로 — 부탁 하나를 마치면 닫고, 다음 부탁은 새 세션에서 받아요']]
+  const blankNode = () => ({ name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', run: '', workspace: false, once: false, helpers: [] })
+  // 도우미 한 줄의 관계 요약
+  const relLine = (n) => (n.run === 'background' ? '뒤에서 · 부탁마다 새로' : `보이는 세션 · ${n.once ? '부탁마다 새로' : '대화 이어 가기'}${n.workspace ? ' · worktree' : ''}`)
+  const countNodes = (list) => (list || []).reduce((a, n) => a + 1 + countNodes(n.helpers), 0)
+
+  // 프리셋(저장해 둔 구성) 고치기: 맨 위 세션의 일하는 방식. 그 아래 도우미 트리는 프리셋 화면의 줄마다 [+ 도우미]·[고치기] 로
+  async function editPreset(p, agents, intro = '', ok = '저장') {
     const o = agentOpts(agents)
-    p = { name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', subs: [], run: '', workspace: false, once: false, ...p }
-    const others = (all || (await loadPresets())).filter((x) => x.id !== p.id)
+    p = { ...blankNode(), ...p }
     // Claude Code: 권한 모드·도구, Codex: 샌드박스·승인, Antigravity: 권한 모드만 (effort 는 모델 이름에 들어 있음)
     const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); for (const j of [5, 6]) f.show(j, agent === 'claude'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
     let error = ''
@@ -2844,9 +2850,9 @@ ${parts.join('\n')}
       const r = await HF.ask({
         title: p.id ? `프리셋 고치기: ${p.name}` : '새 프리셋',
         wide: true, ok,
-        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}${intro ? `${intro}\n\n` : ''}새 세션이나 Job 을 만들 때 골라 쓰는 에이전트·모델·effort·권한 묶음이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.`,
+        body: `${error ? `저장하지 못했어요: ${error}\n\n` : ''}${intro ? `${intro}\n\n` : ''}새 세션이나 Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요.${p.helpers.length ? ` 도우미 ${countNodes(p.helpers)}개는 프리셋 화면에서 줄마다 고쳐요.` : ''}`,
         fields: [
-          { label: '이름', value: p.name, placeholder: '예: 검토용 (읽기만), 빠른 수정' },
+          { label: '이름', value: p.name, placeholder: '예: 검토용 (읽기만), 개발 팀' },
           { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: p.agent,
             onchange: (v, f) => { f.options(2, o.modelOpts(v), ''); f.options(3, o.effortOpts(v, ''), ''); f.options(4, modeOpts(v), ''); perms(f, v) } },
           { label: '모델', options: o.modelOpts(p.agent), value: p.model || '', onchange: (v, f) => f.options(3, o.effortOpts(f.value(1), v), f.value(3)) },
@@ -2856,70 +2862,120 @@ ${parts.join('\n')}
           { label: '막을 도구 (쉼표로)', value: (p.deny || []).join(', '), placeholder: '예: Bash(git push:*)', note: '세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.' },
           { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
           { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: p.approval || '' },
-          { label: '맡는 일', value: p.desc || '', placeholder: '예: 코드를 고치고 테스트까지 돌림', note: '다른 프리셋이 이 프리셋을 하위로 부를 때 보는 설명이에요. 무엇을 맡기면 좋은지 한 줄로.' },
-          { label: '하위 프리셋', checks: others.map((x) => ({ value: x.id, label: x.name, note: [x.desc, x.run === 'background' ? '뒤에서' : '보이는 세션', x.workspace ? 'worktree' : '', x.subs?.length ? `하위 ${x.subs.length}` : ''].filter(Boolean).join(' · ') })), value: p.subs || [],
-            empty: '다른 프리셋이 아직 없어요. 하위로 쓸 프리셋을 먼저 만들어요.', note: '이 프리셋으로 띄운 세션이 필요할 때 이 프리셋들로 하위 세션을 띄워 일을 맡겨요 (도우미 도구 helper_ask). 하위의 하위까지 4단계.' },
-          { label: '하위로 불릴 때', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: p.run || '', onchange: (v, f) => { f.show(12, v !== 'background'); f.show(13, v !== 'background') } },
-          { label: '하위로 불릴 때 worktree로 작업', check: true, value: !!p.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
-          { label: '일회성 — 부탁 하나를 마치면 바로 닫기', check: true, value: !!p.once, note: '끄면 지속: 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요. 켜면 부탁마다 새 세션이 떴다가 답을 돌려주고 닫혀요.' },
+          { label: '맡는 일', value: p.desc || '', placeholder: '예: 코드를 고치고 테스트까지 돌림', note: '이 구성을 다른 곳의 도우미로 가져갈 때 보는 설명이에요.' },
         ],
-        onopen: (f) => { perms(f, p.agent); f.show(12, p.run !== 'background'); f.show(13, p.run !== 'background') },
+        onopen: (f) => { perms(f, p.agent) },
       })
       if (!r) return null
-      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc, subs, run, workspace, once] = r
-      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, subs, run, workspace: run === 'background' ? false : workspace, once: run === 'background' ? false : once }
+      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc] = r
+      p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc }
       try { return (await HF.api('/api/preset/save', { preset: p })).id } catch (e) { error = e.message }
     }
   }
 
-  // [프리셋] : 목록 창 (고치기·지우기·새로)
-  // ── 프리셋 나무: 하위 프리셋을 그 아래에 들여 쓴다 (4단계까지). 줄마다 [+ 하위]·[새 세션]·[고치기]·[하위에서 빼기]·[지우기] ──
+  // 도우미 한 줄 고치기 (저장하지 않고 고친 줄을 돌려준다): 역할 이름·일하는 방식·관계(띄우는 방식·worktree·대화). 프리셋에서 값을 가져와 시작할 수 있다
+  async function editNode(n, agents, { title = '', intro = '', ok = '확인', presets = [] } = {}) {
+    const o = agentOpts(agents)
+    n = { ...blankNode(), ...n }
+    const perms = (f, agent) => { f.show(4, agent !== 'agy'); f.show(5, agent !== 'codex'); for (const j of [6, 7]) f.show(j, agent === 'claude'); for (const j of [8, 9]) f.show(j, agent === 'codex') }
+    let from = null
+    const r = await HF.ask({
+      title: title || (n.name ? `도우미 고치기: ${n.name}` : '도우미 더하기'), wide: true, ok,
+      body: `${intro ? `${intro}\n\n` : ''}도우미가 꺼져 있을 때 띄우는 방식(에이전트·모델·권한)과, 부탁받을 때의 관계(보이게·뒤에서, 대화 이어 가기·부탁마다 새로)를 정해요. 프리셋이 없어도 되고, 있으면 값을 가져와 시작할 수 있어요.`,
+      fields: [
+        { label: '역할 이름 (부탁하는 쪽에 보여요)', value: n.name, placeholder: '예: 코드 리뷰, 그림 그리기' },
+        { label: '프리셋에서 가져오기', options: [{ value: '', label: presets.length ? '가져오지 않음' : '저장해 둔 구성이 없어요' }, ...presets.map((x) => ({ value: x.id, label: `${x.name} · ${o.ag[x.agent]?.name || x.agent}${x.helpers?.length ? ` · 도우미 ${countNodes(x.helpers)}` : ''}` }))], value: '',
+          onchange: (v, f) => {
+            from = presets.find((x) => x.id === v) || null
+            if (!from) return
+            if (!f.value(0).trim()) f.set(0, from.name)
+            f.set(2, from.agent)
+            f.options(3, o.modelOpts(from.agent), from.model || ''); f.options(4, o.effortOpts(from.agent, from.model), from.effort || ''); f.options(5, modeOpts(from.agent), from.mode || '')
+            f.set(6, (from.tools || []).join(', ')); f.set(7, (from.deny || []).join(', ')); f.set(8, from.sandbox || ''); f.set(9, from.approval || ''); f.set(10, from.desc || '')
+            perms(f, from.agent)
+          }, note: '고르면 그 구성의 값과 (이 줄에 도우미가 없으면) 그 아래 도우미까지 가져와요. 가져온 뒤에는 따로예요.' },
+        { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: n.agent,
+          onchange: (v, f) => { f.options(3, o.modelOpts(v), ''); f.options(4, o.effortOpts(v, ''), ''); f.options(5, modeOpts(v), ''); perms(f, v) } },
+        { label: '모델', options: o.modelOpts(n.agent), value: n.model || '', onchange: (v, f) => f.options(4, o.effortOpts(f.value(2), v), f.value(4)) },
+        { label: 'effort', options: o.effortOpts(n.agent, n.model), value: n.effort || '' },
+        { label: '권한 모드', options: modeOpts(n.agent), value: n.mode || '' },
+        { label: '묻지 않고 쓸 도구 (쉼표로)', value: (n.tools || []).join(', '), placeholder: '예: Read, Edit' },
+        { label: '막을 도구 (쉼표로)', value: (n.deny || []).join(', '), placeholder: '예: Bash(git push:*)' },
+        { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: n.sandbox || '' },
+        { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: n.approval || '' },
+        { label: '맡는 일', value: n.desc || '', placeholder: '예: 바뀐 코드를 읽고 문제를 찾아 알려 줌', note: '부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요.' },
+        { label: '띄우는 방식', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: n.run || '', onchange: (v, f) => { f.show(12, v !== 'background'); f.show(13, v !== 'background') } },
+        { label: 'worktree로 작업', check: true, value: !!n.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
+        { label: '대화', options: KEEP_OPTS.map(([value, label]) => ({ value, label })), value: n.once ? 'once' : '', note: '부탁할 때 Claude 가 "새로 시작"을 골라 이번만 새 대화로 받게 할 수도 있어요.' },
+      ],
+      onopen: (f) => { perms(f, n.agent); f.show(12, n.run !== 'background'); f.show(13, n.run !== 'background') },
+    })
+    if (!r) return null
+    const [name, , agent, model, effort, mode, tools, deny, sandbox, approval, desc, run, workspace, keep] = r
+    const bg = run === 'background'
+    const helpers = n.helpers?.length ? n.helpers : JSON.parse(JSON.stringify(from?.helpers || []))
+    return { ...n, id: undefined, name: String(name || '').trim(), agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, run, workspace: bg ? false : !!workspace, once: bg ? false : keep === 'once', helpers }
+  }
+
+  // ── 도우미 트리 다루기: path = [i, j, …] (맨 위 프리셋의 helpers 안 자리) ──
+  const nodeAt = (root, path) => path.reduce((n, i) => n?.helpers?.[i], root)
+  const cloneTree = (x) => JSON.parse(JSON.stringify(x))
+  async function savePreset(p) { try { await HF.api('/api/preset/save', { preset: p }); return true } catch (e) { HF.toast(`저장하지 못했어요: ${e.message}`); return false } }
+  async function addHelperAt(root, path, agents, list) {
+    const parent = nodeAt(root, path)
+    const n = await editNode({}, agents, { title: `"${parent.name}" 에 도우미 더하기`, ok: '더하기', presets: list.filter((x) => x.id !== root.id) })
+    if (!n) return false
+    const r2 = cloneTree(root)
+    const pp = nodeAt(r2, path)
+    pp.helpers = [...(pp.helpers || []), n]
+    return savePreset(r2)
+  }
+  async function editHelperAt(root, path, agents, list) {
+    const n = await editNode(nodeAt(root, path), agents, { ok: '저장', presets: list.filter((x) => x.id !== root.id) })
+    if (!n) return false
+    const r2 = cloneTree(root)
+    nodeAt(r2, path.slice(0, -1)).helpers[path[path.length - 1]] = n
+    return savePreset(r2)
+  }
+  async function removeHelperAt(root, path) {
+    const n = nodeAt(root, path)
+    const below = countNodes(n.helpers)
+    if (!(await HF.ask({ title: '도우미를 뺄까요?', body: `"${root.name}" 구성에서 "${n.name}" 도우미${below ? `와 그 아래 도우미 ${below}개` : ''}를 빼요. 이 구성으로 이미 띄운 세션은 그대로예요.`, ok: '빼기', danger: true }))) return false
+    const r2 = cloneTree(root)
+    nodeAt(r2, path.slice(0, -1)).helpers.splice(path[path.length - 1], 1)
+    return savePreset(r2)
+  }
+
+  // ── 프리셋 나무: 저장해 둔 구성마다 그 도우미 트리를 들여 쓴다 (4단계까지). 맨 위 줄 [+ 도우미]·[새 세션]·[고치기]·[지우기], 도우미 줄 [+ 도우미]·[고치기]·[빼기] ──
   function drawPresetTree(box, agents, list, redraw) {
     const { h } = HF
     const o = agentOpts(agents)
-    const byId = Object.fromEntries(list.map((p) => [p.id, p]))
-    const subIds = new Set(list.flatMap((p) => p.subs || []))
-    const roots = list.filter((p) => !subIds.has(p.id))
     const rows = []
-    const walk = (p, depth, path, parent) => {
-      rows.push({ p, depth, parent })
+    const walk = (root, n, path, depth) => {
+      rows.push({ root, n, path, depth })
       if (depth >= 3) return
-      for (const id of p.subs || []) { const c = byId[id]; if (c && !path.has(id)) walk(c, depth + 1, new Set([...path, id]), p) }
+      ;(n.helpers || []).forEach((c, i) => walk(root, c, [...path, i], depth + 1))
     }
-    for (const r of roots.length ? roots : list) walk(r, 0, new Set([r.id]), null)
-    const row = ({ p, depth, parent }) => h('div', { class: `ptree-row ag-${p.agent}${depth ? ' sub' : ''}`, style: `--d:${depth}`, 'data-preset': p.id },
+    for (const p of list) walk(p, p, [], 0)
+    const btn = (label, title, fn, cls = 'btn quiet sm') => h('button', { class: cls, type: 'button', title, onclick: async () => { if (await fn()) redraw() } }, label)
+    const row = ({ root, n, path, depth }) => h('div', { class: `ptree-row ag-${n.agent}${depth ? ' sub' : ''}`, style: `--d:${depth}`, 'data-preset': depth ? null : root.id },
       h('span', { class: 'ptree-dot', 'aria-hidden': 'true' }),
       h('div', { class: 'grow' },
-        h('b', {}, p.name),
-        depth ? h('span', { class: 'tlabel' }, `${depth + 1}단계`) : null,
-        depth ? h('span', { class: `tlabel${p.run !== 'background' && p.once ? ' once' : ''}`, title: p.run === 'background' ? '화면 없이 부탁마다 새로 돌아요' : p.once ? '부탁 하나를 마치면 닫혀요' : '부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요' }, p.run === 'background' ? '뒤에서 · 일회성' : p.once ? '일회성' : '지속') : null,
-        p.workspace ? h('span', { class: 'tlabel' }, 'worktree') : null,
-        h('div', { class: 'sub' }, presetLine(p, o)),
-        p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null),
-      depth < 3 ? h('button', { class: 'btn quiet sm', type: 'button', title: '이 프리셋 아래에 하위 프리셋을 새로 만들어 붙여요', onclick: async () => { if (await addSubPreset(p, agents, list)) redraw() } }, '+ 하위') : null,
-      h('button', { class: 'btn quiet sm', type: 'button', title: '이 프리셋으로 새 세션', onclick: () => startWithPreset(p.id) }, '새 세션'),
-      h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents, '', '저장', list)) redraw() } }, '고치기'),
-      parent ? h('button', { class: 'btn quiet sm', type: 'button', title: `"${parent.name}" 의 하위에서 빼요 (프리셋은 남아요)`, onclick: async () => { if (await detachSubPreset(parent, p)) redraw() } }, '하위에서 빼기') : null,
-      h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${p.name} 지우기`, onclick: async () => {
-        if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
-        try { await HF.api('/api/preset/delete', { id: p.id }); redraw() } catch (e) { HF.toast(e.message) }
-      } }, '지우기'))
-    box.replaceChildren(...(rows.length ? rows.map(row) : [h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들어요.')]))
-  }
-  // 하위 프리셋 새로 만들어 붙이기: 만든 뒤 부모의 하위 목록에 더한다 (4단계를 넘으면 서버가 막고, 만든 프리셋은 맨 위에 남는다)
-  async function addSubPreset(parent, agents, list) {
-    const id = await editPreset({}, agents, `"${parent.name}" 의 하위 프리셋을 만들어요. 만들면 "${parent.name}" 으로 띄운 세션이 필요할 때 이 프리셋으로 하위 세션을 띄워 일을 맡겨요.`, '만들기', list)
-    if (!id) return false
-    const cur = (await loadPresets()).find((x) => x.id === parent.id)
-    if (cur && !(cur.subs || []).includes(id)) {
-      try { await HF.api('/api/preset/save', { preset: { ...cur, subs: [...(cur.subs || []), id] } }) } catch (e) { HF.toast(`하위로 붙이지 못했어요: ${e.message}`) }
-    }
-    return true
-  }
-  async function detachSubPreset(parent, p) {
-    const cur = (await loadPresets()).find((x) => x.id === parent.id)
-    if (!cur) return false
-    try { await HF.api('/api/preset/save', { preset: { ...cur, subs: (cur.subs || []).filter((x) => x !== p.id) } }); return true } catch (e) { HF.toast(e.message); return false }
+        h('b', {}, n.name),
+        depth ? h('span', { class: 'tlabel' }, `도우미 · ${depth + 1}단계`) : null,
+        depth ? h('span', { class: `tlabel${n.run !== 'background' && n.once ? ' once' : ''}`, title: n.run === 'background' ? '화면 없이 부탁마다 새로 돌아요' : n.once ? '부탁 하나를 마치면 닫혀요' : '부탁한 세션이 끝날 때까지 남아 맥락을 이어 써요' }, relLine(n)) : null,
+        h('div', { class: 'sub' }, presetLine(n, o)),
+        n.desc ? h('div', { class: 'sub' }, `맡는 일: ${n.desc}`) : null),
+      depth < 3 ? btn('+ 도우미', '이 줄 아래에 도우미를 더해요', () => addHelperAt(root, path, agents, list)) : null,
+      depth ? null : h('button', { class: 'btn quiet sm', type: 'button', title: '이 구성으로 새 세션', onclick: () => startWithPreset(root.id) }, '새 세션'),
+      depth ? btn('고치기', '이 도우미의 일하는 방식·관계를 고쳐요', () => editHelperAt(root, path, agents, list)) : btn('고치기', '', () => editPreset(root, agents, '', '저장')),
+      depth
+        ? btn('빼기', `"${root.name}" 구성에서 이 도우미를 빼요`, () => removeHelperAt(root, path), 'btn quiet sm danger-text')
+        : h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${n.name} 지우기`, onclick: async () => {
+          if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${n.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로이고, 다른 구성에 가져간 사본도 그대로예요.`, ok: '지우기', danger: true }))) return
+          try { await HF.api('/api/preset/delete', { id: root.id }); redraw() } catch (e) { HF.toast(e.message) }
+        } }, '지우기'))
+    box.replaceChildren(...(rows.length ? rows.map(row) : [h('p', { class: 'sempty' }, '아직 프리셋이 없어요. [+ 새 프리셋] 으로 만들거나, 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남겨요.')]))
   }
   // 이 프리셋으로 새 세션: 네이티브 앱 칸 안이면 앱의 새 세션 창으로, 아니면 이 화면의 새 세션 창으로
   function startWithPreset(id) {
@@ -2947,7 +3003,7 @@ ${parts.join('\n')}
       const redraw = async () => { const list = await loadPresets(); drawPresetTree(box, agents, list, redraw); return list }
       if (!$('presets-new').dataset.on) {
         $('presets-new').dataset.on = '1'
-        $('presets-new').addEventListener('click', async () => { if (await editPreset({}, agents, '', '저장', await loadPresets())) redraw() })
+        $('presets-new').addEventListener('click', async () => { if (await editPreset({}, agents, '', '저장')) redraw() })
       }
       const list = await redraw()
       if (!act || this.busy) return
@@ -2955,9 +3011,9 @@ ${parts.join('\n')}
       history.replaceState(null, '', '#presets')
       try {
         const p = list.find((x) => x.id === id)
-        if (act === 'new') { if (await editPreset({}, agents, '', '저장', list)) await redraw() }
-        else if (act === 'sub' && p) { if (await addSubPreset(p, agents, list)) await redraw() }
-        else if (act === 'edit' && p) { if (await editPreset(p, agents, '', '저장', list)) await redraw() }
+        if (act === 'new') { if (await editPreset({}, agents, '', '저장')) await redraw() }
+        else if (act === 'sub' && p) { if (await addHelperAt(p, [], agents, list)) await redraw() }
+        else if (act === 'edit' && p) { if (await editPreset(p, agents, '', '저장')) await redraw() }
         else if (act === 'run' && p) startWithPreset(p.id)
         void h
       } finally { this.busy = false }
@@ -2976,15 +3032,12 @@ ${parts.join('\n')}
     const draw = async () => {
       const list = await loadPresets()
       const o = agentOpts(agents)
-      const nameOf = (id) => list.find((x) => x.id === id)?.name || id
       const row = (p) => h('div', { class: `pset-row ag-${p.agent}` },
         h('div', { class: 'grow' }, h('b', {}, p.name),
-          p.run === 'background' ? h('span', { class: 'tlabel' }, '하위로 불리면 뒤에서') : null,
-          p.workspace ? h('span', { class: 'tlabel' }, 'worktree') : null,
           h('div', { class: 'sub' }, presetLine(p, o)),
           p.desc ? h('div', { class: 'sub' }, `맡는 일: ${p.desc}`) : null,
-          p.subs?.length ? h('div', { class: 'psubs' }, h('span', { class: 'sub' }, '하위'), p.subs.map((id) => h('span', { class: 'pill' }, nameOf(id)))) : null),
-        h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents, '', '저장', list)) draw() } }, '고치기'),
+          p.helpers?.length ? h('div', { class: 'psubs' }, h('span', { class: 'sub' }, '도우미'), p.helpers.map((x) => h('span', { class: 'pill' }, x.name))) : null),
+        h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { if (await editPreset(p, agents, '', '저장')) draw() } }, '고치기'),
         h('button', { class: 'btn quiet sm danger-text', type: 'button', 'aria-label': `${p.name} 지우기`, onclick: async () => {
           if (!(await HF.ask({ title: '프리셋을 지울까요?', body: `"${p.name}" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요.`, ok: '지우기', danger: true }))) return
           try { await HF.api('/api/preset/delete', { id: p.id }); draw() } catch (e) { HF.toast(e.message) }
@@ -2994,10 +3047,10 @@ ${parts.join('\n')}
       void row
       dlg.replaceChildren(h('div', { class: 'ask-form' },
         h('h2', { id: 'preset-title' }, '세션 프리셋'),
-        h('p', { class: 'sub' }, '에이전트·모델·effort·권한을 미리 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요. 하위 프리셋은 그 아래에 들여 써요 (4단계까지).'),
+        h('p', { class: 'sub' }, '에이전트·모델·effort·권한과 도우미 구성을 묶어 두면, 새 세션이나 Job 을 만들 때 골라서 한 번에 채워요. 도우미는 그 아래에 들여 써요 (4단계까지).'),
         tree,
         h('div', { class: 'ask-acts' },
-          h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents, '', '저장', list)) draw() } }, '+ 새 프리셋'),
+          h('button', { class: 'btn ghost', type: 'button', onclick: async () => { if (await editPreset({}, agents, '', '저장')) draw() } }, '+ 새 프리셋'),
           h('button', { class: 'btn', type: 'button', onclick: () => dlg.close() }, '닫기'))))
     }
     await draw()
@@ -3017,7 +3070,7 @@ ${parts.join('\n')}
     let pick = store.get('spreset', '')
     if (!presets.some(ok)) {
       // 프리셋이 없으면 먼저 만들게 한다. 안 만들면(취소) 프리셋이 필요 없는 "터미널만" 으로 창을 연다
-      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요. (터미널만 열려면 취소)', '만들고 계속', presets)
+      const id = await editPreset({}, agents, '쓸 수 있는 프리셋이 아직 없어요. 에이전트·모델·effort·권한을 프리셋으로 먼저 만들면, 그 프리셋으로 새 세션을 시작해요. (터미널만 열려면 취소)', '만들고 계속')
       if (id) {
         presets = await loadPresets()
         pick = id
@@ -3037,9 +3090,37 @@ ${parts.join('\n')}
     const sum = h('small', { class: 'ask-note', id: 'nsp-sum' })
     const editBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => {
       const p = presets.find((x) => x.id === pick)
-      if (p && (await editPreset(p, agents, '', '저장', presets))) await reload()
+      if (p && (await editPreset(p, agents, '', '저장'))) await reload()
     } }, '고치기')
-    const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents, '', '저장', presets); if (id) await reload(id) } }, '+ 새 프리셋')
+    const newBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const id = await editPreset({}, agents, '', '저장'); if (id) await reload(id) } }, '+ 새 프리셋')
+    // 도우미 구성: 고른 프리셋의 도우미 트리를 사본으로 가져와 이 세션만 고친다 (프리셋은 그대로). [구성으로 저장] 으로 새 프리셋에 남길 수 있다
+    let tree = []
+    let treeFor = null
+    const treeBox = h('div', { class: 'nsp-tree', id: 'nsp-tree' })
+    const drawTree = () => {
+      const rows = []
+      const walk = (list, path, depth) => list.forEach((n, i) => {
+        const pth = [...path, i]
+        rows.push(h('div', { class: `ptree-row ag-${n.agent} sub`, style: `--d:${depth}` },
+          h('span', { class: 'ptree-dot', 'aria-hidden': 'true' }),
+          h('div', { class: 'grow' }, h('b', {}, n.name), h('span', { class: 'tlabel' }, relLine(n)), h('div', { class: 'sub' }, presetLine(n, o))),
+          depth < 2 ? h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { const c = await editNode({}, agents, { title: `"${n.name}" 아래에 도우미 더하기`, ok: '더하기', presets }); if (c) { nodeAt({ helpers: tree }, pth).helpers = [...(n.helpers || []), c]; drawTree() } } }, '+ 아래') : null,
+          h('button', { class: 'btn quiet sm', type: 'button', onclick: async () => { const c = await editNode(n, agents, { ok: '저장', presets }); if (c) { nodeAt({ helpers: tree }, path).helpers ? (nodeAt({ helpers: tree }, path).helpers[i] = c) : (tree[i] = c); drawTree() } } }, '고치기'),
+          h('button', { class: 'btn quiet sm danger-text', type: 'button', onclick: () => { const parent = path.length ? nodeAt({ helpers: tree }, path) : { helpers: tree }; parent.helpers.splice(i, 1); if (!path.length) tree = parent.helpers; drawTree() } }, '빼기')))
+        if (depth < 2) walk(n.helpers || [], pth, depth + 1)
+      })
+      walk(tree, [], 0)
+      treeBox.replaceChildren(...rows, h('div', { class: 'ask-row' },
+        h('button', { class: 'btn ghost sm', type: 'button', onclick: async () => { const c = await editNode({}, agents, { title: '도우미 더하기', ok: '더하기', presets }); if (c) { tree.push(c); drawTree() } } }, '+ 도우미'),
+        h('small', { class: 'ask-note' }, tree.length ? `도우미 ${countNodes(tree)}개 — 이 세션이 필요할 때 띄워 일을 맡겨요 (도우미 도구 helper_ask)` : '도우미 없이 시작해요. 시작한 뒤에도 세션 위쪽 [+ 도우미 연결] 로 붙일 수 있어요.')))
+    }
+    const saveTreeBtn = h('button', { class: 'btn ghost sm', type: 'button', title: '고른 프리셋의 설정과 지금 도우미 구성을 새 프리셋으로 남겨요', onclick: async () => {
+      const p = presets.find((x) => x.id === pick)
+      if (!p) return
+      const r = await HF.ask({ title: '구성으로 저장', ok: '저장', body: '고른 프리셋의 일하는 방식과 지금 도우미 구성을 새 프리셋으로 남겨요.', fields: [{ label: '이름', value: `${p.name} 팀`, placeholder: '예: 개발 팀' }] })
+      if (!r) return
+      try { const q = await HF.api('/api/preset/save', { preset: { ...cloneTree(p), id: '', name: r[0], helpers: cloneTree(tree) } }); await reload(q.id); HF.toast('구성을 프리셋으로 남겼어요') } catch (e) { HF.toast(e.message) }
+    } }, '구성으로 저장')
     const folderIn = h('input', { id: 'nsp-folder', value: folders[0] ? tilde(folders[0], home) : '', placeholder: '~/dev/my-project', list: 'nsp-folders', autocomplete: 'off' })
     // 새 작업 공간: 그 저장소의 복사본(git worktree)에서 일하고, 끝나면 원래 폴더에 넣기·브랜치로 남기기·버리기
     const wsIn = h('input', { type: 'checkbox', id: 'nsp-ws', checked: store.get('nspws', '') === '1' || null, onchange: () => store.set('nspws', wsIn.checked ? '1' : '') })
@@ -3071,11 +3152,14 @@ ${parts.join('\n')}
     const err = h('p', { class: 'nsp-err', role: 'alert', hidden: true })
     const startBtn = h('button', { class: 'btn', type: 'submit', title: '⌘+Enter' }, '시작')
     const textField = h('label', { class: 'ask-field', for: 'nsp-text' }, h('span', {}, '첫 마디 (선택)'), textIn)
+    const treeField = h('div', { class: 'ask-field' }, h('span', {}, h('span', {}, '도우미 '), saveTreeBtn), treeBox)
     const drawSum = () => {
       const shell = pick === SHELL
       const p = presets.find((x) => x.id === pick)
-      const subNames = (p?.subs || []).map((id) => presets.find((x) => x.id === id)?.name).filter(Boolean)
-      sum.textContent = shell ? '로그인 셸(zsh)만 열어요. 그 안에서 claude 나 codex 를 치면 그때부터 세션이에요.' : p ? `${presetLine(p, o)}${subNames.length ? ` · 하위 ${subNames.join(', ')} (필요할 때 띄워 일을 맡겨요)` : ''}` : ''
+      sum.textContent = shell ? '로그인 셸(zsh)만 열어요. 그 안에서 claude 나 codex 를 치면 그때부터 세션이에요.' : p ? presetLine(p, o) : ''
+      if (treeFor !== pick) { treeFor = pick; tree = cloneTree(p?.helpers || []); drawTree() }
+      treeField.hidden = shell || !p
+      saveTreeBtn.disabled = !p
       editBtn.disabled = !p
       startBtn.disabled = !shell && (!p || !ok(p))
       textField.hidden = shell
@@ -3114,7 +3198,8 @@ ${parts.join('\n')}
       const perm = p.agent === 'codex' ? { sandbox: p.sandbox || undefined, approval: p.approval || undefined } : p.agent === 'agy' ? { mode: p.mode || undefined } : { mode: p.mode || undefined, tools: p.tools || [], deny: p.deny || [] }
       startBtn.disabled = true
       try {
-        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, workspace: wsIn.checked || undefined, preset: p.id, ...perm })
+        // 도우미는 창에서 짠 트리를 보낸다 (프리셋의 트리를 그대로 두었으면 그 사본, 다 뺐으면 빈 트리)
+        const q = await HF.api('/api/term/start', { agent: p.agent, folder, model: p.model || undefined, effort: p.effort || undefined, text: textIn.value.trim() || undefined, workspace: wsIn.checked || undefined, helpers: tree, ...perm })
         store.set('spreset', p.id)
         dlg.close()
         HF.go(`#session-${q.sid}`)
@@ -3126,6 +3211,7 @@ ${parts.join('\n')}
       h('label', { class: 'ask-field', for: 'nsp-folder' }, h('span', {}, '폴더'), h('div', { class: 'ask-row' }, folderIn, pickFolder),
         h('datalist', { id: 'nsp-folders' }, folders.map((f) => h('option', { value: tilde(f, home) }))), gitLine),
       h('label', { class: 'nsp-ws', for: 'nsp-ws' }, wsIn, h('span', {}, h('b', {}, 'worktree로 작업'), ' — 원래 폴더는 그대로 두고 git worktree 에서 일해요. 끝나면 [바뀐 내용] 에서 원래 폴더에 넣거나 브랜치로 남기거나 버려요. git 저장소만')),
+      treeField,
       textField,
       err,
       h('div', { class: 'ask-acts' }, h('button', { class: 'btn quiet', type: 'button', onclick: () => dlg.close() }, '취소'), startBtn))
@@ -3365,17 +3451,18 @@ ${parts.join('\n')}
         h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
         l.alive
           ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
-          : h('span', { title: l.desc || null }, l.auto ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : '부탁하면 띄움'}${l.workspace ? ' · worktree' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
-        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·프리셋)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
+          : h('span', { title: l.desc || null }, (l.auto || l.spec) ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : `부탁하면 띄움 · ${l.once ? '부탁마다 새로' : '대화 이어 가기'}`}${l.workspace ? ' · worktree' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
+        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·띄울 방식)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }
         } }, '×'))
       const auto = links.filter((l) => l.auto), manual = links.filter((l) => !l.auto)
-      if (auto.length) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel', title: '이 세션을 띄운 프리셋의 하위 프리셋. 필요할 때 세션을 띄워 일을 맡겨요' }, `하위${auto[0].level ? ` (${auto[0].level + 1}단계)` : ''}`), ...auto.map(chip)))
+      if (auto.length) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel', title: '이 세션의 도우미 구성(프리셋이나 새 세션 창에서 짠 것). 필요할 때 세션을 띄워 일을 맡겨요' }, `구성${auto[0].level ? ` (${auto[0].level + 1}단계)` : ''}`), ...auto.map(chip)))
       if (hp.parent) rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '위'), h('a', { href: `#session-${hp.parent.sid}` }, '부탁한 세션 보기'), h('span', { class: 'sub' }, `이 세션은 "${hp.parent.role}" 하위 · ${hp.parent.level}단계`)))
       rows.push(h('div', { class: 'shrow' }, h('span', { class: 'shlabel' }, '도우미'), ...manual.map(chip),
         h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'helper-link', onclick: () => linkHelper(d.sid, d.agent) }, '+ 도우미 연결'),
+        links.length ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'save-structure', title: '이 세션과 붙은 도우미들을 프리셋으로 남겨요', onclick: () => saveStructure(d.sid, d.title) }, '구성 저장') : null,
         hp.can_call === false && links.length ? h('span', { class: 'sherr' }, '이 Codex 세션은 도우미 도구 없이 띄워졌어요. 터미널을 닫았다 다시 열면(앱을 다시 켜면) 부탁할 수 있어요') : null))
     }
     for (const a of asks) {
@@ -3658,37 +3745,61 @@ ${parts.join('\n')}
     navigator.clipboard?.writeText(text).then(() => { const t = btn.textContent; btn.textContent = '복사했어요'; setTimeout(() => { btn.textContent = t }, 1200) }).catch(() => HF.toast(text))
   }
 
-  // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)이나 꺼져 있을 때 띄울 프리셋을 역할 이름과 함께.
-  // 연결(l)을 주면 그 설정을 고친다 (✎)
+  // [+ 도우미 연결]: 열린 앱 터미널 세션(Claude Code·Codex)을 고르거나, 꺼져 있을 때 띄울 방식(직접 정하기·프리셋에서 가져오기)을 역할 이름과 함께.
+  // 띄울 방식은 연결에 직접 담긴다 (프리셋을 고쳐도 이 연결은 그대로). 연결(l)을 주면 그 설정을 고친다 (✎)
   async function linkHelper(owner, ownerAgent, l = null) {
     const AG = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
     const me = AG[ownerAgent] || 'Claude Code'
     const presets = await loadPresets()
+    const agents = await loadAgents()
     const open = sst.list.filter((x) => x.live && x.term && x.sid !== owner && x.agent !== 'shell')
     // 다른 에이전트를 먼저 (Claude → Codex, Codex → Claude 가 흔한 짝)
     const other = (x) => ((x.agent || 'claude') === (ownerAgent || 'claude') ? 1 : 0)
     open.sort((a, b) => other(a) - other(b))
     presets.sort((a, b) => other(a) - other(b))
-    // 고칠 때: 지금 도우미 세션이 꺼져 있어도 고르기에 남겨 둔다 (그대로 두면 다음 부탁 때 프리셋으로 다시 띄움)
+    // 고칠 때: 지금 도우미 세션이 꺼져 있어도 고르기에 남겨 둔다 (그대로 두면 다음 부탁 때 담아 둔 방식으로 다시 띄움)
     const gone = l?.sid && !open.some((x) => x.sid === l.sid) ? [{ value: l.sid, label: `${short(l.title || l.sid.slice(0, 8), 40)} · 지금 꺼져 있음` }] : []
+    const spec = l?.spec || null
+    const ways = [
+      { value: '', label: '띄우지 않음 (고른 세션만 씀)' },
+      ...(spec ? [{ value: 'keep', label: `지금 방식 그대로 — ${presetLine(spec, agentOpts(agents))} · ${relLine(spec)}` }] : []),
+      { value: 'new', label: spec ? '지금 방식을 고치기…' : '직접 정하기… (에이전트·모델·권한·관계)' },
+      ...presets.map((p) => ({ value: `p:${p.id}`, label: `프리셋 "${p.name}" 에서 가져와 정하기… · ${AG[p.agent] || p.agent}${p.helpers?.length ? ` · 도우미 ${countNodes(p.helpers)}` : ''}` })),
+    ]
     const r = await HF.ask({
-      title: l ? `"${l.role}" 도우미 설정 고치기` : '도우미 연결', wide: true, ok: l ? '저장' : '연결',
-      body: l ? `역할 이름, 도우미 세션, 꺼져 있을 때 띄울 프리셋을 바꿔요. 지금 도는 부탁은 그대로 이어지고, 바꾼 설정은 다음 부탁부터 써요.` : `이 세션(${me})이 일을 맡길 다른 세션을 연결해요. ${me} 는 역할에 맞는 일(예: 그림, 코드 리뷰)을 그 세션에 부탁하고, 앱이 그 터미널에 입력한 뒤 답(Codex 가 그림을 만들면 그 파일 경로도)을 돌려줘요. 부탁은 이 세션 위쪽에 카드로 보여요.`,
+      title: l ? `"${l.role}" 도우미 설정 고치기` : '도우미 연결', wide: true, ok: l ? '다음' : '다음',
+      body: l ? `역할 이름, 도우미 세션, 꺼져 있을 때 띄울 방식을 바꿔요. 지금 도는 부탁은 그대로 이어지고, 바꾼 설정은 다음 부탁부터 써요.` : `이 세션(${me})이 일을 맡길 도우미를 붙여요. 열린 세션을 고르거나, 부탁할 때 띄울 방식을 정해요. ${me} 는 역할에 맞는 일을 그 도우미에게 부탁하고, 앱이 답(Codex 가 그림을 만들면 그 파일 경로도)을 돌려줘요.`,
       fields: [
         { label: `역할 이름 (${me} 에게 보여요)`, value: l?.role || '', placeholder: ownerAgent === 'codex' ? '예: 코드 리뷰' : '예: 그림 그리기' },
-        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 프리셋으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 프리셋으로 띄움)' }, ...gone, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: l ? l.sid || '' : open[0]?.sid || '' },
-        { label: '꺼져 있을 때 띄울 프리셋', options: [{ value: '', label: presets.length ? '띄우지 않음' : '띄우지 않음 (프리셋은 [프리셋] 에서 만들어요)' }, ...presets.map((p) => ({ value: p.id, label: `${p.name} · ${AG[p.agent] || p.agent}` }))], value: l ? l.preset || '' : presets[0]?.id || '',
-          note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 프리셋으로 이 세션의 폴더에 띄워요.' },
+        { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 아래 방식으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 아래 방식으로 띄움)' }, ...gone, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: l ? l.sid || '' : open[0]?.sid || '' },
+        { label: '꺼져 있을 때 띄울 방식', options: ways, value: spec ? 'keep' : l?.preset ? `p:${l.preset}` : open.length ? '' : 'new',
+          note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 방식으로 이 세션의 폴더에 띄워요. "정하기…" 를 고르면 다음 창에서 에이전트·모델·권한과 보이게/뒤에서, 대화 이어 가기/부탁마다 새로를 정해요.' },
       ],
     })
     if (!r) return false
-    const [role, sid, preset] = r
+    const [role, sid, way] = r
+    let next = spec, preset = null
+    if (way === '') next = null
+    else if (way === 'new' || way.startsWith('p:')) {
+      const from = way.startsWith('p:') ? presets.find((p) => p.id === way.slice(2)) : null
+      const base = from ? { ...cloneTree(from), name: role } : { ...(spec || {}), name: role }
+      next = await editNode(base, agents, { title: `"${role || '도우미'}" 띄울 방식`, ok: l ? '저장' : '연결', presets })
+      if (!next) return false
+      preset = from?.id || null
+    }
     try {
-      await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset: preset || null })
+      await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset, spec: next })
       HF.toast(l ? '도우미 설정을 고쳤어요' : '도우미를 연결했어요')
       sst.refresh()
       return true
     } catch (e) { HF.toast(e.message); return false }
+  }
+
+  // [구성 저장]: 이 세션과 붙은 도우미들(그 아래 도우미까지)을 프리셋으로 남긴다
+  async function saveStructure(sid, title) {
+    const r = await HF.ask({ title: '구성 저장', ok: '저장', body: '이 세션의 일하는 방식과 지금 붙은 도우미들(도우미 세션에 붙은 도우미까지)을 프리셋으로 남겨요. 다음에 [새 세션] 에서 이 프리셋을 고르면 같은 구조로 시작해요.', fields: [{ label: '이름', value: title ? `${short(title, 30)} 구성` : '', placeholder: '예: 개발 팀' }] })
+    if (!r) return
+    try { await HF.api('/api/preset/from-session', { sid, name: r[0] }); HF.toast('구성을 프리셋으로 남겼어요 (프리셋 화면에서 볼 수 있어요)') } catch (e) { HF.toast(e.message) }
   }
 
 
