@@ -1,5 +1,5 @@
 // Workflows (네이티브 목록): 웹 #flows · #jobs 와 같은 정보 — 워크플로우 / Job 두 칸, 저장한 것(예약·마지막 실행·이어짐)과 최근 실행.
-// 실행·지우기·예약 켜고 끄기는 여기서, 그래프 편집기(#flowedit)·자세히(#wf- · #job-)·실행 보기(#flow-N · #run-N)·Job 편집(#jobedit)은 웹 탭으로 연다.
+// 실행·지우기·예약 켜고 끄기는 여기서, 그래프 편집기(#flowedit)는 웹 탭, 자세히(#wf- · #job-)·실행 보기(#flow-N · #run-N)·Job 편집(#jobedit)은 네이티브 탭으로 연다.
 import AppKit
 import SwiftUI
 

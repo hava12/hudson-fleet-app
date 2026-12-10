@@ -1288,6 +1288,7 @@ struct TabGroup: View {
             else if let n = num("#assign-") { AssignView(id: n, device: dev) }
             else if h.hasPrefix("#wf-") { FlowInfoView(id: rest("#wf-"), device: dev) }
             else if h.hasPrefix("#job-") { JobView(id: rest("#job-"), device: dev) }
+            else if h == "#jobedit" || h.hasPrefix("#jobedit-") { JobEditView(id: h == "#jobedit" ? nil : rest("#jobedit-"), device: dev, tabId: t.id) }
             else { WebPane(link: wb.webLink(t, hash: h, device: dev)) }
         case .web(let h):
             // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
@@ -1315,6 +1316,9 @@ struct TabGroup: View {
                 FlowInfoView(id: String(h.dropFirst(4)).removingPercentEncoding ?? String(h.dropFirst(4)))
             } else if h.hasPrefix("#job-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 JobView(id: String(h.dropFirst(5)).removingPercentEncoding ?? String(h.dropFirst(5)))
+            } else if h == "#jobedit" || h.hasPrefix("#jobedit-"), ProcessInfo.processInfo.environment["HF_WEB_JOBEDIT"] == nil {
+                // Job 편집도 네이티브 (비교용 HF_WEB_JOBEDIT=1 이면 웹)
+                JobEditView(id: h == "#jobedit" ? nil : String(h.dropFirst(9)).removingPercentEncoding ?? String(h.dropFirst(9)), tabId: t.id)
             } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
                 // 프리셋도 네이티브 (주소의 동작 #presets-new·sub·edit·run 도)
                 PresetsView(hash: h)
