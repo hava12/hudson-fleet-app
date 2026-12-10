@@ -1817,11 +1817,53 @@ fn peer_path_ok(path: &str) -> bool {
 /// 다른 Mac 의 세션·터미널을 끝내는 요청 (원격에서는 막는다: 그 Mac 에서 하던 일을 실수로 끝내지 않게, 그 Mac 에서만)
 /// 앱 세션 닫기 · 앱 터미널 닫기 · 밖의 터미널 세션 닫기 · 앱 터미널을 그 Mac 의 밖의 터미널로 옮기기(앱 터미널이 닫힘)
 pub fn peer_closes(path: &str) -> bool {
-    let p = path.split('?').next().unwrap_or(path);
-    ["/api/host/stop", "/api/term/close", "/api/stop", "/api/session/to-terminal"].contains(&p)
+    let p = norm_path(path);
+    ["/api/host/stop", "/api/term/close", "/api/stop", "/api/session/to-terminal"].contains(&p.as_str())
 }
 
 pub const PEER_NO_CLOSE: &str = "다른 Mac 의 세션과 터미널은 원격에서 닫을 수 없어요 (그 Mac 에서 닫아 주세요)";
+
+/// 원격용 값(연결 코드로 붙은 다른 기기·휴대폰 주소)으로는 못 하는 것 — 이 Mac 에서만:
+/// 이 Mac 의 다른 컴퓨터 연결 (보기도: 연결한 기기·중계 설정·길이 보인다) · 이 Mac 을 거쳐 이 Mac 이 연결한 다른 Mac 으로 가기 ·
+/// 업데이트 · 설정 · Claude Code 훅·MCP 설치 바꾸기 · GitHub 로그인·로그아웃 · 이 Mac 화면에 폴더 고르는 창 띄우기.
+/// (원격 기기가 버튼 몇 번으로 새 연결 코드·SSH 키를 만들어 계속 들어오거나, 공유기 포트를 열거나, 다른 기기를 끊거나 거두지 못하게)
+pub fn host_only(post: bool, path: &str) -> bool {
+    let p = norm_path(path);
+    if p == "/api/remote" || p.starts_with("/api/remote/") || p.starts_with("/api/peer/") {
+        return true;
+    }
+    post && (["/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/github/login", "/api/github/logout", "/api/pick-folder"].contains(&p.as_str())
+        || p.starts_with("/api/github/login/"))
+}
+
+pub const HOST_ONLY: &str = "이 Mac 의 다른 컴퓨터 연결·업데이트·설정은 이 Mac 에서만 바꿀 수 있어요 (원격으로 붙은 기기에서는 못 해요)";
+
+/// 길 비교용: ? 뒤를 빼고, %XX 를 풀고, // 를 하나로, 끝의 / 를 뺀다 (모양만 바꿔 막힘을 피하지 못하게)
+fn norm_path(path: &str) -> String {
+    let raw = path.split('?').next().unwrap_or(path);
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    let mut s = String::from_utf8_lossy(&out).to_string();
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    if s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
 
 /// 터널 끝 앱에 GET (HTTP/1.0 이라 내용은 끝까지 읽으면 됨). → (상태, 내용 종류, 내용)
 fn http_get(port: u16, path: &str, key: &str) -> Result<(u16, String, Vec<u8>), String> {
@@ -1975,6 +2017,27 @@ fn relay_e2e_error(err: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn visitors_cannot_touch_host_only_paths() {
+        // 보기도 막힘: 다른 컴퓨터 연결 · 다른 Mac 으로 건너가기 (GET·POST 모두)
+        for p in ["/api/remote", "/api/remote/op", "/api/remote/routes", "/api/peer/p1/status", "/api/peer/p1/term/ws?id=t", "/api/remote?x=1"] {
+            assert!(host_only(false, p) && host_only(true, p), "{p}");
+        }
+        // 바꾸기만 막힘: 업데이트 · 설정 · 훅·MCP · GitHub 로그인 · 폴더 고르기
+        for p in ["/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/github/login", "/api/github/login/cancel", "/api/github/logout", "/api/pick-folder"] {
+            assert!(host_only(true, p) && !host_only(false, p), "{p}");
+        }
+        // 모양만 바꾼 길도 막힘 (%XX · // · 끝의 /)
+        for p in ["/api/%72emote/op", "/api//remote/op", "/api/remote/op/", "/api/peer%2Fp1/status", "/api/%75pdate"] {
+            assert!(host_only(true, p), "{p}");
+        }
+        // 세션 보기·입력·Tasks·터미널은 그대로
+        for p in ["/api/sessions", "/api/session/say", "/api/term/start", "/api/term/ws", "/api/task", "/api/host/answer", "/api/github", "/api/remotes", "/api/status"] {
+            assert!(!host_only(true, p) && !host_only(false, p), "{p}");
+        }
+        assert!(peer_closes("/api/%74erm/close") && peer_closes("/api/stop/"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("hfremote-{}-{name}", std::process::id()));

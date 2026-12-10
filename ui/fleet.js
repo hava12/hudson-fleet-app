@@ -5307,7 +5307,12 @@ ${parts.join('\n')}
   let remoteView = null
   let remoteBusy = null
   const remoteOp = (args) => HF.api('/api/remote/op', args, { timeout: 60000 })
-  async function loadRemote() { try { remoteView = await HF.api('/api/remote') } catch { /* 그대로 */ } return remoteView }
+  // 원격 기기(연결 코드로 붙은 다른 기기·휴대폰 주소)로 이 화면을 열면 서버가 막는다 (403: 이 Mac 에서만) → 그 까닭을 카드에 보인다
+  let remoteDenied = null
+  async function loadRemote() {
+    try { remoteView = await HF.api('/api/remote'); remoteDenied = null } catch (e) { if (/이 Mac 에서만/.test(e.message)) { remoteView = null; remoteDenied = e.message } }
+    return remoteView
+  }
   async function copyText(text) { try { await navigator.clipboard.writeText(text); HF.toast('복사했어요') } catch { HF.toast('복사하지 못했어요. 글을 골라 복사해 주세요') } }
   const VIA = { relay: '중계 서버', url: '휴대폰용 주소', gate: '같은 망' }
   const ROUTE = { lan: '집 안으로', wan: '바깥으로' }
@@ -5627,7 +5632,12 @@ ${parts.join('\n')}
     const box = document.getElementById('settings-remote')
     if (!box) return
     const v = await loadRemote()
-    if (!v) return
+    if (!v) {
+      if (remoteDenied && HF.changed('settings-remote', remoteDenied)) {
+        HF.fill(box, h('div', { class: 'dhead' }, h('h2', { id: 'settings-remote-title' }, '다른 컴퓨터')), h('p', { class: 'mcp-text' }, remoteDenied))
+      }
+      return
+    }
     const sig = JSON.stringify([{ ...v, now: Math.floor(v.now / 60) }, remoteBusy])
     if (!force && (HF.handsOn(box) || !HF.changed('settings-remote', sig)) && box.childElementCount) return
     HF.changed('settings-remote', sig)
