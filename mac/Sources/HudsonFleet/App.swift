@@ -167,6 +167,30 @@ struct Root: View {
                 }
             }
         }
+        // HF_DRAG="x1,y1>x2,y2;…": 창 왼쪽 위 기준으로 누른 채 끌어 놓는다 (그래프 편집기의 상자 옮기기·점 잇기 시험). 끌기마다 2초 간격, 클릭 뒤에
+        if let drags = env["HF_DRAG"] {
+            let wait = (Double(env["HF_CLICK_WAIT"] ?? "") ?? 5) + Double((env["HF_CLICK"] ?? "").split(separator: ";").count) * 1.5
+            for (i, d) in drags.split(separator: ";").enumerated() {
+                let pts = d.split(separator: ">").map { $0.split(separator: ",").compactMap { Double($0) } }
+                guard pts.count == 2, pts[0].count == 2, pts[1].count == 2 else { continue }
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait + Double(i) * 2) {
+                    guard let w = NSApp.windows.first(where: { $0.isVisible }) else { return }
+                    let at = { (x: Double, y: Double) in NSPoint(x: x, y: w.frame.height - y) }
+                    func post(_ t: NSEvent.EventType, _ p: NSPoint, _ delay: Double) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            if let e = NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: t == .leftMouseUp ? 0 : 1) { NSApp.postEvent(e, atStart: false) }
+                        }
+                    }
+                    let (a, b) = ((pts[0][0], pts[0][1]), (pts[1][0], pts[1][1]))
+                    post(.leftMouseDown, at(a.0, a.1), 0)
+                    for k in 1...12 {
+                        let f = Double(k) / 12
+                        post(.leftMouseDragged, at(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f), 0.05 + Double(k) * 0.03)
+                    }
+                    post(.leftMouseUp, at(b.0, b.1), 0.5)
+                }
+            }
+        }
         // HF_WEBJS="js;;js": 지금 웹 탭에서 차례로 실행 (1.5초 간격)
         if let steps = env["HF_WEBJS"] {
             let wait = Double(env["HF_CLICK_WAIT"] ?? "") ?? 5

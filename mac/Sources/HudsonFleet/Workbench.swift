@@ -54,6 +54,7 @@ func webKey(_ hash0: String) -> (id: String, title: String, icon: String) {
     if hash == "#para" { return ("web:para", "Projects", "folder") }
     if let id = m("^#run-\\d+$") { return ("web:\(id)", "실행 \(id.dropFirst(5))", "play.rectangle") }
     if hash.hasPrefix("#jobedit") { return ("web:\(hash)", hash == "#jobedit" ? "새 Job" : "Job 고치기", "play.rectangle") }
+    if hash.hasPrefix("#flowedit") { return ("web:\(hash)", hash == "#flowedit" ? "새 워크플로우" : "워크플로우 고치기", "point.3.connected.trianglepath.dotted") }
     if hash == "#jobs" || hash.hasPrefix("#job-") { return ("web:\(hash)", hash == "#jobs" ? "Job" : "Job · \(hash.dropFirst(5))", "play.rectangle") }
     if hash == "#flows" || hash.hasPrefix("#wf-") || hash.hasPrefix("#flow") { return ("web:\(hash)", hash == "#flows" ? "Workflows" : "워크플로우", "point.3.connected.trianglepath.dotted") }
     if hash == "#settings" { return ("web:settings", "설정", "gearshape") }
@@ -411,8 +412,15 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if let r = hash.range(of: "[0-9a-f-]{36}$", options: .regularExpression), hash.hasPrefix("#session") { openSession(String(hash[r])) } else { openWeb(hash) }
     }
 
+    /// 탭을 닫기 전에 물을 것 (그래프 편집기처럼 저장하지 않은 고친 내용이 있는 탭). false 면 닫지 않는다
+    var closeGuards: [String: () -> Bool] = [:]
+    /// 닫기 확인을 건 쪽 (탭을 다른 칸으로 옮기면 새 화면이 먼저 걸고 옛 화면이 나중에 사라질 수 있어, 건 쪽만 풀게)
+    var closeGuardOwner: [String: ObjectIdentifier] = [:]
+
     func close(_ id: String) {
         guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if let g = closeGuards[id], !g() { return }
+        closeGuards[id] = nil; closeGuardOwner[id] = nil
         let t = tabs.remove(at: i)
         if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil; heads[sid] = nil }
         webs[t.id] = nil
@@ -1289,6 +1297,7 @@ struct TabGroup: View {
             else if h.hasPrefix("#wf-") { FlowInfoView(id: rest("#wf-"), device: dev) }
             else if h.hasPrefix("#job-") { JobView(id: rest("#job-"), device: dev) }
             else if h == "#jobedit" || h.hasPrefix("#jobedit-") { JobEditView(id: h == "#jobedit" ? nil : rest("#jobedit-"), device: dev, tabId: t.id) }
+            else if h == "#flowedit" || h.hasPrefix("#flowedit-") { FlowEditView(fid: h == "#flowedit" ? nil : rest("#flowedit-"), device: dev, tabId: t.id) }
             else { WebPane(link: wb.webLink(t, hash: h, device: dev)) }
         case .web(let h):
             // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
@@ -1310,12 +1319,15 @@ struct TabGroup: View {
                 // 맡긴 일 하나도 네이티브 (자기 탭으로)
                 AssignView(id: n)
             } else if let r = h.range(of: "^#flow-\\d+$", options: .regularExpression), let n = Int(h[r].dropFirst(6)), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
-                // 워크플로우 실행·자세히도 네이티브 (그래프 편집기 #flowedit 은 웹)
+                // 워크플로우 실행·자세히도 네이티브
                 FlowRunView(id: n)
             } else if h.hasPrefix("#wf-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 FlowInfoView(id: String(h.dropFirst(4)).removingPercentEncoding ?? String(h.dropFirst(4)))
             } else if h.hasPrefix("#job-"), ProcessInfo.processInfo.environment["HF_WEB_RUN"] == nil {
                 JobView(id: String(h.dropFirst(5)).removingPercentEncoding ?? String(h.dropFirst(5)))
+            } else if h == "#flowedit" || h.hasPrefix("#flowedit-"), ProcessInfo.processInfo.environment["HF_WEB_FLOWEDIT"] == nil {
+                // 그래프 편집기도 네이티브 (비교용 HF_WEB_FLOWEDIT=1 이면 웹)
+                FlowEditView(fid: h == "#flowedit" ? nil : String(h.dropFirst(10)).removingPercentEncoding ?? String(h.dropFirst(10)), tabId: t.id)
             } else if h == "#jobedit" || h.hasPrefix("#jobedit-"), ProcessInfo.processInfo.environment["HF_WEB_JOBEDIT"] == nil {
                 // Job 편집도 네이티브 (비교용 HF_WEB_JOBEDIT=1 이면 웹)
                 JobEditView(id: h == "#jobedit" ? nil : String(h.dropFirst(9)).removingPercentEncoding ?? String(h.dropFirst(9)), tabId: t.id)

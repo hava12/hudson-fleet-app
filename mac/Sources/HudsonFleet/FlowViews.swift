@@ -469,7 +469,7 @@ struct FlowInfoView: View {
                 .buttonStyle(.plain)
             } else { Text("아직 안 돌림").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             Spacer()
-            Button("고치기") { wb.openWeb(tagDevice("#flowedit-\(id)", device)) }.help("그래프 편집기(웹 탭)에서 고쳐요")
+            Button("고치기") { wb.openWeb(tagDevice("#flowedit-\(id)", device)) }.help("그래프 편집기에서 고쳐요")
             Button("지우기") { Task { await remove(name, d.list("downstream")) } }
             Button(running ? "도는 중" : "실행") { Task { await run() } }.buttonStyle(.borderedProminent).disabled(running)
         }
