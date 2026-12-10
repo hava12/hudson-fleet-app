@@ -30,6 +30,9 @@ import WebKit
     @Published var asks = 0
     @Published var acts: [String] = []
     private var toastClear: DispatchWorkItem?
+    /// 열고 잠시 뒤에 도우미 연결 수가 늘면 (사람이 이 세션에 도우미를 붙임) — 도우미 알림을 켤지 묻는 데 쓴다
+    var onLinksGrew: (() -> Void)?
+    private var firstLinks: Date?
 
     /// 대화 터미널(?feed): 웹이 만든 대화 글(ANSI)과 그 열 수 · 알림 글
     var onScreen: ((String, Int) -> Void)?
@@ -72,7 +75,13 @@ import WebKit
         if let h = v["height"] as? Double { height = CGFloat(h) }
         if let n = v["files"] as? Int, n != files { files = n }
         if let n = v["unseen"] as? Int, n != unseen { unseen = n }
-        if let n = v["links"] as? Int, n != links { links = n }
+        if let n = v["links"] as? Int {
+            // 연 뒤 6초 동안은 늘어도 세지 않는다: 머리줄이 처음엔 0 이었다가 도우미 줄을 불러오면 있는 도우미 수로 바뀐다
+            let now = Date()
+            if firstLinks == nil { firstLinks = now }
+            if let f = firstLinks, now.timeIntervalSince(f) > 6, n > links { onLinksGrew?() }
+            if n != links { links = n }
+        }
         if let n = v["asks"] as? Int, n != asks { asks = n }
         if let a = v["acts"] as? [String], a != acts { acts = a }
         if let c = v["cover"] as? Bool { cover = c }

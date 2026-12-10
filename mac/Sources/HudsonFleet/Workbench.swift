@@ -612,6 +612,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let w = WebLink(hash: "#session-\(sid)", theme: theme, head: true, device: dev)
         w.onOpen = { [weak self] to in self?.open(tagDevice(to, dev)) }
         w.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
+        // 이 Mac 의 Claude Code 세션에 도우미를 붙이면: [도우미 알림] 훅이 꺼져 있을 때 켤지 한 번 묻는다
+        w.onLinksGrew = { [weak self, weak w] in
+            // (시험 HF_HOOK_NUDGE 때는 에이전트를 가리지 않는다 — 시험 기록에는 Claude 세션이 없어서)
+            guard dev == nil, ProcessInfo.processInfo.environment["HF_HOOK_NUDGE"] != nil || (self?.store?.session(sid)?.agent ?? "claude") == "claude" else { return }
+            Task { await HookNudge.maybeAsk(w) }
+        }
         heads[sid] = w
         return w
     }

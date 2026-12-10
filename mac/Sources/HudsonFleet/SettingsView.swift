@@ -669,3 +669,40 @@ extension Color {
     /// "#rrggbb" → 색 (터미널 테마 미리보기)
     static func hex(_ s: String) -> Color { Color(nsColor: NSColor(hex: UInt32(s.dropFirst(), radix: 16) ?? 0)) }
 }
+
+/// 도우미를 붙였는데 [도우미 알림] 훅이 꺼져 있으면 켤지 묻는다. 앱을 켤 때마다 한 번까지, "다시 묻지 않기" 를 고르면 다시 안 묻는다.
+/// (훅은 Claude Code 사용자 설정을 고치므로 묻지 않고 켜지 않는다. 꺼져 있어도 Claude 가 일을 시작할 때 task_start 답으로 도우미를 알린다)
+/// 시험: HF_HOOK_NUDGE=on|skip 이면 창을 띄우지 않고 그 답을 고른 것처럼
+@MainActor enum HookNudge {
+    static var askedThisRun = false
+    static let offKey = "hf.hookNudgeOff"
+
+    static func maybeAsk(_ head: WebLink?) async {
+        guard !askedThisRun, (pref(offKey) as? Bool) != true else { return }
+        guard let h = try? await Server.shared.get("/api/hook", as: HookView.self), h.state == "off" else { return }
+        askedThisRun = true
+        let on: Bool
+        if let t = ProcessInfo.processInfo.environment["HF_HOOK_NUDGE"] {
+            on = t == "on"
+        } else {
+            let file = h.file?.replacingOccurrences(of: NSHomeDirectory(), with: "~") ?? "~/.claude/settings.json"
+            let a = NSAlert()
+            a.messageText = "도우미 알림을 켤까요?"
+            a.informativeText = "방금 세션에 도우미를 붙였어요. 도우미 알림을 켜면 사람이 말을 보낼 때마다 그 세션에 연결된 도우미를 Claude 에게 알려서, \"도우미를 불러\" 라고 하지 않아도 역할에 맞는 일을 도우미에게 맡겨요. 꺼 둬도 Claude 가 일을 시작할 때는 알려요.\n\n켜면 Claude Code 사용자 설정(\(file))의 hooks.UserPromptSubmit 에 한 줄을 더해요. 다른 설정은 그대로 두고, 바꾸기 전 설정은 앱 기록 폴더에 복사해 둬요. 설정 → 도우미 알림에서 언제든 끌 수 있어요."
+            a.addButton(withTitle: "켜기")
+            a.addButton(withTitle: "그냥 두기")
+            a.showsSuppressionButton = true
+            a.suppressionButton?.title = "다시 묻지 않기"
+            let r = a.runModal()
+            if a.suppressionButton?.state == .on { prefs.set(true, forKey: offKey) }
+            on = r == .alertFirstButtonReturn
+        }
+        guard on else { return }
+        do {
+            try await Server.shared.post("/api/hook", ["action": "on"])
+            head?.flash("도우미 알림을 켰어요. 열려 있는 세션도 다음 말부터 연결된 도우미를 알아요.")
+        } catch {
+            head?.flash("도우미 알림을 켜지 못했어요: \(error.localizedDescription) — 설정 → 도우미 알림에서 다시 해 봐요")
+        }
+    }
+}
