@@ -1770,14 +1770,31 @@ struct StatusBar: View {
                 Text(store.serverOn ? "서버 켜짐" : "서버 꺼짐")
                 if !store.version.isEmpty { Text("v\(store.version)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(white: 0.65)) }
             }
-            Text(usageText).help(usageHelp)
+            // 남은 주간 사용량 (에이전트마다 "이번 주" 한도에서 남은 %, 20% 아래면 주황·5% 아래면 빨강). 올리면 5시간 한도·초기화 때까지
+            let left = weekLeft
+            if !left.isEmpty {
+                HStack(spacing: 6) {
+                    Text("주간 남음").foregroundStyle(Color(white: 0.6))
+                    ForEach(left, id: \.0) { name, pct in
+                        Text("\(name) \(pct)%").foregroundStyle(pct <= 5 ? Color(red: 1, green: 0.45, blue: 0.45) : pct < 20 ? Color(red: 1, green: 0.7, blue: 0.4) : Color(white: 0.79))
+                    }
+                }
+                .help(usageHelp)
+            }
             Spacer()
             let subs = store.sessions.filter { $0.isLive && ($0.helper_of?.auto ?? false) }.count
             if subs > 0 { Text("하위 세션 \(subs)") }
-            if !store.waiting.isEmpty || !store.waitOthers.isEmpty {
-                Button { wb.showPanel = true; wb.save() } label: { HStack(spacing: 5) { Circle().fill(Color.hfOrange).frame(width: 7, height: 7); Text("기다리는 일 \(store.waiting.count + store.waitOthers.count)") } }
-                    .buttonStyle(.plain).foregroundStyle(Color(red: 1, green: 0.7, blue: 0.54))
+            // 나를 기다리는 일: 늘 보이고, 누르면 아래 패널을 펴고 접는다 (있으면 주황 점·글자)
+            let waitN = store.waiting.count + store.waitOthers.count
+            Button { wb.showPanel = waitN > 0 ? true : !wb.showPanel; wb.save() } label: {
+                HStack(spacing: 5) {
+                    Circle().fill(waitN > 0 ? Color.hfOrange : Color(white: 0.4)).frame(width: 7, height: 7)
+                    Text("기다리는 일 \(waitN)")
+                }
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(waitN > 0 ? Color(red: 1, green: 0.7, blue: 0.54) : Color(white: 0.65))
+            .help(wb.showPanel ? "아래 패널의 나를 기다리는 일 (⌃` 로 접기)" : "누르면 아래 패널에 나를 기다리는 일이 펴져요 (⌃`)")
             Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 어둡게 → 밝게 → 시스템")
         }
         .font(.system(size: 12))
@@ -1787,17 +1804,19 @@ struct StatusBar: View {
         .background(Color(red: 0.08, green: 0.08, blue: 0.09))
     }
 
-    func week(_ a: AgentUsage?) -> Int? {
+    /// 그 에이전트의 이번 주 한도 (Antigravity 는 "이번 주 · Gemini Models" 처럼 모델 묶음이 붙는다 — 첫 것)
+    func week(_ a: AgentUsage?) -> Limit? {
         let l = a?.limits ?? []
-        return (l.first { $0.label == "이번 주" } ?? l.first).map { Int($0.used.rounded()) }
+        return l.first { $0.label == "이번 주" } ?? l.first { $0.label.hasPrefix("이번 주") }
     }
-    var usageText: String {
-        guard let u = store.usage else { return "" }
-        return [("Claude", week(u.claude)), ("Codex", week(u.codex)), ("Antigravity", week(u.antigravity))].compactMap { n, v in v.map { "\(n) \($0)%" } }.joined(separator: " · ")
+    /// [(에이전트, 남은 %)]
+    var weekLeft: [(String, Int)] {
+        guard let u = store.usage else { return [] }
+        return [("Claude", week(u.claude)), ("Codex", week(u.codex)), ("Antigravity", week(u.antigravity))].compactMap { n, l in l.map { (n, max(0, 100 - Int($0.used.rounded()))) } }
     }
     var usageHelp: String {
         guard let u = store.usage else { return "" }
-        func lines(_ name: String, _ a: AgentUsage?) -> [String] { (a?.limits ?? []).map { "\(name) \($0.label): \(Int($0.used))% 씀\($0.resets.map { " · \($0) 초기화" } ?? "")" } }
+        func lines(_ name: String, _ a: AgentUsage?) -> [String] { (a?.limits ?? []).map { "\(name) \($0.label): \(max(0, 100 - Int($0.used.rounded())))% 남음 (\(Int($0.used.rounded()))% 씀)\($0.resets.map { " · \($0) 초기화" } ?? "")" } }
         return (lines("Claude", u.claude) + lines("Codex", u.codex) + lines("Antigravity", u.antigravity)).joined(separator: "\n")
     }
 }
