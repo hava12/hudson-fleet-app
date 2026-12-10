@@ -2040,7 +2040,7 @@ async fn helper_request(State(st): S, axum::extract::Query(q): axum::extract::Qu
     let end = std::time::Instant::now() + std::time::Duration::from_secs(q.wait.unwrap_or(0).min(600));
     loop {
         match st.helpers.get(q.id).filter(|a| q.sid.as_deref().is_none_or(|s| s.is_empty() || a.owner == s)) {
-            None => return err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (앱을 다시 켜면 부탁은 사라져요)"),
+            None => return err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (끝난 지 하루 지난 부탁은 지워져요)"),
             Some(a) if !a.active() || std::time::Instant::now() >= end => return Json(json!(a)).into_response(),
             _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
         }
@@ -2078,7 +2078,7 @@ async fn lend_ask(State(st): S, Json(b): Json<lend::LendAsk>) -> Response {
 async fn lend_status(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperAskId>) -> Response {
     match blocking(move || lend::status(&st, q.id)).await {
         Some(v) => Json(v).into_response(),
-        None => err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (앱을 다시 켜면 부탁은 사라져요)"),
+        None => err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (끝난 지 하루 지난 부탁은 지워져요)"),
     }
 }
 

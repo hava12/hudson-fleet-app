@@ -417,7 +417,19 @@ fn helper_list_text(v: &Value) -> String {
 
 /// 부탁이 끝날 때까지 (길어야 wait 초) 기다렸다가 답을 글로 → (글, 오류인지)
 fn helper_wait(port: u16, sid: &str, id: u64, wait: u64) -> Result<(String, bool), String> {
-    let a = app_http(port, "GET", &format!("/api/helper/request?id={id}&wait={wait}&sid={sid}"), None, wait + 30)?;
+    // 앱이 다시 켜지는 동안(업데이트 등) 끊기면 잠시 기다렸다 남은 시간만큼 이어서 묻는다 (부탁은 앱이 적어 두어 다시 켜져도 이어진다)
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+    let give_up = end + std::time::Duration::from_secs(APP_BACK_SECS);
+    let a = loop {
+        let left = end.saturating_duration_since(std::time::Instant::now()).as_secs().max(1);
+        match app_try(port, "GET", &format!("/api/helper/request?id={id}&wait={left}&sid={sid}"), None, left + 30) {
+            Ok(v) => break v,
+            Err(Fail::Said(e)) if !e.starts_with("앱의 답을") => return Err(e),
+            Err(_) if std::time::Instant::now() < give_up => std::thread::sleep(std::time::Duration::from_secs(2)),
+            Err(Fail::Down) => return Err(APP_DOWN.to_string()),
+            Err(Fail::Said(e)) => return Err(e),
+        }
+    };
     let role = a["role"].as_str().unwrap_or("");
     Ok(match a["status"].as_str().unwrap_or("") {
         "done" => {
@@ -437,6 +449,10 @@ fn helper_wait(port: u16, sid: &str, id: u64, wait: u64) -> Result<(String, bool
         }
     })
 }
+
+/// 도우미 부탁을 기다리다 앱이 꺼지면(다시 켜지는 중) 이만큼(초) 더 기다려 본다
+const APP_BACK_SECS: u64 = 120;
+const APP_DOWN: &str = "hudson-fleet 앱이 켜져 있지 않아 도우미에게 맡길 수 없어요";
 
 /// 앱 서버에 묻기가 안 된 까닭: 앱이 꺼져 있음(연결 안 됨) · 앱이 거절함(그 말)
 enum Fail {

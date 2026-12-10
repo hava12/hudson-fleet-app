@@ -100,7 +100,8 @@ fn is_zero(n: &u8) -> bool {
     *n == 0
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// 부탁 (기록 폴더 helper-asks.json 에도 적어, 앱을 다시 켜도 이어 간다)
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ask {
     pub id: u64,
     pub owner: String,
@@ -110,17 +111,20 @@ pub struct Ask {
     /// 이 부탁을 맡은 도우미 세션
     pub helper: Option<String>,
     pub message: String,
+    #[serde(deserialize_with = "de_status")]
     pub status: &'static str,
     pub created: i64,
     pub sent: Option<i64>,
     pub done: Option<i64>,
     pub answer: Option<String>,
     /// 도우미가 만든 그림 파일 (Codex 가 저장한 자리)
+    #[serde(default)]
     pub images: Vec<String>,
     pub error: Option<String>,
     /// 뒤에서 도는 하위면 그 실행 번호 (Job 화면 #run-번호)
     pub run: Option<i64>,
     /// 새로 시작: 보내기 전에 띄워 둔 도우미 세션을 닫고 새로 띄운다 (부탁마다 대화를 새로)
+    #[serde(default)]
     pub fresh: bool,
     /// 다른 Mac 의 도우미면 그 Mac 에서의 부탁 번호
     pub remote: Option<u64>,
@@ -160,6 +164,10 @@ impl Ask {
 
 pub struct Helpers {
     file: PathBuf,
+    /// 부탁을 적어 두는 파일 (앱을 다시 켜면 읽어 이어 간다)
+    asks_file: PathBuf,
+    /// 마지막으로 적은 내용 (같으면 다시 쓰지 않는다)
+    saved: Mutex<String>,
     asks: Mutex<Vec<Ask>>,
     seq: AtomicU64,
     /// 계층 하위 세션이 마지막으로 바빴던 때 (쉬면 닫기)
@@ -207,7 +215,34 @@ fn check_link(owner: &str, role: &str, sid: Option<String>, preset: Option<Strin
 
 impl Helpers {
     pub fn new(data_dir: &std::path::Path) -> Self {
-        Self { file: data_dir.join("helpers.json"), asks: Mutex::default(), seq: AtomicU64::new(1), active_at: Mutex::default(), born: now() }
+        let asks_file = data_dir.join("helper-asks.json");
+        // 지난번에 적어 둔 부탁: 끝나지 않은 것은 이어서 (도우미 터미널은 터미널 지기가 들고 있어 앱을 다시 켜도 살아 있다)
+        // (Ask 의 상태는 고정된 이름(&'static str)이라 읽는 글이 앱이 도는 내내 살아 있어야 한다: 켜질 때 한 번이라 놓아 둔다)
+        let text: &'static str = Box::leak(std::fs::read_to_string(&asks_file).unwrap_or_default().into_boxed_str());
+        let asks: Vec<Ask> = serde_json::from_str(text).unwrap_or_default();
+        let next = asks.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+        Self {
+            file: data_dir.join("helpers.json"),
+            asks_file,
+            saved: Mutex::new(text.to_string()),
+            asks: Mutex::new(asks),
+            seq: AtomicU64::new(next),
+            active_at: Mutex::default(),
+            born: now(),
+        }
+    }
+
+    /// 부탁 목록을 파일에 적는다 (바뀌었을 때만). 부탁 목록을 잡은 채로 부른다
+    fn persist(&self, g: &[Ask]) {
+        let Ok(text) = serde_json::to_string(g) else { return };
+        let mut saved = lock(&self.saved);
+        if *saved == text {
+            return;
+        }
+        let tmp = self.asks_file.with_extension("json.tmp");
+        if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &self.asks_file)).is_ok() {
+            *saved = text;
+        }
     }
 
     pub fn links(&self) -> Vec<Link> {
@@ -343,6 +378,7 @@ impl Helpers {
             a.sent = Some(now());
             a.done = Some(now());
         }
+        self.persist(&g);
     }
 
     /// 도우미 트리의 연결: owner 세션(단계 level)에 트리의 한 줄(node: 역할 이름·일하는 방식·관계·그 아래)을 붙인다.
@@ -484,6 +520,7 @@ impl Helpers {
             calm: 0,
             launched: None,
         });
+        self.persist(&asks);
         Ok(id)
     }
 
@@ -551,6 +588,7 @@ impl Helpers {
         // 끝난 지 하루 넘은 것은 지운다
         let cut = now() - 86_400;
         g.retain(|x| x.active() || x.done.unwrap_or(x.created) > cut);
+        self.persist(&g);
     }
 
     pub fn cancel(&self, st: &AppState, id: u64) -> Result<(), String> {
@@ -585,6 +623,7 @@ impl Helpers {
         }
         a.status = "cancelled";
         a.done = Some(now());
+        self.persist(&g);
         Ok(())
     }
 }
@@ -615,6 +654,12 @@ pub fn tick(st: &AppState) {
         let a = step(st, a);
         st.helpers.put(a);
     }
+}
+
+/// 적어 둔 부탁의 상태 → 고정된 이름 (모르는 것은 실패로)
+fn de_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(["queued", "starting", "sent", "working", "waiting", "offline", "done", "failed", "cancelled"].into_iter().find(|x| *x == s).unwrap_or("failed"))
 }
 
 /// 이만큼(초) 넘게 넘어가지 않은 부탁은 나를 기다리는 일에 보인다. 시험은 HUDSON_FLEET_STUCK_AFTER 로 줄인다
@@ -1346,6 +1391,32 @@ pub fn view(st: &AppState, sid: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_asks_across_restart() {
+        let dir = std::env::temp_dir().join(format!("fleet-helper-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Helpers::new(&dir);
+        h.link("11111111-2222-3333-4444-555555555555", "그림", Some("aaaaaaaa-2222-3333-4444-555555555555".into()), None, None, None).unwrap();
+        let id = h.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "로고", false).unwrap();
+        // 보낸 뒤 상태로
+        let mut a = h.get(id).unwrap();
+        a.status = "working";
+        a.sent = Some(now());
+        a.helper = Some("aaaaaaaa-2222-3333-4444-555555555555".into());
+        a.note = Some("까닭".into());
+        h.put(a);
+        // 앱을 다시 켬
+        let h2 = Helpers::new(&dir);
+        let b = h2.get(id).expect("이어 받은 부탁");
+        assert_eq!((b.status, b.helper.as_deref(), b.note.as_deref(), b.message.as_str()), ("working", Some("aaaaaaaa-2222-3333-4444-555555555555"), Some("까닭"), "로고"));
+        assert!(b.sent.is_some());
+        let id2 = h2.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "둘째", false).unwrap();
+        assert!(id2 > id, "번호는 이어서");
+        // 모르는 상태는 실패로
+        assert_eq!(serde_json::from_str::<Vec<Ask>>(r#"[{"id":1,"owner":"o","owner_title":"t","link":"h1","role":"r","helper":null,"message":"m","status":"weird","created":1,"sent":null,"done":null,"answer":null,"error":null,"run":null}]"#).unwrap()[0].status, "failed");
+    }
 
     #[test]
     fn lists_stuck_asks() {
