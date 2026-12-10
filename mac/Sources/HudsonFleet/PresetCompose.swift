@@ -2,10 +2,12 @@
 // - 노드 오른쪽 점을 끌어 빈 곳에 놓으면 그 아래 새 도우미가 생기고, 다른 노드에 놓으면 그 노드를 이 아래로 옮긴다
 // - 판에는 고른 구성 하나의 트리만 그린다. 왼쪽 "구성" 목록에서 누르면 그 구성으로 바뀐다
 // - 왼쪽 칸의 새 도우미(Claude Code·Codex·Antigravity)·구성을 노드에 놓으면 그 아래 도우미로 (구성은 사본), 빈 곳에 놓으면 새 구성
+//   (새 세션 창은 빈 곳에 놓으면 "이 세션" 아래). 새 도우미 칩은 누르기만 해도 고른 노드(없으면 맨 위) 아래에 더한다
+// - 놓기는 노드마다·배경 버튼에 직접 단다: 판 전체에만 달면 버튼(노드·배경) 위에 놓은 것이 판까지 오지 않는다
 // - 노드를 끌어 다른 노드에 놓으면 그 아래로 옮긴다
 // - 노드를 누르면 오른쪽 칸에서 바로 고치고 잠시 뒤 저절로 저장한다 (편집 창 없음). 선을 누르면 그 도우미의 관계(보이게·뒤에서, 대화, worktree, 기다림)로
 // 자기 아래로 옮기기·4단계 넘기기는 놓기 전에 막고 까닭을 알린다 (서버도 단계와 겹친 역할 이름을 검사한다).
-// 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" — 끌어 온 것은 a:<에이전트> · p:<프리셋id> · n:<노드> · port:<노드> · sel:<노드>(고르기만), 놓은 노드는 "프리셋id:자리", 비면 빈 곳
+// 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" — 끌어 온 것은 a:<에이전트> · p:<프리셋id> · n:<노드> · port:<노드> · sel:<노드>(고르기만) · here:<에이전트>(칩 누르기), 놓은 노드는 "프리셋id:자리", 비면 빈 곳
 import AppKit
 import Combine
 import SwiftUI
@@ -53,6 +55,8 @@ struct TreeNode: Identifiable {
     @Published var linkDrag: (from: String, to: CGPoint)?
     @Published var moveDrag: (key: String, to: CGPoint)?
     @Published var over: String?
+    /// 칩을 끌어 판의 빈 곳 위에 있는 동안 (놓으면 무엇이 되는지 보여 줌)
+    @Published var dropEmpty = false
     @Published var toast: String?
     /// 저장 중이거나 저장하지 못한 까닭 (옆 칸 위에 보임)
     @Published var status = ""
@@ -98,7 +102,7 @@ struct TreeNode: Identifiable {
 
     func save(_ rid: String, _ r: [String: Any]) async -> Bool {
         status = "저장하는 중…"
-        if let e = await commit(rid, r) { status = "저장하지 못했어요: \(e)"; return false }
+        if let e = await commit(rid, r) { status = "저장하지 못했어요: \(e)"; say(status); return false }
         status = ""
         return true
     }
@@ -117,6 +121,12 @@ struct TreeNode: Identifiable {
         sel = treeKey(rid, path + [siblings.count])
         say("\"\(parent["name"] as? String ?? "")\" 아래에 \"\(n["name"] as? String ?? "")\" 도우미를 넣었어요")
         return true
+    }
+    /// 칩을 누른 때: 고른 노드 아래에 (고른 것이 없으면 판의 맨 위 아래에)
+    func addHere(_ n: [String: Any]) async {
+        let target = sel.flatMap { node($0) != nil ? $0 : nil } ?? shown.map { treeKey($0["id"] as? String ?? "", []) }
+        guard let target else { say("먼저 [새 구성] 으로 구성을 만들어요"); return }
+        await addChild(target, n)
     }
     func blank(_ agent: String) -> [String: Any] {
         ["name": "\(agentName(agent)) 도우미", "agent": agent, "helpers": [[String: Any]]()]
@@ -196,12 +206,15 @@ struct TreeNode: Identifiable {
         let what = parts[0], arg = parts[1]
         switch what {
         case "sel": sel = arg
+        case "here": await addHere(blank(arg))   // 칩 누르기와 같은 처리 (시험용)
         case "a":
             if let target { await addChild(target, blank(arg)) }
-            else if let make = createRoot, let id = await make(["name": "새 구성", "agent": arg]) { sel = treeKey(id, []); say("새 구성을 만들었어요. 오른쪽에서 이름과 일하는 방식을 정해요") }
+            else if let make = createRoot { if let id = await make(["name": "새 구성", "agent": arg]) { sel = treeKey(id, []); say("새 구성을 만들었어요. 오른쪽에서 이름과 일하는 방식을 정해요") } }
+            else if let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), blank(arg)) }
         case "p":
             guard let src = library.first(where: { $0["id"] as? String == arg }) else { return }
             if let target { await addChild(target, src) }
+            else if createRoot == nil, let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), src) }
             else if let make = createRoot {
                 var copy = src
                 copy["id"] = ""
@@ -317,6 +330,12 @@ struct TreeCanvas: View {
             ZStack(alignment: .topLeading) {
                 Button { m.sel = nil } label: { Color.primary.opacity(0.012).frame(width: w, height: h).contentShape(Rectangle()) }
                     .buttonStyle(.plain)
+                    .dropDestination(for: String.self) { items, _ in
+                        m.dropEmpty = false
+                        guard let s = items.first, s.hasPrefix("a:") || s.hasPrefix("p:") else { return false }
+                        Task { await m.dropped(s, on: nil) }
+                        return true
+                    } isTargeted: { on in m.dropEmpty = on }
                 ForEach(lay.nodes.filter { $0.parentKey != nil }) { n in if let pk = n.parentKey, let pn = byKey[pk] { edge(pn, n) } }
                 if let l = m.linkDrag, let a = byKey[l.from] {
                     let o = origin(a)
@@ -331,18 +350,17 @@ struct TreeCanvas: View {
                 if let d = m.moveDrag, let n = byKey[d.key] {
                     chip(n.p).position(x: d.to.x, y: d.to.y).allowsHitTesting(false)
                 }
+                if m.dropEmpty {
+                    Text(m.createRoot != nil ? "놓으면 새 구성" : "놓으면 맨 위 아래에 도우미").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10).padding(.vertical, 5).background(.regularMaterial, in: Capsule())
+                        .position(x: w / 2, y: 22).allowsHitTesting(false)
+                }
                 if m.roots.isEmpty && !compact {
                     Text("왼쪽에서 Claude Code·Codex 를 끌어 여기에 놓으면 새 구성이 생겨요").font(.system(size: 13)).foregroundStyle(.secondary).padding(30).allowsHitTesting(false)
                 }
             }
             .frame(width: w, height: h, alignment: .topLeading)
             .coordinateSpace(name: "pc")
-            .dropDestination(for: String.self) { items, loc in
-                guard let s = items.first, s.hasPrefix("a:") || s.hasPrefix("p:") else { return false }
-                let t = hit(loc, lay.nodes)?.id
-                Task { await m.dropped(s, on: t) }
-                return true
-            }
         }
         .defaultScrollAnchor(.topLeading)
         .background(Color.dyn(0xFAFAFA, 0x1B1C1F), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -416,6 +434,12 @@ struct TreeCanvas: View {
                     Task { await m.dropped("n:\(n.id)", on: t.id) }
                 }
         )
+        .dropDestination(for: String.self) { items, _ in
+            if m.over == n.id { m.over = nil }
+            guard let s = items.first, s.hasPrefix("a:") || s.hasPrefix("p:") else { return false }
+            Task { await m.dropped(s, on: n.id) }
+            return true
+        } isTargeted: { on in m.over = on ? n.id : (m.over == n.id ? nil : m.over) }
         .contextMenu {
             if n.depth < 3 { Button("아래에 도우미 더하기") { Task { await m.addChild(n.id, m.blank("claude")) } } }
             if n.depth == 0, let start = m.startSession { Button("이 구성으로 새 세션") { start(n.rootId) } }
@@ -500,7 +524,8 @@ struct TreeCanvas: View {
             }
             Text("새 도우미").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.uiInk2).padding(.top, 4)
             ForEach(agentList, id: \.0) { a in
-                paletteItem("a:\(a.0)", a.0, a.1, "", help: "노드에 놓으면 그 아래 \(a.1) 도우미, 빈 곳에 놓으면 새 구성")
+                paletteItem("a:\(a.0)", a.0, a.1, "", help: "누르면 고른 노드 아래에 \(a.1) 도우미. 끌어서 노드에 놓으면 그 아래, 빈 곳에 놓으면 새 구성",
+                            tap: { Task { await m.addHere(m.blank(a.0)) } })
             }
             Text("구성").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.uiInk2).padding(.top, 6)
             ScrollView {
@@ -529,12 +554,15 @@ struct TreeCanvas: View {
     var chipRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Text("끌어 놓기").font(.system(size: 11)).foregroundStyle(Color.uiInk3)
-                ForEach(agentList, id: \.0) { a in paletteItem("a:\(a.0)", a.0, a.1, "", help: "노드에 놓으면 그 아래 \(a.1) 도우미").fixedSize() }
+                Text("누르거나 끌어 놓기").font(.system(size: 11)).foregroundStyle(Color.uiInk3)
+                ForEach(agentList, id: \.0) { a in
+                    paletteItem("a:\(a.0)", a.0, a.1, "", help: "누르면 고른 노드 아래에 \(a.1) 도우미. 끌어서 노드에 놓으면 그 아래", tap: { Task { await m.addHere(m.blank(a.0)) } }).fixedSize()
+                }
                 ForEach(m.library.indices, id: \.self) { i in
                     let p = m.library[i]
                     let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
-                    paletteItem("p:\(p["id"] as? String ?? "")", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "", help: "노드에 놓으면 이 구성의 사본이 그 아래 도우미로").fixedSize()
+                    paletteItem("p:\(p["id"] as? String ?? "")", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "",
+                                help: "누르면 고른 노드 아래에 이 구성의 사본을 도우미로. 끌어서 노드에 놓아도 돼요", tap: { Task { await m.addHere(p) } }).fixedSize()
                 }
             }
         }
