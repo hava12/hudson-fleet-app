@@ -45,13 +45,14 @@ struct RemoteHelperTarget: Identifiable, Equatable { let id: String }
     }
 
     /// 잇기 → 실패하면 까닭
-    func link(owner: String) async -> String? {
+    /// peerName: 이 Mac 이 그 Mac 을 부르는 이름 (다른 컴퓨터 목록의 이름)
+    func link(owner: String, peerName: String?) async -> String? {
         guard let p = picked else { return "빌릴 프리셋이나 세션을 골라 주세요" }
         let r = role.trimmingCharacters(in: .whitespaces)
         guard !r.isEmpty else { return "역할 이름을 적어 주세요" }
         busy = true
         defer { busy = false }
-        var body: [String: Any] = ["owner": owner, "role": r, "peer": peer, "peer_label": "\(macName) · \(pickedName ?? r)"]
+        var body: [String: Any] = ["owner": owner, "role": r, "peer": peer, "peer_label": "\(peerName ?? macName) · \(pickedName ?? r)"]
         if pick.hasPrefix("p:") {
             body["preset"] = String(pick.dropFirst(2))
             body["spec"] = ["name": r, "agent": p["agent"] as? String ?? "claude", "desc": p["desc"] as? String ?? "", "mode": p["mode"] as? String ?? ""] as [String: Any]
@@ -103,8 +104,9 @@ struct RemoteHelperSheet: View {
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(m.busy ? "잇는 중…" : "연결") {
                     Task {
-                        if let e = await m.link(owner: sid) { m.error = e; return }
-                        wb.flashHead(sid, "\"\(m.role)\" — \(m.macName) 의 도우미를 연결했어요")
+                        let name = peers.first { $0.id == m.peer }?.name
+                        if let e = await m.link(owner: sid, peerName: name) { m.error = e; return }
+                        wb.flashHead(sid, "\"\(m.role)\" — \(name ?? m.macName) 의 도우미를 연결했어요")
                         dismiss()
                     }
                 }

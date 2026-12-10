@@ -3469,11 +3469,14 @@ ${parts.join('\n')}
     const rows = []
     if (canOwn) {
       const chip = (l) => h('span', { class: `shchip ag-${l.agent || 'codex'}` },
-        h('span', { class: `sdot g-${l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
-        l.alive
+        h('span', { class: `sdot g-${l.peer ? 'idle' : l.alive ? l.group : 'closed'}`, 'aria-hidden': 'true' }),
+        // 다른 Mac 의 도우미 (#468): 부탁은 그 Mac 에서 처리 — 이 Mac 의 연결 창으로 고치면 이 Mac 도우미로 바뀌므로 고치기는 숨긴다 (앱의 [다른 Mac 의 도우미 연결…] 로 다시 이음)
+        l.peer
+          ? h('span', { title: `${l.desc ? l.desc + ' · ' : ''}부탁은 그 Mac 에서 처리하고 답·그림을 가져와요` }, `${l.role} → ${short(l.title || '다른 Mac', 34)} (다른 Mac)`)
+          : l.alive
           ? h('a', { href: `#session-${l.sid}`, title: '도우미 세션 보기' }, `${l.role} → ${short(l.title || (l.agent === 'claude' ? 'Claude Code' : 'Codex'), 30)}`)
           : h('span', { title: l.desc || null }, (l.auto || l.spec) ? `${l.role} → ${l.run === 'background' ? '부탁하면 뒤에서 돌림' : `부탁하면 띄움 · ${l.once ? '부탁마다 새로' : '대화 이어 가기'}`}${l.workspace ? ' · worktree' : ''}` : `${l.role} → ${l.preset_name ? `꺼짐 (부탁하면 ${short(l.preset_name, 24)} 로 띄움)` : '꺼짐'}`),
-        h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·띄울 방식)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
+        l.peer ? null : h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 설정 고치기`, title: '설정 고치기 (역할·세션·띄울 방식)', onclick: () => linkHelper(d.sid, d.agent, l).then((ok) => { if (ok) box.dataset.sig = '' }) }, HF.icon('pencil', 11)),
         h('button', { class: 'shx', type: 'button', 'aria-label': `${l.role} 도우미 연결 끊기`, title: '연결 끊기', onclick: async () => {
           if (!(await HF.ask({ title: '도우미 연결을 끊을까요?', body: `"${l.role}" 도우미 연결을 끊어요. 도우미 세션은 그대로 두고, Claude 는 이 역할로 더 부탁하지 못해요.`, ok: '연결 끊기', danger: true }))) return
           try { await HF.api('/api/helper/unlink', { id: l.id }); box.dataset.sig = ''; sst.refresh() } catch (e) { HF.toast(e.message) }

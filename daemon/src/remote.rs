@@ -459,6 +459,10 @@ fn visitor_line(relay_port: u16, key: &str) -> String {
 
 /// Bonjour 이름 (같은 네트워크에서 이 Mac 에 닿는 주소: 이름.local)
 fn local_host_name() -> String {
+    // 시험: HUDSON_FLEET_HOST_NAME 이면 그 이름 (화면을 찍을 때 실제 이름이 보이지 않게)
+    if let Ok(n) = std::env::var("HUDSON_FLEET_HOST_NAME").map(|n| n.trim().to_string()).and_then(|n| if n.is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(n) }) {
+        return n;
+    }
     let o = Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output();
     let n = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if n.is_empty() { String::new() } else { format!("{n}.local") }
@@ -466,6 +470,12 @@ fn local_host_name() -> String {
 
 /// 이 Mac 의 이름 (연결 코드에 넣는다)
 pub(crate) fn computer_name() -> String {
+    // 시험: HUDSON_FLEET_COMPUTER_NAME 이면 그 이름 (화면을 찍을 때 실제 이름이 보이지 않게)
+    if let Ok(n) = std::env::var("HUDSON_FLEET_COMPUTER_NAME") {
+        if !n.trim().is_empty() {
+            return n.trim().to_string();
+        }
+    }
     let o = Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output();
     let n = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if !n.is_empty() {
