@@ -32,7 +32,10 @@ struct Session: Decodable, Identifiable, Hashable {
 }
 
 struct MenuOpt: Decodable, Hashable { let label: String; let kind: String? }
-struct WaitMenu: Decodable, Hashable { let kind: String?; let sig: String; let question: String?; let options: [MenuOpt]? }
+struct WaitMenu: Decodable, Hashable { let kind: String?; let sig: String; let question: String?; let options: [MenuOpt]?; var questions: [WaitQuestion]? = nil }
+/// 앱 세션의 보기 질문 묶음 한 개 (여럿이거나 여럿 고르기면 한 번에 답한다)
+struct WaitQuestion: Decodable, Hashable { let question: String; let header: String?; let multi: Bool?; let options: [WaitQOpt] }
+struct WaitQOpt: Decodable, Hashable { let label: String; let desc: String? }
 struct WaitSession: Decodable, Identifiable, Hashable {
     let sid: String
     let title: String?

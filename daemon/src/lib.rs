@@ -3039,13 +3039,21 @@ fn claude_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) 
 }
 
 /// 앱 세션의 허락·질문 → 나를 기다리는 일의 고르기 (화면 메뉴와 같은 모양 {kind, sig, question, options}, 늘 허락 보기 이름은 always).
-/// 보기 질문은 하나짜리만 (여럿이면 그 세션에서 답한다)
+/// 보기 질문이 하나이고 하나만 고르면 보기 단추, 여럿이거나 여럿 고르기면 질문 묶음 (kind "questions", questions: [{question, header, multi, options: [{label, desc}]}] — 한 번에 답한다)
 fn host_menu(st: &AppState, ch: helper::Chan, sid: &str, a: &fleet_core::host::Ask) -> Option<Value> {
     let opt = |n: usize, label: &str| json!({ "n": n, "label": label, "desc": "", "kind": "pick" });
     if a.question {
-        let qs = a.input["questions"].as_array()?;
-        if qs.len() != 1 {
-            return None;
+        let qs = a.input["questions"].as_array().filter(|q| !q.is_empty())?;
+        if qs.len() != 1 || qs[0]["multiSelect"].as_bool() == Some(true) {
+            let list: Vec<Value> = qs
+                .iter()
+                .map(|q| {
+                    let options: Vec<Value> = q["options"].as_array().into_iter().flatten().filter_map(|o| Some(json!({ "label": o["label"].as_str()?, "desc": o["description"].as_str().unwrap_or("") }))).collect();
+                    json!({ "question": q["question"].as_str().unwrap_or(""), "header": q["header"], "multi": q["multiSelect"].as_bool().unwrap_or(false), "options": options })
+                })
+                .collect();
+            let title = if qs.len() == 1 { "질문에 답해 주세요 (여럿 고를 수 있어요)".to_string() } else { format!("질문 {}개에 답해 주세요", qs.len()) };
+            return Some(json!({ "kind": "questions", "sig": a.id, "question": title, "head": "질문", "detail": [], "code": [], "tabs": [], "selected": 0, "options": [], "questions": list, "always": null }));
         }
         let q = &qs[0];
         let options: Vec<Value> = q["options"].as_array()?.iter().enumerate().filter_map(|(i, o)| Some(opt(i + 1, o["label"].as_str()?))).collect();
@@ -3602,6 +3610,9 @@ struct AnswerBody {
     /// 직접 적기(Type something) 글, 또는 거절(No) 뒤에 다르게 시킬 말
     #[serde(default)]
     text: Option<String>,
+    /// 질문 묶음의 답 {질문: 고른 보기(여럿이면 ", " 로 이음) 또는 직접 적은 글} — 앱 세션의 보기 질문을 한 번에 답할 때
+    #[serde(default)]
+    answers: Option<Value>,
 }
 
 /// 바로 답하기: 앱 터미널에 뜬 메뉴에서 보기를 고른다 → {ok, next: 이어서 뜬 메뉴(질문이 여럿이면)}
@@ -3617,6 +3628,21 @@ fn answer_menu(st: &AppState, b: &AnswerBody) -> Result<Value, String> {
     if let Some(ch) = helper::chan_of(st, &b.sid).or_else(|| st.host.is_hosted(&b.sid).then_some(helper::Chan::Claude)) {
         let h = ch.state(st, &b.sid).ok_or("앱 세션이 아니에요")?;
         let ask = h.asks.iter().find(|a| a.id == b.sig).ok_or("이미 답했거나 거둔 질문이에요")?;
+        // 질문 묶음: 질문마다 답이 있어야 보낸다
+        if let Some(ans) = b.answers.as_ref() {
+            if ch != helper::Chan::Claude || !ask.question {
+                return Err("보기 질문이 아니에요".into());
+            }
+            let obj = ans.as_object().ok_or("답이 비었어요")?;
+            let mut out = serde_json::Map::new();
+            for q in ask.input["questions"].as_array().into_iter().flatten() {
+                let name = q["question"].as_str().unwrap_or("");
+                let v = obj.get(name).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| format!("답하지 않은 질문이 있어요: {}", fleet_core::records::cut(name, 60)))?;
+                out.insert(name.to_string(), json!(fleet_core::records::cut(v, 2000)));
+            }
+            st.host.answer(&b.sid, &b.sig, HostReply::Answers(Value::Object(out)))?;
+            return Ok(json!({ "ok": true }));
+        }
         let menu = host_menu(st, ch, &b.sid, ask).ok_or("여기서 답할 수 없는 질문이에요. 그 세션에서 답해 주세요")?;
         let label = menu["options"].as_array().and_then(|o| o.get(b.pick.saturating_sub(1) as usize)).and_then(|o| o["label"].as_str()).ok_or("없는 보기예요")?.to_string();
         let always = menu["always"].as_str().unwrap_or("");

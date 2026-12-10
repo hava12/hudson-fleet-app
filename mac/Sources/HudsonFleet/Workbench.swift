@@ -1722,11 +1722,24 @@ struct BottomPanel: View {
                 Text(w.title ?? String(w.sid.prefix(8))).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
         }, extra: {
-            if let m = w.menu, let opts = m.options, !opts.isEmpty {
+            if let m = w.menu, let qs = m.questions, !qs.isEmpty {
+                QuestionsForm(questions: qs, busy: wb.answering == w.sid) { ans in answerAll(w, m, ans) }
+            } else if let m = w.menu, let opts = m.options, !opts.isEmpty {
                 FlowButtons(options: opts.map(\.label), busy: wb.answering == w.sid) { i in answer(w, m, i) }
             }
         })
         .help("눌러서 세션 열기")
+    }
+
+    /// 질문 묶음을 한 번에 답한다
+    func answerAll(_ w: WaitSession, _ m: WaitMenu, _ answers: [String: String]) {
+        wb.answering = w.sid
+        Task {
+            do { _ = try await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": 0, "answers": answers], device: w.device) } catch { wb.headLink(w.sid).flash(error.localizedDescription) }
+            wb.answering = nil
+            await store.fast()
+            if w.device != nil { await store.loadRemote(full: false) }
+        }
     }
 
     func answer(_ w: WaitSession, _ m: WaitMenu, _ i: Int) {
@@ -1783,6 +1796,81 @@ struct WaitCard<Content: View, Extra: View>: View {
 extension WaitCard where Extra == EmptyView {
     init(accent: Bool, open: @escaping () -> Void, @ViewBuilder content: @escaping () -> Content) {
         self.init(accent: accent, open: open, content: content, extra: { EmptyView() })
+    }
+}
+
+/// 질문 묶음의 고른 값 (@State 매크로 없이)
+final class QuestionsModel: ObservableObject {
+    /// 질문마다 고른 보기들
+    @Published var picked: [Int: Set<String>] = [:]
+    /// 질문마다 직접 적은 글 (적으면 보기 대신 이 글)
+    @Published var typed: [Int: String] = [:]
+}
+
+/// 앱 세션의 보기 질문 묶음: 질문마다 보기를 고르거나(여럿 고르기면 여럿) 직접 적고 [보내기] 한 번으로 답한다
+struct QuestionsForm: View {
+    let questions: [WaitQuestion]
+    let busy: Bool
+    let send: ([String: String]) -> Void
+    @StateObject private var m = QuestionsModel()
+
+    func answer(_ i: Int) -> String? {
+        let t = (m.typed[i] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        let q = questions[i]
+        let picked = q.options.map(\.label).filter { m.picked[i]?.contains($0) ?? false }
+        return picked.isEmpty ? nil : picked.joined(separator: ", ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(questions.enumerated()), id: \.offset) { i, q in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        if let h = q.header, !h.isEmpty {
+                            Text(h).font(.system(size: 10.5, weight: .semibold)).padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule()).foregroundStyle(Color.accentColor)
+                        }
+                        if q.multi == true { Text("여럿 고르기").font(.system(size: 10.5)).foregroundStyle(.secondary) }
+                    }
+                    Text(q.question).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+                    ForEach(q.options, id: \.label) { o in
+                        let on = m.picked[i]?.contains(o.label) ?? false
+                        Button {
+                            var s = m.picked[i] ?? []
+                            if q.multi == true { if on { s.remove(o.label) } else { s.insert(o.label) } } else { s = on ? [] : [o.label] }
+                            m.picked[i] = s
+                            m.typed[i] = ""
+                        } label: {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: q.multi == true ? (on ? "checkmark.square.fill" : "square") : (on ? "largecircle.fill.circle" : "circle"))
+                                    .font(.system(size: 12)).foregroundStyle(on ? Color.accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(o.label).font(.system(size: 12))
+                                    if let d = o.desc, !d.isEmpty { Text(d).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(busy)
+                    }
+                    TextField("직접 적기 (적으면 보기 대신 이 글로 답해요)", text: Binding(get: { m.typed[i] ?? "" }, set: { m.typed[i] = $0; if !$0.isEmpty { m.picked[i] = [] } }))
+                        .textFieldStyle(.roundedBorder).font(.system(size: 12)).disabled(busy)
+                }
+            }
+            let ready = questions.indices.allSatisfy { answer($0) != nil }
+            HStack {
+                Spacer()
+                Button("보내기") {
+                    var out: [String: String] = [:]
+                    for i in questions.indices { if let a = answer(i) { out[questions[i].question] = a } }
+                    send(out)
+                }
+                .controlSize(.small).keyboardShortcut(.defaultAction).disabled(busy || !ready)
+                .help(ready ? "고른 답을 한 번에 보내요" : "질문마다 하나씩 골라 주세요")
+            }
+        }
     }
 }
 

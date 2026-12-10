@@ -160,6 +160,16 @@ private let deadStatus: Set<String> = ["stopped", "completed", "done", "failed"]
         }
     }
 
+    /// 질문 묶음을 한 번에 답한다
+    func answerAll(_ sid: String, _ m: WaitMenu, _ answers: [String: String]) {
+        answering = sid
+        Task {
+            _ = try? await Server.shared.post("/api/session/answer", ["sid": sid, "sig": m.sig, "pick": 0, "answers": answers])
+            answering = nil
+            await refresh()
+        }
+    }
+
     func answer(_ sid: String, _ m: WaitMenu, _ i: Int) {
         answering = sid
         Task {
@@ -399,7 +409,13 @@ struct OverviewView: View {
             .buttonStyle(.plain)
             .help("눌러서 세션 열기")
             // 바로 답하기: 허락·보기 질문
-            if let menu = n.menu, let opts = menu.options, !opts.isEmpty {
+            if let menu = n.menu, let qs = menu.questions, !qs.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let q = menu.question, !q.isEmpty { Text(q).font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(2) }
+                    QuestionsForm(questions: qs, busy: m.answering == sid) { ans in m.answerAll(sid, menu, ans) }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 14)
+            } else if let menu = n.menu, let opts = menu.options, !opts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     if let q = menu.question, !q.isEmpty { Text(q).font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(4) }
                     FlowButtons(options: opts.map(\.label), busy: m.answering == sid) { i in m.answer(sid, menu, i) }
