@@ -38,6 +38,7 @@ use tokio::{
 mod ext;
 mod github;
 mod notes;
+mod codex_host;
 mod helper;
 pub mod hook;
 mod lend;
@@ -119,6 +120,8 @@ struct AppState {
     terms: Arc<Terms>,
     /// Codex 대화 기록 읽기 (codex app-server 통로)
     codex: fleet_core::codex::Codex,
+    /// Codex 앱 세션: 앱이 띄우는 Codex 도우미를 정식 통로(codex app-server)로 돌린다 (codex_host.rs)
+    codex_host: codex_host::CodexHost,
     /// 세션 작업 공간 (새 세션을 저장소 복사본에서)
     workspaces: fleet_core::workspace::Workspaces,
     /// 세션 프리셋 (에이전트·모델·effort·권한, presets.json)
@@ -284,6 +287,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let mcp_link = mcp_link::McpLink::for_this_app(&cfg.data_dir);
     let workspaces = fleet_core::workspace::Workspaces::open(&cfg.data_dir);
     let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
+    let codex_host = codex_host::CodexHost::new(&cfg.data_dir);
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
     // 앱 터미널: 터미널마다 따로 도는 터미널 지기가 든다 (앱을 다시 켜거나 새로 깔아도 이어 돈다).
@@ -313,6 +317,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         host,
         terms,
         codex: Default::default(),
+        codex_host,
         workspaces,
         presets,
         helpers,
@@ -532,6 +537,7 @@ impl Server {
             .route("/api/host/start", post(host_start))
             .route("/api/host/interrupt", post(host_interrupt))
             .route("/api/host/stop", post(host_stop))
+            .route("/api/host/terminal", post(host_terminal))
             .route("/api/host/answer", post(host_answer))
             .route("/api/terms", get(terms_list))
             .route("/api/agents", get(agents_list))
@@ -1308,6 +1314,10 @@ async fn waiting(State(st): S) -> Json<Value> {
                     }
                     Some(v)
                 }))
+                // Codex 앱 세션이 허락을 기다림: 화면 메뉴와 같은 모양으로 (버튼으로 답함)
+                .chain(st.codex_host.list().into_iter().filter(|h| !h.asks.is_empty()).map(|h| {
+                    json!({ "sid": h.sid, "title": codex_host_title(&st, &h.sid, &h), "group": "wait", "since": h.asks[0].at, "agent": "codex", "menu": st.codex_host.menu(&h.sid) })
+                }))
                 .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy").filter_map(|t| {
                     let sid = t.sid.clone()?;
                     let group = screen_group(&st, &t, "idle");
@@ -1503,6 +1513,28 @@ fn codex_mcp_args(st: &AppState, sid: &str) -> Vec<String> {
     .into_iter()
     .flat_map(|v| ["-c".to_string(), v])
     .collect()
+}
+
+/// Codex 앱 세션(정식 통로)에 넘기는 작업 기록 도구 MCP 설정 (thread/start 의 config): 터미널의 `-c mcp_servers.hudson-fleet.*` 와 같은 것
+pub(crate) fn codex_mcp_config(st: &AppState, sid: &str) -> Value {
+    let exe = std::env::current_exe().map(|p| p.canonicalize().unwrap_or(p)).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    json!({
+        "mcp_servers": {
+            "hudson-fleet": {
+                "command": exe,
+                "args": ["mcp"],
+                "env": {
+                    "HUDSON_FLEET_MCP_SID": sid,
+                    "HUDSON_FLEET_MCP_AGENT": "codex",
+                    "HUDSON_FLEET_APP_PORT": st.port.to_string(),
+                    "HUDSON_FLEET_APP_DATA": st.data_dir.to_string_lossy(),
+                    "HUDSON_FLEET_JOBS_DIR": st.jobs_dir.to_string_lossy(),
+                },
+                "tool_timeout_sec": 660,
+                "default_tools_approval_mode": "approve",
+            }
+        }
+    })
 }
 
 /// 앱 터미널 세션의 칸 (화면 포함): Claude Code 는 Claude Code 가 알려 준 상태, Codex 는 화면으로
@@ -2379,6 +2411,28 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
             let m = st.live.model_of(&q.sid).unwrap_or_default();
+            // Codex 앱 세션: 통로가 알려 준 상태 + Codex 대화
+            if let Some(h) = st.codex_host.state(&q.sid) {
+                let (status, group) = if !h.asks.is_empty() { ("waiting", "wait") } else if h.busy { ("busy", "work") } else { ("idle", "idle") };
+                let thread = st.codex_host.thread(&q.sid);
+                let (info, mut events) = match (which("codex"), &thread) {
+                    (Some(p), Some(th)) => (st.codex.info(&p, th), st.codex.events(&p, th, q.max.unwrap_or(40).clamp(1, 300)).map(|(e, _)| e).unwrap_or_default()),
+                    _ => (None, Vec::new()),
+                };
+                // 기록을 다른 통로로 읽으면 아직 도는 차례도 "멈춤"으로 보인다: 일하는 중·묻는 중이면 그 줄은 뺀다
+                if group != "idle" && events.last().is_some_and(|e| e.kind == "fleet" && e.text == "멈춤") {
+                    events.pop();
+                }
+                let info = info.unwrap_or(Value::Null);
+                let model_name = info["model"].as_str().and_then(|m| codex_models().into_iter().find(|x| x["id"] == m)).map(|x| x["name"].clone());
+                return json!({
+                    "sid": q.sid, "live": true, "status": status, "group": group, "agent": "codex",
+                    "bg_id": null, "app": null, "kind": "app", "cwd": h.folder, "folder": h.folder,
+                    "title": codex_host_title(&st, &q.sid, &h),
+                    "model": h.model.clone().map(Value::from).unwrap_or(info["model"].clone()), "model_name": model_name, "effort": info["reasoningEffort"],
+                    "thread": thread, "host": h, "events": events,
+                });
+            }
             // 앱 세션: 이 앱이 붙잡고 있는 상태가 가장 정확하다 (목록에 아직 안 나타났어도)
             if let Some(h) = st.host.state(&q.sid).filter(|h| h.alive) {
                 let (status, group) = if !h.asks.is_empty() { ("waiting", "wait") } else if h.busy { ("busy", "work") } else { ("idle", "idle") };
@@ -2454,6 +2508,14 @@ async fn sessions_list(State(st): S) -> Json<Value> {
         blocking(move || {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
+            for h in st.codex_host.list() {
+                seen.insert(h.sid.clone());
+                out.push(json!({
+                    "sid": h.sid, "title": codex_host_title(&st, &h.sid, &h), "name": null, "cwd": h.folder,
+                    "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
+                    "kind": "app", "agent": "codex", "app": null, "last": null, "closable": true, "model": h.model, "effort": null,
+                }));
+            }
             for h in st.host.list() {
                 seen.insert(h.sid.clone());
                 let mut title = st.live.title_of(&h.sid);
@@ -2621,6 +2683,14 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         let text = fleet_core::records::cut(text, 8000);
         let claude = st.runner.claude_bin().to_string();
         let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+        // Codex 앱 세션: 정식 통로로 보낸다
+        if st.codex_host.is_hosted(&b.sid) {
+            if !extra.is_empty() {
+                return Err("Codex 앱 세션은 여기서 모델·effort 를 바꿀 수 없어요".into());
+            }
+            let how = st.codex_host.say(&b.sid, &text)?;
+            return Ok(json!({ "via": "app", "how": how }));
+        }
         // 앱 세션: 사람의 말(/ 명령 포함)로 그대로 보낸다
         if st.host.is_hosted(&b.sid) {
             if !extra.is_empty() {
@@ -2686,12 +2756,74 @@ async fn host_start(State(st): S, Json(b): Json<HostStartBody>) -> Response {
 
 /// [멈추기]: 앱 세션이 하던 일을 멈춘다
 async fn host_interrupt(State(st): S, Json(b): Json<SidQuery>) -> Response {
-    reply(blocking(move || st.host.interrupt(&b.sid).map(|_| json!({ "ok": true }))).await)
+    reply(
+        blocking(move || {
+            if st.codex_host.is_hosted(&b.sid) {
+                return st.codex_host.interrupt(&b.sid).map(|_| json!({ "ok": true }));
+            }
+            st.host.interrupt(&b.sid).map(|_| json!({ "ok": true }))
+        })
+        .await,
+    )
 }
 
 /// [세션 닫기]: 앱 세션을 끝낸다 (대화는 남아 이어 갈 수 있다)
 async fn host_stop(State(st): S, Json(b): Json<SidQuery>) -> Response {
-    reply(blocking(move || st.host.stop(&b.sid).map(|_| json!({ "ok": true }))).await)
+    reply(
+        blocking(move || {
+            if st.codex_host.is_hosted(&b.sid) {
+                st.codex_host.stop(&b.sid);
+                return Ok(json!({ "ok": true }));
+            }
+            st.host.stop(&b.sid).map(|_| json!({ "ok": true }))
+        })
+        .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct HostTermBody {
+    sid: String,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+/// [터미널로 열기]: Codex 앱 세션(정식 통로)의 대화를 같은 세션 번호의 앱 터미널(`codex resume <대화>`)로 연다.
+/// 도우미면 그동안은 터미널(키 입력 방식)로 다루고, 터미널을 닫으면 다시 정식 통로로 같은 대화를 이어 간다
+async fn host_terminal(State(st): S, Json(b): Json<HostTermBody>) -> Response {
+    reply(
+        blocking(move || -> Result<Value, String> {
+            let o = st.codex_host.opened(&b.sid).ok_or("Codex 앱 세션이 아니에요")?;
+            if st.codex_host.running(&b.sid) {
+                return Err("도우미가 일하는 중이에요. 끝난 뒤에 터미널로 열어요 (지금 보려면 [멈추기] 뒤에)".into());
+            }
+            let codex = which("codex").ok_or("Codex 가 없어요")?;
+            let mut extra = codex_args(o.model.as_deref(), o.effort.as_deref())?;
+            extra.extend(fleet_core::preset::perm_args("codex", None, &[], &[], o.sandbox.as_deref(), o.approval.as_deref())?);
+            st.codex_host.stop(&b.sid);
+            let mut args = vec!["resume".to_string(), o.thread.clone()];
+            args.extend(extra.iter().cloned());
+            args.extend(codex_mcp_args(&st, &b.sid));
+            let id = st.terms.start(TermStart {
+                folder: &o.folder,
+                program: &codex,
+                args: &args,
+                title: "Codex",
+                sid: Some(&b.sid),
+                cols: b.cols.unwrap_or(100),
+                rows: b.rows.unwrap_or(30),
+                keep: Some(TermKeep { sid: b.sid.clone(), folder: o.folder.clone(), extra, agent: "codex".into(), thread: Some(o.thread.clone()) }),
+                agent: "codex",
+            })?;
+            if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(b.sid.as_str())) {
+                st.helpers.set_terminal(&l.id, Some(&b.sid));
+            }
+            Ok(json!({ "id": id, "sid": b.sid }))
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -2713,6 +2845,16 @@ struct HostAnswerBody {
 async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
     reply(
         blocking(move || -> Result<Value, String> {
+            if st.codex_host.is_hosted(&b.sid) {
+                let d = match b.reply.as_str() {
+                    "allow" => codex_host::Decision::Accept,
+                    "allow_edits" => codex_host::Decision::AcceptForSession,
+                    "deny" => codex_host::Decision::Decline,
+                    _ => return Err("Codex 앱 세션은 허락·거절로만 답해요".into()),
+                };
+                st.codex_host.answer(&b.sid, &b.id, d)?;
+                return Ok(json!({ "ok": true }));
+            }
             let r = match b.reply.as_str() {
                 "allow" => HostReply::Allow,
                 "allow_edits" => HostReply::AllowEdits,
@@ -2725,6 +2867,14 @@ async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
         })
         .await,
     )
+}
+
+/// Codex 앱 세션의 이름: 도우미면 "Codex · 역할", 아니면 처음 보낸 말
+fn codex_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) -> String {
+    if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
+        return format!("Codex · {}", l.role);
+    }
+    h.first.clone().map(|f| format!("Codex · {f}")).unwrap_or_else(|| "Codex 앱 세션".into())
 }
 
 /// 앱 안 터미널들 [{id, title, folder, cmd, pid, alive, code, started_at, sid, cols, rows}]
@@ -3257,6 +3407,17 @@ async fn session_answer(State(st): S, Json(b): Json<AnswerBody>) -> Response {
 /// 숫자 키나 y 로 바로 고르지 않는다: 메뉴마다 뜻이 달라 엉뚱한 보기를 고를 수 있다 (폴더 믿기는 기본이 "No, exit")
 fn answer_menu(st: &AppState, b: &AnswerBody) -> Result<Value, String> {
     use fleet_core::menu;
+    // Codex 앱 세션의 허락: 1 허락 · 2 이 세션 동안 허락 · 3 거절 (sig 는 그 허락의 번호)
+    if st.codex_host.is_hosted(&b.sid) {
+        let d = match b.pick {
+            1 => codex_host::Decision::Accept,
+            2 => codex_host::Decision::AcceptForSession,
+            3 => codex_host::Decision::Decline,
+            _ => return Err("없는 보기예요".into()),
+        };
+        st.codex_host.answer(&b.sid, &b.sig, d)?;
+        return Ok(json!({ "ok": true }));
+    }
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let agents = live_agents(&st.live);
@@ -4569,6 +4730,16 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
 
 /// 세션 끝내기: 백그라운드는 claude stop, 나머지는 SIGTERM
 async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
+    if st.codex_host.is_hosted(&b.sid) {
+        let (st2, sid) = (st.clone(), b.sid.clone());
+        return reply(
+            blocking(move || {
+                st2.codex_host.stop(&sid);
+                Ok(json!({ "text": "Codex 앱 세션을 닫았어요 (대화는 Codex 기록에 남아요)" }))
+            })
+            .await,
+        );
+    }
     if st.host.is_hosted(&b.sid) {
         return reply(st.host.stop(&b.sid).map(|_| json!({ "text": "앱 세션을 닫았어요" })));
     }
