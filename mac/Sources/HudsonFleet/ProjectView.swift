@@ -43,6 +43,24 @@ func jumpPill(_ t: String, _ action: @escaping () -> Void) -> some View {
         .buttonStyle(.plain)
 }
 
+/// 암호화 정리의 도구 종류: 이름과 색 (설명 페이지와 같은 색)
+let cryptoKinds: [String: (String, Color)] = [
+    "symmetric": ("대칭 암호", .dyn(0x2449D8, 0x86A0FF)),
+    "hash": ("해시", .dyn(0x7A3FD1, 0xB892FF)),
+    "public-key": ("공개 키", .dyn(0xA35F00, 0xF0AE4C)),
+    "signature": ("서명·확인", .dyn(0xC92F3B, 0xFF7D86)),
+    "key-exchange": ("키 교환", .dyn(0x16805A, 0x4FD29B)),
+    "kdf": ("비밀번호→열쇠", .dyn(0x565D70, 0xA2AABF)),
+    "random": ("무작위 값", .dyn(0x0E7490, 0x67E8F9)),
+]
+
+func cryptoChip(_ k: String) -> some View {
+    let (name, c) = cryptoKinds[k] ?? (k, Color.uiInk2)
+    return HStack(spacing: 4) { Circle().fill(c).frame(width: 7, height: 7); Text(name) }
+        .font(.system(size: 11.5)).foregroundStyle(Color.uiInk2)
+        .padding(.horizontal, 6).padding(.vertical, 1).overlay(Capsule().strokeBorder(Color.uiLine))
+}
+
 func fileChip(_ t: String) -> some View {
     Text(t).font(.system(size: 11.5, design: .monospaced)).lineLimit(1).truncationMode(.middle).padding(.horizontal, 6).padding(.vertical, 2)
         .background(Color.uiChip, in: RoundedRectangle(cornerRadius: 5)).foregroundStyle(Color.uiInk2)
@@ -774,6 +792,8 @@ struct SecurityView: View {
     var body: some View {
         if let chk = m.map?.dict("security")?.dict("check") {
             VStack(alignment: .leading, spacing: 10) {
+                // 맨 위: 암호화 정리 (문제가 아니라 지금 모습)
+                if let cr = chk.dict("crypto"), !(cr.str("summary") ?? "").isEmpty || !cr.list("uses").isEmpty { cryptoCard(cr) }
                 if let s = chk.str("summary") { Text(s).font(.system(size: 13)).foregroundStyle(Color.uiInk2).fixedSize(horizontal: false, vertical: true) }
                 let checked = chk["checked"] as? [String] ?? []
                 if !checked.isEmpty { Text("살펴본 것: \(checked.joined(separator: " · "))").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
@@ -783,9 +803,51 @@ struct SecurityView: View {
                 Text("자동 점검이라 놓친 것이 있을 수 있어요. 돈·개인 정보가 오가는 곳은 사람이 한 번 더 봐 주세요.").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
             }
         } else {
-            Text("[보안 점검]을 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 비밀 값 노출, 권한 검사 빠짐, 입력 검사, 외부 명령·파일, 네트워크 노출 같은 문제를 근거 파일과 함께 찾아요. 구조도를 먼저 그려 두면 문제를 구성요소에 이어 보여 줘요. 점검할 때마다 Claude 를 한 번 써요.")
+            Text("[보안 점검]을 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 비밀 값 노출, 권한 검사 빠짐, 입력 검사, 외부 명령·파일, 네트워크 노출 같은 문제를 근거 파일과 함께 찾아요. 결과 맨 위에는 이 프로젝트가 암호·서명·열쇠를 어디에 어떻게 쓰는지 정리해 보여 줘요. 구조도를 먼저 그려 두면 문제를 구성요소에 이어 보여 줘요. 점검할 때마다 Claude 를 한 번 써요.")
                 .font(.system(size: 12.5)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// 암호화 정리: 한두 줄 요약, 쓰는 곳마다(무엇을 지키나·방식·도구 종류·근거), 알아 둘 것
+    func cryptoCard(_ cr: [String: Any]) -> some View {
+        let uses = cr.list("uses")
+        let notes = cr.strs("notes")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield").foregroundStyle(Color.uiInk2)
+                Text("암호화 정리").font(.system(size: 13.5, weight: .semibold))
+                Text("문제가 아니라 지금 모습").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
+            }
+            if let s = cr.str("summary"), !s.isEmpty { Text(s).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true) }
+            ForEach(uses.indices, id: \.self) { i in
+                let u = uses[i]
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(u.str("place") ?? "").font(.system(size: 13, weight: .semibold))
+                        FlowLayout(spacing: 4) { ForEach(u.strs("kinds"), id: \.self) { cryptoChip($0) } }
+                    }
+                    if let p = u.str("protects"), !p.isEmpty { Text(p).font(.system(size: 12.5)).foregroundStyle(Color.uiInk2).fixedSize(horizontal: false, vertical: true) }
+                    if let h = u.str("how"), !h.isEmpty { Text(h).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                    let fs = u.strs("files")
+                    if !fs.isEmpty { FlowLayout(spacing: 4) { ForEach(fs, id: \.self) { fileChip($0) } } }
+                }
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .top) { Rectangle().fill(Color.uiLine).frame(height: 1) }
+            }
+            if !notes.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(notes, id: \.self) { n in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) { Text("·"); Text(n).fixedSize(horizontal: false, vertical: true) }
+                    }
+                }
+                .font(.system(size: 12)).foregroundStyle(Color.uiInk2).padding(.top, 4)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
     }
 
     func finding(_ f: [String: Any], check: Int) -> some View {

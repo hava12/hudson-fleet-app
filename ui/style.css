@@ -24,6 +24,7 @@
   --orange: #ff4f00;
   --blue: #1f5eff;
   --fail: #b3261e;
+  --ck-sym: #2449d8; --ck-hash: #7a3fd1; --ck-pub: #a35f00; --ck-sig: #c92f3b; --ck-kx: #16805a; --ck-kdf: #565d70; --ck-rnd: #0e7490;
   --sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
   /* 컨트롤 */
@@ -219,6 +220,7 @@
   --orange: #ff6a26;
   --blue: #7392ff;
   --fail: #ff8a80;
+  --ck-sym: #86a0ff; --ck-hash: #b892ff; --ck-pub: #f0ae4c; --ck-sig: #ff7d86; --ck-kx: #4fd29b; --ck-kdf: #a2aabf; --ck-rnd: #67e8f9;
   --c-line: #42454c;
   --c-hover: rgba(255, 255, 255, .06);
   --c-press: rgba(255, 255, 255, .11);
@@ -402,6 +404,7 @@
   --orange: #ff6a26;
   --blue: #7392ff;
   --fail: #ff8a80;
+  --ck-sym: #86a0ff; --ck-hash: #b892ff; --ck-pub: #f0ae4c; --ck-sig: #ff7d86; --ck-kx: #4fd29b; --ck-kdf: #a2aabf; --ck-rnd: #67e8f9;
   --c-line: #42454c;
   --c-hover: rgba(255, 255, 255, .06);
   --c-press: rgba(255, 255, 255, .11);
@@ -1837,6 +1840,20 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .pill.sevp.sev-low { background: var(--kf1f2f4); color: var(--ink3); }
 .msecb { margin-left: auto; padding: 0 7px; border-radius: 999px; background: var(--ke9eaec); color: var(--ink2); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .msecb.high { background: var(--kfbeceb); color: var(--fail); }
+/* 보안 점검 맨 위: 암호화 정리 */
+.scrypto { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 10px; background: var(--kffffff); font-size: 14px; }
+.scuse { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line2); }
+.schow { font-family: var(--mono); font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
+.scnotes { margin: 2px 0 0; padding-left: 1.1em; color: var(--ink2); font-size: 13px; display: flex; flex-direction: column; gap: 2px; }
+.ckind { display: inline-flex; align-items: center; gap: 5px; padding: 0 7px; border: 1px solid var(--line2); border-radius: 999px; font-size: 12px; color: var(--ink2); line-height: 20px; }
+.ckind::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ink3); }
+.ck-symmetric::before { background: var(--ck-sym); }
+.ck-hash::before { background: var(--ck-hash); }
+.ck-public-key::before { background: var(--ck-pub); }
+.ck-signature::before { background: var(--ck-sig); }
+.ck-key-exchange::before { background: var(--ck-kx); }
+.ck-kdf::before { background: var(--ck-kdf); }
+.ck-random::before { background: var(--ck-rnd); }
 
 /* ⌘K 찾기 */
 .kfind { width: min(660px, calc(100vw - 32px)); max-height: min(72vh, 680px); margin: 12vh auto auto; padding: 0; border: 0; border-radius: 14px; box-shadow: 0 24px 64px rgba(17, 18, 20, .32); color: var(--ink); }

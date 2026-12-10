@@ -214,6 +214,73 @@ pub struct Security {
     /// 실제로 살펴본 항목 (비밀 값·인증·권한 등)
     pub checked: Vec<String>,
     pub findings: Vec<Finding>,
+    /// 암호화 정리: 이 프로젝트가 암호·해시·서명·열쇠를 어디에 어떻게 쓰는지 (문제가 아니라 지금 모습, 결과 맨 위에 보임)
+    #[serde(default)]
+    pub crypto: Crypto,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Crypto {
+    /// 사용자가 다루는 것 위주로 한두 문장
+    pub summary: String,
+    pub uses: Vec<CryptoUse>,
+    /// 방식이 여러 갈래인 까닭·열쇠를 나눠 쓰는 까닭처럼 알아 두면 좋은 것
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CryptoUse {
+    /// 쓰는 곳 (예: 원격 연결(ssh))
+    pub place: String,
+    /// 무엇을 지키나
+    pub protects: String,
+    /// 실제 방식·알고리즘 이름 (예: mlkem768x25519 키 교환 · Ed25519 서명 · AES-GCM)
+    pub how: String,
+    /// 도구 종류: symmetric · hash · public-key · signature · key-exchange · kdf · random
+    pub kinds: Vec<String>,
+    /// 근거 "경로:줄"
+    pub files: Vec<String>,
+}
+
+/// 암호화 정리의 도구 종류 이름을 고정된 것으로 (모르는 것은 버린다)
+fn crypto_kind(k: &str) -> Option<&'static str> {
+    let k = k.trim().to_lowercase();
+    Some(match k.as_str() {
+        "symmetric" | "대칭" | "대칭 암호" | "aes" | "cipher" | "encryption" => "symmetric",
+        "hash" | "해시" | "digest" => "hash",
+        "public-key" | "public key" | "asymmetric" | "공개 키" | "공개 키 암호" | "rsa" => "public-key",
+        "signature" | "서명" | "mac" | "hmac" | "서명·확인" => "signature",
+        "key-exchange" | "key exchange" | "kex" | "키 교환" | "ecdh" | "dh" => "key-exchange",
+        "kdf" | "password" | "비밀번호" | "비밀번호→열쇠" | "pbkdf2" | "bcrypt" | "argon2" | "scrypt" => "kdf",
+        "random" | "token" | "secret" | "무작위" | "무작위 비밀 값" | "난수" => "random",
+        _ => return None,
+    })
+}
+
+const MAX_CRYPTO_USES: usize = 12;
+
+/// Claude 가 낸 암호화 정리(답의 crypto)를 고친다: 빈 곳은 빼고, 종류는 고정 이름으로, 근거는 있는 파일만
+fn normalize_crypto(raw: &Value, root: &Path) -> Crypto {
+    let c = &raw["crypto"];
+    let uses = list(c, "uses")
+        .iter()
+        .filter_map(|u| {
+            let place = text(u, "place", 60);
+            if place.is_empty() {
+                return None;
+            }
+            let mut kinds: Vec<String> = Vec::new();
+            for k in list(u, "kinds").iter().filter_map(Value::as_str).filter_map(crypto_kind) {
+                if !kinds.iter().any(|x| x == k) {
+                    kinds.push(k.to_string());
+                }
+            }
+            Some(CryptoUse { place, protects: text(u, "protects", 160), how: text(u, "how", 200), kinds, files: file_lines(u, root) })
+        })
+        .take(MAX_CRYPTO_USES)
+        .collect();
+    let notes = list(c, "notes").iter().filter_map(Value::as_str).map(|x| cut(x.trim(), 220)).filter(|x| !x.is_empty()).take(4).collect();
+    Crypto { summary: text(c, "summary", 240), uses, notes }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -633,7 +700,7 @@ pub fn normalize_security(raw: &Value, comps: &HashSet<String>, root: &Path) -> 
     };
     findings.sort_by_key(|f| rank(&f.severity));
     let checked = list(raw, "checked").iter().filter_map(Value::as_str).map(|x| cut(x.trim(), 30)).filter(|x| !x.is_empty()).take(12).collect();
-    Ok(Security { summary: text(raw, "summary", 200), checked, findings })
+    Ok(Security { summary: text(raw, "summary", 200), checked, findings, crypto: normalize_crypto(raw, root) })
 }
 
 /// Claude 가 낸 데이터 구조 JSON 을 고친다: 이름 겹침·빈 것은 빼고, fk 는 있는 테이블·컬럼으로 맞추고(컬럼이 없으면 그 테이블의 기본 키), 없는 구성요소는 지운다.
@@ -780,7 +847,13 @@ const SEC_SHAPE: &str = r#"{ "summary": "높음 1, 보통 2. 웹훅 서명 검�
   "findings": [
     { "id": "s-webhook-sig", "title": "결제 웹훅 서명을 확인하지 않음", "severity": "high", "category": "인증·권한", "comp": "c-api",
       "files": ["src/webhook.js:12"], "why": "누구나 가짜 결제 완료 요청을 보내 주문을 결제된 것으로 바꿀 수 있어요.",
-      "fix": "결제사가 주는 서명 머리글을 비밀 키로 검사하고, 맞지 않으면 거절해요." } ] }"#;
+      "fix": "결제사가 주는 서명 머리글을 비밀 키로 검사하고, 맞지 않으면 거절해요." } ],
+  "crypto": { "summary": "로그인은 비밀번호 해시와 세션 쿠키 하나, 결제사와는 HTTPS 와 웹훅 서명으로 주고받아요",
+    "uses": [
+      { "place": "로그인 비밀번호", "protects": "저장된 비밀번호가 새도 원래 값을 모르게", "how": "bcrypt (비용 12)", "kinds": ["kdf"], "files": ["src/auth.js:40"] },
+      { "place": "로그인 세션", "protects": "로그인한 사람만 자기 주문을 보게", "how": "무작위 32바이트 세션 id 쿠키 (HttpOnly)", "kinds": ["random"], "files": ["src/session.js:8"] },
+      { "place": "결제 웹훅", "protects": "결제사가 보낸 요청인지", "how": "HMAC-SHA256 서명 확인 (현재 빠져 있음, findings 참고)", "kinds": ["hash", "signature"], "files": ["src/webhook.js:12"] } ],
+    "notes": ["비밀번호·세션·웹훅은 하는 일이 달라 방식도 달라요. 웹훅 비밀 키는 다른 비밀과 따로 둬서, 하나가 새도 나머지는 안전해요."] } }"#;
 
 /// 보안 점검 지시문: 살펴볼 것과 규칙, 계층 구조도 구성요소(이어 붙이게), 프로젝트
 pub fn security_prompt(history: &Value, map: Option<&Map>) -> String {
@@ -795,7 +868,15 @@ pub fn security_prompt(history: &Value, map: Option<&Map>) -> String {
          - 외부 명령·파일: 셸 실행, 파일 읽기·쓰기·지우기가 닿는 범위\n\
          - 네트워크 노출: 열어 둔 주소·포트, CORS, 웹훅 검증, 바깥으로 보내는 데이터\n\
          - 의존성·설정: 위험한 기본값, 꺼 둔 보안 설정, 잠금 파일에 보이는 오래된 패키지\n\
-         - 데이터 보호: 개인 정보·기록의 저장 위치와 권한\n\n\
+         - 데이터 보호: 개인 정보·기록의 저장 위치와 권한\n\
+         - 암호화: 암호·해시·서명·열쇠·인증서·무작위 비밀 값을 쓰는 곳 (아래 \"암호화 정리\" 로)\n\n\
+         ## 암호화 정리 (답의 crypto, 결과 맨 위에 보여요)\n\
+         문제를 찾는 칸이 아니라 지금 모습을 정리하는 칸이에요. 문제는 findings 에 써요.\n\
+         - 이 프로젝트가 암호화·해시·서명·키 교환·비밀번호에서 열쇠 만들기·인증서·무작위 비밀 값(토큰·세션 id·API 열쇠)을 쓰는 곳을 코드와 설정에서 찾아요 (직접 짠 것, 라이브러리·외부 도구를 불러 쓰는 것 모두)\n\
+         - uses 는 곳마다 하나, 많아야 12개: place(쓰는 곳 20자 안팎) · protects(무엇을 지키나 한 문장) · how(코드·설정에서 확인한 실제 방식·알고리즘 이름, 모르면 \"라이브러리 기본값\" 처럼 확인한 만큼만) · kinds(symmetric·hash·public-key·signature·key-exchange·kdf·random 중에서) · files(근거 \"경로:줄\" 1~3개)\n\
+         - summary 는 사용자가 실제로 다루는 것 위주로 한두 문장 (예: \"연결은 전부 ssh 하나, 기기마다 열쇠 하나, 앱은 서명 인증서 하나\")\n\
+         - notes 는 방식이 여러 갈래인 까닭, 열쇠를 용도마다 나눠 쓰는 까닭, 바깥(운영체제·서비스)이 정해 바꿀 수 없는 것처럼 알아 두면 좋은 것 0~4개, 한 문장씩\n\
+         - 암호를 전혀 쓰지 않으면 uses 를 비우고 summary 에 그렇게 써요\n\n\
          ## 규칙\n\
          - 코드에서 근거(파일:줄)를 찾은 것만 써요. 추측이나 일반론은 쓰지 않아요. 문제가 없으면 findings 를 비워요\n\
          - 많아야 15개, 위험한 것부터\n\
@@ -1550,7 +1631,10 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
             { "id": "s-hook", "title": "웹훅 서명 없음", "severity": "Critical", "category": "인증·권한", "comp": "c-api",
               "files": ["src/hook.js:12", "nope.js:3", "/etc/passwd:1"], "why": "가짜 요청", "fix": "서명 검사" },
             { "id": "s-mid", "title": "CORS 넓음", "severity": "뭐지", "comp": "c-없음" },
-            { "title": "" } ] });
+            { "title": "" } ],
+            "crypto": { "summary": "연결은 ssh 하나", "uses": [
+                { "place": "원격 연결", "protects": "오가는 글자", "how": "mlkem768x25519 · Ed25519 · AES-GCM", "kinds": ["키 교환", "signature", "AES", "모름", "kex"], "files": ["src/hook.js:3", "nope.js:1"] },
+                { "place": "", "how": "빈 곳" } ], "notes": ["열쇠는 용도마다 따로", "  "] } });
         let sec = normalize_security(&raw, &comps, &root).unwrap();
         assert_eq!(sec.checked, vec!["비밀 값".to_string()]);
         assert_eq!(sec.findings.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["s-hook", "s-mid", "s-low"], "위험한 것부터");
@@ -1559,11 +1643,20 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","tot
         assert_eq!(hook.files, vec!["src/hook.js:12".to_string()], "줄 번호는 남기고 없는·밖의 파일은 뺀다");
         assert_eq!((sec.findings[1].severity.as_str(), sec.findings[1].comp.as_str()), ("medium", ""), "모르는 위험도는 보통, 없는 구성요소는 지움");
         assert_eq!(sec.findings[2].severity, "low");
-        assert!(normalize_security(&json!({ "summary": "문제 없음", "findings": [] }), &comps, &root).unwrap().findings.is_empty(), "문제가 없어도 된다");
+        assert_eq!(sec.crypto.summary, "연결은 ssh 하나");
+        assert_eq!(sec.crypto.uses.len(), 1, "쓰는 곳이 빈 줄은 뺀다");
+        let u = &sec.crypto.uses[0];
+        assert_eq!(u.kinds, vec!["key-exchange".to_string(), "signature".into(), "symmetric".into()], "종류는 고정 이름으로, 모르는 것·겹친 것은 뺀다");
+        assert_eq!(u.files, vec!["src/hook.js:3".to_string()]);
+        assert_eq!(sec.crypto.notes, vec!["열쇠는 용도마다 따로".to_string()]);
+        let none = normalize_security(&json!({ "summary": "문제 없음", "findings": [] }), &comps, &root).unwrap();
+        assert!(none.findings.is_empty() && none.crypto.uses.is_empty(), "문제가 없어도, 암호화 정리가 없어도 된다");
+        let old: Security = serde_json::from_str(r#"{"summary":"예전","checked":[],"findings":[]}"#).unwrap();
+        assert!(old.crypto.summary.is_empty(), "암호화 정리가 없던 예전 점검도 읽힌다");
         assert!(normalize_security(&json!({ "plan": {} }), &comps, &root).is_err());
         let m = Map { dev: Dev { layers: vec![Layer { id: "l".into(), name: "서버".into(), components: vec![Comp { id: "c-api".into(), name: "API".into(), ..Default::default() }], ..Default::default() }], ..Default::default() }, ..Default::default() };
         let p = security_prompt(&json!({ "project": { "name": "가게" } }), Some(&m));
-        for want in ["프로젝트 \"가게\"", "\"c-api\"", "근거(파일:줄)", "비밀 값"] {
+        for want in ["프로젝트 \"가게\"", "\"c-api\"", "근거(파일:줄)", "비밀 값", "암호화 정리", "\"crypto\""] {
             assert!(p.contains(want), "{want} 없음");
         }
         let _ = std::fs::remove_dir_all(&root);

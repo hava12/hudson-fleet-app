@@ -883,15 +883,30 @@ ${parts.join('\n')}
     return h('div', { class: 'mapv' }, rows)
   }
 
-  // 보안 점검 탭: 찾은 문제를 위험도 순으로, 문제마다 왜·고치는 법·근거 파일·맡은 구성요소, [남은 일로 남기기]
+  // 암호화 정리의 도구 종류 이름 (색은 style.css 의 .ck-*)
+  const CRYPTO_KIND = { symmetric: '대칭 암호', hash: '해시', 'public-key': '공개 키', signature: '서명·확인', 'key-exchange': '키 교환', kdf: '비밀번호→열쇠', random: '무작위 값' }
+
+  // 보안 점검 탭: 맨 위에 암호화 정리, 그 아래 찾은 문제를 위험도 순으로, 문제마다 왜·고치는 법·근거 파일·맡은 구성요소, [남은 일로 남기기]
   function secView(pid, m, mm, pick) {
     const { h } = HF
     const chk = m.security?.check
     if (!chk) {
-      return h('p', { class: 'sub mempty' }, '[보안 점검]을 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 비밀 값 노출, 권한 검사 빠짐, 입력 검사, 외부 명령·파일, 네트워크 노출 같은 문제를 근거 파일과 함께 찾아요. 구조도를 먼저 그려 두면 문제를 구성요소에 이어 보여 줘요. 점검할 때마다 Claude 를 한 번 써요.')
+      return h('p', { class: 'sub mempty' }, '[보안 점검]을 누르면 Claude 가 코드 폴더를 읽고(고치지 않아요) 비밀 값 노출, 권한 검사 빠짐, 입력 검사, 외부 명령·파일, 네트워크 노출 같은 문제를 근거 파일과 함께 찾아요. 결과 맨 위에는 이 프로젝트가 암호·서명·열쇠를 어디에 어떻게 쓰는지 정리해 보여 줘요. 구조도를 먼저 그려 두면 문제를 구성요소에 이어 보여 줘요. 점검할 때마다 Claude 를 한 번 써요.')
     }
     const comp = (id) => mm?.dev.layers.flatMap((l) => l.components).find((c) => c.id === id)
+    // 맨 위: 암호화 정리 (문제가 아니라 지금 모습) — 쓰는 곳마다 무엇을 지키나·방식·도구 종류·근거
+    const cr = chk.crypto
+    const crypto = cr && (cr.summary || cr.uses?.length) ? h('section', { class: 'scrypto' },
+      h('div', { class: 'sfhead' }, h('b', {}, '암호화 정리'), h('span', { class: 'sub' }, '문제가 아니라 지금 모습')),
+      cr.summary ? h('p', {}, cr.summary) : null,
+      ...(cr.uses || []).map((u) => h('div', { class: 'scuse' },
+        h('div', { class: 'sfhead' }, h('b', {}, u.place), ...(u.kinds || []).map((k) => h('span', { class: `ckind ck-${k}` }, CRYPTO_KIND[k] || k))),
+        u.protects ? h('p', { class: 'sub' }, u.protects) : null,
+        u.how ? h('code', { class: 'schow' }, u.how) : null,
+        u.files?.length ? h('div', { class: 'chips' }, u.files.map((x) => h('code', { class: 'mfile' }, x))) : null)),
+      cr.notes?.length ? h('ul', { class: 'scnotes' }, cr.notes.map((n) => h('li', {}, n))) : null) : null
     return h('div', { class: 'msec' },
+      crypto,
       chk.summary ? h('p', { class: 'msum' }, chk.summary) : null,
       chk.checked?.length ? h('p', { class: 'sub' }, `살펴본 것: ${chk.checked.join(' · ')}`) : null,
       chk.findings.length ? chk.findings.map((f) => {
