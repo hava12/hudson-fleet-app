@@ -65,12 +65,19 @@ func webKey(_ hash0: String) -> (id: String, title: String, icon: String) {
     return ("web:\(hash)", hash, "doc")
 }
 
-/// 탭 묶음(칸): 왼쪽부터 나란히. 칸마다 탭 목록·고른 탭·너비 비율
+/// 탭 묶음(칸): 왼쪽부터 열(세로 줄)로 나란히, 한 열 안에서는 위에서 아래로. 칸마다 탭 목록·고른 탭·크기 비율
 struct TabGroupModel: Codable, Hashable, Identifiable {
     var id: String = UUID().uuidString
     var tabs: [String] = []
     var active: String?
+    /// 열의 너비 비율 — 열의 맨 위 칸 것만 쓴다
     var weight: Double = 1
+    /// 바로 앞 칸의 아래에 쌓인 칸인지 (같은 열). 없으면 새 열의 맨 위 (예전 저장은 키가 없어 모두 나란히)
+    var under: Bool? = nil
+    /// 열 안에서의 높이 비율
+    var rowWeight: Double? = nil
+    var isUnder: Bool { under == true }
+    var rows: Double { max(rowWeight ?? 1, 0.05) }
 }
 
 @MainActor final class WB: ObservableObject {
@@ -184,8 +191,21 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         }
         let loose = tabs.map(\.id).filter { !seen.contains($0) }
         if !loose.isEmpty { groups[0].tabs += loose }
-        if groups.count > 1 { groups.removeAll { $0.tabs.isEmpty } }
+        if groups.count > 1 {
+            // 빈 칸을 없앤다. 열 단위로 보고, 열의 맨 위 칸이 비면 남은 첫 칸이 맨 위가 된다 (열 너비를 물려받음)
+            var cols: [[TabGroupModel]] = []
+            for g in groups { if g.isUnder, !cols.isEmpty { cols[cols.count - 1].append(g) } else { cols.append([g]) } }
+            groups = cols.flatMap { col -> [TabGroupModel] in
+                var kept = col.filter { !$0.tabs.isEmpty }
+                guard !kept.isEmpty else { return [] }
+                kept[0].under = nil
+                kept[0].weight = col[0].weight
+                for i in kept.indices.dropFirst() { kept[i].under = true }
+                return kept
+            }
+        }
         if groups.isEmpty { groups = [TabGroupModel()] }
+        groups[0].under = nil
         for i in groups.indices where !(groups[i].active.map { groups[i].tabs.contains($0) } ?? false) {
             groups[i].active = groups[i].tabs.first
         }
@@ -238,26 +258,47 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         save()
     }
 
-    /// 탭을 오른쪽 새 칸으로 (칸이 다 찼으면 오른쪽 이웃 칸으로)
-    func split(_ id: String, from gi: Int) {
+    /// 탭을 새 칸으로: 오른쪽(그 칸이 있는 열의 오른쪽에 새 열) 또는 아래(같은 열, 그 칸 바로 아래 — 그 칸 높이를 반씩).
+    /// 칸이 다 찼으면 이웃 칸으로
+    func split(_ id: String, from gi: Int, down: Bool = false) {
         let from = group(of: id)
+        let baseId = groups[min(max(from ?? gi, 0), groups.count - 1)].id
         if let from { groups[from].tabs.removeAll { $0 == id } }
         for i in windows.indices { windows[i].tabs.removeAll { $0 == id } }
         focusedWin = nil
-        let base = min(max(from ?? gi, 0), groups.count - 1)
+        let base = groups.firstIndex { $0.id == baseId } ?? 0
+        let newId: String
         if groups.count < Self.maxGroups {
-            groups.insert(TabGroupModel(tabs: [id], active: id), at: base + 1)
-            focused = base + 1
+            var g = TabGroupModel(tabs: [id], active: id)
+            var at = base + 1
+            if down {
+                g.under = true
+                let half = groups[base].rows / 2
+                groups[base].rowWeight = half
+                g.rowWeight = half
+            } else {
+                while at < groups.count, groups[at].isUnder { at += 1 }
+            }
+            groups.insert(g, at: at)
+            newId = g.id
         } else {
             let to = min(base + 1, groups.count - 1)
             groups[to].tabs.append(id)
             groups[to].active = id
-            focused = to
+            newId = groups[to].id
         }
-        let keep = groups[focused].id
         tidy()
-        focused = groups.firstIndex { $0.id == keep } ?? focused
+        focused = groups.firstIndex { $0.id == newId } ?? focused
         save()
+    }
+
+    /// 열(세로 줄)마다 그 열의 칸 번호들 (위에서 아래로)
+    var columns: [[Int]] {
+        var cols: [[Int]] = []
+        for i in groups.indices {
+            if groups[i].isUnder, !cols.isEmpty { cols[cols.count - 1].append(i) } else { cols.append([i]) }
+        }
+        return cols
     }
 
     /// 탭을 다른 칸으로 (끌어다 놓기). before 가 있으면 그 탭 앞에
@@ -422,8 +463,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         focused = (focused + d + groups.count) % groups.count
         save()
     }
-    /// 고른 탭을 오른쪽 칸으로 나누기
-    func splitActive() { if let a = active, groups[focused].tabs.count > 1 || groups.count == 1 { split(a, from: focused) } }
+    /// 고른 탭을 오른쪽(또는 아래) 칸으로 나누기
+    func splitActive(down: Bool = false) { if let a = active, groups[focused].tabs.count > 1 || groups.count == 1 { split(a, from: focused, down: down) } }
 
     func tab(_ id: String) -> WTab? { tabs.first { $0.id == id } }
     /// 칸마다 보이고 있는 세션 탭의 세션
@@ -962,47 +1003,109 @@ struct EditorArea: View {
 
     var body: some View {
         GeometryReader { geo in
-            let n = wb.groups.count
+            let cols = wb.columns
             let sashW: CGFloat = 5
-            let avail = max(geo.size.width - CGFloat(n - 1) * sashW, 1)
-            let total = wb.groups.reduce(0) { $0 + max($1.weight, 0.05) }
+            let avail = max(geo.size.width - CGFloat(cols.count - 1) * sashW, 1)
+            let total = cols.reduce(0) { $0 + max(wb.groups[$1[0]].weight, 0.05) }
             HStack(spacing: 0) {
-                ForEach(Array(wb.groups.enumerated()), id: \.element.id) { gi, g in
-                    if gi > 0 { groupSash(gi, avail: avail, total: total) }
-                    TabGroup(gi: gi).frame(width: avail * CGFloat(max(g.weight, 0.05) / total))
+                // 열마다 맨 위 칸 id 로 (칸을 옮기거나 지워도 열 화면이 섞이지 않게)
+                ForEach(cols.indices.map { Slot(id: wb.groups[cols[$0][0]].id, i: $0) }) { c in
+                    let col = cols[c.i]
+                    if c.i > 0 { colSash(a: cols[c.i - 1][0], b: col[0], avail: avail, total: total) }
+                    Column(rows: col).frame(width: avail * CGFloat(max(wb.groups[col[0]].weight, 0.05) / total))
                 }
             }
         }
     }
 
-    /// 칸 gi-1 과 gi 사이 경계: 끌면 두 칸의 비율만 바뀐다 (두 번 누르면 둘을 같게)
-    func groupSash(_ gi: Int, avail: CGFloat, total: Double) -> some View {
+    /// 열 a 와 열 b(맨 위 칸 번호) 사이 경계: 끌면 두 열의 너비 비율만 바뀐다 (두 번 누르면 둘을 같게)
+    func colSash(a: Int, b: Int, avail: CGFloat, total: Double) -> some View {
+        Sash2(vertical: true)
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .updating($dragStart) { _, st, _ in if st == nil, wb.groups.indices.contains(b) { st = [wb.groups[a].weight, wb.groups[b].weight] } }
+                    .onChanged { g in
+                        guard let st = dragStart ?? (wb.groups.indices.contains(b) ? [wb.groups[a].weight, wb.groups[b].weight] : nil) else { return }
+                        let pair = st[0] + st[1]
+                        let minW = 220 / Double(avail) * total
+                        let d = Double(g.translation.width) / Double(avail) * total
+                        let x = min(max(st[0] + d, minW), pair - minW)
+                        wb.groups[a].weight = x
+                        wb.groups[b].weight = pair - x
+                    }
+                    .onEnded { _ in wb.save() }
+            )
+            .onTapGesture(count: 2) {
+                let pair = wb.groups[a].weight + wb.groups[b].weight
+                wb.groups[a].weight = pair / 2; wb.groups[b].weight = pair / 2; wb.save()
+            }
+            .help("끌어서 칸 너비 바꾸기 · 두 번 누르면 같은 너비")
+    }
+}
+
+/// 한 열: 칸들을 위에서 아래로 (칸 사이 경계를 끌면 높이 비율)
+struct Column: View {
+    @EnvironmentObject var wb: WB
+    let rows: [Int]
+    @GestureState private var dragStart: [Double]? = nil
+
+    var body: some View {
+        if rows.count == 1 {
+            TabGroup(gi: rows[0])
+        } else {
+            GeometryReader { geo in
+                let sashH: CGFloat = 5
+                let avail = max(geo.size.height - CGFloat(rows.count - 1) * sashH, 1)
+                let total = rows.reduce(0) { $0 + wb.groups[$1].rows }
+                VStack(spacing: 0) {
+                    ForEach(rows.indices.map { Slot(id: wb.groups[rows[$0]].id, i: $0) }) { r in
+                        let gi = rows[r.i]
+                        if r.i > 0 { rowSash(a: rows[r.i - 1], b: gi, avail: avail, total: total) }
+                        TabGroup(gi: gi).frame(height: avail * CGFloat(wb.groups[gi].rows / total))
+                    }
+                }
+            }
+        }
+    }
+
+    func rowSash(a: Int, b: Int, avail: CGFloat, total: Double) -> some View {
+        Sash2(vertical: false)
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .updating($dragStart) { _, st, _ in if st == nil, wb.groups.indices.contains(b) { st = [wb.groups[a].rows, wb.groups[b].rows] } }
+                    .onChanged { g in
+                        guard let st = dragStart ?? (wb.groups.indices.contains(b) ? [wb.groups[a].rows, wb.groups[b].rows] : nil) else { return }
+                        let pair = st[0] + st[1]
+                        let minH = 140 / Double(avail) * total
+                        let d = Double(g.translation.height) / Double(avail) * total
+                        let y = min(max(st[0] + d, minH), pair - minH)
+                        wb.groups[a].rowWeight = y
+                        wb.groups[b].rowWeight = pair - y
+                    }
+                    .onEnded { _ in wb.save() }
+            )
+            .onTapGesture(count: 2) {
+                let pair = wb.groups[a].rows + wb.groups[b].rows
+                wb.groups[a].rowWeight = pair / 2; wb.groups[b].rowWeight = pair / 2; wb.save()
+            }
+            .help("끌어서 칸 높이 바꾸기 · 두 번 누르면 같은 높이")
+    }
+}
+
+/// 열·칸을 그릴 때 쓰는 자리 (id: 그 칸 id, i: 몇 번째)
+struct Slot: Identifiable { let id: String; let i: Int }
+
+/// 칸 사이 경계 (세로 줄: 좌우 칸 사이 · 가로 줄: 위아래 칸 사이)
+struct Sash2: View {
+    let vertical: Bool
+    var body: some View {
         ZStack {
             Rectangle().fill(Color(nsColor: .windowBackgroundColor))
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: 1)
+            Rectangle().fill(Color(nsColor: .separatorColor)).frame(width: vertical ? 1 : nil, height: vertical ? nil : 1)
         }
-        .frame(width: 5)
+        .frame(width: vertical ? 5 : nil, height: vertical ? nil : 5)
         .contentShape(Rectangle())
-        .onHover { inside in if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() } }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .updating($dragStart) { _, st, _ in if st == nil, wb.groups.indices.contains(gi) { st = [wb.groups[gi - 1].weight, wb.groups[gi].weight] } }
-                .onChanged { g in
-                    guard let st = dragStart ?? (wb.groups.indices.contains(gi) ? [wb.groups[gi - 1].weight, wb.groups[gi].weight] : nil) else { return }
-                    let pair = st[0] + st[1]
-                    let minW = 220 / Double(avail) * total
-                    let d = Double(g.translation.width) / Double(avail) * total
-                    let a = min(max(st[0] + d, minW), pair - minW)
-                    wb.groups[gi - 1].weight = a
-                    wb.groups[gi].weight = pair - a
-                }
-                .onEnded { _ in wb.save() }
-        )
-        .onTapGesture(count: 2) {
-            let pair = wb.groups[gi - 1].weight + wb.groups[gi].weight
-            wb.groups[gi - 1].weight = pair / 2; wb.groups[gi].weight = pair / 2; wb.save()
-        }
-        .help("끌어서 칸 너비 바꾸기 · 두 번 누르면 같은 너비")
+        .onHover { inside in if inside { (vertical ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push() } else { NSCursor.pop() } }
     }
 }
 
@@ -1050,7 +1153,7 @@ struct TabGroup: View {
                         guard let id = items.first else { return false }
                         take(id); return true
                     }
-                if win == nil { splitButton(selected: selected) }
+                if win == nil { splitButton(selected: selected); splitDownButton(selected: selected) }
             }
             .frame(height: 38)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -1087,6 +1190,21 @@ struct TabGroup: View {
         .help("오른쪽으로 나누기 (⌘\\) · 탭을 여기에 끌어 놓아도 나뉘어요")
     }
 
+    /// 탭 줄 오른쪽 끝(둘째): 누르면 고른 탭을 아래 칸으로, 탭을 끌어 놓으면 그 탭을 아래 새 칸으로
+    func splitDownButton(selected: String?) -> some View {
+        Button { if let a = selected { wb.split(a, from: gi, down: true) } } label: {
+            Image(systemName: "rectangle.split.1x2").font(.system(size: 13)).frame(width: 30, height: 38).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .disabled(selected == nil || (model.tabs.count < 2 && wb.groups.count >= WB.maxGroups))
+        .dropDestination(for: String.self) { items, _ in
+            guard let id = items.first else { return false }
+            wb.split(id, from: gi, down: true); return true
+        }
+        .help("아래로 나누기 (⌘⇧\\) · 탭을 여기에 끌어 놓아도 나뉘어요")
+    }
+
     func tabButton(_ t: WTab, selected: String?) -> some View {
         let on = t.id == selected
         return HStack(spacing: 6) {
@@ -1115,6 +1233,7 @@ struct TabGroup: View {
                     wb.detach(t.id, at: NSPoint(x: f.midX - 300, y: f.maxY - 60))
                 }
                 Button("오른쪽으로 나누기") { wb.split(t.id, from: gi) }
+                Button("아래로 나누기") { wb.split(t.id, from: gi, down: true) }
             }
             if win == nil, wb.groups.count > 1 {
                 ForEach(Array(wb.groups.indices).filter { $0 != gi }, id: \.self) { to in

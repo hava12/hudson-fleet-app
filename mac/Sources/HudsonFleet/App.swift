@@ -52,6 +52,7 @@ struct HudsonFleetApp: App {
                 Button("이전 탭") { wb.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
                 Divider()
                 Button("오른쪽으로 나누기") { wb.splitActive() }.keyboardShortcut("\\", modifiers: .command)
+                Button("아래로 나누기") { wb.splitActive(down: true) }.keyboardShortcut("\\", modifiers: [.command, .shift])
                 Button("다음 칸으로 초점") { wb.focusGroup(1) }.keyboardShortcut(.rightArrow, modifiers: [.command, .control])
                 Button("이전 칸으로 초점") { wb.focusGroup(-1) }.keyboardShortcut(.leftArrow, modifiers: [.command, .control])
                 Button("칸 하나로 합치기") { wb.joinAll() }
@@ -135,6 +136,9 @@ struct Root: View {
                     else if s.hasPrefix("web:") { wb.openWeb(String(s.dropFirst(4))) }
                     else if s.hasPrefix("splitsession:") { wb.openSession(String(s.dropFirst(13)), side: true) }
                     else if s == "palette" { wb.palette = true }
+                    else if s == "splitdown" { wb.splitActive(down: true) }
+                    else if s == "splitright" { wb.splitActive() }
+                    else if s.hasPrefix("close:") { wb.close(String(s.dropFirst(6))) }
                     // detach:<탭 id>: 그 탭을 새 창으로 (끌어 놓기와 같은 길, 작업대 창 오른쪽 아래에)
                     else if s.hasPrefix("detach:") {
                         let f = NSApp.windows.first { $0.isVisible }?.frame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
@@ -281,6 +285,7 @@ struct Root: View {
             if k == 30 { wb.step(1); return nil } // ]
             if k == 33 { wb.step(-1); return nil } // [
             if k == 35 { wb.palette.toggle(); return nil } // P
+            if k == 42 { wb.splitActive(down: true); return nil } // \\: 아래로 나누기
         }
         // ⌘⌥← → · ⌃Tab: 이전·다음 탭 (웹 작업대와 같게), ⌃⌘← →: 이웃 칸으로 초점
         if m == [.command, .option] {
