@@ -2161,8 +2161,16 @@ async fn preset_from_session(State(st): S, Json(b): Json<FromSessionBody>) -> Re
     )
 }
 
-async fn preset_delete(State(st): S, Json(b): Json<FileId>) -> Response {
-    reply(blocking(move || st.presets.delete(&b.id).map(|_| json!({ "ok": true }))).await)
+#[derive(Deserialize)]
+struct PresetDeleteBody {
+    id: String,
+    /// 다른 구성의 줄이 이 프리셋을 따르면, 그 줄을 지금 값의 사본으로 바꾸고 지운다 (없으면 어느 구성인지 알리고 지우지 않음)
+    #[serde(default)]
+    detach: bool,
+}
+
+async fn preset_delete(State(st): S, Json(b): Json<PresetDeleteBody>) -> Response {
+    reply(blocking(move || st.presets.delete(&b.id, b.detach).map(|_| json!({ "ok": true }))).await)
 }
 
 /// 새 세션 창에서 고를 에이전트와 그 에이전트의 모델·effort: Claude Code 는 늘, Codex 는 깔려 있을 때

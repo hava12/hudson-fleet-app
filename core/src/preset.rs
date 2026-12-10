@@ -1,6 +1,10 @@
 //! 세션 프리셋: 에이전트·모델·effort·권한을 미리 정해 두고, 새 세션을 띄우거나 Job 을 만들 때 골라 쓴다.
 //! 기록 폴더의 presets.json 에 적는다. 고를 때 값을 복사해 쓰므로, 프리셋을 고쳐도 이미 만든 세션·Job 은 그대로다.
 //!
+//! 따르는 줄(follow): 도우미 줄이 다른 프리셋을 따르면, 일하는 방식과 그 아래 도우미는 띄울 때 그 프리셋의 지금 값을 쓴다 (resolve).
+//! 역할 이름과 관계(run·workspace·once·wait_min)는 줄마다 따로. 저장할 때 서로 따라 도는 것과 4단계 넘는 것을 막고 (check_follow),
+//! 따르는 프리셋을 지우면 따르던 줄을 그때 값의 사본으로 바꾼다 (delete 의 detach).
+//!
 //! 하위 프리셋(계층): 프리셋에 하위 프리셋을 정해 두면, 그 프리셋으로 띄운 세션이 필요할 때 하위 프리셋으로 세션을 띄워 일을 맡긴다
 //! (도우미 도구 helper_ask). 처음 띄운 세션이 1단계, 4단계까지. 하위로 불릴 때 띄우는 방식(보이는 세션 · 뒤에서)과
 //! 작업 공간(저장소 복사본)에서 할지는 불리는 쪽 프리셋에 적는다.
@@ -70,6 +74,10 @@ pub struct Preset {
     /// name 은 그 도우미의 역할 이름이다. 그 아래로도 이어져 4단계까지 (처음 띄운 세션이 1단계)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<Preset>,
+    /// 도우미 줄: 이 프리셋(id)을 따른다. 일하는 방식(에이전트·모델·effort·권한·맡는 일)과 그 아래 도우미는 띄울 때 그 프리셋의 지금 값을 쓰고,
+    /// 이 줄에는 역할 이름과 관계만 따로 둔다. 이 줄의 일하는 방식 칸은 넣을 때의 사본 (보이기·원본이 없을 때)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<String>,
 }
 
 impl Preset {
@@ -110,6 +118,129 @@ pub fn check_tree(all: &[Preset]) -> Result<(), String> {
 
 fn claude() -> String {
     "claude".into()
+}
+
+/// 트리(그 아래까지) 안의 따르는 프리셋 id 들
+fn follows(p: &Preset) -> Vec<String> {
+    let mut v: Vec<String> = p.follow.iter().cloned().collect();
+    for h in &p.helpers {
+        v.extend(follows(h));
+    }
+    v
+}
+
+/// 이 프리셋을 따르는 줄이 있는 구성 이름들
+pub fn users_of(all: &[Preset], id: &str) -> Vec<String> {
+    all.iter().filter(|p| p.id != id && p.helpers.iter().any(|h| follows(h).iter().any(|f| f == id))).map(|p| p.name.clone()).collect()
+}
+
+/// 따르는 줄을 원본의 지금 값으로 풀어 쓴다 (그 아래까지). 원본이 없으면 이 줄의 사본 값 그대로.
+/// 서로 따라 돌면(원본이 이미 위에 있으면) 그 줄은 사본 값으로 두고 아래는 비운다
+pub fn resolve(node: &Preset, all: &[Preset]) -> Preset {
+    resolve_at(node, all, &mut Vec::new())
+}
+
+/// 맨 위 프리셋의 트리를 풀어 쓴다 (자기 자신을 따르는 줄도 막음)
+pub fn resolve_tree(p: &Preset, all: &[Preset]) -> Preset {
+    let mut path = vec![p.id.clone()];
+    let mut out = p.clone();
+    out.helpers = p.helpers.iter().map(|h| resolve_at(h, all, &mut path)).collect();
+    out
+}
+
+fn resolve_at(node: &Preset, all: &[Preset], path: &mut Vec<String>) -> Preset {
+    match node.follow.as_deref().map(|id| (id, all.iter().find(|p| p.id == id))) {
+        Some((_, Some(src))) if !path.iter().any(|x| x == &src.id) => {
+            let mut o = followed(node, src);
+            path.push(src.id.clone());
+            o.helpers = src.helpers.iter().map(|h| resolve_at(h, all, path)).collect();
+            path.pop();
+            o
+        }
+        Some((_, Some(_))) => {
+            let mut o = node.clone();
+            o.helpers.clear();
+            o
+        }
+        _ => {
+            let mut o = node.clone();
+            o.helpers = node.helpers.iter().map(|h| resolve_at(h, all, path)).collect();
+            o
+        }
+    }
+}
+
+/// 원본의 일하는 방식 + 이 줄의 역할 이름·관계 (아래 도우미는 원본 것을 그대로 — 그 안의 따르는 줄도 그대로)
+fn followed(node: &Preset, src: &Preset) -> Preset {
+    Preset {
+        id: String::new(),
+        name: node.name.clone(),
+        run: node.run.clone(),
+        workspace: node.workspace,
+        once: node.once,
+        wait_min: node.wait_min,
+        follow: node.follow.clone(),
+        helpers: src.helpers.clone(),
+        subs: Vec::new(),
+        ..src.clone()
+    }
+}
+
+/// 지우는 프리셋(src)을 따르던 줄을 그때 값의 사본으로 (그 아래까지 찾아서)
+fn detach_from(nodes: &mut [Preset], src: &Preset) {
+    for n in nodes.iter_mut() {
+        if n.follow.as_deref() == Some(src.id.as_str()) {
+            let mut c = followed(n, src);
+            c.follow = None;
+            *n = c;
+        } else {
+            detach_from(&mut n.helpers, src);
+        }
+    }
+}
+
+/// 모든 구성에서: 따르는 줄이 서로 따라 돌거나, 풀어 쓴 트리가 4단계를 넘으면 오류
+pub fn check_follow(all: &[Preset]) -> Result<(), String> {
+    let name = |id: &str| all.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
+    fn walk(all: &[Preset], node: &Preset, level: usize, path: &mut Vec<String>, top: &str) -> Result<(), String> {
+        let mut pushed = false;
+        let kids: &[Preset] = match node.follow.as_deref().and_then(|id| all.iter().find(|p| p.id == id)) {
+            Some(src) => {
+                if path.iter().any(|x| x == &src.id) {
+                    let at = path.iter().position(|x| x == &src.id).unwrap_or(0);
+                    let mut c = path[at..].to_vec();
+                    c.push(src.id.clone());
+                    return Err(format!("CYCLE:{}", c.join("\u{1f}")));
+                }
+                path.push(src.id.clone());
+                pushed = true;
+                &src.helpers
+            }
+            None => &node.helpers,
+        };
+        if !kids.is_empty() && level >= MAX_LEVELS {
+            return Err(format!("\"{top}\" 구성이 {MAX_LEVELS}단계를 넘게 돼요 (\"{}\" 아래 — 따르는 프리셋의 도우미까지 셈)", node.name));
+        }
+        for k in kids {
+            walk(all, k, level + 1, path, top)?;
+        }
+        if pushed {
+            path.pop();
+        }
+        Ok(())
+    }
+    for p in all {
+        let mut path = vec![p.id.clone()];
+        for h in &p.helpers {
+            if let Err(e) = walk(all, h, 2, &mut path, &p.name) {
+                return Err(match e.strip_prefix("CYCLE:") {
+                    Some(c) => format!("프리셋이 서로를 따라 돌아요: {}", c.split('\u{1f}').map(|x| format!("\"{}\"", name(x))).collect::<Vec<_>>().join(" → ")),
+                    None => e,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct Presets {
@@ -154,18 +285,26 @@ impl Presets {
                 all.push(p.clone());
             }
         }
+        if let Some(bad) = p.helpers.iter().flat_map(follows).find(|f| !all.iter().any(|x| &x.id == f)) {
+            return Err(format!("따를 프리셋 \"{bad}\" 이 없어요"));
+        }
+        check_follow(&all)?;
         self.write(&all)?;
         Ok(p.id)
     }
 
-    pub fn delete(&self, id: &str) -> Result<(), String> {
+    /// 지우기. 다른 구성의 줄이 이 프리셋을 따르면 detach 일 때만: 따르던 줄을 지금 값의 사본으로 바꾸고 지운다 (아니면 오류로 어느 구성인지 알림)
+    pub fn delete(&self, id: &str, detach: bool) -> Result<(), String> {
         let mut all = self.list();
-        let n = all.len();
-        all.retain(|x| x.id != id);
-        if all.len() == n {
-            return Err("그런 프리셋이 없어요".into());
+        let Some(src) = all.iter().find(|x| x.id == id).cloned() else { return Err("그런 프리셋이 없어요".into()) };
+        let users = users_of(&all, id);
+        if !users.is_empty() && !detach {
+            return Err(format!("\"{}\" 을 따르는 구성이 있어요: {}. 따르던 줄을 사본으로 바꾸고 지우려면 다시 지워 주세요", src.name, users.join(", ")));
         }
-        // 다른 구성 안의 도우미는 사본이라 그대로 남는다
+        all.retain(|x| x.id != id);
+        for p in &mut all {
+            detach_from(&mut p.helpers, &src);
+        }
         self.write(&all)
     }
 
@@ -259,6 +398,14 @@ fn tidy_node(p: &mut Preset, level: usize) -> Result<(), String> {
         return Err("맡는 일은 200자까지예요".into());
     }
     p.subs.clear();
+    // 따르는 줄: 맨 위에는 없고, 따르는 줄의 아래 도우미는 원본에서 오므로 담지 않는다
+    clean(&mut p.follow);
+    if level <= 1 {
+        p.follow = None;
+    }
+    if p.follow.is_some() {
+        p.helpers.clear();
+    }
     // 기다리는 시간: 맨 위 세션은 부탁받지 않으니 비우고, 30분(기본)이면 비운다. 많아야 하루
     p.wait_min = p.wait_min.filter(|m| level > 1 && *m > 0 && *m != DEFAULT_WAIT_MIN);
     if let Some(m) = p.wait_min
@@ -387,9 +534,48 @@ mod tests {
         assert_eq!(ps.list()[0].mode, None);
         assert!(ps.save(Preset { name: "x".into(), effort: Some("turbo".into()), ..Preset { agent: "claude".into(), ..Preset::default() } }).is_err());
         assert!(ps.save(Preset { name: "y".into(), agent: "gemini".into(), ..Preset::default() }).is_err());
-        ps.delete(&id).unwrap();
+        ps.delete(&id, false).unwrap();
         assert!(ps.list().is_empty());
-        assert!(ps.delete(&id).is_err());
+        assert!(ps.delete(&id, false).is_err());
+    }
+
+    #[test]
+    fn follows_presets() {
+        let dir = std::env::temp_dir().join(format!("fleet-preset-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ps = Presets::new(&dir);
+        let draw = ps.save(Preset { name: "그림".into(), agent: "codex".into(), desc: "그림을 그림".into(), ..Preset::default() }).unwrap();
+        // 팀: 그림을 따르는 줄 (관계는 줄마다: 부탁마다 새로·2시간)
+        let node = Preset { name: "그림 담당".into(), agent: "codex".into(), follow: Some(draw.clone()), once: true, wait_min: Some(120), helpers: vec![Preset { name: "버려질 사본".into(), ..Preset::default() }], ..Preset::default() };
+        let team = ps.save(Preset { name: "팀".into(), agent: "claude".into(), helpers: vec![node], ..Preset::default() }).unwrap();
+        let all = ps.list();
+        let t = all.iter().find(|p| p.id == team).unwrap();
+        assert_eq!(t.helpers[0].follow.as_deref(), Some(draw.as_str()));
+        assert!(t.helpers[0].helpers.is_empty(), "따르는 줄의 아래 도우미는 원본에서 옴");
+        // 원본을 고치면 풀어 쓴 값이 바뀌고, 관계·역할 이름은 줄 것 그대로
+        ps.save(Preset { id: draw.clone(), name: "그림".into(), agent: "claude".into(), model: Some("opus".into()), desc: "새 설명".into(), helpers: vec![Preset { name: "검수".into(), agent: "codex".into(), ..Preset::default() }], ..Preset::default() }).unwrap();
+        let all = ps.list();
+        let r = resolve_tree(all.iter().find(|p| p.id == team).unwrap(), &all);
+        let h = &r.helpers[0];
+        assert_eq!((h.name.as_str(), h.agent.as_str(), h.model.as_deref(), h.desc.as_str(), h.once, h.wait_min), ("그림 담당", "claude", Some("opus"), "새 설명", true, Some(120)));
+        assert_eq!(h.helpers.len(), 1, "원본의 아래 도우미까지");
+        // 서로 따라 돌기: 그림이 팀을 따르면 막음
+        let e = ps.save(Preset { id: draw.clone(), name: "그림".into(), agent: "claude".into(), helpers: vec![Preset { name: "팀 줄".into(), follow: Some(team.clone()), ..Preset::default() }], ..Preset::default() }).unwrap_err();
+        assert!(e.contains("서로를 따라 돌아요"), "{e}");
+        // 4단계 넘기: 원본에 3단계를 더하면 팀(1) → 그림 담당(2) → 검수(3) → x(4) → y(5)
+        let deep = Preset { name: "검수".into(), agent: "codex".into(), helpers: vec![Preset { name: "x".into(), agent: "codex".into(), helpers: vec![Preset { name: "y".into(), agent: "codex".into(), ..Preset::default() }], ..Preset::default() }], ..Preset::default() };
+        let e = ps.save(Preset { id: draw.clone(), name: "그림".into(), agent: "claude".into(), helpers: vec![deep], ..Preset::default() }).unwrap_err();
+        assert!(e.contains("단계를 넘게"), "{e}");
+        // 없는 프리셋 따르기
+        assert!(ps.save(Preset { name: "팀2".into(), helpers: vec![Preset { name: "a".into(), follow: Some("p99".into()), ..Preset::default() }], ..Preset::default() }).unwrap_err().contains("없어요"));
+        // 지우기: 따르는 구성이 있으면 detach 일 때만, 따르던 줄은 그때 값의 사본으로
+        assert_eq!(users_of(&ps.list(), &draw), vec!["팀".to_string()]);
+        assert!(ps.delete(&draw, false).unwrap_err().contains("따르는 구성"));
+        ps.delete(&draw, true).unwrap();
+        let all = ps.list();
+        let h = &all.iter().find(|p| p.id == team).unwrap().helpers[0];
+        assert_eq!((h.follow.as_deref(), h.agent.as_str(), h.desc.as_str(), h.name.as_str(), h.once, h.helpers.len()), (None, "claude", "새 설명", "그림 담당", true, 1));
     }
 
     #[test]
@@ -445,7 +631,7 @@ mod tests {
         assert_eq!((x.subs.len(), x.helpers[0].name.as_str()), (0, "개발"));
         assert!(ps.save(Preset { name: "없음".into(), subs: vec!["p99".into()], ..Preset::default() }).unwrap_err().contains("없어요"));
         // 지워도 다른 구성 안의 사본은 남는다
-        ps.delete("p2").unwrap();
+        ps.delete("p2", false).unwrap();
         assert_eq!(ps.list().into_iter().find(|p| p.id == "p1").unwrap().helpers[0].name, "개발");
     }
 

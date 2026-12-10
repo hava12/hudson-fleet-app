@@ -51,8 +51,10 @@ final class PresetDraft: ObservableObject {
     @Published var once: Bool
     /// 부탁 하나 기다리는 시간 (분, 30 이 기본)
     @Published var waitMin: Int
-    /// 프리셋에서 가져오기로 고른 것 (도우미 줄일 때)
+    /// 프리셋에서 가져오기로 고른 것 (예전)
     @Published var from = ""
+    /// 이 줄이 따르는 프리셋 id (비면 이 줄에서 정함)
+    @Published var follow: String
     @Published var error = ""
     var base: [String: Any]
     init(_ p: [String: Any]) {
@@ -63,6 +65,7 @@ final class PresetDraft: ObservableObject {
         sandbox = s("sandbox"); approval = s("approval"); desc = s("desc"); run = s("run")
         workspace = p["workspace"] as? Bool ?? false; once = p["once"] as? Bool ?? false
         waitMin = (p["wait_min"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? 30
+        follow = s("follow")
     }
     /// 다른 구성의 값을 가져온다 (이 줄에 도우미가 없으면 그 아래 도우미까지)
     func fill(_ p: [String: Any]) {
@@ -84,6 +87,8 @@ final class PresetDraft: ObservableObject {
         p["workspace"] = run == "background" ? false : workspace
         p["once"] = run == "background" ? false : once
         if waitMin == 30 { p.removeValue(forKey: "wait_min") } else { p["wait_min"] = waitMin }
+        // 따르는 줄: 아래 도우미는 원본에서 오므로 담지 않는다
+        if follow.isEmpty { p.removeValue(forKey: "follow") } else { p["follow"] = follow; p["helpers"] = [[String: Any]]() }
         return p
     }
 }
@@ -166,10 +171,24 @@ final class PresetEditRequest: Identifiable {
     }
     /// 구성 지우기 (묻고 난 뒤): 저장 안 한 새 구성이면 초안만 버리고, 아니면 서버에서 지운다
     func deleteRoot(_ id: String) async {
+        // 이 구성을 따르던 초안의 줄은 지금 값의 사본으로 (서버도 저장된 구성에서 같은 일을 한다)
+        if let src = canvas.preset(id) { for (k, d) in drafts where k != id { drafts[k] = Self.detached(d, src) } }
         drafts.removeValue(forKey: id)
         if id.hasPrefix("new-") { newOrder.removeAll { $0 == id }; syncCanvas(); return }
-        do { try await Server.shared.post("/api/preset/delete", ["id": id]) } catch { canvas.say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/preset/delete", ["id": id, "detach": true]) } catch { canvas.say(error.localizedDescription) }
         await refresh()
+    }
+    /// src 를 따르던 줄(그 아래까지 찾아서)을 src 의 지금 값의 사본으로
+    nonisolated static func detached(_ n: [String: Any], _ src: [String: Any]) -> [String: Any] {
+        var o = n
+        if (n["follow"] as? String) == (src["id"] as? String) {
+            for k in TreeCanvasModel.workKeys { if let v = src[k] { o[k] = v } else { o.removeValue(forKey: k) } }
+            o["helpers"] = src["helpers"] ?? [[String: Any]]()
+            o.removeValue(forKey: "follow")
+            return o
+        }
+        o["helpers"] = (n["helpers"] as? [[String: Any]] ?? []).map { detached($0, src) }
+        return o
     }
     /// [저장]: 저장 안 한 구성을 모두 서버에 올린다 (안 된 것은 초안으로 남고 까닭을 보임)
     func saveDrafts() async {
@@ -322,7 +341,7 @@ final class PresetEditRequest: Identifiable {
     }
     func remove(_ p: [String: Any]) async {
         guard await asker.ask("프리셋을 지울까요?", "\"\(p["name"] as? String ?? "")\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로이고, 다른 구성에 가져간 사본도 그대로예요.", ok: "지우기", danger: true) != nil else { return }
-        do { try await Server.shared.post("/api/preset/delete", ["id": p["id"] as? String ?? ""]) } catch { say(error.localizedDescription) }
+        do { try await Server.shared.post("/api/preset/delete", ["id": p["id"] as? String ?? "", "detach": true]) } catch { say(error.localizedDescription) }
         await refresh()
     }
 
@@ -508,7 +527,9 @@ struct PresetsView: View {
                     }
                 }
                 Text(m.line(p)).font(.system(size: 12)).foregroundStyle(Color.uiInk3)
-                if let d = p["desc"] as? String, !d.isEmpty { Text("맡는 일: \(d)").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
+                if let f = (p["follow"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) {
+                    Text("↗ \(m.list.first { $0["id"] as? String == f }?["name"] as? String ?? "원본") 따름 — 일하는 방식과 아래 도우미는 원본을 따라요").font(.system(size: 12)).foregroundStyle(Color.accentColor)
+                } else if let d = p["desc"] as? String, !d.isEmpty { Text("맡는 일: \(d)").font(.system(size: 12)).foregroundStyle(Color.uiInk3) }
             }
             Spacer(minLength: 6)
             if depth < 3 { Button("+ 도우미") { Task { await m.addHelper(rootId, path) } }.controlSize(.small).help("이 줄 아래에 도우미를 더해요") }
@@ -580,12 +601,14 @@ struct PresetFields: View {
         VStack(alignment: .leading, spacing: compact ? 10 : 12) {
                     field(node ? "역할 이름 (부탁하는 쪽에 보여요)" : "이름") { TextField(node ? "예: 코드 리뷰, 그림 그리기" : "예: 검토용 (읽기만), 개발 팀", text: $draft.name).textFieldStyle(.roundedBorder) }
                     if node {
-                        field("프리셋에서 가져오기", note: "고르면 그 구성의 값과 (이 줄에 도우미가 없으면) 그 아래 도우미까지 가져와요. 가져온 뒤에는 따로예요.") {
-                            Picker("", selection: Binding(get: { draft.from }, set: { v in
-                                draft.from = v
+                        field("프리셋 따르기", note: "고르면 그 구성을 따라요: 일하는 방식과 아래 도우미는 원본의 지금 값을 쓰고(원본을 고치면 따라 바뀜), 이 줄에서는 역할 이름과 관계만 정해요. \"따르지 않음\" 으로 바꾸면 지금 값의 사본이 돼요.") {
+                            Picker("", selection: Binding(get: { draft.follow }, set: { v in
+                                // 따르던 것을 끊으면 원본의 아래 도우미까지 사본으로
+                                if v.isEmpty, let old = presets.first(where: { ($0["id"] as? String) == draft.follow }) { draft.base["helpers"] = old["helpers"] ?? [[String: Any]]() }
+                                draft.follow = v
                                 if let p = presets.first(where: { ($0["id"] as? String) == v }) { draft.fill(p) }
                             })) {
-                                Text(presets.isEmpty ? "저장해 둔 구성이 없어요" : "가져오지 않음").tag("")
+                                Text(presets.isEmpty ? "저장해 둔 구성이 없어요" : "따르지 않음 (이 줄에서 정함)").tag("")
                                 ForEach(presets.indices, id: \.self) { i in
                                     let p = presets[i]
                                     let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
@@ -595,6 +618,7 @@ struct PresetFields: View {
                             .labelsHidden()
                         }
                     }
+                    Group {
                     field("에이전트") {
                         Picker("", selection: Binding(get: { draft.agent }, set: { v in draft.agent = v; draft.model = ""; draft.effort = ""; draft.mode = "" })) {
                             ForEach(agents, id: \.id) { a in Text(a.ok == false ? "\(a.name) (설치 안 됨)" : a.name).tag(a.id) }
@@ -642,6 +666,10 @@ struct PresetFields: View {
                     field("맡는 일", note: node ? "부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요." : "이 구성을 다른 곳의 도우미로 가져갈 때 보는 설명이에요.") {
                         TextField(node ? "예: 바뀐 코드를 읽고 문제를 찾아 알려 줌" : "예: 코드를 고치고 테스트까지 돌림", text: $draft.desc).textFieldStyle(.roundedBorder)
                     }
+                    }
+                    // 따르는 줄: 일하는 방식은 원본에서 (잠김)
+                    .disabled(!draft.follow.isEmpty)
+                    .opacity(draft.follow.isEmpty ? 1 : 0.6)
                     if node {
                         Divider().id("rel")
                         field("띄우는 방식", note: compact ? "부탁받을 때의 관계예요. 캔버스의 선을 눌러도 여기로 와요." : nil) { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }

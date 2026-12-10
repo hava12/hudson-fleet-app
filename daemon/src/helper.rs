@@ -165,8 +165,12 @@ fn now() -> i64 {
 }
 
 /// 연결의 설정: 직접 담은 spec, 없으면 그 프리셋 (예전 연결)
+/// 이 연결의 일하는 방식·관계·그 아래 트리. 다른 프리셋을 따르는 줄은 지금의 원본 값으로 풀어 쓴다 (원본을 고치면 다음에 띄울 때부터)
 pub fn spec_of(presets: &[fleet_core::preset::Preset], l: &Link) -> Option<fleet_core::preset::Preset> {
-    l.spec.clone().or_else(|| l.preset.as_deref().and_then(|id| presets.iter().find(|p| p.id == id)).cloned())
+    l.spec
+        .clone()
+        .map(|s| fleet_core::preset::resolve(&s, presets))
+        .or_else(|| l.preset.as_deref().and_then(|id| presets.iter().find(|p| p.id == id)).map(|p| fleet_core::preset::resolve_tree(p, presets)))
 }
 
 /// 연결 값 확인 → (다듬은 역할 이름, 도우미 세션, 프리셋)
@@ -1138,6 +1142,17 @@ pub fn structure_of(st: &AppState, sid: &str, name: &str, level: usize, seen: &m
     }
     let presets = st.presets.list();
     for l in st.helpers.links().into_iter().filter(|l| l.owner == sid && l.peer.is_none()) {
+        // 다른 프리셋을 따르는 줄은 따르는 채로 담는다 (아래 도우미는 원본에서 온다)
+        if let Some(mut node) = l.spec.clone().filter(|s| s.follow.is_some()) {
+            node.id.clear();
+            node.name = l.role.clone();
+            node.helpers.clear();
+            if l.wait_min.is_some() {
+                node.wait_min = l.wait_min;
+            }
+            p.helpers.push(node);
+            continue;
+        }
         let mut node = spec_of(&presets, &l).unwrap_or_else(|| {
             let mut n = l.sid.as_deref().and_then(cfg).unwrap_or_else(|| fleet_core::preset::Preset { agent: "claude".into(), ..Default::default() });
             n.desc = String::new();

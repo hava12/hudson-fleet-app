@@ -372,11 +372,11 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func deletePreset(_ p: Preset) {
         let a = NSAlert()
         a.messageText = "프리셋을 지울까요?"
-        a.informativeText = "\"\(p.name)\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요."
+        a.informativeText = "\"\(p.name)\" 프리셋을 지워요. 이 프리셋으로 만든 세션·Job 은 그대로예요. 다른 구성이 이 프리셋을 따르고 있으면 그 줄은 지금 값의 사본으로 바뀌어 남아요."
         a.addButton(withTitle: "지우기").hasDestructiveAction = true
         a.addButton(withTitle: "취소")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        Task { _ = try? await Server.shared.post("/api/preset/delete", ["id": p.id]); await store?.loadPresets() }
+        Task { _ = try? await Server.shared.post("/api/preset/delete", ["id": p.id, "detach": true]); await store?.loadPresets() }
     }
 
     /// 밖의 터미널(또는 뒤에서) 도는 세션을 앱 터미널로 옮긴다: 묻고 → 그 claude 를 끝내고 같은 세션을 앱 터미널에서 이어 엶 → 그 탭으로

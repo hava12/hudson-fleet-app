@@ -8,6 +8,9 @@
 // - 노드를 누르면 오른쪽 칸에서 바로 고친다 (편집 창 없음). 선을 누르면 그 도우미의 관계(보이게·뒤에서, 대화, worktree, 기다림)로
 // - 고친 것은 commit 으로 넘긴다: 프리셋 화면은 저장 안 한 초안으로 담아 두고 [저장] 때 서버로 (manualSave), 새 세션 창은 창 안에 바로
 // 자기 아래로 옮기기·4단계 넘기기는 놓기 전에 막고 까닭을 알린다 (서버도 단계와 겹친 역할 이름을 검사한다).
+// - 저장한 구성을 노드에 놓으면 그 구성을 따르는 줄(follow)이 된다: 일하는 방식과 아래 도우미는 원본의 지금 값(흐리게, 여기서 못 고침),
+//   줄에는 역할 이름·관계만. 옆 칸에서 [원본 열기]·[사본으로 떼기]. 원본을 지우면 따르던 줄은 그때 값의 사본으로 바뀐다
+// - 위가 "부탁마다 새로" 인데 아래가 "이어 가기" 면 선에 "위 부탁 동안" (위가 닫히면 아래도 닫혀서). 뒤에서 도는 줄 아래로는 붙이지 않는다
 // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" — 끌어 온 것은 a:<에이전트> · p:<프리셋id> · n:<노드> · port:<노드> · sel:<노드>(고르기만) · here:<에이전트>(칩 누르기), 놓은 노드는 "프리셋id:자리", 비면 빈 곳
 import AppKit
 import Combine
@@ -26,6 +29,10 @@ struct TreeNode: Identifiable {
     let p: [String: Any]
     let parentKey: String?
     var row: CGFloat = 0
+    /// 이 줄이 따르는 프리셋 id
+    var follow: String? = nil
+    /// 따르는 줄 아래 (원본의 도우미 — 여기서 못 고침)
+    var virtual = false
     var depth: Int { path.count }
 }
 
@@ -104,6 +111,83 @@ struct TreeNode: Identifiable {
         if !used.contains(name) { return name }
         return (2...99).map { "\(name) \($0)" }.first { !used.contains($0) } ?? name
     }
+    // ── 따르는 줄 (다른 프리셋을 따름) ──
+    /// 일하는 방식 칸 (따르는 줄은 원본에서)
+    nonisolated static let workKeys = ["agent", "model", "effort", "mode", "tools", "deny", "sandbox", "approval", "desc"]
+    /// 줄마다 따로인 칸 (역할 이름·관계)
+    nonisolated static let relKeys = ["name", "run", "workspace", "once", "wait_min"]
+    func preset(_ id: String) -> [String: Any]? { library.first { $0["id"] as? String == id } }
+    func followId(_ n: [String: Any]) -> String? { (n["follow"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    func presetName(_ id: String) -> String { preset(id)?["name"] as? String ?? "원본" }
+    func lockedNote(_ f: String) -> String { "\"\(presetName(f))\" 프리셋의 도우미예요. 원본 \"\(presetName(f))\" 에서 고쳐요" }
+    /// 따르는 줄을 지금 원본 값으로 (원본의 일하는 방식·아래 도우미 + 이 줄의 역할 이름·관계). 원본이 없거나 돌면 그대로
+    func resolved(_ n: [String: Any], chain: [String] = []) -> [String: Any] {
+        guard let f = followId(n), !chain.contains(f), let src = preset(f) else { return n }
+        var o = src
+        o["id"] = ""
+        o.removeValue(forKey: "subs")
+        for k in Self.relKeys { if let v = n[k] { o[k] = v } else { o.removeValue(forKey: k) } }
+        o["follow"] = f
+        return o
+    }
+    /// 옆 칸에 보일 줄: 따르는 줄이면 일하는 방식 칸을 원본의 지금 값으로
+    func displayNode(_ k: String) -> [String: Any]? {
+        guard var n = node(k) else { return nil }
+        if followId(n) != nil {
+            let r = resolved(n)
+            for key in Self.workKeys { if let v = r[key] { n[key] = v } else { n.removeValue(forKey: key) } }
+        }
+        return n
+    }
+    /// 풀어 쓴 아래 단계 수 (따르는 줄은 원본의 도우미까지)
+    func rheight(_ n: [String: Any], chain: [String] = []) -> Int {
+        let r = resolved(n, chain: chain)
+        let next = followId(n).map { chain + [$0] } ?? chain
+        let kids = r["helpers"] as? [[String: Any]] ?? []
+        return kids.isEmpty ? 0 : 1 + (kids.map { rheight($0, chain: next) }.max() ?? 0)
+    }
+    /// 이 노드 위에 따르는 줄이 있으면 그 원본 id (원본의 도우미라 여기서 못 고침)
+    func followAbove(_ key: String) -> String? {
+        guard let (rid, path) = parse(key), var cur = root(rid) else { return nil }
+        for i in path {
+            if let f = followId(cur) { return f }
+            guard let kids = cur["helpers"] as? [[String: Any]], i < kids.count else { return nil }
+            cur = kids[i]
+        }
+        return nil
+    }
+    /// 이 노드 아래에 도우미를 붙일 수 없으면 까닭
+    func cannotHold(_ key: String) -> String? {
+        if let f = followAbove(key) { return lockedNote(f) }
+        guard let n = node(key) else { return nil }
+        if let f = followId(n) { return "\"\(n["name"] as? String ?? "")\" 은 \"\(presetName(f))\" 을 따르는 줄이라 아래 도우미는 원본에서 정해요. 옆 칸의 [사본으로 떼기] 를 하면 여기서 더할 수 있어요" }
+        if (n["run"] as? String) == "background" { return "뒤에서 도는 도우미는 아래 도우미를 쓰지 않아요 (띄우는 방식을 보이는 세션으로 바꾸면 붙일 수 있어요)" }
+        return nil
+    }
+    /// 저장한 구성을 따르는 줄로 (일하는 방식은 넣는 때의 사본으로도 담아 둠)
+    func followNode(_ src: [String: Any]) -> [String: Any] {
+        var n: [String: Any] = ["name": src["name"] as? String ?? "도우미", "follow": src["id"] as? String ?? "", "helpers": [[String: Any]]()]
+        for k in Self.workKeys { if let v = src[k] { n[k] = v } }
+        return n
+    }
+    func allFollows(_ nodes: [[String: Any]]) -> [String] {
+        nodes.flatMap { n in (followId(n).map { [$0] } ?? []) + allFollows(n["helpers"] as? [[String: Any]] ?? []) }
+    }
+    /// src 를 따르면 rid 구성이 자기 자신을 따라 돌게 되나
+    func wouldLoop(_ src: String, in rid: String) -> Bool {
+        var seen: Set<String> = []
+        func walk(_ id: String) -> Bool {
+            if id == rid { return true }
+            guard seen.insert(id).inserted, let p = preset(id) else { return false }
+            return allFollows(p["helpers"] as? [[String: Any]] ?? []).contains { walk($0) }
+        }
+        return walk(src)
+    }
+    /// 이 프리셋을 따르는 줄이 있는 다른 구성 이름들
+    func users(of id: String) -> [String] {
+        library.filter { ($0["id"] as? String) != id && allFollows($0["helpers"] as? [[String: Any]] ?? []).contains(id) }.compactMap { $0["name"] as? String }
+    }
+
     /// 놓을 수 없으면 까닭. depth: 놓을 노드의 단계(맨 위 0), height: 옮길 것의 아래 단계 수
     func whyNot(depth: Int, height: Int) -> String? {
         depth + 1 + height > 3 ? "도우미는 4단계까지예요 — 여기 놓으면 \(depth + 2 + height)단계가 돼요" : nil
@@ -119,11 +203,13 @@ struct TreeNode: Identifiable {
     /// key 아래에 도우미 n 을 더하고 고른다
     @discardableResult
     func addChild(_ key: String, _ n0: [String: Any]) async -> Bool {
+        if let why = cannotHold(key) { say(why); return false }
         guard let (rid, path) = parse(key), let r = root(rid), let parent = PresetsModel.node(r, path) else { return false }
         var n = n0
         n["id"] = ""
         n.removeValue(forKey: "subs")
-        if let why = whyNot(depth: path.count, height: PresetsModel.height(n)) { say(why); return false }
+        if let f = followId(n), wouldLoop(f, in: rid) { say("\"\(presetName(f))\" 을 따르면 이 구성이 자기 자신을 따라 돌게 돼요"); return false }
+        if let why = whyNot(depth: path.count, height: rheight(n)) { say(why); return false }
         let siblings = parent["helpers"] as? [[String: Any]] ?? []
         n["name"] = uniqueName(n["name"] as? String ?? "도우미", among: siblings)
         guard await save(rid, PresetsModel.appending(r, path, n)) else { return false }
@@ -143,6 +229,8 @@ struct TreeNode: Identifiable {
 
     /// 도우미를 옮긴다 (같은 구성 안이면 자리만, 다른 구성이면 사본을 넣고 원래 자리에서 뺀다)
     func move(_ sKey: String, to tKey: String) async {
+        if let f = followAbove(sKey) { say(lockedNote(f)); return }
+        if let why = cannotHold(tKey) { say(why); return }
         guard let (sr, sp) = parse(sKey), let (tr, tp) = parse(tKey), let sroot = root(sr), let n = PresetsModel.node(sroot, sp),
               let troot = root(tr), let target = PresetsModel.node(troot, tp) else { return }
         // 맨 위 노드(구성 하나)를 놓으면 그 구성의 사본을 도우미로
@@ -155,7 +243,7 @@ struct TreeNode: Identifiable {
         if sr == tr {
             if tp.starts(with: sp) { say("\"\(name)\" 자기 아래로는 옮길 수 없어요"); return }
             if Array(sp.dropLast()) == tp { say("이미 \"\(target["name"] as? String ?? "")\" 아래에 있어요"); return }
-            if let why = whyNot(depth: tp.count, height: PresetsModel.height(n)) { say(why); return }
+            if let why = whyNot(depth: tp.count, height: rheight(n)) { say(why); return }
             var moved = n
             moved["name"] = uniqueName(name, among: target["helpers"] as? [[String: Any]] ?? [])
             let without = PresetsModel.replacing(sroot, sp, nil)
@@ -168,7 +256,7 @@ struct TreeNode: Identifiable {
             sel = treeKey(sr, t + [count])
             say("\"\(name)\" 을 \"\(target["name"] as? String ?? "")\" 아래로 옮겼어요")
         } else {
-            if let why = whyNot(depth: tp.count, height: PresetsModel.height(n)) { say(why); return }
+            if let why = whyNot(depth: tp.count, height: rheight(n)) { say(why); return }
             var copy = n
             copy["name"] = uniqueName(name, among: target["helpers"] as? [[String: Any]] ?? [])
             let count = (target["helpers"] as? [[String: Any]] ?? []).count
@@ -181,10 +269,13 @@ struct TreeNode: Identifiable {
 
     /// 빼기 (맨 위면 구성 지우기). 아래 도우미가 있으면 묻는다
     func remove(_ key: String) async {
+        if let f = followAbove(key) { say(lockedNote(f)); return }
         guard let (rid, path) = parse(key), let r = root(rid), let n = PresetsModel.node(r, path) else { return }
         if path.isEmpty {
             guard let del = deleteRoot else { return }
-            guard await asker.ask("프리셋을 지울까요?", "\"\(n["name"] as? String ?? "")\" 구성을 지워요. 이 구성으로 만든 세션·Job 은 그대로이고, 다른 구성에 가져간 사본도 그대로예요.", ok: "지우기", danger: true) != nil else { return }
+            let us = users(of: rid)
+            let extra = us.isEmpty ? "" : "\n\n이 구성을 따르는 줄이 \(us.count)곳(\(us.joined(separator: ", ")))에 있어요. 그 줄들은 지금 값의 사본으로 바뀌어 그대로 남아요."
+            guard await asker.ask("프리셋을 지울까요?", "\"\(n["name"] as? String ?? "")\" 구성을 지워요. 이 구성으로 만든 세션·Job 은 그대로예요.\(extra)", ok: "지우기", danger: true) != nil else { return }
             await del(rid)
             sel = nil
             focusRoot = roots.first.flatMap { $0["id"] as? String }
@@ -203,8 +294,28 @@ struct TreeNode: Identifiable {
     func update(_ key: String, _ d: [String: Any]) async {
         guard let (rid, path) = parse(key), let r = root(rid), var n = PresetsModel.node(r, path) else { return }
         if path.isEmpty && !rootEditable { return }
-        for k in nodeOwnKeys { if let v = d[k] { n[k] = v } else { n.removeValue(forKey: k) } }
-        if (n["helpers"] as? [[String: Any]] ?? []).isEmpty, let h = d["helpers"] as? [[String: Any]], !h.isEmpty { n["helpers"] = h }
+        if followAbove(key) != nil { return }
+        let was = followId(n)
+        let now = (d["follow"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if let now, now == was {
+            // 같은 원본을 따르는 채: 역할 이름·관계만 (일하는 방식은 원본에서)
+            for k in Self.relKeys { if let v = d[k] { n[k] = v } else { n.removeValue(forKey: k) } }
+        } else {
+            for k in nodeOwnKeys { if let v = d[k] { n[k] = v } else { n.removeValue(forKey: k) } }
+            if let now {
+                if wouldLoop(now, in: rid) { say("\"\(presetName(now))\" 을 따르면 이 구성이 자기 자신을 따라 돌게 돼요"); return }
+                n["follow"] = now
+                n["helpers"] = [[String: Any]]()
+            } else {
+                n.removeValue(forKey: "follow")
+                if was != nil {
+                    // 사본으로 떼기: 원본의 아래 도우미까지 사본으로
+                    n["helpers"] = d["helpers"] as? [[String: Any]] ?? []
+                } else if (n["helpers"] as? [[String: Any]] ?? []).isEmpty, let h = d["helpers"] as? [[String: Any]], !h.isEmpty {
+                    n["helpers"] = h
+                }
+            }
+        }
         _ = await save(rid, PresetsModel.replacing(r, path, n))
     }
 
@@ -222,8 +333,8 @@ struct TreeNode: Identifiable {
             else if let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), blank(arg)) }
         case "p":
             guard let src = library.first(where: { $0["id"] as? String == arg }) else { return }
-            if let target { await addChild(target, src) }
-            else if createRoot == nil, let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), src) }
+            if let target { await addChild(target, followNode(src)) }
+            else if createRoot == nil, let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), followNode(src)) }
             else if let make = createRoot {
                 var copy = src
                 copy["id"] = ""
@@ -245,30 +356,38 @@ struct TreeNode: Identifiable {
         var out: [TreeNode] = []
         var leaf: CGFloat = 0
         var deepest = 0
-        func walk(_ rid: String, _ n: [String: Any], _ path: [Int], _ parentKey: String?) -> CGFloat {
+        func walk(_ rid: String, _ n: [String: Any], _ path: [Int], _ parentKey: String?, _ inFollow: Bool, _ chain: [String]) -> CGFloat {
             let key = treeKey(rid, path)
             let at = out.count
-            out.append(TreeNode(id: key, rootId: rid, path: path, p: n, parentKey: parentKey))
+            let f = followId(n)
+            let shownNode = resolved(n, chain: chain)
+            out.append(TreeNode(id: key, rootId: rid, path: path, p: shownNode, parentKey: parentKey, follow: f, virtual: inFollow))
             deepest = max(deepest, path.count)
             var rows: [CGFloat] = []
             if path.count < 3 {
-                for (i, c) in (n["helpers"] as? [[String: Any]] ?? []).enumerated() { rows.append(walk(rid, c, path + [i], key)) }
+                let next = f.map { chain + [$0] } ?? chain
+                for (i, c) in (shownNode["helpers"] as? [[String: Any]] ?? []).enumerated() { rows.append(walk(rid, c, path + [i], key, inFollow || f != nil, next)) }
             }
             let row: CGFloat
             if rows.isEmpty { row = leaf; leaf += 1 } else { row = ((rows.first ?? 0) + (rows.last ?? 0)) / 2 }
             out[at].row = row
             return row
         }
-        if let r = shown { _ = walk(r["id"] as? String ?? "", r, [], nil) }
+        if let r = shown { _ = walk(r["id"] as? String ?? "", r, [], nil, false, [r["id"] as? String ?? ""]) }
         return (out, leaf, deepest)
     }
 }
 
-/// 선의 관계 요약 (짧게)
-func relShort(_ p: [String: Any]) -> String {
+/// 선의 관계 요약 (짧게). parentOnce: 위 줄이 "부탁마다 새로" 면 이어 가기는 그 부탁 동안만 (위가 닫히면 아래도 닫혀서)
+func relShort(_ p: [String: Any], parentOnce: Bool = false) -> String {
     let wait = (p["wait_min"] as? Int).flatMap { $0 > 0 && $0 != 30 ? " · \(waitLabel($0))" : nil } ?? ""
     if (p["run"] as? String) == "background" { return "뒤에서\(wait)" }
-    return "\((p["once"] as? Bool ?? false) ? "부탁마다 새로" : "이어 가기")\((p["workspace"] as? Bool ?? false) ? " · worktree" : "")\(wait)"
+    let once = p["once"] as? Bool ?? false
+    return "\(once ? "부탁마다 새로" : parentOnce ? "이어 가기 (위 부탁 동안)" : "이어 가기")\((p["workspace"] as? Bool ?? false) ? " · worktree" : "")\(wait)"
+}
+/// 위가 "부탁마다 새로" 인 줄인가 (맨 위 세션은 아님. 뒤에서 도는 줄은 늘 부탁마다 새로)
+func treeOnce(_ n: TreeNode) -> Bool {
+    n.depth > 0 && ((n.p["once"] as? Bool ?? false) || (n.p["run"] as? String) == "background")
 }
 
 /// 한 줄 요약: "Codex · 기본 모델 · 샌드박스 read-only"
@@ -355,7 +474,7 @@ struct TreeCanvas: View {
                     }
                 }
                 ForEach(lay.nodes) { n in node(n, lay.nodes) }
-                ForEach(lay.nodes.filter { $0.depth < 3 }) { n in port(n, lay.nodes) }
+                ForEach(lay.nodes.filter { $0.depth < 3 && !$0.virtual && $0.follow == nil && ($0.p["run"] as? String) != "background" }) { n in port(n, lay.nodes) }
                 if let d = m.moveDrag, let n = byKey[d.key] {
                     chip(n.p).position(x: d.to.x, y: d.to.y).allowsHitTesting(false)
                 }
@@ -387,12 +506,12 @@ struct TreeCanvas: View {
         let pick = { m.sel = b.id; m.focusRel += 1 }
         return ZStack(alignment: .topLeading) {
             Button(action: pick) {
-                path.stroke(on ? Color.accentColor : Color.uiInk3.opacity(0.6), lineWidth: on ? 2.4 : 1.5).contentShape(path.strokedPath(StrokeStyle(lineWidth: 12)))
+                path.stroke(on ? Color.accentColor : Color.uiInk3.opacity(b.virtual ? 0.4 : 0.6), style: StrokeStyle(lineWidth: on ? 2.4 : 1.5, dash: b.virtual ? [4, 3] : [])).contentShape(path.strokedPath(StrokeStyle(lineWidth: 12)))
             }
             .buttonStyle(.plain)
             .contentShape(path.strokedPath(StrokeStyle(lineWidth: 12)))
             Button(action: pick) {
-                Text(relShort(b.p)).font(.system(size: 10.5, weight: .medium)).foregroundStyle(on ? Color.accentColor : Color.uiInk2)
+                Text(relShort(b.p, parentOnce: treeOnce(a))).font(.system(size: 10.5, weight: .medium)).foregroundStyle(on ? Color.accentColor : Color.uiInk2)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(Color.uiPanel, in: Capsule())
                     .overlay(Capsule().strokeBorder(on ? Color.accentColor : Color.uiLine))
@@ -417,21 +536,25 @@ struct TreeCanvas: View {
                         Text(n.depth == 0 ? (compact ? "이 세션" : "구성") : "\(n.depth + 1)단계").font(.system(size: 10)).foregroundStyle(Color.uiInk3)
                     }
                     Text(treeLine(n.p, m.agents)).font(.system(size: 10.5)).foregroundStyle(Color.uiInk3).lineLimit(1)
-                    if let d = n.p["desc"] as? String, !d.isEmpty, !compact { Text(d).font(.system(size: 10.5)).foregroundStyle(Color.uiInk3).lineLimit(1) }
+                    if let f = n.follow {
+                        Text("↗ \(m.presetName(f)) 따름").font(.system(size: 10.5, weight: .medium)).foregroundStyle(Color.accentColor).lineLimit(1)
+                    } else if let d = n.p["desc"] as? String, !d.isEmpty, !compact { Text(d).font(.system(size: 10.5)).foregroundStyle(Color.uiInk3).lineLimit(1) }
                 }
                 .padding(.horizontal, 9).padding(.vertical, 6)
             }
             .frame(width: nodeW, height: nodeH, alignment: .leading)
             .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(on || target ? Color.accentColor : Color.uiLine, lineWidth: on || target ? 2 : 1))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(on || target ? Color.accentColor : Color.uiLine, style: StrokeStyle(lineWidth: on || target ? 2 : 1, dash: n.virtual && !(on || target) ? [4, 3] : [])))
+            .opacity(n.virtual ? 0.62 : 1)
             .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
+        .help(n.virtual ? m.lockedNote(m.followAbove(n.id) ?? "") : n.follow.map { "\"\(m.presetName($0))\" 프리셋을 따르는 줄 — 일하는 방식과 아래 도우미는 원본을 따라요" } ?? "")
         .simultaneousGesture(
             DragGesture(minimumDistance: 6, coordinateSpace: .named("pc"))
                 .onChanged { g in
-                    if n.depth == 0 && compact { return }
+                    if (n.depth == 0 && compact) || n.virtual { return }
                     m.moveDrag = (n.id, g.location)
                     let t = hit(g.location, all)?.id
                     m.over = t == n.id ? nil : t
@@ -450,11 +573,12 @@ struct TreeCanvas: View {
             return true
         } isTargeted: { on in m.over = on ? n.id : (m.over == n.id ? nil : m.over) }
         .contextMenu {
-            if n.depth < 3 { Button("아래에 도우미 더하기") { Task { await m.addChild(n.id, m.blank("claude")) } } }
+            if n.depth < 3 && m.cannotHold(n.id) == nil { Button("아래에 도우미 더하기") { Task { await m.addChild(n.id, m.blank("claude")) } } }
+            if let f = n.follow ?? (n.virtual ? m.followAbove(n.id) : nil), m.createRoot != nil, m.preset(f) != nil { Button("원본 \"\(m.presetName(f))\" 열기") { m.sel = treeKey(f, []) } }
             if n.depth == 0, let start = m.startSession { Button("이 구성으로 새 세션") { start(n.rootId) } }
             Divider()
             if n.depth == 0 { if m.deleteRoot != nil { Button("구성 지우기…", role: .destructive) { Task { await m.remove(n.id) } } } }
-            else { Button("이 도우미 빼기", role: .destructive) { Task { await m.remove(n.id) } } }
+            else if !n.virtual { Button("이 도우미 빼기", role: .destructive) { Task { await m.remove(n.id) } } }
         }
         .position(x: origin(n).x + nodeW / 2, y: origin(n).y + nodeH / 2)
     }
@@ -546,7 +670,7 @@ struct TreeCanvas: View {
                         let id = p["id"] as? String ?? ""
                         let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
                         paletteItem("p:\(id)", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", (m.unsaved.contains(id) ? "저장 안 함 · " : "") + (n > 0 ? "도우미 \(n)" : "도우미 없음"),
-                                    help: "누르면 판에 이 구성만 보여요. 끌어서 노드에 놓으면 이 구성의 사본이 그 아래 도우미로 (그 아래 도우미까지), 빈 곳에 놓으면 사본 구성",
+                                    help: "누르면 판에 이 구성만 보여요. 끌어서 노드에 놓으면 이 구성을 따르는 도우미로 (원본을 고치면 따라 바뀜), 빈 곳에 놓으면 사본 구성",
                                     on: id == shownId, tap: { m.sel = treeKey(id, []) })
                     }
                 }
@@ -571,7 +695,7 @@ struct TreeCanvas: View {
                     let p = m.library[i]
                     let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
                     paletteItem("p:\(p["id"] as? String ?? "")", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "",
-                                help: "누르면 고른 노드 아래에 이 구성의 사본을 도우미로. 끌어서 노드에 놓아도 돼요", tap: { Task { await m.addHere(p) } }).fixedSize()
+                                help: "누르면 고른 노드 아래에 이 구성을 따르는 도우미로. 끌어서 노드에 놓아도 돼요", tap: { Task { await m.addHere(m.followNode(p)) } }).fixedSize()
                 }
             }
         }
@@ -580,7 +704,19 @@ struct TreeCanvas: View {
     // ── 오른쪽 옆 칸 ──
     var inspector: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let k = m.sel, let n = m.node(k), let (_, path) = m.parse(k) {
+            if let k = m.sel, let f = m.followAbove(k), let shown = m.layout.nodes.first(where: { $0.id == k }) {
+                // 따르는 줄 아래: 원본의 도우미라 여기서는 읽기만
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("\(shown.depth + 1)단계 도우미 · 원본 \"\(m.presetName(f))\"").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                    Text(shown.p["name"] as? String ?? "").font(.system(size: 14, weight: .semibold))
+                    Text(treeLine(shown.p, m.agents)).font(.system(size: 12)).foregroundStyle(.secondary)
+                    if let d = shown.p["desc"] as? String, !d.isEmpty { Text("맡는 일: \(d)").font(.system(size: 12)).foregroundStyle(.secondary) }
+                    Text(relShort(shown.p)).font(.system(size: 12)).foregroundStyle(.secondary)
+                    Text("\(m.lockedNote(f)). 이 구성에서 바꾸려면 따르는 줄을 골라 [사본으로 떼기] 를 해요.").font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if m.createRoot != nil, m.preset(f) != nil { Button("원본 열기") { m.sel = treeKey(f, []) }.controlSize(.small) }
+                }
+                Spacer(minLength: 0)
+            } else if let k = m.sel, let n = m.displayNode(k), let (_, path) = m.parse(k) {
                 if path.isEmpty && !m.rootEditable {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(n["name"] as? String ?? "이 세션").font(.system(size: 14, weight: .semibold))
@@ -597,7 +733,7 @@ struct TreeCanvas: View {
                     Text("노드를 누르면 여기서 바로 고쳐요").font(.system(size: 13, weight: .semibold))
                     Text("\(m.manualSave ? "고친 것은 위쪽 [저장] 을 눌러야 프리셋에 반영돼요." : "고친 것은 잠시 뒤 저절로 저장돼요.") 선 위의 관계 이름표를 누르면 그 도우미를 어떻게 부를지 — 보이게·뒤에서, 대화 이어 가기·부탁마다 새로, 기다리는 시간 — 를 고쳐요.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Text("노드 오른쪽 점을 끌어 빈 곳에 놓으면 새 도우미가 생기고, 고른 도우미는 Delete 키로 빼요.")
+                    Text("노드 오른쪽 점을 끌어 빈 곳에 놓으면 새 도우미가 생기고, 고른 도우미는 Delete 키로 빼요. 저장한 구성을 노드에 놓으면 그 구성을 따르는 줄이 돼요 (원본을 고치면 따라 바뀜).")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -635,9 +771,11 @@ struct NodeInspector: View {
         _draft = StateObject(wrappedValue: PresetDraft(node))
     }
 
+    /// 비교용: 따르는 줄이면 역할 이름·관계·따르는 원본만 (일하는 방식은 원본에서 와서 잠김)
     func signature(_ d: [String: Any]) -> String {
-        var own: [String: Any] = [:]
-        for k in nodeOwnKeys { if let v = d[k] { own[k] = v } }
+        let fol = d["follow"] as? String ?? ""
+        var own: [String: Any] = ["follow": fol]
+        for k in fol.isEmpty ? nodeOwnKeys : TreeCanvasModel.relKeys { if let v = d[k] { own[k] = v } }
         return (try? JSONSerialization.data(withJSONObject: own, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
     }
 
@@ -651,6 +789,23 @@ struct NodeInspector: View {
                 Text(!m.status.isEmpty ? m.status : !m.manualSave ? "저절로 저장" : pending ? "저장 안 함" : "저장됨")
                     .font(.system(size: 11)).foregroundStyle(m.status.hasPrefix("저장하지") ? Color.red : pending ? Color.orange : Color.secondary).lineLimit(2)
             }
+            if !draft.follow.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("↗ \"\(m.presetName(draft.follow))\" 프리셋을 따라요").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.accentColor)
+                    Text("일하는 방식과 아래 도우미는 원본을 따르고, 여기서는 역할 이름과 관계만 정해요. 원본을 고치면 다음에 띄울 때부터 반영돼요.")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        if m.createRoot != nil, m.preset(draft.follow) != nil { Button("원본 열기") { m.sel = treeKey(draft.follow, []) }.controlSize(.small) }
+                        Button("사본으로 떼기") {
+                            if let src = m.preset(draft.follow) { draft.base["helpers"] = src["helpers"] ?? [[String: Any]]() }
+                            draft.follow = ""
+                        }
+                        .controlSize(.small).help("원본과 끊고 지금 값(아래 도우미까지)을 이 구성 안의 사본으로 만들어 여기서 고쳐요")
+                    }
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     PresetFields(draft: draft, agents: m.agents, node: depth > 0, presets: m.library.filter { ($0["id"] as? String) != m.parse(key)?.0 }, compact: true)
@@ -660,7 +815,7 @@ struct NodeInspector: View {
                 .onChange(of: m.focusRel) { _, _ in if depth > 0 { withAnimation { proxy.scrollTo("rel", anchor: .top) } } }
             }
             HStack {
-                if depth < 3 { Button("+ 아래에 도우미") { Task { await m.addChild(key, m.blank("claude")) } }.controlSize(.small) }
+                if depth < 3 && draft.follow.isEmpty && draft.run != "background" { Button("+ 아래에 도우미") { Task { await m.addChild(key, m.blank("claude")) } }.controlSize(.small) }
                 Spacer()
                 if depth == 0, let start = m.startSession, let rid = m.parse(key)?.0 { Button("새 세션") { start(rid) }.controlSize(.small) }
                 if depth > 0 || m.deleteRoot != nil {
