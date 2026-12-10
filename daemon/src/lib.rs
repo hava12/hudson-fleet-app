@@ -1951,6 +1951,9 @@ struct HelperLinkBody {
     /// 꺼져 있을 때 띄울 일하는 방식·관계(run·workspace·once)·그 아래 도우미. 없고 preset 만 주면 그 프리셋의 사본을 담는다
     #[serde(default)]
     spec: Option<fleet_core::preset::Preset>,
+    /// 부탁 하나를 길어야 이만큼(분) 기다린다. 없으면 30분
+    #[serde(default)]
+    wait_min: Option<u32>,
 }
 
 async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
@@ -1962,8 +1965,8 @@ async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
                 None => preset.as_deref().and_then(|id| st.presets.list().into_iter().find(|p| p.id == id)),
             };
             match b.id.as_deref().filter(|i| !i.is_empty()) {
-                Some(id) => st.helpers.edit(id, &b.owner, &b.role, b.sid, preset, spec),
-                None => st.helpers.link(&b.owner, &b.role, b.sid, preset, spec),
+                Some(id) => st.helpers.edit(id, &b.owner, &b.role, b.sid, preset, spec, b.wait_min),
+                None => st.helpers.link(&b.owner, &b.role, b.sid, preset, spec, b.wait_min),
             }
             .map(|id| json!({ "id": id }))
         })

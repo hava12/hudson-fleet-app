@@ -3774,10 +3774,13 @@ ${parts.join('\n')}
         { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 아래 방식으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 아래 방식으로 띄움)' }, ...gone, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: l ? l.sid || '' : open[0]?.sid || '' },
         { label: '꺼져 있을 때 띄울 방식', options: ways, value: spec ? 'keep' : l?.preset ? `p:${l.preset}` : open.length ? '' : 'new',
           note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 방식으로 이 세션의 폴더에 띄워요. "정하기…" 를 고르면 다음 창에서 에이전트·모델·권한과 보이게/뒤에서, 대화 이어 가기/부탁마다 새로를 정해요.' },
+        { label: '부탁 하나 기다리는 시간', options: [30, 60, 90, 120, 180, 240, 360].map((m) => ({ value: String(m), label: m < 60 ? `${m}분${m === 30 ? ' (기본)' : ''}` : m % 60 ? `${Math.floor(m / 60)}시간 반` : `${m / 60}시간` })), value: String(l?.wait_min || 30),
+          note: '도우미에게 보낸 뒤 이만큼 지나도 끝나지 않으면 기다리기를 그만둬요(도우미는 하던 일을 계속해요). 차례를 기다리는 시간은 따로 재요. 그림 여러 장처럼 오래 걸리는 일이면 늘려요.' },
       ],
     })
     if (!r) return false
-    const [role, sid, way] = r
+    const [role, sid, way, waitStr] = r
+    const wait_min = Number(waitStr) || 30
     let next = spec, preset = null
     if (way === '') next = null
     else if (way === 'new' || way.startsWith('p:')) {
@@ -3788,7 +3791,7 @@ ${parts.join('\n')}
       preset = from?.id || null
     }
     try {
-      await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset, spec: next })
+      await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset, spec: next, wait_min: wait_min === 30 ? null : wait_min })
       HF.toast(l ? '도우미 설정을 고쳤어요' : '도우미를 연결했어요')
       sst.refresh()
       return true

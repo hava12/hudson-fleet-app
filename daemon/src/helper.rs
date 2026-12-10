@@ -25,8 +25,14 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 부탁 하나를 길어야 이만큼 기다린다 (초)
+/// 부탁 하나를 길어야 이만큼 기다린다 (초). 연결에 wait_min 을 적으면 그 값(분)을 쓴다.
+/// 차례를 기다리는 시간과 도우미에게 보낸 뒤 일하는 시간을 따로 잰다 (차례를 오래 기다렸다고 일할 시간이 줄지 않게)
 const ASK_TIMEOUT: i64 = 30 * 60;
+/// 연결에 적을 수 있는 기다리는 시간의 범위 (분)
+const WAIT_MIN_MAX: u32 = 24 * 60;
+fn wait_secs(l: &Link) -> i64 {
+    l.wait_min.filter(|m| *m > 0).map(|m| m.min(WAIT_MIN_MAX) as i64 * 60).unwrap_or(ASK_TIMEOUT)
+}
 /// 띄운 도우미가 입력을 받을 때까지 길어야 (초)
 const START_TIMEOUT: i64 = 120;
 /// 계층으로 띄운 하위 세션이 할 일 없이 이만큼 쉬면 닫는다 (초). 시험은 HUDSON_FLEET_TREE_IDLE 로 줄인다
@@ -72,6 +78,9 @@ pub struct Link {
     /// 부탁하는 세션의 단계 (1 = 사람이 띄운 세션). 사람이 이은 연결은 0
     #[serde(default, skip_serializing_if = "is_zero")]
     pub level: u8,
+    /// 부탁 하나를 길어야 이만큼(분) 기다린다. 없으면 30분 (그림을 여러 장 그리는 도우미처럼 오래 걸리면 늘린다)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_min: Option<u32>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -176,7 +185,7 @@ impl Helpers {
     }
 
     /// 연결 (같은 세션에 같은 역할 이름이 있으면 고친다) → id. spec: 꺼져 있을 때 띄울 일하는 방식·관계·그 아래 도우미
-    pub fn link(&self, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>) -> Result<String, String> {
+    pub fn link(&self, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>, wait_min: Option<u32>) -> Result<String, String> {
         let (role, sid, preset) = check_link(owner, role, sid, preset, spec.is_some())?;
         let spec = spec.map(|mut p| {
             p.name = role.clone();
@@ -192,11 +201,12 @@ impl Helpers {
                 l.sid = sid;
                 l.preset = preset;
                 l.spec = spec;
+                l.wait_min = wait_min;
                 l.id.clone()
             }
             None => {
                 let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0 });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0, wait_min });
                 id
             }
         };
@@ -226,7 +236,7 @@ impl Helpers {
             }
             None => {
                 let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level, wait_min: None });
                 id
             }
         };
@@ -235,7 +245,7 @@ impl Helpers {
     }
 
     /// 만든 연결을 고친다: 역할 이름·도우미 세션·꺼져 있을 때 띄울 프리셋 (도는 부탁은 연결 id 로 이어져 그대로 간다)
-    pub fn edit(&self, id: &str, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>) -> Result<String, String> {
+    pub fn edit(&self, id: &str, owner: &str, role: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>, wait_min: Option<u32>) -> Result<String, String> {
         let (role, sid, preset) = check_link(owner, role, sid, preset, spec.is_some())?;
         let spec = spec.map(|mut p| {
             p.name = role.clone();
@@ -253,6 +263,7 @@ impl Helpers {
         l.sid = sid;
         l.preset = preset;
         l.spec = spec;
+        l.wait_min = wait_min;
         self.write(&all)?;
         Ok(id.to_string())
     }
@@ -486,12 +497,16 @@ fn helper_busy(st: &AppState, t: &TermInfo, screen: &str) -> bool {
 }
 
 fn step(st: &AppState, mut a: Ask) -> Ask {
-    if now() - a.created > ASK_TIMEOUT {
-        return fail(a, "30분 안에 끝나지 않아 기다리기를 그만뒀어요");
-    }
     let Some(link) = st.helpers.links().into_iter().find(|l| l.id == a.link) else {
         return fail(a, "도우미 연결이 없어졌어요");
     };
+    // 차례를 기다리는 시간과 보낸 뒤 일하는 시간을 따로 잰다 (연결의 wait_min, 없으면 30분)
+    let limit = wait_secs(&link);
+    match a.sent {
+        Some(sent) if now() - sent > limit => return fail(a, &format!("도우미에게 보낸 뒤 {}분 안에 끝나지 않아 기다리기를 그만뒀어요 (도우미 설정에서 기다리는 시간을 늘릴 수 있어요)", limit / 60)),
+        None if now() - a.created > limit => return fail(a, &format!("{}분 동안 도우미가 부탁을 받아 가지 않아 기다리기를 그만뒀어요", limit / 60)),
+        _ => {}
+    }
     let spec = spec_of(&st.presets.list(), &link);
     // 뒤에서 도는 도우미 (사람이 고른 세션이 따로 없을 때)
     if let Some(p) = spec.as_ref().filter(|p| p.background() && (link.auto || link.sid.is_none() || link.launched)) {
@@ -716,7 +731,7 @@ fn step_background(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::prese
             model: p.model.clone(),
             effort: if p.agent == "agy" { None } else { p.effort.clone() },
             session: None,
-            timeout_secs: ASK_TIMEOUT as u64,
+            timeout_secs: wait_secs(&link) as u64,
             retry: 0,
             artifacts: Vec::new(),
             schedule: None,
@@ -912,6 +927,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 "auto": l.auto, "level": l.level, "desc": pr.map(|x| x.desc.clone()).unwrap_or_default(),
                 "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace), "once": pr.is_some_and(|x| x.once),
                 "subs": pr.map(|x| x.helpers.len()).unwrap_or(0),
+                "wait_min": l.wait_min, "wait": wait_secs(&l) / 60,
             })
         })
         .collect();
@@ -934,6 +950,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wait_time_per_link() {
+        let base = Link { id: "h1".into(), owner: "o".into(), role: "그림".into(), sid: None, preset: None, spec: None, launched: false, auto: false, level: 0, wait_min: None };
+        assert_eq!(wait_secs(&base), 30 * 60, "없으면 30분");
+        assert_eq!(wait_secs(&Link { wait_min: Some(120), ..base.clone() }), 120 * 60, "연결마다 정한 시간");
+        assert_eq!(wait_secs(&Link { wait_min: Some(0), ..base.clone() }), 30 * 60, "0 은 기본값");
+        assert_eq!(wait_secs(&Link { wait_min: Some(99_999), ..base }), 24 * 60 * 60, "길어야 하루");
+    }
+
+    #[test]
     fn links_and_asks() {
         let dir = std::env::temp_dir().join(format!("fleet-helper-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -941,16 +966,16 @@ mod tests {
         let h = Helpers::new(&dir);
         let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
         assert!(h.ask(me, "나", None, "그려 줘", false).unwrap_err().contains("연결된 도우미가 없어요"));
-        assert!(h.link(me, "그림", None, None, None).is_err());
-        assert!(h.link(me, "그림", Some(me.into()), None, None).is_err());
-        let id = h.link(me, " 그림 그리기 ", Some("11111111-1111-4111-8111-111111111111".into()), Some("p1".into()), None).unwrap();
+        assert!(h.link(me, "그림", None, None, None, None).is_err());
+        assert!(h.link(me, "그림", Some(me.into()), None, None, None).is_err());
+        let id = h.link(me, " 그림 그리기 ", Some("11111111-1111-4111-8111-111111111111".into()), Some("p1".into()), None, None).unwrap();
         // 같은 역할 이름이면 고친다
-        assert_eq!(h.link(me, "그림 그리기", None, Some("p2".into()), None).unwrap(), id);
+        assert_eq!(h.link(me, "그림 그리기", None, Some("p2".into()), None, None).unwrap(), id);
         assert_eq!(h.links()[0].preset.as_deref(), Some("p2"));
-        h.link(me, "코드 리뷰", None, Some("p3".into()), None).unwrap();
+        h.link(me, "코드 리뷰", None, Some("p3".into()), None, None).unwrap();
         // 프리셋 없이 일하는 방식만 담아도 된다 (역할 이름이 그 설정의 이름이 된다)
         let spec = fleet_core::preset::Preset { name: "아무거나".into(), agent: "codex".into(), once: true, ..Default::default() };
-        let sid_only = h.link(me, "번역", None, None, Some(spec)).unwrap();
+        let sid_only = h.link(me, "번역", None, None, Some(spec), None).unwrap();
         let l = h.links().into_iter().find(|l| l.id == sid_only).unwrap();
         assert_eq!((l.spec.as_ref().unwrap().name.as_str(), l.spec.as_ref().unwrap().agent.as_str(), l.spec.as_ref().unwrap().once), ("번역", "codex", true));
         assert_eq!(spec_of(&[], &l).unwrap().agent, "codex");
@@ -965,10 +990,10 @@ mod tests {
         let (mine, got) = h.asks_of(me);
         assert_eq!((mine.len(), got.len()), (1, 0));
         // 고치기: 역할 이름·세션·프리셋을 바꾸고, 같은 세션의 다른 연결과 이름이 겹치면 안 된다
-        assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into()), None).unwrap_err().contains("이미"));
-        assert!(h.edit(&id, me, "그림", None, None, None).is_err());
-        assert!(h.edit("h99", me, "그림", None, Some("p1".into()), None).is_err());
-        assert_eq!(h.edit(&id, me, " 그림·로고 ", None, Some("p9".into()), None).unwrap(), id);
+        assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into()), None, None).unwrap_err().contains("이미"));
+        assert!(h.edit(&id, me, "그림", None, None, None, None).is_err());
+        assert!(h.edit("h99", me, "그림", None, Some("p1".into()), None, None).is_err());
+        assert_eq!(h.edit(&id, me, " 그림·로고 ", None, Some("p9".into()), None, None).unwrap(), id);
         let l = h.links().into_iter().find(|l| l.id == id).unwrap();
         assert_eq!((l.role.as_str(), l.sid.as_deref(), l.preset.as_deref()), ("그림·로고", None, Some("p9")));
         h.unlink(&id).unwrap();
@@ -983,7 +1008,7 @@ mod tests {
         let h = Helpers::new(&dir);
         let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
         let node = |name: &str, agent: &str| fleet_core::preset::Preset { name: name.into(), agent: agent.into(), ..Default::default() };
-        let manual = h.link(me, "리뷰", None, Some("p9".into()), None).unwrap();
+        let manual = h.link(me, "리뷰", None, Some("p9".into()), None, None).unwrap();
         let a = h.link_auto(me, &node("개발", "claude"), 1).unwrap();
         assert_eq!(h.link_auto(me, &node("리뷰", "codex"), 1).unwrap(), manual, "사람이 이은 같은 역할은 그대로");
         let l = |id: &str| h.links().into_iter().find(|l| l.id == id).unwrap();
@@ -1012,8 +1037,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         let (a, b, c) = ("aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222", "cccccccc-3333-4333-8333-333333333333");
-        h.link(b, "리뷰", Some(a.into()), None, None).unwrap(); // B 가 A 를 도우미로
-        h.link(c, "그림", Some(b.into()), None, None).unwrap(); // C 가 B 를 도우미로
+        h.link(b, "리뷰", Some(a.into()), None, None, None).unwrap(); // B 가 A 를 도우미로
+        h.link(c, "그림", Some(b.into()), None, None, None).unwrap(); // C 가 B 를 도우미로
         // A 가 B 를 기다리는 중 (A → B 부탁이 도는 중)
         h.push_test(a, b);
         // B 가 A 에게 부탁하면 서로 기다림
