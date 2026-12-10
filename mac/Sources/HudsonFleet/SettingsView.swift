@@ -549,7 +549,7 @@ struct SettingsView: View {
                     // 설정 창에서 눌렀으면 그 화면이 열린 작업대 창을 앞으로
                     if pane != nil { NSApp.windows.first { $0.title != "설정" && $0.isVisible && $0.sheetParent == nil && $0.canBecomeMain }?.makeKeyAndOrderFront(nil) }
                 }.buttonStyle(.borderedProminent)
-                sub("기기 잇기·연결 코드·QR 은 이 화면에서 해요 (아직 웹 화면)")
+                sub("다른 Mac 더하기·기기 연결하기·거두기는 이 화면에서 해요")
             }
         }
     }

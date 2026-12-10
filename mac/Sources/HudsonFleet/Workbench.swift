@@ -1326,8 +1326,11 @@ struct TabGroup: View {
                 ExtensionsView()
             } else if h == "#github", ProcessInfo.processInfo.environment["HF_WEB_GH"] == nil {
                 GitHubView()
+            } else if h == "#settings-remote", ProcessInfo.processInfo.environment["HF_WEB_REMOTE"] == nil {
+                // 다른 컴퓨터 (기기 잇기·연결 코드·QR)도 네이티브 (비교용 HF_WEB_REMOTE=1 이면 웹)
+                RemoteView()
             } else if h == "#settings", ProcessInfo.processInfo.environment["HF_WEB_SETTINGS"] == nil {
-                // 설정도 네이티브 (다른 컴퓨터 잇기는 #settings-remote 웹 화면)
+                // 설정도 네이티브
                 SettingsView()
             } else if h == "#para", ProcessInfo.processInfo.environment["HF_WEB_PARA"] == nil {
                 // Projects 목록도 네이티브 (프로젝트 화면 #para-<번호> 는 아직 웹)
