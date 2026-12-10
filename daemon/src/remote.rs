@@ -465,7 +465,7 @@ fn local_host_name() -> String {
 }
 
 /// 이 Mac 의 이름 (연결 코드에 넣는다)
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     let o = Command::new("/usr/sbin/scutil").args(["--get", "ComputerName"]).output();
     let n = o.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     if !n.is_empty() {
@@ -1886,7 +1886,7 @@ pub fn host_only(post: bool, path: &str) -> bool {
     if p == "/api/remote" || p.starts_with("/api/remote/") || p.starts_with("/api/peer/") {
         return true;
     }
-    post && (["/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/github/login", "/api/github/logout", "/api/pick-folder"].contains(&p.as_str())
+    post && (["/api/update", "/api/settings", "/api/mcp", "/api/hook", "/api/github/login", "/api/github/logout", "/api/pick-folder", "/api/helper/lend/settings"].contains(&p.as_str())
         || p.starts_with("/api/github/login/"))
 }
 

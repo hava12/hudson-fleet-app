@@ -85,6 +85,15 @@ pub struct Link {
     /// 부탁 하나를 길어야 이만큼(분) 기다린다. 없으면 30분 (그림을 여러 장 그리는 도우미처럼 오래 걸리면 늘린다)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_min: Option<u32>,
+    /// 다른 Mac 의 도우미: 그 Mac 의 기기 id (sid·preset 은 그 Mac 의 것). 부탁은 그 Mac 의 앱으로 보내고 진행·답을 물어 온다
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// 다른 Mac 의 도우미 이름 (보이기용: "Mac 이름 · 세션·프리셋 이름")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_label: Option<String>,
+    /// 빌려준 쪽: 다른 Mac 이 보낸 부탁으로 생긴 연결이면 그 Mac 이름 (owner 는 그 Mac 의 세션 id)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -113,6 +122,13 @@ pub struct Ask {
     pub run: Option<i64>,
     /// 새로 시작: 보내기 전에 띄워 둔 도우미 세션을 닫고 새로 띄운다 (부탁마다 대화를 새로)
     pub fresh: bool,
+    /// 다른 Mac 의 도우미면 그 Mac 에서의 부탁 번호
+    pub remote: Option<u64>,
+    /// 다른 Mac 에 마지막으로 물은 때 · 이어서 닿지 않은 횟수
+    #[serde(skip)]
+    polled: i64,
+    #[serde(skip)]
+    misses: u32,
     /// fresh 로 한 번 닫았나
     #[serde(skip)]
     renewed: bool,
@@ -206,16 +222,105 @@ impl Helpers {
                 l.preset = preset;
                 l.spec = spec;
                 l.wait_min = wait_min;
+                l.peer = None;
+                l.peer_label = None;
                 l.id.clone()
             }
             None => {
-                let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0, wait_min });
+                let id = new_id(&all);
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: None });
                 id
             }
         };
         self.write(&all)?;
         Ok(id)
+    }
+
+    /// 다른 Mac 의 도우미를 연결 (같은 세션에 같은 역할 이름이 있으면 고친다) → id.
+    /// sid·preset 은 그 Mac 의 세션·프리셋. spec 은 그 Mac 의 일하는 방식 (보이기용: 에이전트·맡는 일 — 이 Mac 에서 띄우지 않는다)
+    #[allow(clippy::too_many_arguments)]
+    pub fn link_peer(&self, owner: &str, role: &str, peer: &str, label: Option<String>, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>, wait_min: Option<u32>) -> Result<String, String> {
+        if peer.trim().is_empty() {
+            return Err("다른 Mac 을 골라 주세요".into());
+        }
+        let (role, sid, preset) = check_link(owner, role, sid, preset, false)?;
+        let spec = spec.map(|mut p| {
+            p.name = role.clone();
+            p
+        });
+        let mut all = self.links();
+        let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role) {
+            Some(l) => {
+                l.sid = sid;
+                l.preset = preset;
+                l.spec = spec;
+                l.wait_min = wait_min;
+                l.launched = false;
+                l.auto = false;
+                l.peer = Some(peer.to_string());
+                l.peer_label = label;
+                l.id.clone()
+            }
+            None => {
+                let id = new_id(&all);
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: Some(peer.to_string()), peer_label: label, from: None });
+                id
+            }
+        };
+        self.write(&all)?;
+        Ok(id)
+    }
+
+    /// 빌려준 쪽: 다른 Mac(from)의 세션(owner)이 보낸 부탁의 연결. 같은 세션·역할이면 고친다 → id
+    #[allow(clippy::too_many_arguments)]
+    pub fn link_lent(&self, owner: &str, role: &str, from: &str, sid: Option<String>, preset: Option<String>, spec: Option<fleet_core::preset::Preset>, wait_min: Option<u32>) -> Result<String, String> {
+        let (role, sid, preset) = check_link(owner, role, sid, preset, spec.is_some())?;
+        let spec = spec.map(|mut p| {
+            p.name = role.clone();
+            p
+        });
+        let mut all = self.links();
+        let id = match all.iter_mut().find(|l| l.owner == owner && l.role == role && l.from.is_some()) {
+            Some(l) => {
+                if l.spec != spec || (sid.is_some() && l.sid != sid) {
+                    l.launched = false;
+                    l.sid = sid;
+                }
+                l.preset = preset;
+                l.spec = spec;
+                l.wait_min = wait_min;
+                l.from = Some(from.to_string());
+                l.id.clone()
+            }
+            None => {
+                let id = new_id(&all);
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: Some(from.to_string()) });
+                id
+            }
+        };
+        self.write(&all)?;
+        Ok(id)
+    }
+
+    /// 빌려준 쪽: 다른 Mac 이 보낸 부탁들 (연결의 from 과 함께), 최근 것부터
+    pub fn lent_asks(&self) -> Vec<(Ask, String)> {
+        let from: HashMap<String, String> = self.links().into_iter().filter_map(|l| l.from.map(|f| (l.id, f))).collect();
+        let g = lock(&self.asks);
+        let mut v: Vec<(Ask, String)> = g.iter().filter_map(|a| from.get(&a.link).map(|f| (a.clone(), f.clone()))).collect();
+        v.sort_by_key(|(a, _)| std::cmp::Reverse(a.id));
+        v
+    }
+
+    /// 시험(HUDSON_FLEET_LEND_ECHO): 빌려준 쪽에서 받은 부탁을 바로 끝낸다 (도우미를 띄우지 않고 답·그림을 넣어 둠)
+    pub fn finish_now(&self, id: u64, answer: &str, images: Vec<String>) {
+        let mut g = lock(&self.asks);
+        if let Some(a) = g.iter_mut().find(|a| a.id == id) {
+            a.answer = Some(answer.to_string());
+            a.images = images;
+            a.status = "done";
+            a.sent = Some(now());
+            a.done = Some(now());
+        }
     }
 
     /// 도우미 트리의 연결: owner 세션(단계 level)에 트리의 한 줄(node: 역할 이름·일하는 방식·관계·그 아래)을 붙인다.
@@ -239,8 +344,8 @@ impl Helpers {
                 l.id.clone()
             }
             None => {
-                let id = (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default();
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level, wait_min: None });
+                let id = new_id(&all);
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level, wait_min: None, peer: None, peer_label: None, from: None });
                 id
             }
         };
@@ -268,6 +373,8 @@ impl Helpers {
         l.preset = preset;
         l.spec = spec;
         l.wait_min = wait_min;
+        l.peer = None;
+        l.peer_label = None;
         self.write(&all)?;
         Ok(id.to_string())
     }
@@ -343,6 +450,9 @@ impl Helpers {
             error: None,
             run: None,
             fresh,
+            remote: None,
+            polled: 0,
+            misses: 0,
             renewed: false,
             calm: 0,
             launched: None,
@@ -370,6 +480,9 @@ impl Helpers {
             error: None,
             run: None,
             fresh: false,
+            remote: None,
+            polled: 0,
+            misses: 0,
             renewed: false,
             calm: 0,
             launched: None,
@@ -409,6 +522,20 @@ impl Helpers {
     }
 
     pub fn cancel(&self, st: &AppState, id: u64) -> Result<(), String> {
+        // 다른 Mac 의 도우미면 그 Mac 의 부탁도 멈춘다 (터널로 보내는 동안 부탁 목록을 잡고 있지 않게 먼저 끝냄)
+        let remote = {
+            let g = lock(&self.asks);
+            let a = g.iter().find(|a| a.id == id).ok_or("그런 부탁이 없어요")?;
+            a.remote.filter(|_| a.active()).and_then(|r| self.links().into_iter().find(|l| l.id == a.link).and_then(|l| l.peer).map(|p| (p, r)))
+        };
+        self.cancel_here(st, id)?;
+        if let Some((peer, rid)) = remote {
+            let _ = st.remote.peer_post(&peer, "/api/helper/lend/cancel", json!({ "id": rid }).to_string().as_bytes());
+        }
+        Ok(())
+    }
+
+    fn cancel_here(&self, st: &AppState, id: u64) -> Result<(), String> {
         let mut g = lock(&self.asks);
         let a = g.iter_mut().find(|a| a.id == id).ok_or("그런 부탁이 없어요")?;
         if !a.active() {
@@ -455,6 +582,130 @@ pub fn tick(st: &AppState) {
     for a in active {
         let a = step(st, a);
         st.helpers.put(a);
+    }
+}
+
+/// 빌려준 도우미가 쉬면 닫는 시간 (초): 부탁한 세션이 다른 Mac 에 있어 끝났는지 모르므로
+const LENT_IDLE: i64 = 30 * 60;
+
+/// 새 연결 id (h1, h2, …)
+fn new_id(all: &[Link]) -> String {
+    (1..).map(|n| format!("h{n}")).find(|id| !all.iter().any(|l| &l.id == id)).unwrap_or_default()
+}
+
+/// 다른 Mac 이 알려 준 부탁 상태 → 이 Mac 의 상태 이름
+fn remote_status(s: &str) -> &'static str {
+    match s {
+        "queued" => "queued",
+        "starting" => "starting",
+        "sent" => "sent",
+        "working" => "working",
+        "waiting" => "waiting",
+        _ => "working",
+    }
+}
+
+/// 다른 Mac 에 닿지 않음: 두 번 이어서 안 닿으면 "offline" 으로 보이고, 기다리는 시간 안에서 계속 다시 묻는다
+fn offline(mut a: Ask) -> Ask {
+    a.misses += 1;
+    if a.misses >= 2 {
+        a.status = "offline";
+    }
+    a
+}
+
+/// 다른 Mac 이 돌려준 오류 글
+fn remote_error(body: &[u8], code: u16) -> String {
+    let e = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["error"].as_str().map(String::from));
+    match (code, e) {
+        (_, Some(e)) => format!("다른 Mac 에서: {e}"),
+        (404, None) => "그 Mac 의 앱이 오래돼 다른 Mac 의 도우미 부탁을 받지 못해요 (그 Mac 을 업데이트해 주세요)".into(),
+        (c, None) => format!("다른 Mac 이 부탁을 받지 않았어요 (HTTP {c})"),
+    }
+}
+
+/// 다른 Mac 의 도우미: 그 Mac 의 앱에 부탁을 넣고(/api/helper/lend/ask), 2초마다 진행·답을 물어 온다.
+/// 그 Mac 이 도우미를 띄우고·보내고·답을 모은다. 끝나면 그림은 받아 이 Mac 의 기록 폴더(helper-files)에 두고 그 경로로 돌려준다
+fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
+    if now() - a.polled < 2 {
+        return a;
+    }
+    a.polled = now();
+    let Some(rid) = a.remote else {
+        let body = json!({
+            "owner": a.owner, "owner_title": a.owner_title, "from": super::remote::computer_name(),
+            "role": link.role, "sid": link.sid, "preset": link.preset, "message": a.message, "fresh": a.fresh, "wait_min": link.wait_min,
+        });
+        return match st.remote.peer_post(peer, "/api/helper/lend/ask", body.to_string().as_bytes()) {
+            Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_u64()) {
+                Some(id) => {
+                    a.remote = Some(id);
+                    a.misses = 0;
+                    a.status = "starting";
+                    a
+                }
+                None => fail(a, "다른 Mac 이 부탁 번호를 주지 않았어요"),
+            },
+            Ok((code, _, b)) if (400..500).contains(&code) => fail(a, &remote_error(&b, code)),
+            _ => offline(a),
+        };
+    };
+    let v = match st.remote.peer_get(peer, &format!("/api/helper/lend/ask?id={rid}")) {
+        Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b) {
+            Ok(v) => v,
+            Err(_) => return offline(a),
+        },
+        Ok((404, _, _)) => return fail(a, "다른 Mac 에서 이 부탁을 찾지 못했어요 (그 Mac 의 앱이 다시 켜졌을 수 있어요)"),
+        Ok((code, _, b)) if (400..500).contains(&code) => return fail(a, &remote_error(&b, code)),
+        _ => return offline(a),
+    };
+    a.misses = 0;
+    let s = v["status"].as_str().unwrap_or("");
+    match s {
+        "done" => {
+            // 그림: 그 Mac 의 /api/helper/image 로 받아 이 Mac 에 둔다
+            let n = v["images"].as_array().map(|x| x.len()).unwrap_or(0);
+            let dir = st.data_dir.join("helper-files");
+            let _ = std::fs::create_dir_all(&dir);
+            let mut images = Vec::new();
+            let mut missed = 0;
+            for i in 0..n {
+                let name = v["images"][i].as_str().unwrap_or("image.png");
+                let name: String = std::path::Path::new(name).file_name().and_then(|x| x.to_str()).unwrap_or("image.png").chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).collect();
+                match st.remote.peer_get(peer, &format!("/api/helper/image?id={rid}&i={i}")) {
+                    Ok((200, _, bytes)) => {
+                        let path = dir.join(format!("{}-{}-{name}", a.id, i + 1));
+                        if std::fs::write(&path, &bytes).is_ok() {
+                            images.push(path.to_string_lossy().to_string());
+                        } else {
+                            missed += 1;
+                        }
+                    }
+                    _ => missed += 1,
+                }
+            }
+            let mut answer = v["answer"].as_str().unwrap_or("").to_string();
+            if missed > 0 {
+                answer.push_str(&format!("\n\n(다른 Mac 이 만든 그림 {n}개 가운데 {missed}개를 받아 오지 못했어요)"));
+            }
+            a.answer = Some(answer);
+            a.images = images;
+            a.status = "done";
+            a.done = Some(now());
+            a
+        }
+        "failed" | "cancelled" => {
+            let why = v["error"].as_str().filter(|e| !e.is_empty()).unwrap_or(if s == "cancelled" { "그 Mac 에서 부탁을 취소했어요" } else { "그 Mac 에서 끝내지 못했어요" });
+            fail(a, &format!("다른 Mac 에서: {why}"))
+        }
+        _ => {
+            a.status = remote_status(s);
+            // 그 Mac 이 도우미에게 보낸 때부터 일하는 시간을 잰다
+            if a.sent.is_none() && matches!(s, "sent" | "working") {
+                a.sent = Some(now());
+            }
+            a
+        }
     }
 }
 
@@ -510,6 +761,9 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         Some(sent) if now() - sent > limit => return fail(a, &format!("도우미에게 보낸 뒤 {}분 안에 끝나지 않아 기다리기를 그만뒀어요 (도우미 설정에서 기다리는 시간을 늘릴 수 있어요)", limit / 60)),
         None if now() - a.created > limit => return fail(a, &format!("{}분 동안 도우미가 부탁을 받아 가지 않아 기다리기를 그만뒀어요", limit / 60)),
         _ => {}
+    }
+    if let Some(peer) = link.peer.clone() {
+        return step_remote(st, a, &link, &peer);
     }
     let spec = spec_of(&st.presets.list(), &link);
     // 뒤에서 도는 도우미 (사람이 고른 세션이 따로 없을 때)
@@ -795,7 +1049,9 @@ pub fn tree_tick(st: &AppState) {
             seen.remove(&child);
             continue;
         };
-        if !alive(&l.owner) {
+        // 빌려준 도우미: 부탁한 세션은 다른 Mac 에 있어 여기서 살았는지 모른다 → 쉬는 시간으로만 닫는다
+        let lent = l.from.is_some();
+        if !lent && !alive(&l.owner) {
             let _ = st.terms.close(&t.id);
             seen.remove(&child);
             continue;
@@ -807,7 +1063,7 @@ pub fn tree_tick(st: &AppState) {
         } else if once && now() - *at > once_close() {
             let _ = st.terms.close(&t.id);
             seen.remove(&child);
-        } else if !once && keep_idle() && now() - *at > idle_close() {
+        } else if !once && (keep_idle() || lent) && now() - *at > if lent { LENT_IDLE } else { idle_close() } {
             let _ = st.terms.close(&t.id);
             seen.remove(&child);
         }
@@ -817,7 +1073,7 @@ pub fn tree_tick(st: &AppState) {
 /// 꺼져 있는 도우미를 그 연결의 설정으로 띄운다 (부탁한 세션의 폴더에서) → 도우미 세션 id.
 /// 작업 공간 설정을 따르고(저장소가 아니면 그냥 폴더에서), 띄운 세션에 그 아래 도우미 트리를 붙인다
 fn launch(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Result<String, String> {
-    let folder = owner_folder(st, &link.owner)?;
+    let folder = if link.from.is_some() { super::lend::folder(&st.data_dir)? } else { owner_folder(st, &link.owner)? };
     let body = TermStartBody {
         folder: Some(folder),
         agent: Some(p.agent.clone()),
@@ -881,7 +1137,7 @@ pub fn structure_of(st: &AppState, sid: &str, name: &str, level: usize, seen: &m
         return p;
     }
     let presets = st.presets.list();
-    for l in st.helpers.links().into_iter().filter(|l| l.owner == sid) {
+    for l in st.helpers.links().into_iter().filter(|l| l.owner == sid && l.peer.is_none()) {
         let mut node = spec_of(&presets, &l).unwrap_or_else(|| {
             let mut n = l.sid.as_deref().and_then(cfg).unwrap_or_else(|| fleet_core::preset::Preset { agent: "claude".into(), ..Default::default() });
             n.desc = String::new();
@@ -924,6 +1180,12 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => String::new(),
             };
             let group = t.map(|t| term_group(st, t)).unwrap_or("closed");
+            // 다른 Mac 의 도우미: 이 Mac 의 터미널이 아니니 이름은 연결할 때 적어 둔 것으로
+            let title = match (&l.peer, &l.peer_label) {
+                (Some(_), Some(label)) => label.clone(),
+                (Some(_), None) => "다른 Mac 의 도우미".into(),
+                _ => title,
+            };
             let src = l.preset.as_deref().and_then(|p| presets.iter().find(|x| x.id == p));
             let pr = spec_of(&presets, &l);
             let pr = pr.as_ref();
@@ -936,6 +1198,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 "run": pr.map(|x| if x.background() { "background" } else { "session" }), "workspace": pr.is_some_and(|x| x.workspace), "once": pr.is_some_and(|x| x.once),
                 "subs": pr.map(|x| x.helpers.len()).unwrap_or(0),
                 "wait_min": l.wait_min, "wait": wait_secs(&l) / 60,
+                "peer": l.peer, "from": l.from,
             })
         })
         .collect();
@@ -959,7 +1222,7 @@ mod tests {
 
     #[test]
     fn wait_time_per_link() {
-        let base = Link { id: "h1".into(), owner: "o".into(), role: "그림".into(), sid: None, preset: None, spec: None, launched: false, auto: false, level: 0, wait_min: None };
+        let base = Link { id: "h1".into(), owner: "o".into(), role: "그림".into(), sid: None, preset: None, spec: None, launched: false, auto: false, level: 0, wait_min: None, peer: None, peer_label: None, from: None };
         assert_eq!(wait_secs(&base), 30 * 60, "없으면 30분");
         assert_eq!(wait_secs(&Link { wait_min: Some(120), ..base.clone() }), 120 * 60, "연결마다 정한 시간");
         assert_eq!(wait_secs(&Link { wait_min: Some(0), ..base.clone() }), 30 * 60, "0 은 기본값");

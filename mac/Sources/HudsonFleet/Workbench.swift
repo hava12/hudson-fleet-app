@@ -102,6 +102,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var showExplorer = true
     @Published var showPanel = true
     @Published var newSession = false
+    /// 다른 Mac 의 도우미 연결 창을 띄운 세션
+    @Published var remoteHelperFor: RemoteHelperTarget?
     @Published var palette = false
     @Published var showClosed = false
     @Published var showPresets = true
@@ -606,6 +608,9 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if a.hasPrefix("session:"), let h = heads[String(a.dropFirst(8))] { h.view.evaluateJavaScript(js) } else { webs[a]?.view.evaluateJavaScript(js) }
     }
 
+    /// 세션 머리줄 아래에 알림 글 (그 세션 탭이 열려 있으면)
+    func flashHead(_ sid: String, _ t: String) { heads[sid]?.flash(t) }
+
     func headLink(_ sid: String) -> WebLink {
         if let w = heads[sid] { return w }
         let dev = store?.session(sid)?.device
@@ -740,6 +745,7 @@ struct Workbench: View {
         }
         .overlay { if wb.palette { PaletteView() } }
         .sheet(isPresented: $wb.newSession) { NewSessionSheet().environmentObject(store).environmentObject(wb) }
+        .sheet(item: $wb.remoteHelperFor) { t in RemoteHelperSheet(sid: t.id).environmentObject(store).environmentObject(wb) }
     }
 }
 
@@ -1520,6 +1526,8 @@ struct SessionHeadBar: View {
             }
             Menu {
                 if head.acts.contains("helper-link") { Button("도우미 연결…") { head.act("helper-link") } }
+                // 다른 Mac 의 세션·프리셋을 도우미로 (연결한 다른 Mac 이 있고, 이 Mac 의 세션일 때)
+                if head.acts.contains("helper-link"), !store.peers.isEmpty, s?.device == nil { Button("다른 Mac 의 도우미 연결…") { wb.remoteHelperFor = RemoteHelperTarget(id: sid) } }
                 if head.acts.contains("save-structure") { Button("구성 저장… (이 세션과 도우미들을 프리셋으로)") { head.act("save-structure") } }
                 // 다른 Mac 의 세션은 여기서 닫거나 옮기지 않는다 (그 Mac 에서만)
                 let mine = s?.device == nil

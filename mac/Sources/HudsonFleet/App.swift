@@ -138,6 +138,8 @@ struct Root: View {
                     else if s == "palette" { wb.palette = true }
                     // newsession · newsession:<프리셋 id>: 새 세션 창
                     else if s.hasPrefix("newsession") { wb.newSession(preset: s.hasPrefix("newsession:") ? String(s.dropFirst(11)) : nil) }
+                    // remotehelper:<세션 id>: 다른 Mac 의 도우미 연결 창
+                    else if s.hasPrefix("remotehelper:") { wb.remoteHelperFor = RemoteHelperTarget(id: String(s.dropFirst(13))) }
                     else if s == "splitdown" { wb.splitActive(down: true) }
                     else if s == "splitright" { wb.splitActive() }
                     else if s.hasPrefix("close:") { wb.close(String(s.dropFirst(6))) }

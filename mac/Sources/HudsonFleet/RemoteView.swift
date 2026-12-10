@@ -90,6 +90,8 @@ struct RemoteView: View {
                 if !m.v.isEmpty {
                     peersSection
                     devicesSection
+                    // 다른 Mac 이 이 Mac 의 세션·프리셋을 도우미로 쓰기 (#468)
+                    LendSection(asker: m.asker, say: m.say)
                 } else if m.loadError == nil {
                     Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3)
                 }

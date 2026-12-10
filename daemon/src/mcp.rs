@@ -309,13 +309,14 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
 
 // ── 도우미 도구: 앱 서버에 묻는다 ──
 
-const STATUS: [(&str, &str); 6] = [
+const STATUS: [(&str, &str); 7] = [
     ("queued", "차례를 기다리는 중"),
     ("starting", "도우미를 띄우는 중"),
     ("sent", "도우미에게 보냄"),
     ("working", "도우미가 일하는 중"),
     ("waiting", "도우미가 사람의 답(허락·폴더 믿기)을 기다리는 중"),
     ("done", "끝남"),
+    ("offline", "다른 Mac 에 닿지 않아 다시 이어 보는 중"),
 ];
 
 fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
@@ -348,13 +349,15 @@ pub(crate) fn helpers_note_text(v: &Value) -> Option<String> {
         .iter()
         .map(|l| {
             let who = l["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("도우미 세션");
-            let state = if l["alive"].as_bool() == Some(true) { "열려 있음" } else { "꺼져 있으면 부탁할 때 띄움" };
+            let state = if !l["peer"].is_null() { "다른 Mac 에서 처리" } else if l["alive"].as_bool() == Some(true) { "열려 있음" } else { "꺼져 있으면 부탁할 때 띄움" };
             let job = l["desc"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — 맡는 일: {d}")).unwrap_or_default();
             format!("role \"{}\" → {who} ({}, {state}){job}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("codex"))
         })
         .collect();
+    // 다른 Mac 의 도우미는 이 Mac 의 파일을 보지 못한다 (그 Mac 의 폴더에서 돈다)
+    let remote = if links.iter().any(|l| !l["peer"].is_null()) { " 다른 Mac 에서 처리하는 도우미는 이 Mac 의 파일을 볼 수 없으니, 필요한 내용(코드·글·조건)은 부탁 글에 직접 담는다." } else { "" };
     Some(format!(
-        "이 세션에 연결된 도우미가 있다: {}. 그 역할에 맞는 일(예: 그림 그리기는 그림 도우미)은 mcp__hudson-fleet__helper_ask 로 그 도우미에게 맡기고, 돌아온 답·파일 경로로 이어서 일한다. 도우미는 이 대화를 모르니 부탁에 필요한 것을 다 적는다.",
+        "이 세션에 연결된 도우미가 있다: {}. 그 역할에 맞는 일(예: 그림 그리기는 그림 도우미)은 mcp__hudson-fleet__helper_ask 로 그 도우미에게 맡기고, 돌아온 답·파일 경로로 이어서 일한다. 도우미는 이 대화를 모르니 부탁에 필요한 것을 다 적는다.{remote}",
         list.join("; ")
     ))
 }

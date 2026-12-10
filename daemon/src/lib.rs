@@ -40,6 +40,7 @@ mod github;
 mod notes;
 mod helper;
 pub mod hook;
+mod lend;
 mod remote;
 mod update;
 pub mod mcp;
@@ -551,6 +552,10 @@ impl Server {
             .route("/api/helper/request", get(helper_request))
             .route("/api/helper/cancel", post(helper_cancel))
             .route("/api/helper/image", get(helper_image))
+            .route("/api/helper/lend", get(lend_offer))
+            .route("/api/helper/lend/ask", get(lend_status).post(lend_ask))
+            .route("/api/helper/lend/cancel", post(lend_cancel))
+            .route("/api/helper/lend/settings", get(lend_settings).post(lend_settings_set))
             .route("/api/preset/save", post(preset_save))
             .route("/api/preset/delete", post(preset_delete))
             .route("/api/preset/from-session", post(preset_from_session))
@@ -1954,11 +1959,21 @@ struct HelperLinkBody {
     /// 부탁 하나를 길어야 이만큼(분) 기다린다. 없으면 30분
     #[serde(default)]
     wait_min: Option<u32>,
+    /// 다른 Mac 의 도우미: 그 Mac 의 기기 id (sid·preset 은 그 Mac 의 것, spec 은 보이기용)
+    #[serde(default)]
+    peer: Option<String>,
+    /// 다른 Mac 의 도우미 이름 ("Mac 이름 · 세션·프리셋 이름")
+    #[serde(default)]
+    peer_label: Option<String>,
 }
 
 async fn helper_link(State(st): S, Json(b): Json<HelperLinkBody>) -> Response {
     reply(
         blocking(move || {
+            if let Some(peer) = b.peer.as_deref().filter(|p| !p.trim().is_empty()) {
+                let spec = b.spec.map(fleet_core::preset::checked_node).transpose()?;
+                return st.helpers.link_peer(&b.owner, &b.role, peer, b.peer_label, b.sid, b.preset, spec, b.wait_min).map(|id| json!({ "id": id }));
+            }
             let preset = b.preset.filter(|p| !p.trim().is_empty());
             let spec = match b.spec {
                 Some(s) => Some(fleet_core::preset::checked_node(s)?),
@@ -2038,6 +2053,57 @@ async fn helper_cancel(State(st): S, Json(b): Json<HelperAskId>) -> Response {
 struct HelperImgQuery {
     id: u64,
     i: usize,
+}
+
+// ── 다른 Mac 에 도우미 빌려주기 (lend.rs) ──
+
+/// 빌려줄 수 있는 프리셋·열린 세션 (꺼져 있으면 {on: false})
+async fn lend_offer(State(st): S) -> Json<Value> {
+    Json(blocking(move || lend::offer(&st)).await)
+}
+
+/// 다른 Mac 의 부탁 받기 → {id}
+async fn lend_ask(State(st): S, Json(b): Json<lend::LendAsk>) -> Response {
+    reply(blocking(move || lend::ask(&st, b)).await)
+}
+
+/// 다른 Mac 이 보낸 부탁 하나의 진행·답
+async fn lend_status(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperAskId>) -> Response {
+    match blocking(move || lend::status(&st, q.id)).await {
+        Some(v) => Json(v).into_response(),
+        None => err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (앱을 다시 켜면 부탁은 사라져요)"),
+    }
+}
+
+/// 다른 Mac 이 보낸 부탁 멈추기 (그 Mac 에서 취소했을 때)
+async fn lend_cancel(State(st): S, Json(b): Json<HelperAskId>) -> Response {
+    reply(
+        blocking(move || {
+            if !st.helpers.lent_asks().iter().any(|(a, _)| a.id == b.id) {
+                return Err("그런 부탁이 없어요".to_string());
+            }
+            st.helpers.cancel(&st, b.id).map(|_| json!({ "ok": true }))
+        })
+        .await,
+    )
+}
+
+/// 빌려주기 설정과 받은 부탁 기록
+async fn lend_settings(State(st): S) -> Json<Value> {
+    Json(blocking(move || lend::settings(&st)).await)
+}
+
+/// 빌려주기 켜기·끄기·폴더 (이 Mac 에서만: 원격용 값으로는 host_only 가 막는다)
+async fn lend_settings_set(State(st): S, Json(b): Json<lend::LendCfg>) -> Response {
+    reply(
+        blocking(move || {
+            let mut cfg = b;
+            cfg.folder = cfg.folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+            lend::save(&st.data_dir, &cfg)?;
+            Ok(lend::settings(&st))
+        })
+        .await,
+    )
 }
 
 /// 도우미가 만든 그림 (그 부탁에 적힌 파일만)
