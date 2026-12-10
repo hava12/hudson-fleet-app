@@ -28,6 +28,10 @@ codesign --verify --deep --strict "$NAPP"
 # (pipefail 이라 grep -q 가 일찍 끝나면 파이프가 실패로 보이므로 먼저 받아 둔다)
 SIGNINFO=$(codesign -dvv "$NAPP" 2>&1)
 grep -qx "Authority=hudson-fleet Code Signing" <<< "$SIGNINFO" || { echo "네이티브 앱이 \"hudson-fleet Code Signing\" 인증서로 서명되지 않았어요 (키체인에 인증서가 있는지 봐 주세요)" >&2; exit 1; }
+# 안의 서버 실행 파일도 같은 인증서·고정 이름이어야 한다 (임시 서명이면 업데이트마다 폴더 권한을 다시 묻는다)
+SRVINFO=$(codesign -dvv "$NAPP/Contents/Resources/bin/hudson-fleet" 2>&1)
+grep -qx "Authority=hudson-fleet Code Signing" <<< "$SRVINFO" && grep -qx "Identifier=app.hudson-fleet.server" <<< "$SRVINFO" \
+  || { echo "앱 안의 서버 실행 파일이 \"hudson-fleet Code Signing\" 인증서·app.hudson-fleet.server 로 서명되지 않았어요" >&2; exit 1; }
 
 OUT="$ROOT/target/release/dist-$VER"
 rm -rf "$OUT" && mkdir -p "$OUT"

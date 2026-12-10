@@ -50,12 +50,22 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 SIGN_ID="${HF_SIGN_ID:-hudson-fleet Code Signing}"
-if [ "$SIGN_ID" != "-" ] && security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID\""; then
+if [ "$SIGN_ID" = "-" ] || ! security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_ID\""; then SIGN_ID="-"; fi
+# 서버 실행 파일(Resources/bin)은 --deep 이 건드리지 않아(코드 자리가 아님) 링커의 임시 서명(cdhash, 빌드마다 바뀜) 그대로 남았다.
+# 폴더를 읽고 터미널을 붙잡는(term-hold) 것이 이 파일이라, 앱과 같은 인증서·고정 이름으로 먼저 서명해야 업데이트 뒤 권한을 다시 묻지 않는다.
+# (안쪽을 먼저 — 앱 서명이 Resources 를 봉인하므로)
+SERVER="$APP/Contents/Resources/bin/hudson-fleet"
+if [ -f "$SERVER" ]; then
+  codesign --force -s "$SIGN_ID" --identifier app.hudson-fleet.server "$SERVER" >/dev/null 2>&1 \
+    || { [ "$SIGN_ID" != "-" ] && echo "\"$SIGN_ID\" 인증서로 서버를 서명하지 못했어요 (키체인이 잠겼는지 봐 주세요)" >&2 && exit 1; }
+fi
+if [ "$SIGN_ID" != "-" ]; then
   codesign --force --deep -s "$SIGN_ID" "$APP" >/dev/null 2>&1 || { echo "\"$SIGN_ID\" 인증서로 서명하지 못했어요 (키체인이 잠겼는지 봐 주세요)" >&2; exit 1; }
 else
   codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 fi
 codesign --verify --deep --strict "$APP"
+[ -f "$SERVER" ] && codesign --verify --strict "$SERVER"
 if [ "$INSTALL" = 1 ]; then
   DEST="/Applications/hudson-fleet.app"
   running() { pgrep -f "$1/Contents/MacOS/HudsonFleet" >/dev/null; }
