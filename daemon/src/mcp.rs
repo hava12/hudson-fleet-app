@@ -341,14 +341,16 @@ pub(crate) fn helpers_note(port: u16, sid: &str) -> Option<String> {
     helpers_note_text(&v)
 }
 
-fn helpers_note_text(v: &Value) -> Option<String> {
+/// 도우미 알림 글 (helper::view 의 결과에서). 세션 시작 때·[도우미 알림] 훅·task_start 답에 같이 쓴다
+pub(crate) fn helpers_note_text(v: &Value) -> Option<String> {
     let links = v["links"].as_array().filter(|l| !l.is_empty())?;
     let list: Vec<String> = links
         .iter()
         .map(|l| {
             let who = l["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("도우미 세션");
             let state = if l["alive"].as_bool() == Some(true) { "열려 있음" } else { "꺼져 있으면 부탁할 때 띄움" };
-            format!("role \"{}\" → {who} ({}, {state})", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("codex"))
+            let job = l["desc"].as_str().filter(|d| !d.is_empty()).map(|d| format!(" — 맡는 일: {d}")).unwrap_or_default();
+            format!("role \"{}\" → {who} ({}, {state}){job}", l["role"].as_str().unwrap_or(""), l["agent"].as_str().unwrap_or("codex"))
         })
         .collect();
     Some(format!(

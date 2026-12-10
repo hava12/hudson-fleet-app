@@ -3814,7 +3814,21 @@ async fn assignment_open(State(st): S, Path(id): Path<i64>) -> Response {
 
 /// 작업 기록 도구(MCP)가 부르는 길: {op, sid, …} → records::agent_task. MCP 는 DB 를 직접 열지 않고 여기로 보낸다
 async fn agent_task(State(st): S, Json(b): Json<Value>) -> Response {
-    match blocking(move || st.db.agent_task(&b)).await {
+    match blocking(move || {
+        let mut v = st.db.agent_task(&b)?;
+        // 일을 시작할 때마다 그 세션에 연결된 도우미를 답에 붙인다: 세션이 시작된 뒤에 붙인 도우미도 훅 없이 알게
+        // (MCP 는 task_start 답을 그대로 Claude 에게 보여 주므로, 이미 열린 세션의 예전 MCP 로도 통한다)
+        if b["op"] == "start" {
+            if let (Some(sid), Some(o)) = (b["sid"].as_str(), v.as_object_mut()) {
+                if let Some(n) = mcp::helpers_note_text(&helper::view(&st, sid)) {
+                    o.insert("helpers".into(), json!(n));
+                }
+            }
+        }
+        Ok::<Value, String>(v)
+    })
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) => err(StatusCode::UNPROCESSABLE_ENTITY, &e),
     }
