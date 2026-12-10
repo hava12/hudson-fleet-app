@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-core"
-version = "0.5.43"
+version = "0.5.44"
 dependencies = [
  "glob",
  "libc",
@@ -1710,7 +1710,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hudson-fleet"
-version = "0.5.43"
+version = "0.5.44"
 dependencies = [
  "axum",
  "clap",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "hudson-fleet-app"
-version = "0.5.43"
+version = "0.5.44"
 dependencies = [
  "hudson-fleet",
  "serde_json",
