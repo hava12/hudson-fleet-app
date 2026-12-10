@@ -2868,7 +2868,7 @@ async fn host_terminal(State(st): S, Json(b): Json<HostTermBody>) -> Response {
         blocking(move || -> Result<Value, String> {
             let ch = helper::chan_of(&st, &b.sid).ok_or("앱 세션이 아니에요")?;
             if ch.running(&st, &b.sid) {
-                return Err("일하는 중이에요. 끝난 뒤에 터미널로 열어요 (지금 보려면 [멈추기] 뒤에)".into());
+                return Err("일하는 중이에요. 끝나면 터미널로 열 수 있어요 (지금 열려면 먼저 [멈추기])".into());
             }
             let r = match ch {
                 helper::Chan::Codex => codex_host_terminal(&st, &b)?,
@@ -3016,24 +3016,24 @@ async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
     )
 }
 
-/// 앱 세션(정식 통로)의 이름: 사람이 붙인 이름 → 도우미면 "<에이전트> · 역할" → "<에이전트> · 처음 보낸 말"
+/// 앱 세션(정식 통로)의 이름: 사람이 붙인 이름 → 도우미면 "<역할> 도우미"(터미널과 같음) → "<에이전트> · 처음 보낸 말"
 fn host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState, name: &str) -> String {
     if let Some(t) = st.db.my_title(sid).filter(|t| !t.trim().is_empty()) {
         return t;
     }
     if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
-        return format!("{name} · {}", l.role);
+        return format!("{} 도우미", l.role);
     }
     h.first.clone().map(|f| format!("{name} · {f}")).unwrap_or_else(|| format!("{name} 앱 세션"))
 }
 
-/// Claude Code 앱 세션의 이름: 사람이 붙인 이름 → 도우미면 "Claude Code · 역할" → Claude Code 가 붙인 제목 → 처음 보낸 말
+/// Claude Code 앱 세션의 이름: 사람이 붙인 이름 → 도우미면 "<역할> 도우미"(터미널과 같음) → Claude Code 가 붙인 제목 → 처음 보낸 말
 fn claude_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) -> String {
     if let Some(t) = st.db.my_title(sid).filter(|t| !t.trim().is_empty()) {
         return t;
     }
     if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
-        return format!("Claude Code · {}", l.role);
+        return format!("{} 도우미", l.role);
     }
     Some(st.live.title_of(sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into())
 }
@@ -3052,7 +3052,7 @@ fn host_menu(st: &AppState, ch: helper::Chan, sid: &str, a: &fleet_core::host::A
                     json!({ "question": q["question"].as_str().unwrap_or(""), "header": q["header"], "multi": q["multiSelect"].as_bool().unwrap_or(false), "options": options })
                 })
                 .collect();
-            let title = if qs.len() == 1 { "질문에 답해 주세요 (여럿 고를 수 있어요)".to_string() } else { format!("질문 {}개에 답해 주세요", qs.len()) };
+            let title = if qs.len() == 1 { "질문에 답해 주세요 (여러 개 골라도 돼요)".to_string() } else { format!("질문 {}개에 답해 주세요", qs.len()) };
             return Some(json!({ "kind": "questions", "sig": a.id, "question": title, "head": "질문", "detail": [], "code": [], "tabs": [], "selected": 0, "options": [], "questions": list, "always": null }));
         }
         let q = &qs[0];
@@ -3067,8 +3067,8 @@ fn host_menu(st: &AppState, ch: helper::Chan, sid: &str, a: &fleet_core::host::A
     let what = a.description.clone().or_else(|| a.input["command"].as_str().map(String::from)).or_else(|| a.input["file_path"].as_str().map(String::from)).unwrap_or_default();
     let question = match a.tool.as_str() {
         "Bash" => format!("이 명령을 실행해도 될까요?\n{what}"),
-        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => format!("파일을 바꿔도 될까요?\n{what}"),
-        t => format!("{t} 을(를) 써도 될까요?\n{what}"),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => format!("파일을 고쳐도 될까요?\n{what}"),
+        t => format!("{t} 도구를 써도 될까요?\n{what}"),
     };
     let mut labels = vec!["허락"];
     labels.extend(always);
@@ -3643,7 +3643,7 @@ fn answer_menu(st: &AppState, b: &AnswerBody) -> Result<Value, String> {
             st.host.answer(&b.sid, &b.sig, HostReply::Answers(Value::Object(out)))?;
             return Ok(json!({ "ok": true }));
         }
-        let menu = host_menu(st, ch, &b.sid, ask).ok_or("여기서 답할 수 없는 질문이에요. 그 세션에서 답해 주세요")?;
+        let menu = host_menu(st, ch, &b.sid, ask).ok_or("여기서 답할 수 없는 질문이에요. 세션에서 직접 답해 주세요")?;
         let label = menu["options"].as_array().and_then(|o| o.get(b.pick.saturating_sub(1) as usize)).and_then(|o| o["label"].as_str()).ok_or("없는 보기예요")?.to_string();
         let always = menu["always"].as_str().unwrap_or("");
         match ch {

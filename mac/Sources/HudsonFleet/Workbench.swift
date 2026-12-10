@@ -1520,7 +1520,7 @@ struct SessionHeadBar: View {
             if head.acts.contains("resume") { act("terminal", "터미널로 이어 열기", "Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요", labels) { head.act("resume") } }
             // 앱 세션(정식 통로): 멈추기 · 같은 대화를 그 에이전트 화면 그대로 앱 터미널에서
             if head.acts.contains("host-interrupt") { act("stop.circle", "멈추기", "이 세션이 하던 일을 멈춰요", labels) { head.act("host-interrupt") } }
-            if head.acts.contains("host-term") { act("terminal", "터미널로 열기", "같은 대화를 화면 그대로 앱 터미널에서 열어요 — 도우미면 터미널을 닫았을 때 다시 앱 통로로 같은 대화를 이어 가요", labels) { head.act("host-term") } }
+            if head.acts.contains("host-term") { act("terminal", "터미널로 열기", "같은 대화를 화면 그대로 앱 터미널에서 열어요 — 도우미는 터미널을 닫으면 다시 정식 통로로 이어 가요", labels) { head.act("host-term") } }
             if head.acts.contains("rename") { act("pencil", "이름 바꾸기", "이 세션의 이름 바꾸기", labels) { head.act("rename") } }
             if head.acts.contains("diff") { act("plus.forwardslash.minus", "바뀐 내용", "이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요", labels) { head.act("diff") } }
             if head.files > 0 {
@@ -1619,7 +1619,7 @@ struct HoverBox<Content: View>: View {
 
 // ── 아래 패널: 나를 기다리는 일 ──
 
-/// 접힌 아래 패널: 머리줄만 (나를 기다리는 일 · 수 · [펴기]). 줄 어디를 눌러도 편다
+/// 접힌 아래 패널: 머리줄만 (나를 기다리는 일 · 수 · [펼치기]). 줄 어디를 눌러도 편다
 struct FoldedPanelBar: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var wb: WB
@@ -1638,7 +1638,7 @@ struct FoldedPanelBar: View {
                     Spacer()
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold))
-                        Text("펴기").font(.system(size: 12))
+                        Text("펼치기").font(.system(size: 12))
                     }
                     .foregroundStyle(.secondary)
                 }
@@ -1646,7 +1646,7 @@ struct FoldedPanelBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("아래 패널 펴기 (⌃`)")
+            .help("아래 패널 펼치기 (⌃`)")
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -1672,7 +1672,7 @@ struct BottomPanel: View {
                         Text("접기").font(.system(size: 12))
                     }
                 }
-                .buttonStyle(.plain).foregroundStyle(.secondary).help("아래 패널 접기 (⌃`) — 접어도 이 줄은 남아 [펴기]로 다시 펴요")
+                .buttonStyle(.plain).foregroundStyle(.secondary).help("아래 패널 접기 (⌃`) — 접어도 이 줄은 남으니 [펼치기]로 열어요")
             }
             .padding(.horizontal, 14).frame(height: 32)
             Divider()
@@ -1715,7 +1715,7 @@ struct BottomPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle().fill(w.menu != nil || w.group == "wait" ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
-                    Text(w.menu != nil ? (w.menu?.question ?? "허락·답을 기다려요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                    Text(w.menu != nil ? (w.menu?.question.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? "하나 골라 주세요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                     Spacer(minLength: 0)
                     if let d = w.device { panelRemoteChip(store.peerName(d)) }
                 }
@@ -1831,7 +1831,7 @@ struct QuestionsForm: View {
                             Text(h).font(.system(size: 10.5, weight: .semibold)).padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule()).foregroundStyle(Color.accentColor)
                         }
-                        if q.multi == true { Text("여럿 고르기").font(.system(size: 10.5)).foregroundStyle(.secondary) }
+                        if q.multi == true { Text("여러 개 고르기").font(.system(size: 10.5)).foregroundStyle(.secondary) }
                     }
                     Text(q.question).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: false, vertical: true)
                     ForEach(q.options, id: \.label) { o in
@@ -1855,7 +1855,7 @@ struct QuestionsForm: View {
                         }
                         .buttonStyle(.plain).disabled(busy)
                     }
-                    TextField("직접 적기 (적으면 보기 대신 이 글로 답해요)", text: Binding(get: { m.typed[i] ?? "" }, set: { m.typed[i] = $0; if !$0.isEmpty { m.picked[i] = [] } }))
+                    TextField("직접 적기 (적으면 보기 대신 이 답을 보내요)", text: Binding(get: { m.typed[i] ?? "" }, set: { m.typed[i] = $0; if !$0.isEmpty { m.picked[i] = [] } }))
                         .textFieldStyle(.roundedBorder).font(.system(size: 12)).disabled(busy)
                 }
             }
@@ -1868,7 +1868,7 @@ struct QuestionsForm: View {
                     send(out)
                 }
                 .controlSize(.small).keyboardShortcut(.defaultAction).disabled(busy || !ready)
-                .help(ready ? "고른 답을 한 번에 보내요" : "질문마다 하나씩 골라 주세요")
+                .help(ready ? "고른 답을 한 번에 보내요" : "모든 질문에 답해 주세요")
             }
         }
     }
@@ -1904,7 +1904,7 @@ struct StatusBar: View {
             let left = weekLeft
             if !left.isEmpty {
                 HStack(spacing: 6) {
-                    Text("주간 남음").foregroundStyle(Color(white: 0.6))
+                    Text("이번 주 남음").foregroundStyle(Color(white: 0.6))
                     ForEach(left, id: \.0) { name, pct in
                         Text("\(name) \(pct)%").foregroundStyle(pct <= 5 ? Color(red: 1, green: 0.45, blue: 0.45) : pct < 20 ? Color(red: 1, green: 0.7, blue: 0.4) : Color(white: 0.79))
                     }
@@ -1924,7 +1924,7 @@ struct StatusBar: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(waitN > 0 ? Color(red: 1, green: 0.7, blue: 0.54) : Color(white: 0.65))
-            .help(wb.showPanel ? "아래 패널의 나를 기다리는 일 (⌃` 로 접기)" : "누르면 아래 패널에 나를 기다리는 일이 펴져요 (⌃`)")
+            .help(wb.showPanel ? "아래 패널의 나를 기다리는 일 (⌃` 로 접기)" : "아래 패널을 펼쳐 나를 기다리는 일을 봐요 (⌃`)")
             Button { wb.nextTheme() } label: { Text("테마 \(wb.themeName)") }.buttonStyle(.plain).help("테마 바꾸기: 어둡게 → 밝게 → 시스템")
         }
         .font(.system(size: 12))

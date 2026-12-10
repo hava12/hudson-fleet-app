@@ -999,7 +999,7 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
         let busy_with_other = lock(&st.helpers.asks).iter().any(|x| x.id != a.id && x.active() && x.sent.is_some() && x.helper == a.helper);
         if busy_with_other || ch.running(st, &sid) {
             a.status = "queued";
-            a.note = Some(if busy_with_other { "같은 도우미가 앞 부탁을 하는 중이에요 (끝나면 보내요)" } else { "도우미가 다른 일을 하는 중이에요 (끝나면 보내요)" }.into());
+            a.note = Some(if busy_with_other { "같은 도우미가 앞 부탁을 처리하는 중이에요 (끝나면 보내요)" } else { "도우미가 다른 일을 하는 중이에요 (끝나면 보내요)" }.into());
             return a;
         }
         let text = format!("[{} 세션의 부탁] {}", a.owner_title, a.message);
@@ -1049,17 +1049,17 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
                 a.sent = None;
                 a.turn = None;
                 a.status = "starting";
-                a.note = Some("도우미 대화가 끊겨 다시 열고 부탁을 다시 보내요".into());
+                a.note = Some("도우미 대화가 끊겨 다시 열고 부탁을 보내요".into());
                 a
             }
             "lost" => fail(a, "도우미 대화가 끊겼어요 (다시 부탁해 주세요)"),
-            "interrupted" => fail(a, "도우미의 차례가 멈췄어요"),
+            "interrupted" => fail(a, "도우미 차례가 멈췄어요"),
             _ => fail(a, &format!("도우미가 끝내지 못했어요{}", err.map(|e| format!(": {e}")).unwrap_or_default())),
         };
     }
     if let Some(h) = ch.state(st, &sid).filter(|h| !h.asks.is_empty()) {
         a.status = "waiting";
-        let what = if h.asks[0].question { "질문에 답을 기다려요".to_string() } else { format!("허락을 기다려요: {}", h.asks[0].description.clone().unwrap_or_else(|| h.asks[0].tool.clone())) };
+        let what = if h.asks[0].question { "질문했어요".to_string() } else { format!("허락을 기다려요: {}", h.asks[0].description.clone().unwrap_or_else(|| h.asks[0].tool.clone())) };
         a.note = Some(format!("도우미가 {what} — 나를 기다리는 일에서 답해 주세요"));
         return a;
     }
@@ -1389,7 +1389,7 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         let busy_with_other = lock(&st.helpers.asks).iter().any(|x| x.id != a.id && x.active() && x.sent.is_some() && x.helper == a.helper);
         if busy_with_other {
             a.status = "queued";
-            a.note = Some("같은 도우미가 앞 부탁을 하는 중이에요 (끝나면 보내요)".into());
+            a.note = Some("같은 도우미가 앞 부탁을 처리하는 중이에요 (끝나면 보내요)".into());
             return a;
         }
         let screen = st.terms.screen_text(&t.id);
@@ -1810,7 +1810,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => group,
             };
             let title = match chan {
-                Some(ch) if title.is_empty() => format!("{} · {}", ch.name(), l.role),
+                Some(_) if title.is_empty() => format!("{} 도우미", l.role),
                 _ => title,
             };
             // 다른 Mac 의 도우미: 이 Mac 의 터미널이 아니니 이름은 연결할 때 적어 둔 것으로
