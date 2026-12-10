@@ -17,10 +17,18 @@ let presetRunOpts: [(String, String)] = [("", "보이는 세션 — 앱 터미�
 let presetKeepOpts: [(Bool, String)] = [(false, "대화 이어 가기 — 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요"), (true, "부탁마다 새로 — 부탁 하나를 마치면 닫고, 다음 부탁은 새 세션에서 받아요")]
 let effortNote = ["low": "가볍게", "max": "가장 깊게", "ultra": "가장 깊게 + 일을 나눠 맡김", "minimal": "가장 가볍게"]
 
+/// 부탁 하나 기다리는 시간 (분) 보이기
+func waitLabel(_ m: Int) -> String { m < 60 ? "\(m)분" : m % 60 == 0 ? "\(m / 60)시간" : "\(m / 60)시간 \(m % 60)분" }
+/// 고를 수 있는 기다리는 시간 (분, 30 이 기본)
+let presetWaitOpts = [30, 60, 90, 120, 180, 240, 360, 720]
+/// 모든 도구 묻지 않고 쓰기 = 권한 모드 bypassPermissions (Claude Code 에는 "모든 도구" 허용 규칙이 없다. 막을 도구는 이 모드에서도 막힘)
+let allowAllNote = "권한 모드를 bypassPermissions 로 해요. 묻지 않고 쓸 도구 목록은 필요 없어지고, 막을 도구는 이 모드에서도 그대로 막아요. .git 같은 보호 폴더도 묻지 않고 고치니 믿는 폴더에서만 쓰세요."
+
 /// 도우미 줄의 관계 요약
 func presetRel(_ p: [String: Any]) -> String {
-    if (p["run"] as? String) == "background" { return "뒤에서 · 부탁마다 새로" }
-    return "보이는 세션 · \((p["once"] as? Bool ?? false) ? "부탁마다 새로" : "대화 이어 가기")\((p["workspace"] as? Bool ?? false) ? " · worktree" : "")"
+    let wait = (p["wait_min"] as? Int).flatMap { $0 > 0 && $0 != 30 ? " · 기다림 \(waitLabel($0))" : nil } ?? ""
+    if (p["run"] as? String) == "background" { return "뒤에서 · 부탁마다 새로\(wait)" }
+    return "보이는 세션 · \((p["once"] as? Bool ?? false) ? "부탁마다 새로" : "대화 이어 가기")\((p["workspace"] as? Bool ?? false) ? " · worktree" : "")\(wait)"
 }
 /// 트리 안 도우미 수 (그 아래까지)
 func presetCount(_ list: [[String: Any]]) -> Int { list.reduce(0) { $0 + 1 + presetCount($1["helpers"] as? [[String: Any]] ?? []) } }
@@ -40,6 +48,8 @@ final class PresetDraft: ObservableObject {
     @Published var run: String
     @Published var workspace: Bool
     @Published var once: Bool
+    /// 부탁 하나 기다리는 시간 (분, 30 이 기본)
+    @Published var waitMin: Int
     /// 프리셋에서 가져오기로 고른 것 (도우미 줄일 때)
     @Published var from = ""
     @Published var error = ""
@@ -51,6 +61,7 @@ final class PresetDraft: ObservableObject {
         tools = (p["tools"] as? [String] ?? []).joined(separator: ", "); deny = (p["deny"] as? [String] ?? []).joined(separator: ", ")
         sandbox = s("sandbox"); approval = s("approval"); desc = s("desc"); run = s("run")
         workspace = p["workspace"] as? Bool ?? false; once = p["once"] as? Bool ?? false
+        waitMin = (p["wait_min"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? 30
     }
     /// 다른 구성의 값을 가져온다 (이 줄에 도우미가 없으면 그 아래 도우미까지)
     func fill(_ p: [String: Any]) {
@@ -59,6 +70,7 @@ final class PresetDraft: ObservableObject {
         agent = s("agent").isEmpty ? "claude" : s("agent"); model = s("model"); effort = s("effort"); mode = s("mode")
         tools = (p["tools"] as? [String] ?? []).joined(separator: ", "); deny = (p["deny"] as? [String] ?? []).joined(separator: ", ")
         sandbox = s("sandbox"); approval = s("approval"); desc = s("desc")
+        if let w = p["wait_min"] as? Int, w > 0 { waitMin = w }
         if (base["helpers"] as? [[String: Any]] ?? []).isEmpty, let h = p["helpers"] as? [[String: Any]] { base["helpers"] = h }
     }
     var result: [String: Any] {
@@ -70,6 +82,7 @@ final class PresetDraft: ObservableObject {
         p["run"] = run
         p["workspace"] = run == "background" ? false : workspace
         p["once"] = run == "background" ? false : once
+        if waitMin == 30 { p.removeValue(forKey: "wait_min") } else { p["wait_min"] = waitMin }
         return p
     }
 }
@@ -436,7 +449,16 @@ struct PresetEditor: View {
                         }
                     }
                     if draft.agent == "claude" {
-                        field("묻지 않고 쓸 도구 (쉼표로)") { TextField("예: Read, Edit, Bash(npm test:*)", text: $draft.tools).textFieldStyle(.roundedBorder) }
+                        if draft.mode != "bypassPermissions" {
+                            field("묻지 않고 쓸 도구 (쉼표로)") { TextField("예: Read, Edit, Bash(npm test:*)", text: $draft.tools).textFieldStyle(.roundedBorder) }
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Toggle("모든 도구 묻지 않고 쓰기", isOn: Binding(get: { draft.mode == "bypassPermissions" }, set: { on in
+                                if on { draft.mode = "bypassPermissions" } else if draft.mode == "bypassPermissions" { draft.mode = "" }
+                            }))
+                            .toggleStyle(.checkbox).font(.system(size: 12.5))
+                            Text(allowAllNote).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                         field("막을 도구 (쉼표로)", note: "세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.") { TextField("예: Bash(git push:*)", text: $draft.deny).textFieldStyle(.roundedBorder) }
                     }
                     if draft.agent == "codex" {
@@ -454,6 +476,13 @@ struct PresetEditor: View {
                             field("대화", note: "부탁할 때 Claude 가 \"새로 시작\"을 골라 이번만 새 대화로 받게 할 수도 있어요.") {
                                 Picker("", selection: $draft.once) { ForEach(presetKeepOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden()
                             }
+                        }
+                        field("부탁 하나 기다리는 시간", note: "도우미에게 보낸 뒤 이만큼 지나도 끝나지 않으면 기다리기를 그만둬요(도우미는 하던 일을 계속해요). 차례를 기다리는 시간은 따로 재요. 그림 여러 장처럼 오래 걸리는 일이면 늘려요.") {
+                            Picker("", selection: $draft.waitMin) {
+                                ForEach(presetWaitOpts, id: \.self) { m in Text("\(waitLabel(m))\(m == 30 ? " (기본)" : "")").tag(m) }
+                                if !presetWaitOpts.contains(draft.waitMin) { Text(waitLabel(draft.waitMin)).tag(draft.waitMin) }
+                            }
+                            .labelsHidden()
                         }
                     }
                 }

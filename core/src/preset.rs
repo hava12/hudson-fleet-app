@@ -62,6 +62,10 @@ pub struct Preset {
     /// 뒤에서(background)는 늘 부탁마다 새로 돈다. 부탁할 때 helper_ask 의 fresh 로도 새로 시작할 수 있다
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// 도우미 줄: 부탁 하나를 길어야 이만큼(분) 기다린다. 없으면 30분 (그림 여러 장처럼 오래 걸리는 도우미면 늘린다).
+    /// 이 줄로 붙는 도우미 연결이 그 값을 쓴다 (연결에 따로 적으면 그것이 먼저)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_min: Option<u32>,
     /// 도우미 트리: 이 구성으로 띄운 세션에 붙는 도우미들. 줄마다 일하는 방식과 관계(run·workspace·once)를 직접 담고,
     /// name 은 그 도우미의 역할 이름이다. 그 아래로도 이어져 4단계까지 (처음 띄운 세션이 1단계)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -220,6 +224,10 @@ pub fn checked_node(mut p: Preset) -> Result<Preset, String> {
 }
 
 /// 빈 값은 없앤 뒤 고를 수 있는 값인지 본다. 에이전트에 맞지 않는 칸은 비운다. level 1 은 맨 위(구성 이름), 그 아래는 도우미(역할 이름)
+/// 도우미 부탁 하나를 기다리는 기본 시간과 가장 긴 시간 (분)
+pub const DEFAULT_WAIT_MIN: u32 = 30;
+pub const MAX_WAIT_MIN: u32 = 24 * 60;
+
 fn tidy_node(p: &mut Preset, level: usize) -> Result<(), String> {
     p.name = p.name.trim().to_string();
     if p.agent.trim().is_empty() {
@@ -251,6 +259,13 @@ fn tidy_node(p: &mut Preset, level: usize) -> Result<(), String> {
         return Err("맡는 일은 200자까지예요".into());
     }
     p.subs.clear();
+    // 기다리는 시간: 맨 위 세션은 부탁받지 않으니 비우고, 30분(기본)이면 비운다. 많아야 하루
+    p.wait_min = p.wait_min.filter(|m| level > 1 && *m > 0 && *m != DEFAULT_WAIT_MIN);
+    if let Some(m) = p.wait_min
+        && m > MAX_WAIT_MIN
+    {
+        return Err(format!("\"{}\" 도우미를 기다리는 시간은 {}시간까지예요", p.name, MAX_WAIT_MIN / 60));
+    }
     if !p.helpers.is_empty() && level >= MAX_LEVELS {
         return Err(format!("도우미는 {MAX_LEVELS}단계까지예요 (\"{}\" 아래)", p.name));
     }
@@ -375,6 +390,21 @@ mod tests {
         ps.delete(&id).unwrap();
         assert!(ps.list().is_empty());
         assert!(ps.delete(&id).is_err());
+    }
+
+    #[test]
+    fn tidies_helper_wait_time() {
+        let mut p = Preset { name: "리드".into(), agent: "claude".into(), wait_min: Some(60), ..Preset::default() };
+        p.helpers = vec![
+            Preset { name: "그림".into(), agent: "codex".into(), wait_min: Some(120), ..Preset::default() },
+            Preset { name: "리뷰".into(), agent: "claude".into(), wait_min: Some(DEFAULT_WAIT_MIN), ..Preset::default() },
+        ];
+        tidy_node(&mut p, 1).unwrap();
+        assert_eq!(p.wait_min, None, "맨 위 세션은 부탁받지 않아 비움");
+        assert_eq!(p.helpers[0].wait_min, Some(120));
+        assert_eq!(p.helpers[1].wait_min, None, "30분은 기본이라 비움");
+        p.helpers[0].wait_min = Some(MAX_WAIT_MIN + 1);
+        assert!(tidy_node(&mut p, 1).unwrap_err().contains("시간까지"));
     }
 
     #[test]

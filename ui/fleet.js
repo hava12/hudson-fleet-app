@@ -2836,7 +2836,19 @@ ${parts.join('\n')}
   const KEEP_OPTS = [['', '대화 이어 가기 — 부탁한 세션이 끝날 때까지 남아 지난 부탁의 맥락을 이어 써요'], ['once', '부탁마다 새로 — 부탁 하나를 마치면 닫고, 다음 부탁은 새 세션에서 받아요']]
   const blankNode = () => ({ name: '', agent: 'claude', model: '', effort: '', mode: '', tools: [], deny: [], sandbox: '', approval: '', desc: '', run: '', workspace: false, once: false, helpers: [] })
   // 도우미 한 줄의 관계 요약
-  const relLine = (n) => (n.run === 'background' ? '뒤에서 · 부탁마다 새로' : `보이는 세션 · ${n.once ? '부탁마다 새로' : '대화 이어 가기'}${n.workspace ? ' · worktree' : ''}`)
+  const waitLabel = (m) => (m < 60 ? `${m}분` : m % 60 ? `${Math.floor(m / 60)}시간 ${m % 60}분` : `${m / 60}시간`)
+  const relLine = (n) => `${n.run === 'background' ? '뒤에서 · 부탁마다 새로' : `보이는 세션 · ${n.once ? '부탁마다 새로' : '대화 이어 가기'}${n.workspace ? ' · worktree' : ''}`}${n.wait_min && n.wait_min !== 30 ? ` · 기다림 ${waitLabel(n.wait_min)}` : ''}`
+  // 부탁 하나 기다리는 시간 (분): 30 이 기본
+  const WAIT_OPTS = [30, 60, 90, 120, 180, 240, 360, 720].map((m) => ({ value: String(m), label: `${waitLabel(m)}${m === 30 ? ' (기본)' : ''}` }))
+  // 모든 도구 묻지 않고 쓰기 = 권한 모드 bypassPermissions (Claude Code 에는 "모든 도구" 허용 규칙이 없다: * 는 무시됨. 막을 도구는 이 모드에서도 막힘)
+  const ALLOW_ALL_NOTE = '권한 모드를 bypassPermissions 로 해요. 묻지 않고 쓸 도구 목록은 필요 없어지고, 막을 도구는 이 모드에서도 그대로 막아요. .git 같은 보호 폴더도 묻지 않고 고치니 믿는 폴더에서만 쓰세요.'
+  // 권한 모드 칸(mi)·도구 칸(ti)·모두 허용 칸(ai)을 서로 맞춘다
+  const allowAllSync = (f, mi, ti, ai, agent) => {
+    const on = agent === 'claude' && f.value(mi) === 'bypassPermissions'
+    f.set(ai, on)
+    f.show(ai, agent === 'claude')
+    f.show(ti, agent === 'claude' && !on)
+  }
   const countNodes = (list) => (list || []).reduce((a, n) => a + 1 + countNodes(n.helpers), 0)
 
   // 프리셋(저장해 둔 구성) 고치기: 맨 위 세션의 일하는 방식. 그 아래 도우미 트리는 프리셋 화면의 줄마다 [+ 도우미]·[고치기] 로
@@ -2844,7 +2856,7 @@ ${parts.join('\n')}
     const o = agentOpts(agents)
     p = { ...blankNode(), ...p }
     // Claude Code: 권한 모드·도구, Codex: 샌드박스·승인, Antigravity: 권한 모드만 (effort 는 모델 이름에 들어 있음)
-    const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); for (const j of [5, 6]) f.show(j, agent === 'claude'); for (const j of [7, 8]) f.show(j, agent === 'codex') }
+    const perms = (f, agent) => { f.show(3, agent !== 'agy'); f.show(4, agent !== 'codex'); f.show(7, agent === 'claude'); for (const j of [8, 9]) f.show(j, agent === 'codex'); allowAllSync(f, 4, 5, 6, agent) }
     let error = ''
     for (;;) {
       const r = await HF.ask({
@@ -2857,8 +2869,10 @@ ${parts.join('\n')}
             onchange: (v, f) => { f.options(2, o.modelOpts(v), ''); f.options(3, o.effortOpts(v, ''), ''); f.options(4, modeOpts(v), ''); perms(f, v) } },
           { label: '모델', options: o.modelOpts(p.agent), value: p.model || '', onchange: (v, f) => f.options(3, o.effortOpts(f.value(1), v), f.value(3)) },
           { label: 'effort', options: o.effortOpts(p.agent, p.model), value: p.effort || '' },
-          { label: '권한 모드', options: modeOpts(p.agent), value: p.mode || '' },
+          { label: '권한 모드', options: modeOpts(p.agent), value: p.mode || '', onchange: (v, f) => allowAllSync(f, 4, 5, 6, f.value(1)) },
           { label: '묻지 않고 쓸 도구 (쉼표로)', value: (p.tools || []).join(', '), placeholder: '예: Read, Edit, Bash(npm test:*)' },
+          { label: '모든 도구 묻지 않고 쓰기', check: true, value: p.mode === 'bypassPermissions', note: ALLOW_ALL_NOTE,
+            onchange: (v, f) => { f.set(4, v ? 'bypassPermissions' : (f.value(4) === 'bypassPermissions' ? '' : f.value(4))); allowAllSync(f, 4, 5, 6, f.value(1)) } },
           { label: '막을 도구 (쉼표로)', value: (p.deny || []).join(', '), placeholder: '예: Bash(git push:*)', note: '세션에서는 이 도구들을 묻지 않거나 막고, Job 에 고르면 허용 도구·막을 도구 칸을 채워요.' },
           { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: p.sandbox || '' },
           { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: p.approval || '' },
@@ -2867,17 +2881,19 @@ ${parts.join('\n')}
         onopen: (f) => { perms(f, p.agent) },
       })
       if (!r) return null
-      const [name, agent, model, effort, mode, tools, deny, sandbox, approval, desc] = r
+      const [name, agent, model, effort, mode, tools, , deny, sandbox, approval, desc] = r
       p = { ...p, name, agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc }
       try { return (await HF.api('/api/preset/save', { preset: p })).id } catch (e) { error = e.message }
     }
   }
 
   // 도우미 한 줄 고치기 (저장하지 않고 고친 줄을 돌려준다): 역할 이름·일하는 방식·관계(띄우는 방식·worktree·대화). 프리셋에서 값을 가져와 시작할 수 있다
-  async function editNode(n, agents, { title = '', intro = '', ok = '확인', presets = [] } = {}) {
+  // wait: 기다리는 시간 칸을 보일까 (도우미 연결 창은 자기 칸이 있어 끔)
+  async function editNode(n, agents, { title = '', intro = '', ok = '확인', presets = [], wait = true } = {}) {
     const o = agentOpts(agents)
     n = { ...blankNode(), ...n }
-    const perms = (f, agent) => { f.show(4, agent !== 'agy'); f.show(5, agent !== 'codex'); for (const j of [6, 7]) f.show(j, agent === 'claude'); for (const j of [8, 9]) f.show(j, agent === 'codex') }
+    const perms = (f, agent) => { f.show(4, agent !== 'agy'); f.show(5, agent !== 'codex'); f.show(8, agent === 'claude'); for (const j of [9, 10]) f.show(j, agent === 'codex'); allowAllSync(f, 5, 6, 7, agent) }
+    const rel = (f, run) => { f.show(13, run !== 'background'); f.show(14, run !== 'background') }
     let from = null
     const r = await HF.ask({
       title: title || (n.name ? `도우미 고치기: ${n.name}` : '도우미 더하기'), wide: true, ok,
@@ -2891,30 +2907,35 @@ ${parts.join('\n')}
             if (!f.value(0).trim()) f.set(0, from.name)
             f.set(2, from.agent)
             f.options(3, o.modelOpts(from.agent), from.model || ''); f.options(4, o.effortOpts(from.agent, from.model), from.effort || ''); f.options(5, modeOpts(from.agent), from.mode || '')
-            f.set(6, (from.tools || []).join(', ')); f.set(7, (from.deny || []).join(', ')); f.set(8, from.sandbox || ''); f.set(9, from.approval || ''); f.set(10, from.desc || '')
+            f.set(6, (from.tools || []).join(', ')); f.set(8, (from.deny || []).join(', ')); f.set(9, from.sandbox || ''); f.set(10, from.approval || ''); f.set(11, from.desc || '')
             perms(f, from.agent)
           }, note: '고르면 그 구성의 값과 (이 줄에 도우미가 없으면) 그 아래 도우미까지 가져와요. 가져온 뒤에는 따로예요.' },
         { label: '에이전트', options: agents.map((a) => ({ value: a.id, label: a.ok ? a.name : `${a.name} (설치 안 됨)` })), value: n.agent,
           onchange: (v, f) => { f.options(3, o.modelOpts(v), ''); f.options(4, o.effortOpts(v, ''), ''); f.options(5, modeOpts(v), ''); perms(f, v) } },
         { label: '모델', options: o.modelOpts(n.agent), value: n.model || '', onchange: (v, f) => f.options(4, o.effortOpts(f.value(2), v), f.value(4)) },
         { label: 'effort', options: o.effortOpts(n.agent, n.model), value: n.effort || '' },
-        { label: '권한 모드', options: modeOpts(n.agent), value: n.mode || '' },
+        { label: '권한 모드', options: modeOpts(n.agent), value: n.mode || '', onchange: (v, f) => allowAllSync(f, 5, 6, 7, f.value(2)) },
         { label: '묻지 않고 쓸 도구 (쉼표로)', value: (n.tools || []).join(', '), placeholder: '예: Read, Edit' },
+        { label: '모든 도구 묻지 않고 쓰기', check: true, value: n.mode === 'bypassPermissions', note: ALLOW_ALL_NOTE,
+          onchange: (v, f) => { f.set(5, v ? 'bypassPermissions' : (f.value(5) === 'bypassPermissions' ? '' : f.value(5))); allowAllSync(f, 5, 6, 7, f.value(2)) } },
         { label: '막을 도구 (쉼표로)', value: (n.deny || []).join(', '), placeholder: '예: Bash(git push:*)' },
         { label: '샌드박스 (Codex)', options: SANDBOX_OPTS.map(([value, label]) => ({ value, label })), value: n.sandbox || '' },
         { label: '승인 (Codex)', options: APPROVAL_OPTS.map(([value, label]) => ({ value, label })), value: n.approval || '' },
         { label: '맡는 일', value: n.desc || '', placeholder: '예: 바뀐 코드를 읽고 문제를 찾아 알려 줌', note: '부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요.' },
-        { label: '띄우는 방식', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: n.run || '', onchange: (v, f) => { f.show(12, v !== 'background'); f.show(13, v !== 'background') } },
+        { label: '띄우는 방식', options: RUN_OPTS.map(([value, label]) => ({ value, label })), value: n.run || '', onchange: (v, f) => rel(f, v) },
         { label: 'worktree로 작업', check: true, value: !!n.workspace, note: '보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.' },
         { label: '대화', options: KEEP_OPTS.map(([value, label]) => ({ value, label })), value: n.once ? 'once' : '', note: '부탁할 때 Claude 가 "새로 시작"을 골라 이번만 새 대화로 받게 할 수도 있어요.' },
+        { label: '부탁 하나 기다리는 시간', options: WAIT_OPTS, value: String(n.wait_min || 30),
+          note: '도우미에게 보낸 뒤 이만큼 지나도 끝나지 않으면 기다리기를 그만둬요(도우미는 하던 일을 계속해요). 차례를 기다리는 시간은 따로 재요. 그림 여러 장처럼 오래 걸리는 일이면 늘려요.' },
       ],
-      onopen: (f) => { perms(f, n.agent); f.show(12, n.run !== 'background'); f.show(13, n.run !== 'background') },
+      onopen: (f) => { perms(f, n.agent); rel(f, n.run); f.show(15, wait) },
     })
     if (!r) return null
-    const [name, , agent, model, effort, mode, tools, deny, sandbox, approval, desc, run, workspace, keep] = r
+    const [name, , agent, model, effort, mode, tools, , deny, sandbox, approval, desc, run, workspace, keep, waitStr] = r
     const bg = run === 'background'
     const helpers = n.helpers?.length ? n.helpers : JSON.parse(JSON.stringify(from?.helpers || []))
-    return { ...n, id: undefined, name: String(name || '').trim(), agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, run, workspace: bg ? false : !!workspace, once: bg ? false : keep === 'once', helpers }
+    const waitMin = Number(waitStr) || 30
+    return { ...n, id: undefined, name: String(name || '').trim(), agent, model, effort, mode, tools: splitTools(tools), deny: splitTools(deny), sandbox, approval, desc, run, workspace: bg ? false : !!workspace, once: bg ? false : keep === 'once', helpers, wait_min: wait ? (waitMin === 30 ? null : waitMin) : (n.wait_min ?? null) }
   }
 
   // ── 도우미 트리 다루기: path = [i, j, …] (맨 위 프리셋의 helpers 안 자리) ──
@@ -3774,7 +3795,7 @@ ${parts.join('\n')}
         { label: '도우미 세션', options: [{ value: '', label: open.length ? '열린 세션을 쓰지 않음 (부탁할 때 아래 방식으로 띄움)' : '앱 터미널에 열린 다른 세션이 없어요 (부탁할 때 아래 방식으로 띄움)' }, ...gone, ...open.map((x) => ({ value: x.sid, label: `${short(x.title || x.sid.slice(0, 8), 40)} · ${AG[x.agent || 'claude']} · ${lastDir(x.cwd)}` }))], value: l ? l.sid || '' : open[0]?.sid || '' },
         { label: '꺼져 있을 때 띄울 방식', options: ways, value: spec ? 'keep' : l?.preset ? `p:${l.preset}` : open.length ? '' : 'new',
           note: '도우미 세션이 꺼져 있거나 고르지 않았으면, 부탁할 때 이 방식으로 이 세션의 폴더에 띄워요. "정하기…" 를 고르면 다음 창에서 에이전트·모델·권한과 보이게/뒤에서, 대화 이어 가기/부탁마다 새로를 정해요.' },
-        { label: '부탁 하나 기다리는 시간', options: [30, 60, 90, 120, 180, 240, 360].map((m) => ({ value: String(m), label: m < 60 ? `${m}분${m === 30 ? ' (기본)' : ''}` : m % 60 ? `${Math.floor(m / 60)}시간 반` : `${m / 60}시간` })), value: String(l?.wait_min || 30),
+        { label: '부탁 하나 기다리는 시간', options: WAIT_OPTS, value: String(l?.wait || l?.wait_min || 30),
           note: '도우미에게 보낸 뒤 이만큼 지나도 끝나지 않으면 기다리기를 그만둬요(도우미는 하던 일을 계속해요). 차례를 기다리는 시간은 따로 재요. 그림 여러 장처럼 오래 걸리는 일이면 늘려요.' },
       ],
     })
@@ -3786,11 +3807,12 @@ ${parts.join('\n')}
     else if (way === 'new' || way.startsWith('p:')) {
       const from = way.startsWith('p:') ? presets.find((p) => p.id === way.slice(2)) : null
       const base = from ? { ...cloneTree(from), name: role } : { ...(spec || {}), name: role }
-      next = await editNode(base, agents, { title: `"${role || '도우미'}" 띄울 방식`, ok: l ? '저장' : '연결', presets })
+      next = await editNode(base, agents, { title: `"${role || '도우미'}" 띄울 방식`, ok: l ? '저장' : '연결', presets, wait: false })
       if (!next) return false
       preset = from?.id || null
     }
     try {
+      if (next) next = { ...next, wait_min: null }
       await HF.api('/api/helper/link', { id: l?.id || null, owner, role, sid: sid || null, preset, spec: next, wait_min: wait_min === 30 ? null : wait_min })
       HF.toast(l ? '도우미 설정을 고쳤어요' : '도우미를 연결했어요')
       sst.refresh()

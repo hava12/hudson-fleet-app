@@ -31,7 +31,11 @@ const ASK_TIMEOUT: i64 = 30 * 60;
 /// 연결에 적을 수 있는 기다리는 시간의 범위 (분)
 const WAIT_MIN_MAX: u32 = 24 * 60;
 fn wait_secs(l: &Link) -> i64 {
-    l.wait_min.filter(|m| *m > 0).map(|m| m.min(WAIT_MIN_MAX) as i64 * 60).unwrap_or(ASK_TIMEOUT)
+    l.wait_min
+        .filter(|m| *m > 0)
+        .or_else(|| l.spec.as_ref().and_then(|s| s.wait_min).filter(|m| *m > 0))
+        .map(|m| m.min(WAIT_MIN_MAX) as i64 * 60)
+        .unwrap_or(ASK_TIMEOUT)
 }
 /// 띄운 도우미가 입력을 받을 때까지 길어야 (초)
 const START_TIMEOUT: i64 = 120;
@@ -885,6 +889,10 @@ pub fn structure_of(st: &AppState, sid: &str, name: &str, level: usize, seen: &m
         });
         node.id.clear();
         node.name = l.role.clone();
+        // 연결에 따로 적은 기다리는 시간이 있으면 그것을 도우미 줄에 담는다
+        if l.wait_min.is_some() {
+            node.wait_min = l.wait_min;
+        }
         // 그 도우미 세션이 살아 있으면 지금 붙은 도우미들로 (직접 더한 것까지), 아니면 담아 둔 트리 그대로
         if let Some(h) = l.sid.as_deref().filter(|h| st.terms.by_sid(h).is_some_and(|t| t.alive) && !seen.iter().any(|x| x == h)) {
             seen.push(h.to_string());
@@ -955,7 +963,11 @@ mod tests {
         assert_eq!(wait_secs(&base), 30 * 60, "없으면 30분");
         assert_eq!(wait_secs(&Link { wait_min: Some(120), ..base.clone() }), 120 * 60, "연결마다 정한 시간");
         assert_eq!(wait_secs(&Link { wait_min: Some(0), ..base.clone() }), 30 * 60, "0 은 기본값");
-        assert_eq!(wait_secs(&Link { wait_min: Some(99_999), ..base }), 24 * 60 * 60, "길어야 하루");
+        assert_eq!(wait_secs(&Link { wait_min: Some(99_999), ..base.clone() }), 24 * 60 * 60, "길어야 하루");
+        // 연결에 없으면 도우미 줄(프리셋에서 온 spec)의 값, 연결에 적은 값이 먼저
+        let spec = fleet_core::preset::Preset { name: "그림".into(), agent: "codex".into(), wait_min: Some(90), ..Default::default() };
+        assert_eq!(wait_secs(&Link { spec: Some(spec.clone()), ..base.clone() }), 90 * 60, "도우미 줄의 시간");
+        assert_eq!(wait_secs(&Link { spec: Some(spec), wait_min: Some(45), ..base }), 45 * 60, "연결에 적은 시간이 먼저");
     }
 
     #[test]

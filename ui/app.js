@@ -217,7 +217,7 @@
         sel.dispatchEvent(new Event('change'))
       },
     }
-    fields.forEach((f, i) => { if (f.onchange && f.options) inputs[i].addEventListener('change', () => f.onchange(inputs[i].value, helper)) })
+    fields.forEach((f, i) => { if (f.onchange && (f.options || f.check)) inputs[i].addEventListener('change', () => f.onchange(inputs[i].value, helper)) })
     if (onopen) onopen(helper)
     $('ask-ok').textContent = ok
     $('ask-ok').classList.toggle('danger', danger)
