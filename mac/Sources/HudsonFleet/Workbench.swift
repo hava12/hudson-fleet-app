@@ -1331,7 +1331,7 @@ struct TabGroup: View {
                 JobEditView(id: h == "#jobedit" ? nil : String(h.dropFirst(9)).removingPercentEncoding ?? String(h.dropFirst(9)), tabId: t.id)
             } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
                 // 프리셋도 네이티브 (주소의 동작 #presets-new·sub·edit·run 도)
-                PresetsView(hash: h)
+                PresetsView(hash: h, tabId: t.id)
             } else if h == "#extensions", ProcessInfo.processInfo.environment["HF_WEB_EXT"] == nil {
                 ExtensionsView()
             } else if h == "#github", ProcessInfo.processInfo.environment["HF_WEB_GH"] == nil {

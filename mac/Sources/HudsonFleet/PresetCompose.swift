@@ -5,7 +5,8 @@
 //   (새 세션 창은 빈 곳에 놓으면 "이 세션" 아래). 새 도우미 칩은 누르기만 해도 고른 노드(없으면 맨 위) 아래에 더한다
 // - 놓기는 노드마다·배경 버튼에 직접 단다: 판 전체에만 달면 버튼(노드·배경) 위에 놓은 것이 판까지 오지 않는다
 // - 노드를 끌어 다른 노드에 놓으면 그 아래로 옮긴다
-// - 노드를 누르면 오른쪽 칸에서 바로 고치고 잠시 뒤 저절로 저장한다 (편집 창 없음). 선을 누르면 그 도우미의 관계(보이게·뒤에서, 대화, worktree, 기다림)로
+// - 노드를 누르면 오른쪽 칸에서 바로 고친다 (편집 창 없음). 선을 누르면 그 도우미의 관계(보이게·뒤에서, 대화, worktree, 기다림)로
+// - 고친 것은 commit 으로 넘긴다: 프리셋 화면은 저장 안 한 초안으로 담아 두고 [저장] 때 서버로 (manualSave), 새 세션 창은 창 안에 바로
 // 자기 아래로 옮기기·4단계 넘기기는 놓기 전에 막고 까닭을 알린다 (서버도 단계와 겹친 역할 이름을 검사한다).
 // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" — 끌어 온 것은 a:<에이전트> · p:<프리셋id> · n:<노드> · port:<노드> · sel:<노드>(고르기만) · here:<에이전트>(칩 누르기), 놓은 노드는 "프리셋id:자리", 비면 빈 곳
 import AppKit
@@ -61,6 +62,14 @@ struct TreeNode: Identifiable {
     /// 저장 중이거나 저장하지 못한 까닭 (옆 칸 위에 보임)
     @Published var status = ""
     let asker = Asker()
+    /// [저장] 을 눌러야 반영되나 (프리셋 화면). 아니면 고친 것이 바로 반영 (새 세션 창)
+    var manualSave = false
+    /// 저장 안 한 구성들 (맨 위 노드 id)
+    @Published var unsaved: Set<String> = []
+    /// 옆 칸에서 고치고 아직 넘기지 않은 것을 지금 넘긴다 ([저장] 직전)
+    var flush: (() async -> Void)?
+    var flushKey: String?
+    var newNote: String { manualSave ? "새 구성을 만들었어요. 이름과 일하는 방식을 정하고 [저장] 을 눌러요" : "새 구성을 만들었어요. 오른쪽에서 이름과 일하는 방식을 정해요" }
     /// 맨 위 노드를 고칠 수 있나 (새 세션 창의 "이 세션" 은 고른 프리셋 그대로)
     var rootEditable = true
     /// 맨 위 노드 설명 (고칠 수 없을 때 옆 칸에 보임)
@@ -209,7 +218,7 @@ struct TreeNode: Identifiable {
         case "here": await addHere(blank(arg))   // 칩 누르기와 같은 처리 (시험용)
         case "a":
             if let target { await addChild(target, blank(arg)) }
-            else if let make = createRoot { if let id = await make(["name": "새 구성", "agent": arg]) { sel = treeKey(id, []); say("새 구성을 만들었어요. 오른쪽에서 이름과 일하는 방식을 정해요") } }
+            else if let make = createRoot { if let id = await make(["name": "새 구성", "agent": arg]) { sel = treeKey(id, []); say(newNote) } }
             else if let r = shown { await addChild(treeKey(r["id"] as? String ?? "", []), blank(arg)) }
         case "p":
             guard let src = library.first(where: { $0["id"] as? String == arg }) else { return }
@@ -518,7 +527,7 @@ struct TreeCanvas: View {
         VStack(alignment: .leading, spacing: 6) {
             if let make = m.createRoot {
                 Button {
-                    Task { if let id = await make(["name": "새 구성", "agent": "claude"]) { m.sel = treeKey(id, []); m.say("새 구성을 만들었어요. 오른쪽에서 이름과 일하는 방식을 정해요") } }
+                    Task { if let id = await make(["name": "새 구성", "agent": "claude"]) { m.sel = treeKey(id, []); m.say(m.newNote) } }
                 } label: { Label("새 구성", systemImage: "plus").frame(maxWidth: .infinity) }
                 .controlSize(.regular)
             }
@@ -536,7 +545,7 @@ struct TreeCanvas: View {
                         let p = m.library[i]
                         let id = p["id"] as? String ?? ""
                         let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
-                        paletteItem("p:\(id)", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "도우미 없음",
+                        paletteItem("p:\(id)", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", (m.unsaved.contains(id) ? "저장 안 함 · " : "") + (n > 0 ? "도우미 \(n)" : "도우미 없음"),
                                     help: "누르면 판에 이 구성만 보여요. 끌어서 노드에 놓으면 이 구성의 사본이 그 아래 도우미로 (그 아래 도우미까지), 빈 곳에 놓으면 사본 구성",
                                     on: id == shownId, tap: { m.sel = treeKey(id, []) })
                     }
@@ -586,7 +595,7 @@ struct TreeCanvas: View {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("노드를 누르면 여기서 바로 고쳐요").font(.system(size: 13, weight: .semibold))
-                    Text("고친 것은 잠시 뒤 저절로 저장돼요. 선 위의 관계 이름표를 누르면 그 도우미를 어떻게 부를지 — 보이게·뒤에서, 대화 이어 가기·부탁마다 새로, 기다리는 시간 — 를 고쳐요.")
+                    Text("\(m.manualSave ? "고친 것은 위쪽 [저장] 을 눌러야 프리셋에 반영돼요." : "고친 것은 잠시 뒤 저절로 저장돼요.") 선 위의 관계 이름표를 누르면 그 도우미를 어떻게 부를지 — 보이게·뒤에서, 대화 이어 가기·부탁마다 새로, 기다리는 시간 — 를 고쳐요.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Text("노드 오른쪽 점을 끌어 빈 곳에 놓으면 새 도우미가 생기고, 고른 도우미는 Delete 키로 빼요.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -601,14 +610,14 @@ struct TreeCanvas: View {
     }
 }
 
-/// 옆 칸 저절로 저장: 고칠 때마다 잠시 기다렸다 한 번 (구독은 한 번만 — 화면을 다시 그려도 기다리던 저장이 끊기지 않게)
+/// 옆 칸에서 고친 것 넘기기: 고칠 때마다 잠시 기다렸다 한 번 (구독은 한 번만 — 화면을 다시 그려도 기다리던 저장이 끊기지 않게)
 final class InspectorMemo: ObservableObject {
     /// 마지막으로 저장하려 한 값 (같은 값을 되풀이해 저장하지 않게)
     var lastTried = ""
     private var sub: AnyCancellable?
     func start(_ draft: PresetDraft, _ action: @escaping () -> Void) {
         guard sub == nil else { return }
-        sub = draft.objectWillChange.debounce(for: .milliseconds(650), scheduler: DispatchQueue.main).sink { _ in action() }
+        sub = draft.objectWillChange.debounce(for: .milliseconds(350), scheduler: DispatchQueue.main).sink { _ in action() }
     }
 }
 
@@ -638,7 +647,9 @@ struct NodeInspector: View {
                 Circle().fill(Color.agent(draft.agent)).frame(width: 8, height: 8)
                 Text(depth == 0 ? "구성" : "\(depth + 1)단계 도우미").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
                 Spacer()
-                Text(m.status.isEmpty ? "저절로 저장" : m.status).font(.system(size: 11)).foregroundStyle(m.status.hasPrefix("저장하지") ? Color.red : Color.secondary).lineLimit(2)
+                let pending = m.manualSave && m.unsaved.contains(m.parse(key)?.0 ?? "")
+                Text(!m.status.isEmpty ? m.status : !m.manualSave ? "저절로 저장" : pending ? "저장 안 함" : "저장됨")
+                    .font(.system(size: 11)).foregroundStyle(m.status.hasPrefix("저장하지") ? Color.red : pending ? Color.orange : Color.secondary).lineLimit(2)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -661,16 +672,20 @@ struct NodeInspector: View {
             memo.lastTried = signature(draft.result)
             let (m, key, draft, memo) = (m, key, draft, memo)
             let sig = signature
-            memo.start(draft) {
+            // 고친 값을 그 줄에 넘긴다 (프리셋 화면은 저장 안 한 초안에, [저장] 때 서버로)
+            let apply: () async -> Void = {
                 let d = draft.result
                 guard !(d["name"] as? String ?? "").isEmpty else { m.status = "이름을 적어 주세요"; return }
                 let s = sig(d)
                 guard s != memo.lastTried else { return }
-                // 지금 저장된 값과 같으면 저장하지 않는다
+                // 지금 값과 같으면 넘기지 않는다
                 if let cur = m.node(key), sig(cur) == s { memo.lastTried = s; return }
                 memo.lastTried = s
-                Task { await m.update(key, d) }
+                await m.update(key, d)
             }
+            memo.start(draft) { Task { await apply() } }
+            m.flushKey = key
+            m.flush = apply
             // 시험: HF_INSPECT_SET="desc=…" 면 옆 칸이 열리고 1초 뒤 그 칸을 고친다 (사람이 고친 것과 같은 길로 저장되는지)
             if let set = ProcessInfo.processInfo.environment["HF_INSPECT_SET"], let eq = set.firstIndex(of: "=") {
                 let k = String(set[..<eq]), v = String(set[set.index(after: eq)...])
@@ -685,5 +700,6 @@ struct NodeInspector: View {
                 }
             }
         }
+        .onDisappear { if m.flushKey == key { m.flush = nil; m.flushKey = nil } }
     }
 }

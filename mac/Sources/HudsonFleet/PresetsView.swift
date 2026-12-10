@@ -113,12 +113,17 @@ final class PresetEditRequest: Identifiable {
     /// 보는 방식: list(목록) · compose(캔버스 — 점을 끌어 도우미를 잇고 옆 칸에서 바로 고침)
     @Published var mode = (pref("hf.presetsMode") as? String) ?? "compose" { didSet { prefs.set(mode, forKey: "hf.presetsMode") } }
     let asker = Asker()
-    /// 캔버스 (저장해 둔 구성들을 서버에 저장)
+    /// 캔버스 (고친 구성은 저장 안 한 초안으로 두고 [저장] 때 서버로)
     let canvas = TreeCanvasModel()
+    /// 캔버스에서 고쳤지만 아직 저장하지 않은 구성 (id → 구성). "new-" 로 시작하면 아직 서버에 없는 새 구성
+    @Published var drafts: [String: [String: Any]] = [:]
+    private var newOrder: [String] = []
+    private var newSeq = 0
     private var toastClear: DispatchWorkItem?
 
     init() {
-        canvas.commit = { [weak self] _, root in await self?.commitRoot(root) }
+        canvas.manualSave = true
+        canvas.commit = { [weak self] rid, root in await self?.stage(rid, root) }
         canvas.createRoot = { [weak self] p in await self?.createRoot(p) }
         canvas.deleteRoot = { [weak self] id in await self?.deleteRoot(id) }
         canvas.focusPref = "hf.presetsFocus"
@@ -127,29 +132,89 @@ final class PresetEditRequest: Identifiable {
     func refresh() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { list = a; loaded = true }
         if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { agents = a }
-        canvas.roots = list
-        canvas.library = list
+        syncCanvas()
         canvas.agents = agents
     }
-    /// 캔버스: 구성 하나를 저장 → 안 되면 까닭
-    func commitRoot(_ root: [String: Any]) async -> String? {
-        do { try await Server.shared.post("/api/preset/save", ["preset": root]); await refresh(); return nil } catch {
-            await refresh()
-            return error.localizedDescription
-        }
+    /// 캔버스에 보이는 구성 = 서버의 구성 위에 저장 안 한 초안을 덮고, 새 구성을 끝에
+    func syncCanvas() {
+        var all = list.map { p in drafts[p["id"] as? String ?? ""] ?? p }
+        all += newOrder.compactMap { drafts[$0] }
+        canvas.roots = all
+        canvas.library = all
+        canvas.unsaved = Set(drafts.keys)
     }
-    func createRoot(_ p: [String: Any]) async -> String? {
+    nonisolated static func sig(_ p: [String: Any]) -> String {
+        (try? JSONSerialization.data(withJSONObject: p, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+    }
+    /// 캔버스에서 고친 구성을 초안으로 담아 둔다 (서버에는 [저장] 때). 저장된 것과 같아지면 초안을 뺀다
+    func stage(_ rid: String, _ root: [String: Any]) -> String? {
+        if !rid.hasPrefix("new-"), let saved = list.first(where: { $0["id"] as? String == rid }), Self.sig(saved) == Self.sig(root) { drafts.removeValue(forKey: rid) }
+        else { drafts[rid] = root }
+        syncCanvas()
+        return nil
+    }
+    /// 새 구성: 초안으로만 만든다 ([저장] 때 서버가 id 를 줌)
+    func createRoot(_ p: [String: Any]) -> String? {
+        newSeq += 1
+        let id = "new-\(newSeq)"
         var q = p
-        q["id"] = ""
-        do {
-            let r = try await Server.shared.post("/api/preset/save", ["preset": q])
-            await refresh()
-            return r["id"] as? String
-        } catch { canvas.say("만들지 못했어요: \(error.localizedDescription)"); return nil }
+        q["id"] = id
+        drafts[id] = q
+        newOrder.append(id)
+        syncCanvas()
+        return id
     }
+    /// 구성 지우기 (묻고 난 뒤): 저장 안 한 새 구성이면 초안만 버리고, 아니면 서버에서 지운다
     func deleteRoot(_ id: String) async {
+        drafts.removeValue(forKey: id)
+        if id.hasPrefix("new-") { newOrder.removeAll { $0 == id }; syncCanvas(); return }
         do { try await Server.shared.post("/api/preset/delete", ["id": id]) } catch { canvas.say(error.localizedDescription) }
         await refresh()
+    }
+    /// [저장]: 저장 안 한 구성을 모두 서버에 올린다 (안 된 것은 초안으로 남고 까닭을 보임)
+    func saveDrafts() async {
+        await canvas.flush?()
+        guard !drafts.isEmpty else { canvas.say("저장할 변경이 없어요"); return }
+        canvas.status = "저장하는 중…"
+        var failed: [String] = []
+        let order = list.compactMap { $0["id"] as? String }.filter { drafts[$0] != nil } + newOrder.filter { drafts[$0] != nil }
+        for rid in order {
+            guard var p = drafts[rid] else { continue }
+            let isNew = rid.hasPrefix("new-")
+            if isNew { p["id"] = "" }
+            do {
+                let r = try await Server.shared.post("/api/preset/save", ["preset": p])
+                drafts.removeValue(forKey: rid)
+                if isNew {
+                    newOrder.removeAll { $0 == rid }
+                    if let nid = r["id"] as? String {
+                        // 고른 노드·판을 서버가 준 id 로
+                        if let s = canvas.sel, s.hasPrefix(rid + ":") { canvas.sel = nid + s.dropFirst(rid.count) }
+                        if canvas.focusRoot == rid { canvas.focusRoot = nid }
+                    }
+                }
+            } catch { failed.append("\(p["name"] as? String ?? ""): \(error.localizedDescription)") }
+        }
+        await refresh()
+        canvas.status = failed.isEmpty ? "" : "저장하지 못했어요 — " + failed.joined(separator: " · ")
+        canvas.say(failed.isEmpty ? "저장했어요" : canvas.status)
+    }
+    /// [되돌리기]: 저장 안 한 변경을 모두 버린다 (묻고)
+    func discardDrafts() async {
+        guard !drafts.isEmpty else { return }
+        let names = draftNames.joined(separator: ", ")
+        guard await canvas.asker.ask("저장하지 않은 변경을 버릴까요?", "\(names) 의 고친 내용을 버리고 저장된 상태로 돌아가요.", ok: "버리기", danger: true) != nil else { return }
+        canvas.sel = nil
+        drafts = [:]
+        newOrder = []
+        syncCanvas()
+        canvas.status = ""
+        canvas.say("저장된 상태로 돌렸어요")
+    }
+    /// 저장 안 한 구성 이름들 (보이는 순서)
+    var draftNames: [String] {
+        (list.compactMap { $0["id"] as? String }.filter { drafts[$0] != nil } + newOrder.filter { drafts[$0] != nil })
+            .map { drafts[$0]?["name"] as? String ?? "" }.map { $0.isEmpty ? "(이름 없음)" : "\"\($0)\"" }
     }
     func say(_ t: String) {
         toast = t
@@ -291,6 +356,7 @@ struct PresetsView: View {
     @EnvironmentObject var wb: WB
     @EnvironmentObject var store: Store
     let hash: String
+    var tabId: String = ""
     @StateObject private var m = PresetsModel()
     @StateObject private var acted = ActedHash()
 
@@ -303,9 +369,10 @@ struct PresetsView: View {
                         .pickerStyle(.segmented).labelsHidden().frame(width: 140)
                         .help("캔버스: 노드 점을 끌어 도우미를 잇고, 노드를 누르면 옆 칸에서 바로 고쳐요")
                     Spacer()
+                    if m.mode == "compose" || !m.drafts.isEmpty { saveBar }
                     if m.mode != "compose" { Button("+ 새 프리셋") { Task { _ = await m.edit([:]) } }.buttonStyle(.borderedProminent) }
                 }
-                Text("새 세션·Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요: 맨 위 세션의 에이전트·모델·effort·권한과, 그 세션이 필요할 때 띄워 일을 맡길 도우미들 (4단계까지). 도우미 줄마다 띄우는 방식과 관계를 직접 담아요. 캔버스에서는 노드 점을 끌어 도우미를 잇고, 노드를 누르면 오른쪽에서 바로 고쳐 저절로 저장돼요. 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남길 수도 있어요.")
+                Text("새 세션·Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요: 맨 위 세션의 에이전트·모델·effort·권한과, 그 세션이 필요할 때 띄워 일을 맡길 도우미들 (4단계까지). 도우미 줄마다 띄우는 방식과 관계를 직접 담아요. 캔버스에서는 노드 점을 끌어 도우미를 잇고, 노드를 누르면 오른쪽에서 고쳐요. 고친 것은 [저장] 을 눌러야 프리셋에 반영돼요. 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남길 수도 있어요.")
                     .font(.system(size: 13)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 22).padding(.top, 18)
@@ -333,7 +400,25 @@ struct PresetsView: View {
         .task {
             await m.refresh()
             act(hash)
-            m.canvas.startSession = { id in wb.newSession(preset: id) }
+            let model = m
+            m.canvas.startSession = { [weak model] id in
+                if id.hasPrefix("new-") { model?.canvas.say("먼저 [저장] 을 눌러 구성을 남겨요"); return }
+                if model?.drafts[id] != nil { model?.canvas.say("저장하지 않은 변경은 빼고, 저장된 설정으로 띄워요") }
+                wb.newSession(preset: id)
+            }
+            // 탭을 닫을 때 저장하지 않은 변경이 있으면 묻는다
+            if !tabId.isEmpty {
+                wb.closeGuardOwner[tabId] = ObjectIdentifier(model)
+                wb.closeGuards[tabId] = { [weak model] in
+                    guard let model, !model.drafts.isEmpty else { return true }
+                    let a = NSAlert()
+                    a.messageText = "저장하지 않고 닫을까요?"
+                    a.informativeText = "\(model.draftNames.joined(separator: ", ")) 의 고친 내용이 저장되지 않았어요. 닫으면 버려요."
+                    a.addButton(withTitle: "버리고 닫기")
+                    a.addButton(withTitle: "취소")
+                    return a.runModal() == .alertFirstButtonReturn
+                }
+            }
             // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (PresetCompose.swift 맨 위 설명) — 끌어 놓기와 같은 처리를 차례로
             if let steps = ProcessInfo.processInfo.environment["HF_PRESET_DROP"] {
                 for st in steps.split(separator: ";") {
@@ -342,14 +427,41 @@ struct PresetsView: View {
                     try? await Task.sleep(nanoseconds: 600_000_000)
                 }
             }
+            // 시험: HF_PRESET_SAVE=<초> 면 그만큼 뒤에 [저장] 을 누른 것처럼
+            if let w = ProcessInfo.processInfo.environment["HF_PRESET_SAVE"].flatMap(Double.init) {
+                try? await Task.sleep(nanoseconds: UInt64(w * 1_000_000_000))
+                await m.saveDrafts()
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 if m.editing == nil { await m.refresh() }
             }
         }
         .onChange(of: hash) { _, h in act(h) }
+        .onDisappear {
+            if wb.closeGuardOwner[tabId] == ObjectIdentifier(m) { wb.closeGuards[tabId] = nil; wb.closeGuardOwner[tabId] = nil }
+        }
         // 여기서 바꾸면 탐색의 프리셋 나무도 바로 따라오게
         .onReceive(m.$list.dropFirst()) { _ in Task { await store.loadPresets() } }
+    }
+
+    /// 저장 막대: 저장 안 한 구성 · [되돌리기] · [저장] (⌘S)
+    var saveBar: some View {
+        HStack(spacing: 8) {
+            if m.drafts.isEmpty {
+                Text("모두 저장됨").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
+            } else {
+                HStack(spacing: 6) {
+                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                    Text("저장 안 함: \(m.draftNames.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(Color.orange).lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Button("되돌리기") { Task { await m.discardDrafts() } }.disabled(m.drafts.isEmpty)
+                .help("저장하지 않은 변경을 모두 버리고 저장된 상태로 돌려요")
+            Button("저장") { Task { await m.saveDrafts() } }.buttonStyle(.borderedProminent).disabled(m.drafts.isEmpty)
+                .keyboardShortcut("s", modifiers: .command)
+                .help("고친 구성을 프리셋에 반영해요 (⌘S)")
+        }
     }
 
     /// 주소의 동작: #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> · #presets-pick-<id>:<자리> (같은 주소는 한 번만)
