@@ -109,16 +109,45 @@ final class PresetEditRequest: Identifiable {
     @Published var loaded = false
     @Published var editing: PresetEditRequest?
     @Published var toast: String?
-    /// 보는 방식: list(목록) · compose(조합 — 노드를 끌어 놓아 도우미를 짬)
-    @Published var mode = (pref("hf.presetsMode") as? String) ?? "list" { didSet { prefs.set(mode, forKey: "hf.presetsMode") } }
-    /// 끌어 놓는 중 위에 있는 노드 (조합)
-    @Published var over: String?
+    /// 보는 방식: list(목록) · compose(캔버스 — 점을 끌어 도우미를 잇고 옆 칸에서 바로 고침)
+    @Published var mode = (pref("hf.presetsMode") as? String) ?? "compose" { didSet { prefs.set(mode, forKey: "hf.presetsMode") } }
     let asker = Asker()
+    /// 캔버스 (저장해 둔 구성들을 서버에 저장)
+    let canvas = TreeCanvasModel()
     private var toastClear: DispatchWorkItem?
+
+    init() {
+        canvas.commit = { [weak self] _, root in await self?.commitRoot(root) }
+        canvas.createRoot = { [weak self] p in await self?.createRoot(p) }
+        canvas.deleteRoot = { [weak self] id in await self?.deleteRoot(id) }
+    }
 
     func refresh() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { list = a; loaded = true }
         if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { agents = a }
+        canvas.roots = list
+        canvas.library = list
+        canvas.agents = agents
+    }
+    /// 캔버스: 구성 하나를 저장 → 안 되면 까닭
+    func commitRoot(_ root: [String: Any]) async -> String? {
+        do { try await Server.shared.post("/api/preset/save", ["preset": root]); await refresh(); return nil } catch {
+            await refresh()
+            return error.localizedDescription
+        }
+    }
+    func createRoot(_ p: [String: Any]) async -> String? {
+        var q = p
+        q["id"] = ""
+        do {
+            let r = try await Server.shared.post("/api/preset/save", ["preset": q])
+            await refresh()
+            return r["id"] as? String
+        } catch { canvas.say("만들지 못했어요: \(error.localizedDescription)"); return nil }
+    }
+    func deleteRoot(_ id: String) async {
+        do { try await Server.shared.post("/api/preset/delete", ["id": id]) } catch { canvas.say(error.localizedDescription) }
+        await refresh()
     }
     func say(_ t: String) {
         toast = t
@@ -268,18 +297,18 @@ struct PresetsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text("프리셋").font(.system(size: 24, weight: .bold)).foregroundStyle(Color.uiInk)
-                    Picker("", selection: $m.mode) { Text("목록").tag("list"); Text("조합").tag("compose") }
+                    Picker("", selection: $m.mode) { Text("캔버스").tag("compose"); Text("목록").tag("list") }
                         .pickerStyle(.segmented).labelsHidden().frame(width: 140)
-                        .help("조합: 도우미 트리를 노드 그림으로 보고 끌어 놓아 짜요")
+                        .help("캔버스: 노드 점을 끌어 도우미를 잇고, 노드를 누르면 옆 칸에서 바로 고쳐요")
                     Spacer()
-                    Button("+ 새 프리셋") { Task { _ = await m.edit([:]) } }.buttonStyle(.borderedProminent)
+                    if m.mode != "compose" { Button("+ 새 프리셋") { Task { _ = await m.edit([:]) } }.buttonStyle(.borderedProminent) }
                 }
-                Text("새 세션·Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요: 맨 위 세션의 에이전트·모델·effort·권한과, 그 세션이 필요할 때 띄워 일을 맡길 도우미들 (4단계까지). 도우미 줄마다 띄우는 방식과 관계를 직접 담아요. 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남길 수도 있어요.")
+                Text("새 세션·Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요: 맨 위 세션의 에이전트·모델·effort·권한과, 그 세션이 필요할 때 띄워 일을 맡길 도우미들 (4단계까지). 도우미 줄마다 띄우는 방식과 관계를 직접 담아요. 캔버스에서는 노드 점을 끌어 도우미를 잇고, 노드를 누르면 오른쪽에서 바로 고쳐 저절로 저장돼요. 세션에서 도우미를 붙인 뒤 [구성 저장] 으로 남길 수도 있어요.")
                     .font(.system(size: 13)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, 22).padding(.top, 18)
             if m.mode == "compose" {
-                PresetComposer(m: m).padding(.horizontal, 22).padding(.bottom, 20)
+                TreeCanvas(m: m.canvas).padding(.horizontal, 22).padding(.bottom, 20)
             } else {
                 ScrollView {
                     uiCard {
@@ -302,11 +331,12 @@ struct PresetsView: View {
         .task {
             await m.refresh()
             act(hash)
-            // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (끌어 온 것은 "p:프리셋id" 나 "n:프리셋id:자리", 놓은 노드는 "프리셋id:자리", 비면 왼쪽 목록) — 끌어 놓기와 같은 처리를 차례로
+            m.canvas.startSession = { id in wb.newSession(preset: id) }
+            // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (PresetCompose.swift 맨 위 설명) — 끌어 놓기와 같은 처리를 차례로
             if let steps = ProcessInfo.processInfo.environment["HF_PRESET_DROP"] {
                 for st in steps.split(separator: ";") {
                     let kv = st.split(separator: ">", omittingEmptySubsequences: false).map(String.init)
-                    await m.dropped(kv[0], on: kv.count > 1 && !kv[1].isEmpty ? kv[1] : nil)
+                    await m.canvas.dropped(kv[0], on: kv.count > 1 && !kv[1].isEmpty ? kv[1] : nil)
                     try? await Task.sleep(nanoseconds: 600_000_000)
                 }
             }
@@ -388,11 +418,6 @@ struct PresetEditor: View {
     let save: () -> Void
     let cancel: () -> Void
 
-    var agent: AgentInfo? { agents.first { $0.id == draft.agent } }
-    var models: [AgentModel] { agent?.models ?? [] }
-    var efforts: [String] { models.first { $0.id == draft.model }?.efforts ?? agent?.efforts ?? [] }
-    var defaultEffort: String? { models.first { $0.id == draft.model }?.default_effort }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(req.title).font(.system(size: 15, weight: .semibold))
@@ -403,17 +428,47 @@ struct PresetEditor: View {
                  : "새 세션이나 Job 을 만들 때 골라 쓰는 저장해 둔 구성이에요. 고를 때 값을 복사해 쓰므로, 여기서 고쳐도 이미 만든 세션·Job 은 그대로예요. 도우미는 프리셋 화면에서 줄마다 더하고 고쳐요.")
                 .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    field(req.node ? "역할 이름 (부탁하는 쪽에 보여요)" : "이름") { TextField(req.node ? "예: 코드 리뷰, 그림 그리기" : "예: 검토용 (읽기만), 개발 팀", text: $draft.name).textFieldStyle(.roundedBorder) }
-                    if req.node {
+                PresetFields(draft: draft, agents: agents, node: req.node, presets: req.presets)
+                .padding(.trailing, 8)
+            }
+            .frame(maxHeight: 480)
+            HStack {
+                Spacer()
+                Button("취소", action: cancel).keyboardShortcut(.cancelAction)
+                Button(req.ok, action: save).keyboardShortcut(.defaultAction).disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 640)
+    }
+
+}
+
+/// 프리셋·도우미 한 줄의 칸들 (편집 창과 캔버스 옆 칸이 같이 씀). node: 도우미 줄이면 관계 칸까지, compact: 옆 칸 (좁게)
+struct PresetFields: View {
+    @ObservedObject var draft: PresetDraft
+    let agents: [AgentInfo]
+    let node: Bool
+    let presets: [[String: Any]]
+    var compact = false
+
+    var agent: AgentInfo? { agents.first { $0.id == draft.agent } }
+    var models: [AgentModel] { agent?.models ?? [] }
+    var efforts: [String] { models.first { $0.id == draft.model }?.efforts ?? agent?.efforts ?? [] }
+    var defaultEffort: String? { models.first { $0.id == draft.model }?.default_effort }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 10 : 12) {
+                    field(node ? "역할 이름 (부탁하는 쪽에 보여요)" : "이름") { TextField(node ? "예: 코드 리뷰, 그림 그리기" : "예: 검토용 (읽기만), 개발 팀", text: $draft.name).textFieldStyle(.roundedBorder) }
+                    if node {
                         field("프리셋에서 가져오기", note: "고르면 그 구성의 값과 (이 줄에 도우미가 없으면) 그 아래 도우미까지 가져와요. 가져온 뒤에는 따로예요.") {
                             Picker("", selection: Binding(get: { draft.from }, set: { v in
                                 draft.from = v
-                                if let p = req.presets.first(where: { ($0["id"] as? String) == v }) { draft.fill(p) }
+                                if let p = presets.first(where: { ($0["id"] as? String) == v }) { draft.fill(p) }
                             })) {
-                                Text(req.presets.isEmpty ? "저장해 둔 구성이 없어요" : "가져오지 않음").tag("")
-                                ForEach(req.presets.indices, id: \.self) { i in
-                                    let p = req.presets[i]
+                                Text(presets.isEmpty ? "저장해 둔 구성이 없어요" : "가져오지 않음").tag("")
+                                ForEach(presets.indices, id: \.self) { i in
+                                    let p = presets[i]
                                     let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
                                     Text("\(p["name"] as? String ?? "")\(n > 0 ? " · 도우미 \(n)" : "")").tag(p["id"] as? String ?? "")
                                 }
@@ -465,11 +520,12 @@ struct PresetEditor: View {
                         field("샌드박스 (Codex)") { Picker("", selection: $draft.sandbox) { ForEach(presetSandboxOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                         field("승인 (Codex)") { Picker("", selection: $draft.approval) { ForEach(presetApprovalOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                     }
-                    field("맡는 일", note: req.node ? "부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요." : "이 구성을 다른 곳의 도우미로 가져갈 때 보는 설명이에요.") {
-                        TextField(req.node ? "예: 바뀐 코드를 읽고 문제를 찾아 알려 줌" : "예: 코드를 고치고 테스트까지 돌림", text: $draft.desc).textFieldStyle(.roundedBorder)
+                    field("맡는 일", note: node ? "부탁하는 쪽이 무엇을 맡기면 좋을지 보는 한 줄이에요." : "이 구성을 다른 곳의 도우미로 가져갈 때 보는 설명이에요.") {
+                        TextField(node ? "예: 바뀐 코드를 읽고 문제를 찾아 알려 줌" : "예: 코드를 고치고 테스트까지 돌림", text: $draft.desc).textFieldStyle(.roundedBorder)
                     }
-                    if req.node {
-                        field("띄우는 방식") { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
+                    if node {
+                        Divider().id("rel")
+                        field("띄우는 방식", note: compact ? "부탁받을 때의 관계예요. 캔버스의 선을 눌러도 여기로 와요." : nil) { Picker("", selection: $draft.run) { ForEach(presetRunOpts, id: \.0) { o in Text(o.1).tag(o.0) } }.labelsHidden() }
                         if draft.run != "background" {
                             Toggle("worktree로 작업", isOn: $draft.workspace).toggleStyle(.checkbox).font(.system(size: 12.5))
                             Text("보이는 세션일 때만. 원래 폴더는 그대로 두고, 바뀐 것은 그 세션의 [바뀐 내용]에서 넣거나 버려요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
@@ -485,23 +541,12 @@ struct PresetEditor: View {
                             .labelsHidden()
                         }
                     }
-                }
-                .padding(.trailing, 8)
-            }
-            .frame(maxHeight: 480)
-            HStack {
-                Spacer()
-                Button("취소", action: cancel).keyboardShortcut(.cancelAction)
-                Button(req.ok, action: save).keyboardShortcut(.defaultAction).disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
         }
-        .padding(20)
-        .frame(width: 640)
     }
 
     func field<C: View>(_ label: String, note: String? = nil, @ViewBuilder _ c: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            Text(label).font(.system(size: compact ? 11.5 : 12, weight: .medium)).foregroundStyle(.secondary)
             c()
             if let note { Text(note).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         }

@@ -1774,7 +1774,7 @@ struct StatusBar: View {
 
 // ── 새 세션 ──
 
-final class SheetModel: ObservableObject {
+@MainActor final class SheetModel: ObservableObject {
     @Published var text = ""
     @Published var workspace = false
     @Published var error: String?
@@ -1785,34 +1785,39 @@ final class SheetModel: ObservableObject {
     @Published var tree: [[String: Any]] = []
     var treeFor: String?
     @Published var note: String?
+    /// 도우미 캔버스 (창 안에서만 고침: 맨 위는 "이 세션")
+    let canvas = TreeCanvasModel()
+
+    init() {
+        canvas.rootEditable = false
+        canvas.rootNote = "이 세션은 고른 프리셋의 설정으로 띄워요. 노드 오른쪽 점을 끌거나 위쪽 칩을 끌어 놓아 도우미를 붙이고, 도우미를 누르면 여기서 고쳐요. 이 세션에만 쓰고 프리셋은 그대로예요."
+        canvas.commit = { [weak self] _, root in
+            self?.tree = root["helpers"] as? [[String: Any]] ?? []
+            self?.sync()
+            return nil
+        }
+    }
 
     func load() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { raw = a }
+        if canvas.agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { canvas.agents = a }
+        canvas.library = raw
     }
     /// 고른 프리셋이 바뀌면 그 도우미 트리를 사본으로
     func pick(_ id: String) {
         guard treeFor != id else { return }
         treeFor = id
         tree = raw.first { $0["id"] as? String == id }?["helpers"] as? [[String: Any]] ?? []
+        canvas.sel = nil
+        sync()
     }
-    /// 자리(path)의 줄을 바꾼다 (nil 이면 뺀다)
-    func set(_ path: [Int], _ n: [String: Any]?) {
-        let r = PresetsModel.replacing(["helpers": tree], path, n)
-        tree = r["helpers"] as? [[String: Any]] ?? []
-    }
-    /// 자리 아래(빈 자리면 맨 위)에 프리셋 사본을 도우미로
-    func add(_ path: [Int], from p: [String: Any]) {
-        var n = p
-        n["id"] = ""
-        n.removeValue(forKey: "subs")
-        let parent = PresetsModel.node(["helpers": tree], path) ?? [:]
-        let siblings = parent["helpers"] as? [[String: Any]] ?? []
-        let name = n["name"] as? String ?? "도우미"
-        let used = Set(siblings.compactMap { $0["name"] as? String })
-        n["name"] = used.contains(name) ? ((2...99).map { "\(name) \($0)" }.first { !used.contains($0) } ?? name) : name
-        if path.count + 1 + PresetsModel.height(n) > 3 { note = "도우미는 4단계까지예요"; return }
-        tree = (PresetsModel.appending(["helpers": tree], path, n))["helpers"] as? [[String: Any]] ?? []
-        note = nil
+    /// 캔버스의 나무 = 이 세션(고른 프리셋의 설정) + 지금 도우미 트리
+    func sync() {
+        var root = raw.first { $0["id"] as? String == treeFor } ?? ["agent": "claude"]
+        root["id"] = "s"
+        root["name"] = "이 세션 · \(root["name"] as? String ?? "")"
+        root["helpers"] = tree
+        canvas.roots = [root]
     }
 }
 
@@ -1858,65 +1863,25 @@ struct NewSessionSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 560)
+        .frame(width: presetId == "__shell__" ? 560 : 900)
         .onAppear { if presetId.isEmpty || (presetId != "__shell__" && !store.presets.contains { $0.id == presetId }) { presetId = store.presets.first?.id ?? "__shell__" } }
         .task { await m.load(); m.pick(presetId) }
         .onChange(of: presetId) { _, v in m.pick(v) }
     }
 
-    /// 도우미 구성: 고른 프리셋의 트리 사본을 이 세션만 고친다 (관계 바꾸기·빼기·프리셋에서 더하기). 자세한 설정은 프리셋 화면에서
+    /// 도우미 구성: 고른 프리셋의 트리 사본을 캔버스에서 이 세션만 고친다 (점을 끌어 잇기·칩 끌어 놓기·옆 칸에서 고치기)
     var helpersBox: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("도우미").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                Text(m.tree.isEmpty ? "없이 시작해요 (시작한 뒤에도 세션 위쪽 [도우미 연결] 로 붙일 수 있어요)" : "\(presetCount(m.tree))개 — 이 세션이 필요할 때 띄워 일을 맡겨요")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 Spacer()
-                addMenu([], label: "+ 도우미")
                 Button("구성으로 저장…") { saveTree() }.controlSize(.small).disabled(presetId == "__shell__").help("고른 프리셋의 설정과 지금 도우미 구성을 새 프리셋으로 남겨요")
             }
-            let rows = flat(m.tree, [])
-            if rows.isEmpty {
-                Text("도우미 없이 시작해요. 시작한 뒤에도 세션 위쪽 [도우미 연결] 로 붙일 수 있어요.").font(.system(size: 11.5)).foregroundStyle(.secondary)
-            }
-            ForEach(rows, id: \.key) { r in
-                HStack(spacing: 6) {
-                    Text(String(repeating: "    ", count: r.path.count - 1) + "└").font(.system(size: 11)).foregroundStyle(.secondary)
-                    Circle().fill(Color.agent(r.n["agent"] as? String)).frame(width: 7, height: 7)
-                    Text(r.n["name"] as? String ?? "").font(.system(size: 12.5, weight: .medium))
-                    Menu(presetRel(r.n)) {
-                        Button("보이는 세션 · 대화 이어 가기") { var n = r.n; n["run"] = ""; n["once"] = false; m.set(r.path, n) }
-                        Button("보이는 세션 · 부탁마다 새로") { var n = r.n; n["run"] = ""; n["once"] = true; m.set(r.path, n) }
-                        Button("뒤에서 · 부탁마다 새로") { var n = r.n; n["run"] = "background"; n["once"] = false; n["workspace"] = false; m.set(r.path, n) }
-                    }
-                    .menuStyle(.borderlessButton).fixedSize().font(.system(size: 11.5))
-                    Spacer()
-                    if r.path.count < 3 { addMenu(r.path, label: "+ 아래") }
-                    Button("빼기") { m.set(r.path, nil) }.controlSize(.small)
-                }
-            }
+            TreeCanvas(m: m.canvas, compact: true)
             if let n = m.note { Text(n).font(.system(size: 11.5)).foregroundStyle(.orange) }
         }
-    }
-
-    func flat(_ list: [[String: Any]], _ path: [Int]) -> [(key: String, path: [Int], n: [String: Any])] {
-        list.enumerated().flatMap { (i, n) -> [(key: String, path: [Int], n: [String: Any])] in
-            let p = path + [i]
-            return [(key: p.map(String.init).joined(separator: "."), path: p, n: n)] + (p.count < 3 ? flat(n["helpers"] as? [[String: Any]] ?? [], p) : [])
-        }
-    }
-
-    func addMenu(_ path: [Int], label: String) -> some View {
-        Menu(label) {
-            if m.raw.isEmpty { Text("저장해 둔 구성이 없어요") }
-            ForEach(m.raw.indices, id: \.self) { i in
-                let p = m.raw[i]
-                let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
-                Button("\(p["name"] as? String ?? "")\(n > 0 ? " (도우미 \(n))" : "")") { m.add(path, from: p) }
-            }
-            Divider()
-            Button("새 도우미는 프리셋 화면에서 만들어요…") { dismiss(); wb.openWeb("#presets") }
-        }
-        .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
-        .help("저장해 둔 구성의 사본을 도우미로 더해요 (그 아래 도우미까지)")
     }
 
     /// 고른 프리셋의 설정 + 지금 도우미 구성 → 새 프리셋
@@ -1935,7 +1900,7 @@ struct NewSessionSheet: View {
             do {
                 let q = try await Server.shared.post("/api/preset/save", ["preset": p])
                 await store.loadPresets(); await m.load()
-                if let id = q["id"] as? String { m.treeFor = id; presetId = id }
+                if let id = q["id"] as? String { m.treeFor = id; presetId = id; m.sync() }
                 m.note = "구성을 프리셋으로 남겼어요"
             } catch { m.error = error.localizedDescription }
         }
