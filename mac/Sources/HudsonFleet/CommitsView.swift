@@ -17,22 +17,55 @@ struct CommitsView: View {
 
     var body: some View {
         if let c = m.commits {
-            let pushes = c.list("pushes")
+            let all = c.list("pushes")
+            let mine = all.filter { $0["mine"] as? Bool != false }
+            let shared = c.list("shared")
+            let rel = c.str("rel") ?? ""
             let g = c.dict("graph")
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     Picker("", selection: $m.commitTab) {
                         Text("나무 그림").tag("tree")
-                        Text(pushes.isEmpty ? "세션이 올린 push" : "세션이 올린 push \(pushes.count)").tag("push")
+                        Text(mine.isEmpty ? "세션이 올린 push" : "세션이 올린 push \(mine.count)").tag("push")
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
-                    if let r = g?.str("repo") ?? c.str("folder") { Text(r).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Color.uiInk3).lineLimit(1).truncationMode(.head) }
+                    if let r = g?.str("repo") ?? c.str("folder") { Text(rel.isEmpty ? r : "\(r)/\(rel)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Color.uiInk3).lineLimit(1).truncationMode(.head) }
                 }
-                if m.commitTab == "tree" { tree(g) } else { pushList(pushes) }
+                if !shared.isEmpty || !rel.isEmpty { sharedNote(shared, rel: rel) }
+                if m.commitTab == "tree" {
+                    tree(g)
+                } else {
+                    if !shared.isEmpty {
+                        Picker("", selection: $m.commitScope) {
+                            Text("이 프로젝트 \(mine.count)").tag("mine")
+                            Text("저장소 전체 \(all.count)").tag("all")
+                        }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }
+                    pushList(shared.isEmpty || m.commitScope == "mine" ? mine : all, rel: rel)
+                }
             }
         } else {
             Text("불러오는 중…").font(.system(size: 12.5)).foregroundStyle(Color.uiInk3)
         }
+    }
+
+    /// 같은 저장소를 쓰는 프로젝트와 가르는 기준
+    func sharedNote(_ shared: [[String: Any]], rel: String) -> some View {
+        let names = shared.map { s in (s.str("name") ?? "") + ((s.str("rel") ?? "").isEmpty ? "" : " (\(s.str("rel") ?? ""))") }.joined(separator: " · ")
+        let how = !rel.isEmpty ? "하위 폴더 \(rel) 안 파일을 바꾼 커밋만 이 프로젝트 것으로 봐요."
+            : "push 할 때 세션이 하던 작업의 프로젝트로 나눠요. 어느 쪽인지 모르면 이 프로젝트에도 보여요."
+        return VStack(alignment: .leading, spacing: 2) {
+            if !shared.isEmpty { Text("이 저장소를 함께 쓰는 프로젝트: \(names)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.uiInk2) }
+            Text(how).font(.system(size: 12)).foregroundStyle(Color.uiInk3)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 다른 프로젝트 것일 때 붙일 이름
+    func otherLabel(_ p: [String: Any], rel: String) -> String? {
+        guard p["mine"] as? Bool == false else { return nil }
+        return p.dict("owner")?.str("name") ?? (rel.isEmpty ? "다른 프로젝트" : "이 폴더 밖")
     }
 
     // ── 나무 그림 ──
@@ -46,6 +79,23 @@ struct CommitsView: View {
         } else {
             let lanes = max(1, g?.int("lanes") ?? 1)
             let gw = CGFloat(min(lanes, 12)) * laneW + 10
+            let count = { (w: String) in rows.filter { ($0.str("who") ?? "outside") == w }.count }
+            let mineN = rows.filter { isMine($0) }.count
+            HStack(spacing: 12) {
+                Picker("", selection: $m.treeFilter) {
+                    Text("모두 \(rows.count)").tag("all")
+                    Text("이 프로젝트 \(mineN)").tag("mine")
+                    Text("세션 밖 \(count("outside"))").tag("outside")
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                FlowLayout(spacing: 12) {
+                    ForEach(whoKinds, id: \.0) { k in
+                        let n = count(k.0)
+                        if n > 0 { HStack(spacing: 5) { whoMark(k.0).frame(width: 12, height: 12); Text("\(k.1) \(n)") }.help(k.2) }
+                    }
+                }
+                .font(.system(size: 11.5)).foregroundStyle(Color.uiInk2)
+            }
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(rows.indices, id: \.self) { i in
                     let r = rows[i]
@@ -54,16 +104,38 @@ struct CommitsView: View {
                         commitLine(r)
                     }
                     .frame(height: rowH)
+                    .opacity(passes(r) ? 1 : 0.22)
                 }
             }
             .padding(.vertical, 4)
             .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
-            HStack(spacing: 14) {
-                HStack(spacing: 5) { Circle().strokeBorder(Color.uiInk2, lineWidth: 2).background(Circle().fill(Color.uiPanel)).frame(width: 10, height: 10); Text("세션이 올린 커밋") }
-                if g?["more"] as? Bool == true { Text("최근 \(rows.count)개만 보여요") }
-            }
-            .font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
+            if g?["more"] as? Bool == true { Text("최근 \(rows.count)개만 보여요").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3) }
+        }
+    }
+
+    /// 커밋 출처: (값, 이름, 설명). 서버 graph.rows 의 who
+    let whoKinds: [(String, String, String)] = [
+        ("this", "이 프로젝트", "이 프로젝트 작업을 하던 세션이 올린 커밋"),
+        ("other", "다른 프로젝트", "이 저장소를 함께 쓰는 다른 프로젝트의 세션이 올린 커밋"),
+        ("session", "프로젝트 없는 세션", "세션이 올렸지만 어느 프로젝트 작업인지 모르는 커밋"),
+        ("claude", "Claude (세션 모름)", "커밋 끝에 Claude 표시가 있지만 세션 push 기록이 없는 커밋 (다른 컴퓨터·세션 밖에서 올림)"),
+        ("outside", "세션 밖", "사람이 직접, 다른 도구, GitHub 웹에서 생긴 커밋"),
+    ]
+    func isMine(_ r: [String: Any]) -> Bool { r.dict("push")?["mine"] as? Bool == true }
+    func passes(_ r: [String: Any]) -> Bool {
+        switch m.treeFilter {
+        case "mine": return isMine(r)
+        case "outside": return (r.str("who") ?? "outside") == "outside"
+        default: return true
+        }
+    }
+    /// 출처 표시 (설명 줄의 작은 그림)
+    @ViewBuilder func whoMark(_ w: String) -> some View {
+        switch w {
+        case "this", "session", "other": Circle().strokeBorder(Color.uiInk2, lineWidth: 2).padding(1.5)
+        case "claude": Rectangle().fill(Color.uiInk2).frame(width: 7.5, height: 7.5).rotationEffect(.degrees(45))
+        default: Circle().fill(Color.uiInk2).padding(2.5)
         }
     }
 
@@ -73,7 +145,7 @@ struct CommitsView: View {
         let pass = r["pass"] as? [Int] ?? []
         let ins = r["ins"] as? [Int] ?? []
         let outs = r["outs"] as? [Int] ?? []
-        let pushed = r.dict("push") != nil
+        let who = r.str("who") ?? (r.dict("push") != nil ? "session" : "outside")
         return Canvas { ctx, size in
             let h = size.height, mid = h / 2
             func x(_ l: Int) -> CGFloat { 9 + CGFloat(l) * laneW }
@@ -92,12 +164,20 @@ struct CommitsView: View {
                 ctx.stroke(p, with: .color(laneColor(k)), lineWidth: 2)
             }
             let dot = CGRect(x: x(lane) - 4.5, y: mid - 4.5, width: 9, height: 9)
-            if pushed {
+            switch who {
+            case "this", "session", "other":
                 // 세션이 올린 커밋: 속이 빈 고리
                 ctx.fill(Path(ellipseIn: dot), with: .color(Color.uiPanel))
                 ctx.stroke(Path(ellipseIn: dot.insetBy(dx: 0.5, dy: 0.5)), with: .color(laneColor(lane)), lineWidth: 2.2)
-            } else {
-                ctx.fill(Path(ellipseIn: dot), with: .color(laneColor(lane)))
+            case "claude":
+                // Claude 표시만 있는 커밋: 마름모
+                var d = Path()
+                d.move(to: CGPoint(x: x(lane), y: mid - 5.5)); d.addLine(to: CGPoint(x: x(lane) + 5.5, y: mid))
+                d.addLine(to: CGPoint(x: x(lane), y: mid + 5.5)); d.addLine(to: CGPoint(x: x(lane) - 5.5, y: mid)); d.closeSubpath()
+                ctx.fill(d, with: .color(laneColor(lane)))
+            default:
+                // 세션 밖: 작은 점
+                ctx.fill(Path(ellipseIn: dot.insetBy(dx: 1, dy: 1)), with: .color(laneColor(lane)))
             }
         }
     }
@@ -108,17 +188,31 @@ struct CommitsView: View {
             ForEach(Array((r.list("refs")).enumerated()), id: \.offset) { _, x in refPill(x) }
             Text(r.str("subject") ?? "").font(.system(size: 12.5)).lineLimit(1).truncationMode(.tail)
                 .help(r.str("subject") ?? "")
+            if (r.str("who") ?? "") == "claude" {
+                Text("Claude").font(.system(size: 11)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.uiChip, in: Capsule()).foregroundStyle(Color.uiInk2)
+                    .help("커밋 끝에 Claude 표시가 있지만 어느 세션이 올렸는지 모름")
+            }
             if let p = r.dict("push") {
-                Button { if let sid = p.str("sid") { wb.openWeb(tagDevice("#session-\(sid)", m.device)) } } label: {
-                    Text(p.str("title").flatMap { $0.isEmpty ? nil : $0 } ?? "세션").font(.system(size: 11)).lineLimit(1)
-                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.workBg, in: Capsule()).foregroundStyle(Color.workInk)
+                if (r.str("who") ?? "") == "session" {
+                    Text("프로젝트 없음").font(.system(size: 11)).foregroundStyle(Color.uiInk3).help("이 세션이 어느 프로젝트 작업을 하던 중인지 기록이 없어요")
                 }
-                .buttonStyle(.plain).help("이 커밋을 올린 세션 열기")
+                if let other = otherLabel(p, rel: "") {
+                    Text(other).font(.system(size: 11)).lineLimit(1)
+                        .padding(.horizontal, 6).padding(.vertical, 1).background(Color.uiChip, in: Capsule()).foregroundStyle(Color.uiInk2)
+                        .help("다른 프로젝트의 세션이 올린 커밋")
+                } else {
+                    Button { if let sid = p.str("sid") { wb.openWeb(tagDevice("#session-\(sid)", m.device)) } } label: {
+                        Text(p.str("title").flatMap { $0.isEmpty ? nil : $0 } ?? "세션").font(.system(size: 11)).lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 1).background(Color.workBg, in: Capsule()).foregroundStyle(Color.workInk)
+                    }
+                    .buttonStyle(.plain).help("이 커밋을 올린 세션 열기")
+                }
             }
             Spacer(minLength: 8)
             Text("\(r.str("author") ?? "") · \(ago(r.str("at")))").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3).lineLimit(1).fixedSize()
         }
         .padding(.trailing, 10)
+        .opacity(r.dict("push")?["mine"] as? Bool == false ? 0.45 : 1)
     }
 
     func refPill(_ x: [String: Any]) -> some View {
@@ -132,16 +226,16 @@ struct CommitsView: View {
 
     // ── 세션이 올린 push ──
 
-    @ViewBuilder func pushList(_ pushes: [[String: Any]]) -> some View {
+    @ViewBuilder func pushList(_ pushes: [[String: Any]], rel: String) -> some View {
         if pushes.isEmpty {
             Text("세션이 이 저장소에 올린 push 가 아직 없어요. 세션에서 git push 하면 1분 안에 여기에 남아요 (지난 90일 치도 찾아 둬요).")
                 .font(.system(size: 12.5)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
         } else {
-            VStack(alignment: .leading, spacing: 8) { ForEach(pushes.indices, id: \.self) { i in pushCard(pushes[i]) } }
+            VStack(alignment: .leading, spacing: 8) { ForEach(pushes.indices, id: \.self) { i in pushCard(pushes[i], rel: rel) } }
         }
     }
 
-    func pushCard(_ p: [String: Any]) -> some View {
+    func pushCard(_ p: [String: Any], rel: String) -> some View {
         let commits = p.list("commits")
         let tasks = p.list("tasks")
         let web = p.str("web")
@@ -156,6 +250,11 @@ struct CommitsView: View {
                             .padding(.horizontal, 7).padding(.vertical, 1).background(Color.workBg, in: Capsule()).foregroundStyle(Color.workInk)
                     }
                     .buttonStyle(.plain).help("이 push 를 한 세션 열기")
+                }
+                if let other = otherLabel(p, rel: rel) {
+                    Text(other).font(.system(size: 11.5)).lineLimit(1)
+                        .padding(.horizontal, 7).padding(.vertical, 1).background(Color.uiChip, in: Capsule()).foregroundStyle(Color.uiInk2)
+                        .help("이 프로젝트가 아닌 것으로 본 push")
                 }
                 Spacer()
                 Text(ago(p.str("ts"))).font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
@@ -188,6 +287,7 @@ struct CommitsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.uiLine))
+        .opacity(p["mine"] as? Bool == false ? 0.6 : 1)
     }
 
     /// ISO 시각 → "3분 전" · "어제" · "12월 3일"

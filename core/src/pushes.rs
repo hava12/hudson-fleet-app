@@ -26,6 +26,8 @@ const SCAN_TABLE: &str = "CREATE TABLE IF NOT EXISTS push_scan (path TEXT PRIMAR
 /// reflog 기본 보관 기간. 이보다 오래 손대지 않은 대화 기록은 읽지 않는다
 const BACKFILL_SECS: u64 = 90 * 86400;
 const MAX_COMMITS: usize = 100;
+/// 커밋 하나에 남기는 바꾼 파일 수
+const MAX_FILES: usize = 300;
 /// 결과를 기다리는 push 명령 (끝나지 않은 채 대화가 끊긴 것이 쌓이지 않게)
 const MAX_PENDING: usize = 32;
 
@@ -69,6 +71,8 @@ impl Scanner {
                 }
             }
             self.loaded = true;
+            drop(c);
+            fill_files(db);
         }
         let mut found: Vec<(Cmd, i64)> = Vec::new();
         let mut moved: Vec<(PathBuf, u64)> = Vec::new();
@@ -264,16 +268,6 @@ pub fn web_url(remote: &str) -> Option<String> {
     (r.starts_with("https://") || r.starts_with("http://")).then(|| clean_remote(r))
 }
 
-/// 커밋 줄 (`%H%x1f%s%x1f%an%x1f%at`) → [{sha, short, subject, author, at}]
-fn commit_list(out: &str) -> Vec<Value> {
-    out.lines()
-        .filter_map(|l| {
-            let p: Vec<&str> = l.split('\x1f').collect();
-            (p.len() >= 4).then(|| json!({ "sha": p[0], "short": &p[0][..p[0].len().min(7)], "subject": p[1], "author": p[2], "at": iso_utc(p[3].parse().unwrap_or(0)) }))
-        })
-        .collect()
-}
-
 /// reflog 파일 한 줄: (이전 값, 새 값, 시각, 메시지). 이전 값이 0 이면 그때 생긴 것 → 빈 글
 type LogLine = (String, String, i64, String);
 
@@ -293,6 +287,56 @@ fn reflog_file(common: &Path, refname: &str) -> Option<Vec<LogLine>> {
             })
             .collect(),
     )
+}
+
+/// 커밋마다 바꾼 파일까지 (`%x1e%H%x1f%s%x1f%an%x1f%at` + `--name-only`) → [{sha, short, subject, author, at, files}]
+fn commit_list_files(out: &str) -> Vec<Value> {
+    out.split('\x1e')
+        .filter_map(|rec| {
+            let mut lines = rec.lines();
+            let p: Vec<&str> = lines.next()?.split('\x1f').collect();
+            if p.len() < 4 {
+                return None;
+            }
+            let files: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).take(MAX_FILES).collect();
+            Some(json!({ "sha": p[0], "short": &p[0][..p[0].len().min(7)], "subject": p[1], "author": p[2], "at": iso_utc(p[3].parse().unwrap_or(0)), "files": files }))
+        })
+        .collect()
+}
+
+/// 예전 기록(바꾼 파일이 없는 커밋)에 바꾼 파일을 채운다 — 한 번만 (settings 의 push_files_v1)
+fn fill_files(db: &Db) {
+    let done: bool = db.conn().query_row("SELECT 1 FROM settings WHERE name = 'push_files_v1'", [], |_| Ok(true)).unwrap_or(false);
+    if done {
+        return;
+    }
+    let rows: Vec<(String, String, String)> = {
+        let c = db.conn();
+        let Ok(mut q) = c.prepare("SELECT id, cwd, commits FROM pushes") else { return };
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
+    };
+    for (id, cwd, commits) in rows {
+        let mut list: Vec<Value> = serde_json::from_str(&commits).unwrap_or_default();
+        let need: Vec<String> = list.iter().filter(|c| c.get("files").is_none()).filter_map(|c| c["sha"].as_str().map(String::from)).collect();
+        if need.is_empty() || !Path::new(&cwd).is_dir() {
+            continue;
+        }
+        let mut args: Vec<String> = vec!["log".into(), "--no-walk=unsorted".into(), "--name-only".into(), "--format=%x1e%H%x1f%s%x1f%an%x1f%at".into()];
+        args.extend(need);
+        let found: HashMap<String, Value> = commit_list_files(&git(Path::new(&cwd), &args).unwrap_or_default())
+            .into_iter()
+            .filter_map(|c| Some((c["sha"].as_str()?.to_string(), c["files"].clone())))
+            .collect();
+        for c in &mut list {
+            if c.get("files").is_none()
+                && let Some(f) = c["sha"].as_str().and_then(|sha| found.get(sha))
+            {
+                c["files"] = f.clone();
+            }
+        }
+        let _ = db.conn().execute("UPDATE pushes SET commits = ?1 WHERE id = ?2", params![Value::Array(list).to_string(), id]);
+    }
+    let _ = db.conn().execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('push_files_v1', '1')", []);
 }
 
 /// push 명령 하나 → 그 저장소 reflog 에서 그 사이(명령 ~ 결과)에 "update by push" 된 원격 브랜치를 남긴다 → 남긴 줄 수
@@ -331,17 +375,17 @@ fn record(db: &Db, c: &Cmd, until: i64) -> usize {
             if *t < from || *t > to || !msg.starts_with("update by push") {
                 continue;
             }
-            let fmt = "--format=%H%x1f%s%x1f%an%x1f%at";
+            let fmt = "--format=%x1e%H%x1f%s%x1f%an%x1f%at";
             let max = format!("-n{MAX_COMMITS}");
             let out = if old.is_empty() {
                 // 새 브랜치: push 직전 그 원격의 다른 브랜치들에 없던 커밋
-                let mut args: Vec<String> = vec!["log".into(), fmt.into(), max.clone(), sha.clone(), "--not".into()];
+                let mut args: Vec<String> = vec!["log".into(), "--name-only".into(), fmt.into(), max.clone(), sha.clone(), "--not".into()];
                 args.extend(before(remote, r));
                 git(top_p, &args)
             } else {
-                git(top_p, &["log", fmt, &max, &format!("{old}..{sha}")])
+                git(top_p, &["log", "--name-only", fmt, &max, &format!("{old}..{sha}")])
             };
-            let commits = commit_list(&out.unwrap_or_default());
+            let commits = commit_list_files(&out.unwrap_or_default());
             let url = git(top_p, &["remote", "get-url", remote]).map(|u| clean_remote(&u)).unwrap_or_default();
             let id = format!("{top}#{rest}#{sha}");
             n += db
@@ -356,46 +400,182 @@ fn record(db: &Db, c: &Cmd, until: i64) -> usize {
     n
 }
 
-/// 프로젝트의 push 기록 (최근 것부터). 코드 폴더가 있으면 그 저장소에 올린 것, 없으면 그 프로젝트 작업을 한 세션이 올린 것.
-/// 줄마다 그 세션의 이름과, 그 세션이 이 프로젝트에서 한 작업 중 push 시각에 가까운 것 3개
+/// 폴더 → 그 폴더가 든 git 저장소의 맨 위 (2분 동안 기억)
+fn toplevel(folder: &str) -> Option<String> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, Option<String>)>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, v)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(folder)
+        && at.elapsed() < std::time::Duration::from_secs(120)
+    {
+        return v.clone();
+    }
+    let v = Path::new(folder)
+        .is_dir()
+        .then(|| git(Path::new(folder), &["rev-parse", "--show-toplevel"]))
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.to_string(), (std::time::Instant::now(), v.clone()));
+    v
+}
+
+/// 저장소 맨 위에서 본 폴더의 자리 ("" 면 맨 위)
+fn rel_in(repo: &str, folder: &str) -> String {
+    let canon = |p: &str| fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| p.trim_end_matches('/').to_string());
+    let (r, f) = (canon(repo), canon(folder));
+    f.strip_prefix(&format!("{r}/")).map(String::from).unwrap_or_default()
+}
+
+/// 프로젝트가 보는 범위: 저장소(맨 위), 그 안의 하위 폴더, 같은 저장소를 쓰는 다른 프로젝트들 [(id, 이름, 하위 폴더)]
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub repo: Option<String>,
+    pub rel: String,
+    pub shared: Vec<(i64, String, String)>,
+}
+
+pub fn scope(db: &Db, project: i64, folder: Option<&str>) -> Scope {
+    let Some(f) = folder.filter(|f| !f.is_empty()) else { return Scope::default() };
+    let Some(repo) = toplevel(f) else { return Scope::default() };
+    let shared = db
+        .project_folders()
+        .into_iter()
+        .filter(|(id, _, _)| *id != project)
+        .filter_map(|(id, name, pf)| (toplevel(&pf).as_deref() == Some(repo.as_str())).then(|| (id, name, rel_in(&repo, &pf))))
+        .collect();
+    Scope { rel: rel_in(&repo, f), repo: Some(repo), shared }
+}
+
+impl Scope {
+    pub fn shared_json(&self) -> Value {
+        json!(self.shared.iter().map(|(id, name, rel)| json!({ "id": id, "name": name, "rel": rel })).collect::<Vec<_>>())
+    }
+}
+
+/// push 의 주인 프로젝트: 그 세션의 작업 중 push 할 때 하고 있던 것(시작 ≤ push ≤ 마지막 고침, 1분 여유), 없으면 시각이 가장 가까운 것
+fn owner(c: &rusqlite::Connection, sid: &str, ts: &str) -> Option<(i64, String)> {
+    c.query_row(
+        "SELECT t.project_id, p.name FROM session_tasks t JOIN projects p ON p.id = t.project_id
+         WHERE t.sid = ?1 AND t.project_id IS NOT NULL
+         ORDER BY CASE WHEN julianday(t.created_at) <= julianday(?2) + 0.0007
+                        AND julianday(coalesce(t.updated_at, t.created_at)) >= julianday(?2) - 0.0007 THEN 0 ELSE 1 END,
+                  min(abs(julianday(t.created_at) - julianday(?2)), abs(julianday(coalesce(t.updated_at, t.created_at)) - julianday(?2)))
+         LIMIT 1",
+        params![sid, ts],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
+/// 커밋이 그 폴더 안 파일을 바꿨나 (바꾼 파일을 모르면 그렇다고 본다)
+fn touches(commit: &Value, rel: &str) -> bool {
+    let Some(files) = commit.get("files").and_then(Value::as_array) else { return true };
+    let pre = format!("{rel}/");
+    files.iter().filter_map(Value::as_str).any(|f| f == rel || f.starts_with(&pre))
+}
+
+/// 프로젝트의 push 기록 (최근 것부터). 이 프로젝트 것이 아닌 것도 `mine: false` 로 함께 준다 (화면의 "저장소 전체").
+/// 줄마다 세션 이름, 주인 프로젝트(owner), 그 세션이 이 프로젝트에서 한 작업 중 push 시각에 가까운 것 3개.
+/// - 코드 폴더가 저장소의 하위 폴더면: 그 폴더 안 파일을 바꾼 커밋만 (없으면 이 프로젝트 것이 아님)
+/// - 같은 저장소를 다른 프로젝트도 쓰면: push 할 때 세션이 하던 작업의 프로젝트가 주인. 주인을 모르면 이 프로젝트 것으로도 본다
+/// - 코드 폴더가 저장소가 아니면 그 폴더 안 저장소들, 코드 폴더가 없으면 그 프로젝트 작업을 한 세션이 올린 것
 pub fn for_project(db: &Db, project: i64, folder: Option<&str>, limit: usize) -> Vec<Value> {
+    let sc = scope(db, project, folder);
+    for_scope(db, project, &sc, folder, limit)
+}
+
+pub fn for_scope(db: &Db, project: i64, sc: &Scope, folder: Option<&str>, limit: usize) -> Vec<Value> {
     let c = db.conn();
     let cols = "p.id, p.ts, date(p.ts, 'localtime') AS date, p.sid, coalesce(nullif(s.my_title, ''), nullif(s.title, ''), s.name, '') AS title,
                 p.cwd, p.remote, p.ref, p.old, p.new, p.commits";
-    let mut rows = match folder.filter(|f| !f.is_empty()) {
-        Some(f) => {
+    let wide = (limit * 3) as i64;
+    let mut rows = match (&sc.repo, folder.filter(|f| !f.is_empty())) {
+        (Some(repo), _) => rows_json(
+            &c,
+            &format!("SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid) WHERE p.cwd = ?1 ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"),
+            params![repo, wide],
+        ),
+        (None, Some(f)) => {
             let f = f.trim_end_matches('/');
             rows_json(
                 &c,
                 &format!(
                     "SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid)
-                     WHERE p.cwd = ?1 OR substr(p.cwd, 1, length(?1) + 1) = ?1 || '/' OR substr(?1, 1, length(p.cwd) + 1) = p.cwd || '/'
-                     ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"
+                     WHERE p.cwd = ?1 OR substr(p.cwd, 1, length(?1) + 1) = ?1 || '/' ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"
                 ),
-                params![f, limit as i64],
+                params![f, wide],
             )
         }
-        None => rows_json(
+        (None, None) => rows_json(
             &c,
             &format!(
                 "SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid)
                  WHERE p.sid IN (SELECT DISTINCT sid FROM session_tasks WHERE project_id = ?1) ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"
             ),
-            params![project, limit as i64],
+            params![project, wide],
         ),
     };
+    let partners: std::collections::HashSet<i64> = sc.shared.iter().map(|x| x.0).collect();
+    let sibling_rels: Vec<&str> = sc.shared.iter().map(|x| x.2.as_str()).filter(|r| !r.is_empty()).collect();
     for r in &mut rows {
-        r["commits"] = serde_json::from_str(r["commits"].as_str().unwrap_or("[]")).unwrap_or_else(|_| json!([]));
+        let mut commits: Vec<Value> = serde_json::from_str(r["commits"].as_str().unwrap_or("[]")).unwrap_or_default();
+        let ts = r["ts"].as_str().unwrap_or("").to_string();
+        // 주인: 이 프로젝트나 같은 저장소를 쓰는 프로젝트일 때만 (상관없는 프로젝트의 작업이면 모르는 것으로)
+        let own = owner(&c, r["sid"].as_str().unwrap_or(""), &ts).filter(|(id, _)| *id == project || partners.contains(id));
+        let mine = if !sc.rel.is_empty() {
+            // 그 폴더를 바꾼 커밋만 이 프로젝트 것. 하나도 없으면 다른 폴더의 push 라 "저장소 전체" 에서 원래 커밋 그대로 보인다
+            let inside: Vec<Value> = commits.iter().filter(|cm| touches(cm, &sc.rel)).cloned().collect();
+            let ok = commits.is_empty() || !inside.is_empty();
+            if ok {
+                commits = inside;
+            }
+            ok && own.as_ref().is_none_or(|(id, _)| *id == project)
+        } else if sc.shared.is_empty() {
+            true
+        } else {
+            // 저장소 맨 위 프로젝트: 다른 프로젝트가 주인인 push, 다른 프로젝트의 하위 폴더 안만 바꾼 push 는 빼고
+            let only_siblings = !commits.is_empty()
+                && !sibling_rels.is_empty()
+                && commits.iter().all(|cm| cm.get("files").and_then(Value::as_array).is_some_and(|fs| {
+                    !fs.is_empty() && fs.iter().filter_map(Value::as_str).all(|f| sibling_rels.iter().any(|sr| f.starts_with(&format!("{sr}/"))))
+                }));
+            match &own {
+                Some((id, _)) => *id == project,
+                None => !only_siblings,
+            }
+        };
+        for cm in &mut commits {
+            if let Some(o) = cm.as_object_mut() {
+                o.remove("files");
+            }
+        }
+        r["commits"] = Value::Array(commits);
+        r["owner"] = own.map(|(id, name)| json!({ "id": id, "name": name })).unwrap_or(Value::Null);
+        r["mine"] = json!(mine);
         r["web"] = json!(web_url(r["remote"].as_str().unwrap_or("")));
         let tasks = rows_json(
             &c,
             "SELECT id, text, status FROM session_tasks WHERE sid = ?1 AND project_id = ?2
              ORDER BY abs(julianday(created_at) - julianday(?3)) LIMIT 3",
-            params![r["sid"].as_str().unwrap_or(""), project, r["ts"].as_str().unwrap_or("")],
+            params![r["sid"].as_str().unwrap_or(""), project, ts],
         );
         r["tasks"] = json!(tasks);
     }
-    rows
+    // 이 프로젝트 것을 먼저 limit 개, 나머지는 "저장소 전체" 에서만
+    let (mut mine, rest): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r["mine"] == true);
+    mine.truncate(limit);
+    let mut out = mine;
+    out.extend(rest.into_iter().take(limit));
+    out.sort_by(|a, b| b["ts"].as_str().cmp(&a["ts"].as_str()));
+    out
+}
+
+/// 커밋 끝 trailer 에 Claude 로 만든 표시가 있나 (Co-Authored-By: Claude …, Claude-Session: …)
+fn is_claude_trailer(t: &str) -> bool {
+    t.split(['\x1d', '\n']).map(str::trim).any(|x| {
+        let l = x.to_ascii_lowercase();
+        (l.starts_with("co-authored-by:") && l.contains("claude")) || l.starts_with("claude-session:")
+    })
 }
 
 /// 커밋 하나의 꼬리표 (%D: "HEAD -> main, origin/main, tag: v1") → [{name, kind}] (원격 HEAD 는 뺌)
@@ -420,15 +600,27 @@ fn refs_of(d: &str) -> Vec<Value> {
 /// 저장소 나무 그림: 모든 브랜치의 최근 커밋을 위상 순서로, 커밋마다 줄(lane)과 위·아래로 잇는 줄들.
 /// 줄마다 {sha, short, subject, author, at, refs, lane, pass(지나가는 줄), ins(위에서 들어오는 줄), outs(아래로 나가는 줄), push?}.
 /// pushed: 세션이 올린 커밋 sha → {sid, title, ts}
-pub fn graph(dir: &Path, pushed: &HashMap<String, Value>, limit: usize) -> Value {
+pub fn graph(dir: &Path, pushed: &HashMap<String, Value>, limit: usize, rel: &str) -> Value {
     let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         return json!({ "rows": [], "lanes": 0, "more": false, "error": "git 저장소가 아니에요" });
     };
     let top_p = Path::new(&top);
-    let Some(out) = git(top_p, &["log", "--all", "--topo-order", &format!("-n{}", limit + 1), "--format=%H%x1f%P%x1f%s%x1f%an%x1f%at%x1f%D"]) else {
+    // 줄마다 %x1e 로 나눈다 (trailer 에 줄바꿈이 없게 %x1d 로 잇지만, 커밋 하나를 한 덩어리로 읽으려고)
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        "--all".into(),
+        "--topo-order".into(),
+        format!("-n{}", limit + 1),
+        "--format=%x1e%H%x1f%P%x1f%s%x1f%an%x1f%at%x1f%D%x1f%(trailers:only,unfold,separator=%x1d)".into(),
+    ];
+    if !rel.is_empty() {
+        args.extend(["--parents".into(), "--".into(), rel.to_string()]);
+    }
+    let Some(out) = git(top_p, &args) else {
         return json!({ "rows": [], "lanes": 0, "more": false, "repo": top });
     };
-    let mut commits: Vec<Vec<String>> = out.lines().map(|l| l.split('\x1f').map(String::from).collect()).filter(|p: &Vec<String>| p.len() >= 6).collect();
+    let mut commits: Vec<Vec<String>> =
+        out.split('\x1e').map(|rec| rec.trim_end_matches(['\n', '\r']).split('\x1f').map(String::from).collect()).filter(|p: &Vec<String>| p.len() >= 6).collect();
     let more = commits.len() > limit;
     commits.truncate(limit);
     let mut lanes: Vec<Option<String>> = Vec::new();
@@ -475,12 +667,20 @@ pub fn graph(dir: &Path, pushed: &HashMap<String, Value>, limit: usize) -> Value
             "sha": sha, "short": &sha[..sha.len().min(7)], "subject": p[2], "author": p[3], "at": iso_utc(p[4].parse().unwrap_or(0)),
             "refs": refs_of(&p[5]), "lane": lane, "pass": pass, "ins": ins, "outs": outs,
         });
-        if let Some(x) = pushed.get(sha) {
-            row["push"] = x.clone();
-        }
+        // 어디서 온 커밋인가: 세션이 올린 것(주인 프로젝트에 따라 this·other·session), Claude 표시만 있는 것(claude), 세션 밖(outside)
+        let claude = p.get(6).is_some_and(|t| is_claude_trailer(t));
+        let who = match pushed.get(sha) {
+            Some(x) => {
+                row["push"] = x.clone();
+                x["who"].as_str().unwrap_or("session").to_string()
+            }
+            None if claude => "claude".into(),
+            None => "outside".into(),
+        };
+        row["who"] = json!(who);
         rows.push(row);
     }
-    json!({ "rows": rows, "lanes": width, "more": more, "repo": top })
+    json!({ "rows": rows, "lanes": width, "more": more, "repo": top, "rel": rel })
 }
 
 #[cfg(test)]
@@ -527,6 +727,65 @@ mod tests {
             eprintln!("{} {} {} {} 커밋 {}개: {}", r["ts"], &r["sid"].as_str().unwrap_or("")[..8], r["cwd"], r["ref"], commits.len(), commits.first().map(|c| c["subject"].to_string()).unwrap_or_default());
         }
         let _ = fs::remove_file(&db_path);
+    }
+
+    /// 한 저장소를 여러 프로젝트가 함께 쓸 때: 하위 폴더 프로젝트는 그 폴더를 바꾼 커밋만, 맨 위 프로젝트는 다른 프로젝트가 주인인 push 를 뺀다
+    #[test]
+    fn splits_shared_repo_by_folder_and_task() {
+        let root = std::env::temp_dir().join(format!("fleet-pushes-shared-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("mono");
+        fs::create_dir_all(repo.join("app")).unwrap();
+        fs::create_dir_all(repo.join("srv")).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("app/a.txt"), "a").unwrap();
+        fs::write(repo.join("srv/s.txt"), "s").unwrap();
+        fs::write(repo.join("README"), "r").unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-qm", "처음"]);
+        fs::write(repo.join("app/a.txt"), "a2").unwrap();
+        sh(&repo, &["commit", "-qam", "앱 고침"]);
+        fs::write(repo.join("srv/s.txt"), "s2").unwrap();
+        sh(&repo, &["commit", "-qam", "서버 고침"]);
+        let db = Db::open(&root.join("fleet.db")).unwrap();
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        for (name, folder) in [("앱", repo.join("app")), ("서버", repo.join("srv")), ("전체", repo.clone())] {
+            db.save_project(&json!({ "name": name, "done_when": "끝", "folder": path(&folder) })).unwrap();
+        }
+        db.add_task("s-app", "앱 화면 고침", "human", None, None, Some(1)).unwrap();
+        db.add_task("s-srv", "서버 고침", "human", None, None, Some(2)).unwrap();
+        let top = toplevel(&path(&repo)).unwrap();
+        let ts = crate::records::now_iso();
+        for (id, sid, file) in [("a", "s-app", "app/a.txt"), ("b", "s-srv", "srv/s.txt"), ("c", "s-none", "README")] {
+            let commits = json!([{ "sha": id, "short": id, "subject": file, "author": "t", "at": ts, "files": [file] }]);
+            db.conn()
+                .execute(
+                    "INSERT INTO pushes (id, ts, sid, cwd, remote, ref, old, new, commits) VALUES (?1, ?2, ?3, ?4, '', 'main', 'x', ?1, ?5)",
+                    params![id, ts, sid, top, commits.to_string()],
+                )
+                .unwrap();
+        }
+        let mine = |pid: i64, folder: &Path| -> Vec<String> {
+            let mut v: Vec<String> = for_project(&db, pid, Some(&path(folder)), 10).iter().filter(|r| r["mine"] == true).filter_map(|r| r["id"].as_str().map(String::from)).collect();
+            v.sort();
+            v
+        };
+        let sc = scope(&db, 3, Some(&path(&repo)));
+        assert_eq!((sc.rel.as_str(), sc.shared.len()), ("", 2), "맨 위 프로젝트, 같은 저장소를 쓰는 프로젝트 둘");
+        assert_eq!(scope(&db, 1, Some(&path(&repo.join("app")))).rel, "app");
+        assert_eq!(mine(1, &repo.join("app")), vec!["a"], "앱 폴더 프로젝트는 앱 폴더를 바꾼 push 만");
+        assert_eq!(mine(2, &repo.join("srv")), vec!["b"]);
+        assert_eq!(mine(3, &repo), vec!["c"], "맨 위 프로젝트는 다른 프로젝트가 주인인 push 를 빼고, 주인 모르는 것은 가진다");
+        let all = for_project(&db, 3, Some(&path(&repo)), 10);
+        assert_eq!(all.len(), 3, "저장소 전체로는 다 보인다");
+        assert!(all.iter().any(|r| r["id"] == "a" && r["owner"]["name"] == "앱"), "주인 프로젝트 이름");
+        assert!(all.iter().all(|r| r["commits"][0].get("files").is_none()), "바꾼 파일은 화면으로 보내지 않는다");
+        // 나무 그림: 하위 폴더면 그 폴더를 바꾼 커밋만, 부모는 그 안에서 다시 이어진다
+        let g = graph(&repo, &HashMap::new(), 50, "app");
+        let subjects: Vec<&str> = g["rows"].as_array().unwrap().iter().filter_map(|r| r["subject"].as_str()).collect();
+        assert_eq!(subjects, vec!["앱 고침", "처음"]);
+        assert_eq!(g["rows"][0]["outs"], json!([0]), "건너뛴 커밋 너머 부모로 바로 잇는다");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -610,12 +869,15 @@ mod tests {
         commit(&work, "e.txt");
         sh(&work, &["merge", "-q", "--no-ff", "feat", "-m", "feat 합침"]);
         let pushed: HashMap<String, Value> = rows[0]["commits"].as_array().unwrap().iter().map(|c| (c["sha"].as_str().unwrap().to_string(), json!({ "sid": sid }))).collect();
-        let g = graph(&work, &pushed, 50);
+        let g = graph(&work, &pushed, 50, "");
         let rs = g["rows"].as_array().unwrap();
         assert_eq!(rs[0]["subject"], "feat 합침");
         assert_eq!(rs[0]["outs"].as_array().unwrap().len(), 2, "합친 커밋은 아래로 두 줄");
         assert_eq!(g["lanes"], 2);
-        assert!(rs.iter().any(|r| r["subject"] == "d.txt 더함" && r["push"]["sid"] == sid), "세션이 올린 커밋 표시");
+        assert!(rs.iter().any(|r| r["subject"] == "d.txt 더함" && r["push"]["sid"] == sid && r["who"] == "session"), "세션이 올린 커밋 표시");
+        assert!(rs.iter().any(|r| r["subject"] == "e.txt 더함" && r["who"] == "outside"), "세션 push 기록이 없는 커밋은 세션 밖");
+        assert!(is_claude_trailer("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\x1dClaude-Session: https://x"));
+        assert!(!is_claude_trailer("Co-Authored-By: Kim <k@k>"));
         assert!(rs.iter().all(|r| r["lane"].as_u64().unwrap() < 2));
         assert!(rs.last().unwrap()["outs"].as_array().unwrap().is_empty(), "첫 커밋은 아래로 잇지 않는다");
         let _ = fs::remove_dir_all(&root);

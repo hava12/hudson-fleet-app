@@ -821,6 +821,7 @@ impl Db {
         let mut pushes: Vec<Value> = crate::pushes::for_project(self, id, folder.as_deref(), 200)
             .into_iter()
             .rev()
+            .filter(|x| x["mine"] == true)
             .map(|x| json!({ "date": x["date"], "cwd": x["cwd"], "remote": x["remote"], "ref": x["ref"], "commits": x["commits"] }))
             .collect();
         pushes.retain(|x| x["commits"].as_array().is_some_and(|c| !c.is_empty()));

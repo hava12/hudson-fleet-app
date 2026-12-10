@@ -4583,23 +4583,33 @@ async fn project_flow(State(st): S, axum::extract::Query(q): axum::extract::Quer
     Json(st.db.project_flow(q.id))
 }
 
-/// 프로젝트 커밋 기록 → {folder, pushes: [세션이 올린 push (최근 것부터)], graph: {rows, lanes, more, repo} | null}.
-/// graph 는 코드 폴더 저장소의 모든 브랜치 최근 커밋 나무 그림, 세션이 올린 커밋에는 push: {sid, title, ts}
+/// 프로젝트 커밋 기록 → {folder, repo, rel, shared: [같은 저장소를 쓰는 다른 프로젝트], pushes: [세션이 올린 push (최근 것부터, mine·owner)], graph}.
+/// graph 는 코드 폴더 저장소의 모든 브랜치 최근 커밋 나무 그림(하위 폴더면 그 폴더를 바꾼 커밋만), 세션이 올린 커밋에는 push: {sid, title, ts, owner, mine}
 async fn project_commits(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
     Json(
         blocking(move || {
             let folder = st.db.project_code_folder(q.id);
-            let pushes = fleet_core::pushes::for_project(&st.db, q.id, folder.as_deref(), 80);
+            // 같은 저장소를 여러 프로젝트가 쓰면: 하위 폴더·push 때 하던 작업으로 이 프로젝트 것(mine)을 가른다
+            let sc = fleet_core::pushes::scope(&st.db, q.id, folder.as_deref());
+            let pushes = fleet_core::pushes::for_scope(&st.db, q.id, &sc, folder.as_deref(), 80);
             let mut pushed: HashMap<String, Value> = HashMap::new();
             for p in &pushes {
                 for c in p["commits"].as_array().into_iter().flatten() {
                     if let Some(sha) = c["sha"].as_str() {
-                        pushed.entry(sha.to_string()).or_insert_with(|| json!({ "sid": p["sid"], "title": p["title"], "ts": p["ts"] }));
+                        // who: this(이 프로젝트 세션) · other(같은 저장소를 쓰는 다른 프로젝트) · session(프로젝트를 모르는 세션)
+                        let who = match p["owner"]["id"].as_i64() {
+                            Some(o) if o == q.id => "this",
+                            Some(_) => "other",
+                            None => "session",
+                        };
+                        pushed
+                            .entry(sha.to_string())
+                            .or_insert_with(|| json!({ "sid": p["sid"], "title": p["title"], "ts": p["ts"], "owner": p["owner"], "mine": p["mine"], "who": who }));
                     }
                 }
             }
-            let graph = folder.as_deref().map(|f| fleet_core::pushes::graph(std::path::Path::new(f), &pushed, 150));
-            json!({ "folder": folder, "pushes": pushes, "graph": graph })
+            let graph = sc.repo.as_deref().or(folder.as_deref()).map(|f| fleet_core::pushes::graph(std::path::Path::new(f), &pushed, 150, &sc.rel));
+            json!({ "folder": folder, "repo": sc.repo, "rel": sc.rel, "shared": sc.shared_json(), "pushes": pushes, "graph": graph })
         })
         .await,
     )

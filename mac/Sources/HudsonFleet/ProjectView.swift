@@ -77,6 +77,10 @@ func fileChip(_ t: String) -> some View {
     @Published var commits: [String: Any]?
     /// 커밋 기록에서 보는 것: tree 나무 그림 · push 세션이 올린 push
     @Published var commitTab = (pref("hf.commitTab") as? String) == "push" ? "push" : "tree" { didSet { prefs.set(commitTab, forKey: "hf.commitTab") } }
+    /// 같은 저장소를 여러 프로젝트가 쓸 때 push 목록: mine 이 프로젝트 것 · all 저장소 전체
+    @Published var commitScope = (pref("hf.commitScope") as? String) == "all" ? "all" : "mine" { didSet { prefs.set(commitScope, forKey: "hf.commitScope") } }
+    /// 나무 그림 걸러 보기: all 모두 · mine 이 프로젝트 · outside 세션 밖 (안 맞는 줄은 흐리게)
+    @Published var treeFilter = (pref("hf.treeFilter") as? String).flatMap { ["all", "mine", "outside"].contains($0) ? $0 : nil } ?? "all" { didSet { prefs.set(treeFilter, forKey: "hf.treeFilter") } }
     @Published var agents: [AgentInfo] = []
     @Published var error: String?
     @Published var toast: String?

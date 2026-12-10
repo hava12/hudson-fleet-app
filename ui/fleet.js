@@ -610,13 +610,26 @@ window.HFViews = (() => {
     const tab = store.get('committab', 'tree') === 'push' ? 'push' : 'tree'
     const pick = (t) => { store.set('committab', t); if (host) host.replaceChildren(commitsView(pid, d, host)) }
     const g = d.graph
-    const pushes = d.pushes || []
+    const all = d.pushes || []
+    const mine = all.filter((p) => p.mine !== false)
+    const shared = d.shared || []
+    const rel = d.rel || ''
+    const scopeAll = store.get('commitscope', 'mine') === 'all'
+    const setScope = (v) => { store.set('commitscope', v); if (host) host.replaceChildren(commitsView(pid, d, host)) }
+    const repo = g?.repo || d.folder
     const head = h('div', { class: 'chead' },
       h('div', { class: 'cseg' },
         h('button', { type: 'button', class: tab === 'tree' ? 'on' : '', onclick: () => pick('tree') }, '나무 그림'),
-        h('button', { type: 'button', class: tab === 'push' ? 'on' : '', onclick: () => pick('push') }, pushes.length ? `세션이 올린 push ${pushes.length}` : '세션이 올린 push')),
-      g?.repo || d.folder ? h('code', { class: 'sub crepo' }, g?.repo || d.folder) : null)
-    return h('div', { class: 'commits' }, head, tab === 'tree' ? commitTree(g) : pushList(pushes))
+        h('button', { type: 'button', class: tab === 'push' ? 'on' : '', onclick: () => pick('push') }, mine.length ? `세션이 올린 push ${mine.length}` : '세션이 올린 push')),
+      repo ? h('code', { class: 'sub crepo' }, rel ? `${repo}/${rel}` : repo) : null)
+    const note = shared.length || rel ? h('div', { class: 'cshared' },
+      shared.length ? h('b', {}, `이 저장소를 함께 쓰는 프로젝트: ${shared.map((x) => x.rel ? `${x.name} (${x.rel})` : x.name).join(' · ')}`) : null,
+      h('span', { class: 'sub' }, rel ? `하위 폴더 ${rel} 안 파일을 바꾼 커밋만 이 프로젝트 것으로 봐요.` : 'push 할 때 세션이 하던 작업의 프로젝트로 나눠요. 어느 쪽인지 모르면 이 프로젝트에도 보여요.')) : null
+    const scopeSeg = shared.length ? h('div', { class: 'cseg' },
+      h('button', { type: 'button', class: scopeAll ? '' : 'on', onclick: () => setScope('mine') }, `이 프로젝트 ${mine.length}`),
+      h('button', { type: 'button', class: scopeAll ? 'on' : '', onclick: () => setScope('all') }, `저장소 전체 ${all.length}`)) : null
+    return h('div', { class: 'commits' }, head, note,
+      tab === 'tree' ? commitTree(g) : h('div', { class: 'commits' }, scopeSeg, pushList(shared.length && scopeAll ? all : mine, rel)))
   }
 
   function commitTree(g) {
@@ -624,38 +637,64 @@ window.HFViews = (() => {
     if (!g) return h('p', { class: 'sub' }, '코드 폴더를 정하면 그 저장소의 커밋을 나무 그림으로 보여 줘요.')
     if (!g.rows?.length) return h('p', { class: 'sub' }, g.error || '커밋이 아직 없어요.')
     const W = 14, H = 26, mid = 13, x = (l) => 9 + l * W
+    const flt = ['all', 'mine', 'outside'].includes(store.get('treefilter', 'all')) ? store.get('treefilter', 'all') : 'all'
+    const whoOf = (r) => r.who || (r.push ? 'session' : 'outside')
+    const passes = (r) => flt === 'mine' ? r.push?.mine === true : flt === 'outside' ? whoOf(r) === 'outside' : true
+    const count = (w) => g.rows.filter((r) => whoOf(r) === w).length
     const gw = Math.min(Math.max(g.lanes, 1), 12) * W + 10
     const rows = g.rows.map((r) => {
       const svg = svgEl('svg', { width: gw, height: H, viewBox: `0 0 ${gw} ${H}`, class: 'cgraph', 'aria-hidden': 'true' })
       for (const j of r.pass) svg.appendChild(svgEl('line', { x1: x(j), y1: 0, x2: x(j), y2: H, stroke: laneColor(j), 'stroke-width': 2 }))
       for (const j of r.ins) svg.appendChild(svgEl('path', { d: `M${x(j)} 0 C${x(j)} ${mid * 0.6} ${x(r.lane)} ${mid * 0.4} ${x(r.lane)} ${mid}`, stroke: laneColor(j), 'stroke-width': 2, fill: 'none' }))
       for (const k of r.outs) svg.appendChild(svgEl('path', { d: `M${x(r.lane)} ${mid} C${x(r.lane)} ${mid + mid * 0.6} ${x(k)} ${mid + mid * 0.4} ${x(k)} ${H}`, stroke: laneColor(k), 'stroke-width': 2, fill: 'none' }))
-      svg.appendChild(r.push
-        ? svgEl('circle', { cx: x(r.lane), cy: mid, r: 4, fill: 'var(--kffffff)', stroke: laneColor(r.lane), 'stroke-width': 2.2 })
-        : svgEl('circle', { cx: x(r.lane), cy: mid, r: 4.5, fill: laneColor(r.lane) }))
-      return h('div', { class: 'crow' }, svg,
+      const w = whoOf(r)
+      svg.appendChild(w === 'claude'
+        ? svgEl('path', { d: `M${x(r.lane)} ${mid - 5.5} L${x(r.lane) + 5.5} ${mid} L${x(r.lane)} ${mid + 5.5} L${x(r.lane) - 5.5} ${mid} Z`, fill: laneColor(r.lane) })
+        : w === 'outside'
+          ? svgEl('circle', { cx: x(r.lane), cy: mid, r: 3.5, fill: laneColor(r.lane) })
+          : svgEl('circle', { cx: x(r.lane), cy: mid, r: 4, fill: 'var(--kffffff)', stroke: laneColor(r.lane), 'stroke-width': 2.2 }))
+      return h('div', { class: `crow${r.push?.mine === false ? ' dim' : ''}${passes(r) ? '' : ' faded'}` }, svg,
         h('code', { class: 'csha' }, r.short),
         ...(r.refs || []).map((x) => h('span', { class: `cref ${x.kind}` }, x.kind === 'head' ? `● ${x.name}` : x.name)),
         h('span', { class: 'csubj', title: r.subject }, r.subject),
-        r.push ? h('a', { class: 'pill cses', href: `#session-${r.push.sid}`, title: '이 커밋을 올린 세션 열기' }, short(r.push.title || '세션', 24)) : null,
+        w === 'claude' ? h('span', { class: 'pill cother', title: '커밋 끝에 Claude 표시가 있지만 어느 세션이 올렸는지 모름' }, 'Claude') : null,
+        w === 'session' ? h('span', { class: 'sub', title: '이 세션이 어느 프로젝트 작업을 하던 중인지 기록이 없어요' }, '프로젝트 없음') : null,
+        r.push ? (r.push.mine === false
+          ? h('span', { class: 'pill cother', title: '다른 프로젝트의 세션이 올린 커밋' }, short(r.push.owner?.name || '다른 프로젝트', 24))
+          : h('a', { class: 'pill cses', href: `#session-${r.push.sid}`, title: '이 커밋을 올린 세션 열기' }, short(r.push.title || '세션', 24))) : null,
         h('span', { class: 'sub cwho' }, `${r.author} · ${ago(r.at)}`))
     })
-    return h('div', {},
-      h('div', { class: 'ctree' }, ...rows),
-      h('p', { class: 'sub' }, h('span', { class: 'cring' }), '세션이 올린 커밋', g.more ? ` · 최근 ${g.rows.length}개만 보여요` : ''))
+    const WHO = [['this', '이 프로젝트', '이 프로젝트 작업을 하던 세션이 올린 커밋'], ['other', '다른 프로젝트', '이 저장소를 함께 쓰는 다른 프로젝트의 세션이 올린 커밋'],
+      ['session', '프로젝트 없는 세션', '세션이 올렸지만 어느 프로젝트 작업인지 모르는 커밋'], ['claude', 'Claude (세션 모름)', '커밋 끝에 Claude 표시가 있지만 세션 push 기록이 없는 커밋'],
+      ['outside', '세션 밖', '사람이 직접, 다른 도구, GitHub 웹에서 생긴 커밋']]
+    let wrap = null
+    const setF = (v) => { store.set('treefilter', v); if (wrap) wrap.replaceWith(commitTree(g)) }
+    const rowsEl = h('div', { class: 'ctree' }, ...rows)
+    wrap = h('div', { class: 'commits' },
+      h('div', { class: 'chead' },
+        h('div', { class: 'cseg' },
+          h('button', { type: 'button', class: flt === 'all' ? 'on' : '', onclick: () => setF('all') }, `모두 ${g.rows.length}`),
+          h('button', { type: 'button', class: flt === 'mine' ? 'on' : '', onclick: () => setF('mine') }, `이 프로젝트 ${g.rows.filter((r) => r.push?.mine === true).length}`),
+          h('button', { type: 'button', class: flt === 'outside' ? 'on' : '', onclick: () => setF('outside') }, `세션 밖 ${count('outside')}`)),
+        h('div', { class: 'cwholist' }, ...WHO.filter(([k]) => count(k)).map(([k, name, why]) => h('span', { title: why }, h('i', { class: `cwho-${k}` }), `${name} ${count(k)}`)))),
+      rowsEl,
+      g.more ? h('p', { class: 'sub' }, `최근 ${g.rows.length}개만 보여요`) : null)
+    return wrap
   }
 
-  function pushList(pushes) {
+  function pushList(pushes, rel) {
     const { h } = HF
     if (!pushes.length) return h('p', { class: 'sub' }, '세션이 이 저장소에 올린 push 가 아직 없어요. 세션에서 git push 하면 1분 안에 여기에 남아요 (지난 90일 치도 찾아 둬요).')
     return h('div', { class: 'cpushes' }, ...pushes.map((p) => {
       const commits = p.commits || []
       const link = (c) => p.web ? h('a', { href: `${p.web}/commit/${c.sha}`, target: '_blank', rel: 'noopener' }, h('code', {}, c.short)) : h('code', { class: 'sub' }, c.short)
-      return h('section', { class: 'cpush' },
+      const other = p.mine === false ? (p.owner?.name || (rel ? '이 폴더 밖' : '다른 프로젝트')) : null
+      return h('section', { class: other ? 'cpush dim' : 'cpush' },
         h('div', { class: 'sfhead' },
           h('span', { class: 'cref branch' }, p.ref),
           h('b', {}, p.old ? `커밋 ${commits.length}개` : `새 브랜치 · 커밋 ${commits.length}개`),
           p.sid ? h('a', { class: 'pill cses', href: `#session-${p.sid}`, title: '이 push 를 한 세션 열기' }, short(p.title || p.sid.slice(0, 8), 30)) : null,
+          other ? h('span', { class: 'pill cother', title: '이 프로젝트가 아닌 것으로 본 push' }, other) : null,
           h('span', { class: 'sub', style: 'margin-left:auto' }, ago(p.ts)),
           p.web ? h('a', { class: 'sub', href: `${p.web}/commits/${encodeURIComponent(p.ref)}`, target: '_blank', rel: 'noopener' }, 'GitHub') : null),
         ...commits.slice(0, 6).map((c) => h('div', { class: 'cline' }, link(c), h('span', {}, c.subject))),
