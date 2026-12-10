@@ -52,12 +52,15 @@ final class TermView: AppTerminalView {
     }
 
     // ⌘+클릭 링크: Claude Code 처럼 마우스를 가져가는 프로그램(마우스 보고 모드)이 돌면 Ghostty 는 클릭을 그 프로그램에 넘겨
-    // 링크를 보지 않는다. 그동안 ⌘ 를 누르면 ⇧ 를 더해 넘긴다 — Ghostty 는 ⇧ 가 눌리면 마우스 보고를 건너뛰고 링크를 본다
-    // (mouse-shift-capture = never). 링크 위에서 누른 클릭만 이렇게 열고, 링크가 아닌 곳의 ⌘+클릭은 원래대로 프로그램에 간다.
+    // 링크를 보지 않는다. 그동안 ⌘ 를 누른 채 움직이면(버튼은 안 누른 채) ⇧ 를 더해 넘긴다 — Ghostty 는 ⇧ 가 눌리면 마우스 보고를
+    // 건너뛰고 링크를 찾아 손가락 커서와 그 주소를 알려 준다 (mouse-shift-capture = never, link-previews = true).
+    // 링크 위에서 ⌘ 로 누르면 그 누름·끌기·뗌은 터미널에 넘기지 않고 뗄 때 앱이 그 주소를 연다 (선택이 늘어나거나 프로그램이
+    // 짝 없는 끌기를 받지 않게). 링크가 아닌 곳의 ⌘+클릭·끌기는 원래대로 프로그램에 간다.
     // 마우스 보고가 꺼져 있으면 Ghostty 가 그대로 ⌘+클릭을 처리한다 (⇧ 를 더하면 오히려 링크가 안 맞는다).
     /// 프로그램이 켠 마우스 보고 모드 (앱 터미널은 받은 출력으로 따라간다)
     var mouseModes = MouseModes()
-    private var linkPress = false
+    /// 링크 위에서 ⌘ 로 누른 주소 (떼면 연다)
+    private var linkPress: String?
     private var cmdHover = false
     private var links: TermLinks? { delegate as? TermLinks }
     private var captured: Bool { mouseModes.on }
@@ -65,14 +68,15 @@ final class TermView: AppTerminalView {
         NSEvent.mouseEvent(with: .mouseMoved, location: p ?? e.locationInWindow, modifierFlags: mods, timestamp: e.timestamp,
                            windowNumber: e.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
     }
-    private func shifted(_ e: NSEvent) -> NSEvent {
-        NSEvent.mouseEvent(with: e.type, location: e.locationInWindow, modifierFlags: e.modifierFlags.union(.shift), timestamp: e.timestamp,
-                           windowNumber: e.windowNumber, context: nil, eventNumber: e.eventNumber, clickCount: e.clickCount, pressure: e.pressure) ?? e
-    }
     override func mouseMoved(with event: NSEvent) {
+        // 버튼을 누른 채 끄는 것도 여기로 온다 (부모의 mouseDragged → mouseMoved)
+        guard event.type == .mouseMoved else {
+            if linkPress == nil { super.mouseMoved(with: event) }
+            return
+        }
         let cmd = event.modifierFlags.contains(.command)
         if captured, cmd || cmdHover, let m = moved(event, mods: event.modifierFlags.union(.shift)) {
-            // ⌘ 를 막 뗐으면 ⇧ 만 더해 한 번 더 넘겨 링크 표시(손가락 커서)를 지운다
+            // ⌘ 를 막 뗐으면 ⇧ 만 더해 한 번 더 넘겨 링크 표시(손가락 커서)를 지운 뒤 진짜 움직임을 넘긴다
             cmdHover = cmd
             super.mouseMoved(with: m)
             if cmd { return }
@@ -80,39 +84,44 @@ final class TermView: AppTerminalView {
         super.mouseMoved(with: event)
     }
     override func mouseDown(with event: NSEvent) {
-        linkPress = false
+        linkPress = nil
         if captured, event.modifierFlags.contains(.command) {
             // 움직이지 않고 ⌘ 만 눌렀을 수도 있다: 그 자리 링크를 먼저 확인
             if let m = moved(event, mods: event.modifierFlags.union(.shift)) { super.mouseMoved(with: m) }
-            linkPress = links?.pointing == true
+            if links?.pointing == true, let u = links?.hoverURL, !u.isEmpty { linkPress = u; return }
         }
-        super.mouseDown(with: linkPress ? shifted(event) : event)
+        super.mouseDown(with: event)
     }
     override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: linkPress ? shifted(event) : event)
-        linkPress = false
+        if let u = linkPress {
+            linkPress = nil
+            links?.open(u, kind: "hover")
+            return
+        }
+        super.mouseUp(with: event)
     }
     /// ⌘ 를 누르거나 떼면 지금 마우스 자리에서 링크 표시를 다시 본다 (움직이지 않아도 손가락 커서가 바로)
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
-        guard captured || cmdHover, let w = window else { return }
+        guard captured || cmdHover, NSEvent.pressedMouseButtons == 0, let w = window else { return }
         let p = w.mouseLocationOutsideOfEventStream
         guard bounds.contains(convert(p, from: nil)) else { return }
         let cmd = event.modifierFlags.contains(.command)
         guard cmd != cmdHover else { return }
         cmdHover = cmd
         if let m = moved(event, at: p, mods: event.modifierFlags.union(.shift)) { super.mouseMoved(with: m) }
+        // ⌘ 를 뗐으면 진짜 키 상태로 한 번 더 (Ghostty 에 ⇧ 가 남아 휠·클릭 보고에 붙지 않게)
+        if !cmd, let m = moved(event, at: p, mods: event.modifierFlags) { super.mouseMoved(with: m) }
     }
 }
 
-/// 터미널 출력에서 마우스 보고 모드(DEC 9·1000·1001·1002·1003)를 켜고 끄는 것을 따라간다.
-/// 조각 사이에 잘린 글자열은 다음 조각과 이어 본다. ESC c(전체 초기화)면 모두 끈다.
+/// 터미널 출력에서 마우스 보고 모드(DEC 9·1000·1002·1003)를 켜고 끄는 것을 따라간다. Ghostty 처럼 하나만 기억한다:
+/// 어느 것을 켜도 켜짐, 어느 것을 꺼도 꺼짐. 조각 사이에 잘린 글자열은 다음 조각과 이어 본다. ESC c(전체 초기화)면 끈다.
 struct MouseModes {
-    private(set) var set: Set<Int> = []
+    private(set) var on = false
     private var tail: [UInt8] = []
-    var on: Bool { !set.isEmpty }
-    static let tracked: Set<Int> = [9, 1000, 1001, 1002, 1003]
-    mutating func reset() { set = []; tail = [] }
+    static let tracked: Set<Int> = [9, 1000, 1002, 1003]
+    mutating func reset() { on = false; tail = [] }
     mutating func feed(_ d: Data) {
         guard !tail.isEmpty || d.contains(0x1b) else { return }
         let b = tail + [UInt8](d)
@@ -121,7 +130,7 @@ struct MouseModes {
         while i < b.count {
             guard b[i] == 0x1b else { i += 1; continue }
             guard i + 1 < b.count else { tail = Array(b[i...]); return }
-            if b[i + 1] == 0x63 { set = []; i += 2; continue }   // ESC c
+            if b[i + 1] == 0x63 { on = false; i += 2; continue }  // ESC c
             guard b[i + 1] == 0x5b else { i += 1; continue }      // ESC [
             guard i + 2 < b.count else { tail = Array(b[i...]); return }
             guard b[i + 2] == 0x3f else { i += 2; continue }      // ?
@@ -133,28 +142,37 @@ struct MouseModes {
             guard j < b.count else { if j - i < 64 { tail = Array(b[i...]) }; return }
             if has { nums.append(cur) }
             if b[j] == 0x68 || b[j] == 0x6c {                      // h / l
-                for n in nums where MouseModes.tracked.contains(n) { if b[j] == 0x68 { set.insert(n) } else { set.remove(n) } }
+                if nums.contains(where: { MouseModes.tracked.contains($0) }) { on = b[j] == 0x68 }
             }
             i = j + 1
         }
     }
 }
 
-@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate {
+@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate, TerminalSurfaceHoverLinkDelegate {
     /// 시험: HF_LINK_PROBE=<파일> 이면 브라우저를 열지 않고 그 파일에 적는다
     static let probeOut = ProcessInfo.processInfo.environment["HF_LINK_PROBE"]
     static func probeLog(_ s: String) {
         guard let p = probeOut, let d = (s + "\n").data(using: .utf8) else { return }
         if let h = FileHandle(forWritingAtPath: p) { h.seekToEndOfFile(); h.write(d); try? h.close() } else { try? d.write(to: URL(fileURLWithPath: p)) }
     }
-    /// 손가락 커서로 바뀌었는지 (시험이 링크 자리를 찾는 데 쓴다)
+    /// 손가락 커서로 바뀌었는지 (링크 위인지)
     var pointing = false
+    /// 마우스가 올라간 링크 주소 (Ghostty 가 알려 준다. 없으면 nil)
+    var hoverURL: String?
     func terminalShouldHandleOpenURL(_ url: String, kind: TerminalOpenURLKind) -> Bool {
+        open(url, kind: "\(kind)")
+        return true
+    }
+    func terminalDidUpdateHoverLink(_ url: String?) {
+        hoverURL = url.flatMap { $0.isEmpty ? nil : $0 }
+    }
+    /// http·https·mailto 만 기본 브라우저로 연다 (www. 은 https). 파일·앱 실행 주소는 열지 않는다
+    func open(_ url: String, kind: String) {
         let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixed = raw.lowercased().hasPrefix("www.") ? "https://" + raw : raw
-        if TermLinks.probeOut != nil { TermLinks.probeLog("open \(kind) \(fixed)"); return true }
+        if TermLinks.probeOut != nil { TermLinks.probeLog("open \(kind) \(fixed)"); return }
         if let u = URL(string: fixed), let s = u.scheme?.lowercased(), ["http", "https", "mailto"].contains(s) { NSWorkspace.shared.open(u) }
-        return true
     }
     func terminalDidChangeMouseShape(_ shape: TerminalMouseShape) {
         pointing = shape == .pointer
@@ -243,6 +261,8 @@ func termConfig() -> TerminalConfiguration {
         b.withWindowPaddingY(8)
         // ⇧ 는 프로그램이 달라고 해도 마우스 보고를 건너뛴다 → ⌘+클릭 링크(TermView)가 Claude Code 안에서도 된다
         b.withCustom("mouse-shift-capture", "never")
+        // 링크 위에 올리면 그 주소를 앱에 알려 준다 (마우스 보고 중의 ⌘+클릭은 앱이 이 주소를 연다)
+        b.withCustom("link-previews", "true")
         // 앱 단축키는 앱이 받는다
         for k in ["super+k", "super+comma", "super+n", "super+t", "super+w", "super+d", "super+shift+d", "super+f", "super+p", "super+shift+p", "super+b",
                   "super+shift+bracket_left", "super+shift+bracket_right", "super+one", "super+two", "super+three", "super+four", "super+five",
@@ -305,6 +325,7 @@ extension TermSurface {
     /// 끊긴 때 (깨어 있던 시간으로 센다: 잠든 동안은 2분에 넣지 않는다)
     private var dropAt: TimeInterval?
     private var tries = 0
+    private var lastKick: TimeInterval = 0
     private var pinger: Timer?
     private var kickWatch: NSObjectProtocol?
 
@@ -362,6 +383,10 @@ extension TermSurface {
     func kick() {
         guard !closed, !exited else { return }
         guard ended || retrying || socket == nil else { ping(); return }
+        // 깨어남과 망 바뀜 알림이 잇달아 오면(와이파이 → VPN …) 막 시작한 다시 잇기를 또 끊지 않는다
+        let t = ProcessInfo.processInfo.systemUptime
+        if retrying, t - lastKick < 3 { return }
+        lastKick = t
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         tries = 0
@@ -531,9 +556,17 @@ extension TermSurface {
         TermLinks.probeLog("hover-plain \(plain.map { "\(Int($0.x)),\(Int($0.y))" } ?? "none")")
         guard let p = sweep(.command) else { TermLinks.probeLog("hover-cmd none"); return }
         TermLinks.probeLog("hover-cmd \(Int(p.x)),\(Int(p.y))")
+        TermLinks.probeLog("click-link")
         if let d = ev(.leftMouseDown, p, .command) { v.mouseDown(with: d) }
         if let u = ev(.leftMouseUp, p, .command) { v.mouseUp(with: u) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TermLinks.probeLog("done") }
+        // 링크가 아닌 곳(오른쪽 아래 빈 곳)의 ⌘+클릭은 원래대로 프로그램에 가야 한다
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            let q = NSPoint(x: wd - 40, y: v.isFlipped ? h - 40 : 40)
+            TermLinks.probeLog("click-plain")
+            if let d = ev(.leftMouseDown, q, .command) { v.mouseDown(with: d) }
+            if let u = ev(.leftMouseUp, q, .command) { v.mouseUp(with: u) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { TermLinks.probeLog("done") }
+        }
     }
 
     /// 터미널 글자·색을 바꾼 뒤 다시 적용

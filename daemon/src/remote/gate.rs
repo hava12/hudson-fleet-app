@@ -95,6 +95,8 @@ pub struct Gate {
     keeper: Mutex<bool>,
     /// 중계가 이 입구를 쓴다 (종단 간 암호화: 중계로 온 SSH 가 여기서 끝난다). 입구를 꺼 두었어도 이 Mac 안(127.0.0.1)에서만 띄운다
     relay: Mutex<bool>,
+    /// 기기 열쇠 파일을 읽고 고쳐 쓰는 동안 (동시에 더하고 거두면 거둔 열쇠가 되살아나지 않게)
+    keys_lock: Mutex<()>,
 }
 
 impl Gate {
@@ -108,6 +110,7 @@ impl Gate {
             wake: Arc::default(),
             keeper: Mutex::new(false),
             relay: Mutex::new(false),
+            keys_lock: Mutex::new(()),
         };
         if let Some(c) = std::fs::read_to_string(g.conf_path()).ok().and_then(|t| serde_json::from_str::<GateConf>(&t).ok()) {
             *lock(&g.conf) = c;
@@ -180,6 +183,8 @@ impl Gate {
             None => "ListenAddress 127.0.0.1\n".into(),
         };
         let q = |p: PathBuf| format!("\"{}\"", p.display());
+        // 열쇠를 자꾸 틀리는 곳을 잠깐 막기 (OpenSSH 9.8 부터: macOS 14 이하의 sshd 는 이 줄을 몰라 입구가 아예 안 뜬다)
+        let penalties = if sshd_knows_penalties() { "PerSourcePenalties authfail:30s noauth:5s\nPerSourcePenaltyExemptList 127.0.0.1/32,::1/128\n" } else { "" };
         format!(
             "# hudson-fleet 입구 (앱이 만든 파일이에요. 앱이 켤 때마다 다시 써요)\n\
              Port {port}\n{listen}HostKey {host}\nPidFile {pid}\nAuthorizedKeysFile {keys}\n\
@@ -188,7 +193,7 @@ impl Gate {
              AllowTcpForwarding local\nAllowStreamLocalForwarding no\nAllowAgentForwarding no\nX11Forwarding no\nPermitTunnel no\n\
              PermitTTY no\nPermitUserRC no\nPermitUserEnvironment no\nGatewayPorts no\nPermitOpen 127.0.0.1:{app}\nForceCommand /usr/bin/false\n\
              MaxAuthTries 3\nMaxStartups 10:30:60\nLoginGraceTime 20\nClientAliveInterval 15\nClientAliveCountMax 3\n\
-             PerSourcePenalties authfail:30s noauth:5s\nPerSourcePenaltyExemptList 127.0.0.1/32,::1/128\nPrintMotd no\nLogLevel INFO\n",
+             {penalties}PrintMotd no\nLogLevel INFO\n",
             port = c.port,
             host = q(self.host_path()),
             pid = q(self.pid_path()),
@@ -203,6 +208,7 @@ impl Gate {
     }
 
     pub fn add_key(&self, key: &str, id: &str) -> Result<(), String> {
+        let _k = lock(&self.keys_lock);
         let mut t = std::fs::read_to_string(self.keys_path()).unwrap_or_default();
         if !t.is_empty() && !t.ends_with('\n') {
             t.push('\n');
@@ -213,6 +219,7 @@ impl Gate {
     }
 
     pub fn remove_key(&self, id: &str) -> Result<(), String> {
+        let _k = lock(&self.keys_lock);
         let tag = format!(" hf-gate:{id}");
         let t = std::fs::read_to_string(self.keys_path()).unwrap_or_default();
         let kept: String = t.lines().filter(|l| !l.trim_end().ends_with(&tag)).map(|l| format!("{l}\n")).collect();
@@ -220,11 +227,23 @@ impl Gate {
     }
 
     pub fn clear_keys(&self) -> Result<(), String> {
+        let _k = lock(&self.keys_lock);
         write_private(&self.keys_path(), "")
+    }
+
+    /// 지금 입구로 붙어 있는 연결을 모두 끊는다 (기기를 거두거나 입구를 끄거나 다시 띄울 때).
+    /// sshd 는 연결마다 자식 프로세스를 두어, 열쇠를 지우거나 본 sshd 를 꺼도 이미 붙은 연결은 그대로 남는다.
+    /// 거두지 않은 기기는 터널이 끊긴 것을 알아채고 저절로 다시 붙는다
+    pub fn drop_sessions(&self) {
+        let pid = lock(&self.live).child.as_ref().map(|c| c.id());
+        if let Some(p) = pid {
+            kill_children(p);
+        }
     }
 
     /// 앱 포트가 바뀌었으면 열쇠 줄의 허용 포트도 맞춘다
     fn refresh_keys(&self) -> Result<(), String> {
+        let _k = lock(&self.keys_lock);
         let t = std::fs::read_to_string(self.keys_path()).unwrap_or_default();
         let lines: Vec<String> = t
             .lines()
@@ -248,6 +267,7 @@ impl Gate {
         let Some(pid) = std::fs::read_to_string(self.pid_path()).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { return };
         let cmd = Command::new("/bin/ps").args(["-p", &pid.to_string(), "-o", "command="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
         if cmd.contains("sshd") && cmd.contains(&*self.cfg_path().to_string_lossy()) {
+            kill_children(pid);
             let _ = Command::new("/bin/kill").arg(pid.to_string()).status();
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -274,6 +294,8 @@ impl Gate {
             l.error = None;
             l.since = None;
             if let Some(mut ch) = l.child.take() {
+                // 새 설정(열쇠·듣는 주소)으로 다시 띄우면 예전 연결도 끊는다 (남으면 꺼진 같은 망·거둔 기기가 그대로 쓴다)
+                kill_children(ch.id());
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
@@ -293,6 +315,7 @@ impl Gate {
         l.since = None;
         l.error = None;
         if let Some(mut ch) = l.child.take() {
+            kill_children(ch.id());
             let _ = ch.kill();
             let _ = ch.wait();
         }
@@ -440,6 +463,31 @@ impl Drop for Gate {
 /// host:port (IPv6 는 [주소]:포트)
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// 입구 sshd 의 자식(붙어 있는 연결 하나하나)을 끝낸다
+fn kill_children(pid: u32) {
+    let _ = Command::new("/usr/bin/pkill").args(["-TERM", "-P", &pid.to_string()]).status();
+}
+
+/// 이 Mac 의 sshd 가 PerSourcePenalties 를 아는지 (OpenSSH 9.8 부터. 한 번만 물어본다)
+fn sshd_knows_penalties() -> bool {
+    static KNOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWS.get_or_init(|| {
+        // 새 sshd 는 -V 에 판 번호를, 옛 sshd 는 모르는 옵션이라며 쓰는 법과 판 번호를 낸다
+        let out = Command::new(SSHD).arg("-V").stdin(Stdio::null()).output();
+        out.map(|o| openssh_at_least(&format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), (9, 8))).unwrap_or(false)
+    })
+}
+
+/// "OpenSSH_10.3p1, LibreSSL …" 같은 글에서 판 번호가 want 이상인지 (못 읽으면 아니라고 본다)
+fn openssh_at_least(text: &str, want: (u32, u32)) -> bool {
+    let Some(i) = text.find("OpenSSH_") else { return false };
+    let mut nums = text[i + 8..].split(|c: char| !c.is_ascii_digit()).map(|s| s.parse::<u32>());
+    match (nums.next(), nums.next()) {
+        (Some(Ok(a)), Some(Ok(b))) => (a, b) >= want,
+        _ => false,
+    }
 }
 
 /// 입구 감시: 띄우고, 죽으면 기다렸다가 다시 띄운다 (2초 → 최대 60초)
@@ -768,6 +816,24 @@ fn nat_remove(port: u16) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reads_openssh_version() {
+        use super::openssh_at_least as at;
+        assert!(at("OpenSSH_10.3p1, LibreSSL 3.3.6", (9, 8)));
+        assert!(at("OpenSSH_9.8p1, LibreSSL 3.3.6", (9, 8)));
+        assert!(at("OpenSSH_9.9p1", (9, 8)));
+        assert!(!at("OpenSSH_9.6p1, LibreSSL 3.3.6", (9, 8)));
+        // macOS 14: 옛 sshd 는 -V 를 몰라 쓰는 법과 함께 판 번호를 낸다
+        assert!(!at("unknown option -- V\nOpenSSH_9.4p1, LibreSSL 3.3.6\nusage: sshd [-46DdeGiqTtV]", (9, 8)));
+        assert!(!at("", (9, 8)));
+        assert!(!at("OpenSSH_x", (9, 8)));
+        // 이 Mac 의 sshd 로 만든 설정이 sshd -t 를 지난다 (옛 sshd 면 그 줄이 빠진다)
+        let has = super::sshd_knows_penalties();
+        let out = std::process::Command::new(super::SSHD).arg("-V").output().unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(has, at(&text, (9, 8)), "{text}");
+    }
 
     #[test]
     fn rejects_inside_addresses_as_outside() {

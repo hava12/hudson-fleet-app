@@ -327,7 +327,8 @@ struct Pairing {
 }
 
 fn good_user(u: &str) -> bool {
-    !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    // 앞이 - 이면 ssh 가 "<user>@host" 를 옵션으로 읽는다
+    !u.is_empty() && !u.starts_with('-') && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 fn good_hostkey(h: &str) -> bool {
@@ -523,8 +524,10 @@ impl Remote {
 
     /// 원격을 켜 둔 동안만 잠자기를 막는다 (원격 설정이 바뀔 때마다 부른다). 화면은 꺼져도 되고, 앱이 꺼지면 저절로 풀린다
     pub fn awake_sync(&self) {
-        let need = *lock(&self.awake_on) && self.hosting();
+        // 잠근 채로 필요 여부를 본다 (동시에 켜고 끄면 늦게 본 쪽이 먼저 끝나 막기가 남지 않게). 잠금 순서는 view 와 같게 awake_on → awake_id
+        let on = lock(&self.awake_on);
         let mut id = lock(&self.awake_id);
+        let need = *on && self.hosting();
         match (need, *id) {
             (true, None) => *id = awake::hold("hudson-fleet: remote access (relay / LAN gate) is on"),
             (false, Some(x)) => {
@@ -692,17 +695,26 @@ impl Remote {
     pub fn visit_revoke(&self, id: &str) -> Result<(), String> {
         // 입구 기기(g…)도, 종단 간 암호화로 중계를 지나 입구까지 오는 기기(v…)도 입구 열쇠가 있다
         self.gate.remove_key(id)?;
-        let mut v = lock(&self.visits);
-        v.retain(|x| x.id != id);
-        self.save_visits(&v)
+        {
+            let mut v = lock(&self.visits);
+            v.retain(|x| x.id != id);
+            self.save_visits(&v)?;
+        }
+        // 이미 붙어 있는 연결도 끊는다 (열쇠만 지우면 지금 연결은 그대로 남는다). 다른 기기는 저절로 다시 붙는다
+        self.gate.drop_sessions();
+        Ok(())
     }
 
     /// 중계로 연결한 기기를 모두 끊는다
     pub fn visits_clear(&self) -> Result<(), String> {
         self.gate.clear_keys()?;
-        let mut v = lock(&self.visits);
-        v.clear();
-        self.save_visits(&v)
+        {
+            let mut v = lock(&self.visits);
+            v.clear();
+            self.save_visits(&v)?;
+        }
+        self.gate.drop_sessions();
+        Ok(())
     }
 
     /// 중계 설정을 저장한다 (켜져 있으면 새 설정으로 다시 잇는다)
@@ -744,13 +756,18 @@ impl Remote {
     pub fn relay_clear(&self) -> Result<(), String> {
         self.relay_stop();
         *lock(&self.relay) = None;
-        // 중계로 붙던 기기들의 입구 키도 (종단 간 암호화용)
-        for v in lock(&self.visits).iter().filter(|v| v.id.starts_with('v')) {
-            self.gate.remove_key(&v.id)?;
+        // 중계로 붙던 기기(v…)만 지운다: 그 입구 키도 (종단 간 암호화용). 같은 망으로 연결한 기기(g…)는 그대로 둔다
+        {
+            let mut list = lock(&self.visits);
+            for v in list.iter().filter(|v| v.id.starts_with('v')) {
+                self.gate.remove_key(&v.id)?;
+            }
+            list.retain(|v| !v.id.starts_with('v'));
+            self.save_visits(&list)?;
         }
-        lock(&self.visits).clear();
+        self.gate.drop_sessions();
         let v = self.visitor_path();
-        for p in [self.relay_path(), self.visits_path(), v.clone(), v.with_extension("pub")] {
+        for p in [self.relay_path(), v.clone(), v.with_extension("pub")] {
             if p.exists() {
                 std::fs::remove_file(&p).map_err(|e| e.to_string())?;
             }
@@ -792,7 +809,14 @@ impl Remote {
             Err(e) => {
                 let mut l = lock(&self.relay_live);
                 l.generation += 1;
+                // 예전 연결(ssh -R)도 닫는다 (지켜보던 반복이 세대가 바뀌어 그냥 끝나므로, 남기면 아무도 보지 않는 연결이 된다)
+                if let Some(mut ch) = l.child.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
                 l.state = "retry";
+                l.since = None;
+                l.retry_at = None;
                 l.error = Some(e);
                 return;
             }
@@ -1697,8 +1721,14 @@ fn relay_loop(live: Arc<Mutex<RelayLive>>, generation: u64, args: Vec<String>, r
         let until = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < until {
             std::thread::sleep(Duration::from_millis(250));
-            if lock(&live).generation != generation {
+            let mut l = lock(&live);
+            if l.generation != generation {
                 return;
+            }
+            // 기다리는 중에 깨어났거나 망이 바뀌었으면(relink) 남은 시간을 버리고 바로, 기다림도 처음부터
+            if std::mem::take(&mut l.quick) {
+                wait = 1;
+                break;
             }
         }
         wait = (wait * 2).min(60);
@@ -1742,6 +1772,9 @@ fn relink(tunnels: &Mutex<HashMap<String, Tunnel>>, live: &Mutex<RelayLive>) {
     let mut l = lock(live);
     if let Some(c) = l.child.as_mut() {
         let _ = c.kill();
+    }
+    // 붙어 있었으면 끊고 바로, 다시 잇기를 기다리던 중이면(망이 없다 돌아왔을 때) 기다림을 끝내고 바로 다시 잇는다
+    if l.state != "off" {
         l.quick = true;
     }
 }
