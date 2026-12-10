@@ -1,4 +1,4 @@
-// Tasks (네이티브): 웹 #tasks 와 같은 칸반 — 머리 띠(거르기: 프로젝트 · 찾기 · 끝남 기간) · 상태 칸 다섯 · 카드 끌어 옮기기 · 옆 칸(자세히·옮기기·요청·맡기기).
+// Tasks (네이티브): 웹 #tasks 와 같은 칸반 — 머리 띠(거르기: 프로젝트 · 찾기 · 끝남 기간) · 상태 칸 다섯 · 카드 끌어 옮기기 · 카드를 누르면 모달(자세히·옮기기·요청·맡기기).
 // 데이터: /api/board?days= (3초마다). 옮기기 규칙과 묻는 말은 웹(ui/fleet.js moveTask·requestTask·assignTask·decideAssign)과 같다.
 // 연결한 다른 Mac 의 작업도 같은 보드에 Mac 이름 표와 함께 (6초마다). 그 카드의 옮기기·요청·맡기기·고치기는 그 Mac 에서 일어난다.
 import AppKit
@@ -397,13 +397,31 @@ struct TasksView: View {
                         .frame(height: geo.size.height, alignment: .top)
                     }
                 }
-                if let key = m.sel {
-                    Divider()
-                    detail(key, names: names).frame(width: 420)
-                }
             }
         }
         .background(Color.uiGround)
+        // 고른 카드: 보드 위에 모달처럼 띄운다 (바깥을 누르거나 Esc 로 닫기). 보드는 그대로 넓게
+        .overlay {
+            if let key = m.sel {
+                GeometryReader { geo in
+                    ZStack {
+                        Color.black.opacity(0.36).contentShape(Rectangle()).onTapGesture { select(nil) }
+                        detail(key, names: names)
+                            .frame(width: min(680, geo.size.width - 48))
+                            .frame(maxHeight: max(320, geo.size.height - 56))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.uiLine))
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
+                        Button("") { select(nil) }.keyboardShortcut(.cancelAction).opacity(0).frame(width: 0, height: 0)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: m.sel)
         .overlay(alignment: .bottom) {
             if let t = m.toast {
                 Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8)
@@ -598,7 +616,7 @@ struct TasksView: View {
             .background(Color.uiChip, in: RoundedRectangle(cornerRadius: 5)).foregroundStyle(Color.uiInk2)
     }
 
-    // ── 옆 칸: 고른 카드 ──
+    // ── 모달: 고른 카드 ──
 
     @ViewBuilder func detail(_ key: String, names: [String: String]) -> some View {
         if let t = m.task(key) {
