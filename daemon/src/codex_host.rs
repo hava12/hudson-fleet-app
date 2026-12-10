@@ -69,6 +69,8 @@ struct Live {
     turn: Option<String>,
     /// 끝난 차례 → (상태, 오류)
     done: HashMap<String, (String, Option<String>)>,
+    /// 이 통로가 보낸 차례들 (통로·앱을 다시 켜기 전 차례인지 가린다)
+    started: std::collections::HashSet<String>,
     asks: Vec<Pending>,
     error: Option<String>,
     sent: u32,
@@ -84,9 +86,17 @@ struct Shared {
     stdin: Mutex<Option<ChildStdin>>,
     /// 통로가 끊겼나
     dead: std::sync::atomic::AtomicBool,
+    /// 끝남·허락이 오면 부르는 것 (도우미 기계를 바로 깨움)
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Shared {
+    fn changed(&self) {
+        let f = lock(&self.on_change).clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
     fn sid_of(&self, thread: &str) -> Option<String> {
         lock(&self.recs)
             .values()
@@ -239,6 +249,15 @@ impl CodexHost {
         lock(&self.shared.recs).contains_key(sid)
     }
 
+    pub fn set_on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.shared.on_change) = Some(f);
+    }
+
+    /// 이 통로(지금 띄운 app-server)가 보낸 차례인가
+    pub fn knows_turn(&self, sid: &str, turn: &str) -> bool {
+        lock(&self.shared.live).get(sid).is_some_and(|l| l.started.contains(turn) && l.loaded)
+    }
+
     pub fn thread(&self, sid: &str) -> Option<String> {
         lock(&self.shared.recs).get(sid).map(|r| r.thread.clone())
     }
@@ -351,6 +370,7 @@ impl CodexHost {
             let e = l.entry(sid.to_string()).or_default();
             e.busy = true;
             e.turn = Some(turn.clone());
+            e.started.insert(turn.clone());
             e.sent += 1;
             e.error = None;
         }
@@ -479,6 +499,7 @@ impl CodexHost {
             sent: l.sent,
             first: rec.first,
             asks: l.asks.iter().map(|p| p.ask.clone()).collect(),
+            ..Default::default()
         })
     }
 
@@ -487,26 +508,6 @@ impl CodexHost {
         let mut v: Vec<HostState> = sids.iter().filter_map(|s| self.state(s)).collect();
         v.sort_by_key(|h| std::cmp::Reverse(h.started_at));
         v
-    }
-
-    /// 나를 기다리는 일에 보일 고르기 (첫 허락): 화면의 메뉴와 같은 모양 {kind, sig, question, options}
-    pub fn menu(&self, sid: &str) -> Option<Value> {
-        let l = lock(&self.shared.live);
-        let p = l.get(sid)?.asks.first()?;
-        let what = p.ask.description.clone().unwrap_or_default();
-        let question = if p.ask.tool == "Bash" {
-            format!("이 명령을 실행해도 될까요?\n{what}")
-        } else {
-            format!("파일을 바꿔도 될까요?\n{what}")
-        };
-        Some(json!({
-            "kind": "permission", "sig": p.key, "question": question, "head": p.ask.tool, "detail": [], "code": [], "tabs": [], "selected": 0,
-            "options": [
-                { "n": 1, "label": "허락", "desc": "", "kind": "pick" },
-                { "n": 2, "label": "이 세션 동안 허락", "desc": "", "kind": "pick" },
-                { "n": 3, "label": "거절", "desc": "", "kind": "pick" },
-            ],
-        }))
     }
 }
 
@@ -524,8 +525,17 @@ fn read_loop(shared: Arc<Shared>, stdout: std::process::ChildStdout) {
                     let _ = tx.send(v);
                 }
             }
-            (Some(id), Some(m)) => on_request(&shared, id.clone(), &m, &v["params"]),
-            (None, Some(m)) => on_note(&shared, &m, &v["params"]),
+            (Some(id), Some(m)) => {
+                on_request(&shared, id.clone(), &m, &v["params"]);
+                shared.changed();
+            }
+            (None, Some(m)) => {
+                let done = m == "turn/completed";
+                on_note(&shared, &m, &v["params"]);
+                if done {
+                    shared.changed();
+                }
+            }
             _ => {}
         }
     }
@@ -544,6 +554,7 @@ fn read_loop(shared: Arc<Shared>, stdout: std::process::ChildStdout) {
         }
         l.asks.clear();
     }
+    shared.changed();
 }
 
 fn on_note(shared: &Shared, method: &str, p: &Value) {

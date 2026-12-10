@@ -5,7 +5,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct Event {
     /// start · user · app(이 앱에서 보낸 말) · peer(다른 세션의 메시지) · text · tool · tool_result · result · fleet · stderr · denied(권한이 없어 막힘)
     pub kind: &'static str,

@@ -38,6 +38,7 @@ use tokio::{
 mod ext;
 mod github;
 mod notes;
+mod acp_host;
 mod codex_host;
 mod helper;
 pub mod hook;
@@ -122,6 +123,12 @@ struct AppState {
     codex: fleet_core::codex::Codex,
     /// Codex 앱 세션: 앱이 띄우는 Codex 도우미를 정식 통로(codex app-server)로 돌린다 (codex_host.rs)
     codex_host: codex_host::CodexHost,
+    /// Antigravity 앱 세션: 앱이 띄우는 Antigravity 도우미를 정식 통로(agy acp)로 돌린다 (acp_host.rs)
+    acp_host: acp_host::AcpHost,
+    /// 도우미 기계 깨우기: 정식 통로가 끝남·허락을 알리거나 새 부탁이 오면 1초를 기다리지 않고 바로 한 걸음
+    helper_wake: Arc<tokio::sync::Notify>,
+    /// 부탁이 끝나면 알림: 답을 기다리는 부르기(/api/helper/request?wait)가 1초를 기다리지 않고 바로 돌려준다
+    ask_done: Arc<tokio::sync::Notify>,
     /// 세션 작업 공간 (새 세션을 저장소 복사본에서)
     workspaces: fleet_core::workspace::Workspaces,
     /// 세션 프리셋 (에이전트·모델·effort·권한, presets.json)
@@ -288,8 +295,17 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
     let workspaces = fleet_core::workspace::Workspaces::open(&cfg.data_dir);
     let hook_link = hook::HookLink::for_this_app(&cfg.data_dir, cfg.port);
     let codex_host = codex_host::CodexHost::new(&cfg.data_dir);
+    let acp_host = acp_host::AcpHost::new(&cfg.data_dir);
+    let helper_wake = Arc::new(tokio::sync::Notify::new());
     let live = Arc::new(Live::new());
     let host = Arc::new(Host::new(runner.claude_bin(), live.clone()));
+    {
+        let w = helper_wake.clone();
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || w.notify_one());
+        host.set_on_change(cb.clone());
+        codex_host.set_on_change(cb.clone());
+        acp_host.set_on_change(cb);
+    }
     // 앱 터미널: 터미널마다 따로 도는 터미널 지기가 든다 (앱을 다시 켜거나 새로 깔아도 이어 돈다).
     // 다시 켤 때 이어 열 세션은 기록 폴더의 terms.json, 살아 있는 지기 목록은 live-terms.json
     let terms = Arc::new(match std::env::current_exe() {
@@ -318,6 +334,9 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         terms,
         codex: Default::default(),
         codex_host,
+        acp_host,
+        helper_wake,
+        ask_done: Arc::new(tokio::sync::Notify::new()),
         workspaces,
         presets,
         helpers,
@@ -470,13 +489,20 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         });
-        // 1초마다 도우미 부탁을 한 걸음씩 (도우미 터미널에 보내고, 답을 모은다)
+        // 도우미 부탁을 한 걸음씩: 터미널·다른 Mac·뒤에서 도는 도우미가 있으면 1초마다(화면·기록을 봐야 함),
+        // 정식 통로 도우미만 있으면 그 통로가 끝남·허락을 알릴 때 바로(그 밖에는 5초마다 한 번 살핌), 새 부탁이 오면 바로
         let help_state = state.clone();
         tokio::spawn(async move {
             loop {
                 let st = help_state.clone();
-                let _ = tokio::task::spawn_blocking(move || helper::tick(&st)).await;
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let wake = st.helper_wake.clone();
+                let pace = tokio::task::spawn_blocking(move || helper::tick(&st)).await.unwrap_or(1000);
+                if pace > 0 {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(pace)) => {}
+                        _ = wake.notified() => {}
+                    }
+                }
             }
         });
         // 5초마다 하위 프리셋 계층 정리 (부탁한 세션이 끝난 하위·오래 쉰 하위를 닫는다)
@@ -1255,6 +1281,10 @@ async fn waiting(State(st): S) -> Json<Value> {
                 .filter(|a| a["kind"] != "auto")
                 .filter_map(|a| {
                     let sid = a["sessionId"].as_str()?.to_string();
+                    // 앱 세션의 허락·질문은 아래에서 고르기와 함께 (두 번 보이지 않게)
+                    if st.host.state(&sid).is_some_and(|h| h.alive && !h.asks.is_empty()) {
+                        return None;
+                    }
                     let status = a["status"].as_str().filter(|x| !x.is_empty()).or_else(|| a["state"].as_str()).unwrap_or("").to_string();
                     let pid = a["pid"].as_i64();
                     let term = term_for(&st.terms, &sid, Some(&a));
@@ -1314,10 +1344,18 @@ async fn waiting(State(st): S) -> Json<Value> {
                     }
                     Some(v)
                 }))
-                // Codex 앱 세션이 허락을 기다림: 화면 메뉴와 같은 모양으로 (버튼으로 답함)
-                .chain(st.codex_host.list().into_iter().filter(|h| !h.asks.is_empty()).map(|h| {
-                    json!({ "sid": h.sid, "title": codex_host_title(&st, &h.sid, &h), "group": "wait", "since": h.asks[0].at, "agent": "codex", "menu": st.codex_host.menu(&h.sid) })
-                }))
+                // 앱 세션(정식 통로)이 허락·질문을 기다림: 화면 메뉴와 같은 모양으로 (버튼으로 답함)
+                .chain(
+                    [(helper::Chan::Codex, st.codex_host.list()), (helper::Chan::Agy, st.acp_host.list()), (helper::Chan::Claude, st.host.list())]
+                        .into_iter()
+                        .flat_map(|(ch, l)| l.into_iter().map(move |h| (ch, h)))
+                        .filter(|(_, h)| !h.asks.is_empty())
+                        .map(|(ch, h)| {
+                            let title = if ch == helper::Chan::Claude { claude_host_title(&st, &h.sid, &h) } else { host_title(&st, &h.sid, &h, ch.name()) };
+                            let menu = host_menu(&st, ch, &h.sid, &h.asks[0]);
+                            json!({ "sid": h.sid, "title": title, "group": "wait", "since": h.asks[0].at, "agent": ch.agent(), "menu": menu, "helper": helpers.contains(&h.sid) })
+                        }),
+                )
                 .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy").filter_map(|t| {
                     let sid = t.sid.clone()?;
                     let group = screen_group(&st, &t, "idle");
@@ -2050,7 +2088,9 @@ async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
         blocking(move || {
             let title = session_title(&st, &b.owner);
             let title = if title.is_empty() { b.owner.chars().take(8).collect() } else { fleet_core::records::cut(&title, 40) };
-            st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message, b.fresh).map(|id| json!({ "id": id }))
+            let r = st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message, b.fresh).map(|id| json!({ "id": id }));
+            st.helper_wake.notify_one();
+            r
         })
         .await,
     )
@@ -2074,7 +2114,12 @@ async fn helper_request(State(st): S, axum::extract::Query(q): axum::extract::Qu
         match st.helpers.get(q.id).filter(|a| q.sid.as_deref().is_none_or(|s| s.is_empty() || a.owner == s)) {
             None => return err(StatusCode::NOT_FOUND, "그런 부탁이 없어요 (끝난 지 하루 지난 부탁은 지워져요)"),
             Some(a) if !a.active() || std::time::Instant::now() >= end => return Json(json!(a)).into_response(),
-            _ => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            _ => {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                    _ = st.ask_done.notified() => {}
+                }
+            }
         }
     }
 }
@@ -2411,6 +2456,17 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
         blocking(move || {
             let agent = live_agents(&st.live).into_iter().find(|s| s["sessionId"] == q.sid.as_str());
             let m = st.live.model_of(&q.sid).unwrap_or_default();
+            // Antigravity 앱 세션: 통로가 알려 준 상태 + 통로로 받은 대화
+            if let Some(h) = st.acp_host.state(&q.sid) {
+                let (status, group) = if !h.asks.is_empty() { ("waiting", "wait") } else if h.busy { ("busy", "work") } else { ("idle", "idle") };
+                return json!({
+                    "sid": q.sid, "live": true, "status": status, "group": group, "agent": "agy",
+                    "bg_id": null, "app": null, "kind": "app", "cwd": h.folder, "folder": h.folder,
+                    "title": host_title(&st, &q.sid, &h, "Antigravity"),
+                    "model": h.model, "model_name": h.model.as_deref().map(agy_model_name), "effort": null,
+                    "thread": st.acp_host.thread(&q.sid), "host": h, "events": st.acp_host.events(&q.sid, q.max.unwrap_or(40).clamp(1, 300)),
+                });
+            }
             // Codex 앱 세션: 통로가 알려 준 상태 + Codex 대화
             if let Some(h) = st.codex_host.state(&q.sid) {
                 let (status, group) = if !h.asks.is_empty() { ("waiting", "wait") } else if h.busy { ("busy", "work") } else { ("idle", "idle") };
@@ -2428,7 +2484,7 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
                 return json!({
                     "sid": q.sid, "live": true, "status": status, "group": group, "agent": "codex",
                     "bg_id": null, "app": null, "kind": "app", "cwd": h.folder, "folder": h.folder,
-                    "title": codex_host_title(&st, &q.sid, &h),
+                    "title": host_title(&st, &q.sid, &h, "Codex"),
                     "model": h.model.clone().map(Value::from).unwrap_or(info["model"].clone()), "model_name": model_name, "effort": info["reasoningEffort"],
                     "thread": thread, "host": h, "events": events,
                 });
@@ -2440,7 +2496,7 @@ async fn session_activity_inner(st: Arc<AppState>, q: ActivityQuery) -> Value {
                     "sid": q.sid, "live": true, "status": status,
                     "group": group, "bg_id": null, "app": null, "kind": "app",
                     "cwd": h.folder, "folder": h.folder,
-                    "title": Some(st.live.title_of(&q.sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into()),
+                    "title": claude_host_title(&st, &q.sid, &h),
                     "model": h.model.clone().map(Value::from).unwrap_or(m["model"].clone()),
                     "effort": m["effort"],
                     "host": h,
@@ -2508,25 +2564,24 @@ async fn sessions_list(State(st): S) -> Json<Value> {
         blocking(move || {
             let mut out = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            for h in st.codex_host.list() {
-                seen.insert(h.sid.clone());
-                out.push(json!({
-                    "sid": h.sid, "title": codex_host_title(&st, &h.sid, &h), "name": null, "cwd": h.folder,
-                    "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
-                    "kind": "app", "agent": "codex", "app": null, "last": null, "closable": true, "model": h.model, "effort": null,
-                }));
+            for (agent, name, list) in [("codex", "Codex", st.codex_host.list()), ("agy", "Antigravity", st.acp_host.list())] {
+                for h in list {
+                    seen.insert(h.sid.clone());
+                    out.push(json!({
+                        "sid": h.sid, "title": host_title(&st, &h.sid, &h, name), "name": null, "cwd": h.folder,
+                        "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
+                        "kind": "app", "agent": agent, "app": null, "last": null, "closable": true, "model": h.model, "effort": null,
+                    }));
+                }
             }
             for h in st.host.list() {
                 seen.insert(h.sid.clone());
-                let mut title = st.live.title_of(&h.sid);
-                if title.is_empty() {
-                    title = h.first.clone().unwrap_or_else(|| "새 앱 세션".into());
-                }
+                let title = claude_host_title(&st, &h.sid, &h);
                 let m = st.live.model_of(&h.sid).unwrap_or(Value::Null);
                 out.push(json!({
                     "sid": h.sid, "title": title, "name": null, "cwd": h.folder,
                     "live": true, "group": if !h.asks.is_empty() { "wait" } else if h.busy { "work" } else { "idle" },
-                    "kind": "app", "app": null, "last": null, "closable": true,
+                    "kind": "app", "agent": "claude", "app": null, "last": null, "closable": true,
                     "model": h.model.clone().map(Value::from).unwrap_or(m["model"].clone()), "effort": m["effort"],
                 }));
             }
@@ -2683,6 +2738,15 @@ async fn session_say(State(st): S, Json(b): Json<SayRequest>) -> Response {
         let text = fleet_core::records::cut(text, 8000);
         let claude = st.runner.claude_bin().to_string();
         let extra = fleet_core::talk::model_args(b.model.as_deref(), b.effort.as_deref())?;
+        // Antigravity 앱 세션: 쉬는 중이면 바로, 일하는 중이면 차례가 끝난 뒤
+        if st.acp_host.is_hosted(&b.sid) {
+            if !extra.is_empty() {
+                return Err("Antigravity 앱 세션은 여기서 모델을 바꿀 수 없어요".into());
+            }
+            st.acp_host.reopen(&b.sid, agy_env(&st, &b.sid))?;
+            let how = st.acp_host.say(&b.sid, &text)?;
+            return Ok(json!({ "via": "app", "how": how }));
+        }
         // Codex 앱 세션: 정식 통로로 보낸다
         if st.codex_host.is_hosted(&b.sid) {
             if !extra.is_empty() {
@@ -2761,6 +2825,9 @@ async fn host_interrupt(State(st): S, Json(b): Json<SidQuery>) -> Response {
             if st.codex_host.is_hosted(&b.sid) {
                 return st.codex_host.interrupt(&b.sid).map(|_| json!({ "ok": true }));
             }
+            if st.acp_host.is_hosted(&b.sid) {
+                return st.acp_host.interrupt(&b.sid).map(|_| json!({ "ok": true }));
+            }
             st.host.interrupt(&b.sid).map(|_| json!({ "ok": true }))
         })
         .await,
@@ -2773,6 +2840,10 @@ async fn host_stop(State(st): S, Json(b): Json<SidQuery>) -> Response {
         blocking(move || {
             if st.codex_host.is_hosted(&b.sid) {
                 st.codex_host.stop(&b.sid);
+                return Ok(json!({ "ok": true }));
+            }
+            if st.acp_host.is_hosted(&b.sid) {
+                st.acp_host.stop(&b.sid);
                 return Ok(json!({ "ok": true }));
             }
             st.host.stop(&b.sid).map(|_| json!({ "ok": true }))
@@ -2795,17 +2866,87 @@ struct HostTermBody {
 async fn host_terminal(State(st): S, Json(b): Json<HostTermBody>) -> Response {
     reply(
         blocking(move || -> Result<Value, String> {
-            let o = st.codex_host.opened(&b.sid).ok_or("Codex 앱 세션이 아니에요")?;
-            if st.codex_host.running(&b.sid) {
-                return Err("도우미가 일하는 중이에요. 끝난 뒤에 터미널로 열어요 (지금 보려면 [멈추기] 뒤에)".into());
+            let ch = helper::chan_of(&st, &b.sid).ok_or("앱 세션이 아니에요")?;
+            if ch.running(&st, &b.sid) {
+                return Err("일하는 중이에요. 끝난 뒤에 터미널로 열어요 (지금 보려면 [멈추기] 뒤에)".into());
             }
+            let r = match ch {
+                helper::Chan::Codex => codex_host_terminal(&st, &b)?,
+                helper::Chan::Claude => claude_host_terminal(&st, &b)?,
+                helper::Chan::Agy => agy_host_terminal(&st, &b)?,
+            };
+            if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(b.sid.as_str())) {
+                st.helpers.set_terminal(&l.id, Some(&b.sid));
+            }
+            Ok(r)
+        })
+        .await,
+    )
+}
+
+/// Claude Code 앱 세션 → 같은 세션 번호를 앱 터미널(`claude --resume`, 같은 모델·권한)로
+fn claude_host_terminal(st: &AppState, b: &HostTermBody) -> Result<Value, String> {
+    let link = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(b.sid.as_str()));
+    let p = link.and_then(|l| helper::spec_of(&st.presets.list(), &l)).unwrap_or_default();
+    st.host.stop(&b.sid)?;
+    if !st.host.wait_exit(&b.sid, 12) {
+        return Err("앱 세션이 끝나지 않아 터미널로 열지 못했어요".into());
+    }
+    open_term(
+        st,
+        &TermStartBody {
+            resume: Some(b.sid.clone()),
+            model: p.model.clone(),
+            effort: p.effort.clone(),
+            mode: p.mode.clone(),
+            tools: p.tools.clone(),
+            deny: p.deny.clone(),
+            cols: b.cols,
+            rows: b.rows,
+            ..Default::default()
+        },
+    )
+}
+
+/// Antigravity 앱 세션 → 같은 세션 번호의 앱 터미널(`agy --conversation <대화>`, 같은 모델·권한 모드)로
+fn agy_host_terminal(st: &AppState, b: &HostTermBody) -> Result<Value, String> {
+    let o = st.acp_host.opened(&b.sid).ok_or("Antigravity 앱 세션이 아니에요")?;
+    let agy = which("agy").ok_or("Antigravity(agy) 가 없어요")?;
+    let mut extra = Vec::new();
+    if let Some(m) = o.model.as_deref().filter(|m| !m.is_empty()) {
+        extra.extend(["--model".to_string(), m.to_string()]);
+    }
+    extra.extend(fleet_core::preset::perm_args("agy", o.mode.as_deref(), &[], &[], None, None)?);
+    st.acp_host.stop(&b.sid);
+    let mut args = vec!["--conversation".to_string(), o.conv.clone()];
+    args.extend(extra.iter().cloned());
+    let (program, args) = agy_launch(st, &b.sid, &agy, &args);
+    let id = st.terms.start(TermStart {
+        folder: &o.folder,
+        program: &program,
+        args: &args,
+        title: "Antigravity",
+        sid: Some(&b.sid),
+        cols: b.cols.unwrap_or(100),
+        rows: b.rows.unwrap_or(30),
+        keep: Some(TermKeep { sid: b.sid.clone(), folder: o.folder.clone(), extra, agent: "agy".into(), thread: Some(o.conv.clone()) }),
+        agent: "agy",
+    })?;
+    Ok(json!({ "id": id, "sid": b.sid }))
+}
+
+/// Codex 앱 세션 → 같은 세션 번호의 앱 터미널(`codex resume <대화>`, 같은 모델·권한·도구)로
+fn codex_host_terminal(st: &AppState, b: &HostTermBody) -> Result<Value, String> {
+    {
+        {
+            let o = st.codex_host.opened(&b.sid).ok_or("Codex 앱 세션이 아니에요")?;
             let codex = which("codex").ok_or("Codex 가 없어요")?;
             let mut extra = codex_args(o.model.as_deref(), o.effort.as_deref())?;
             extra.extend(fleet_core::preset::perm_args("codex", None, &[], &[], o.sandbox.as_deref(), o.approval.as_deref())?);
             st.codex_host.stop(&b.sid);
             let mut args = vec!["resume".to_string(), o.thread.clone()];
             args.extend(extra.iter().cloned());
-            args.extend(codex_mcp_args(&st, &b.sid));
+            args.extend(codex_mcp_args(st, &b.sid));
             let id = st.terms.start(TermStart {
                 folder: &o.folder,
                 program: &codex,
@@ -2817,13 +2958,9 @@ async fn host_terminal(State(st): S, Json(b): Json<HostTermBody>) -> Response {
                 keep: Some(TermKeep { sid: b.sid.clone(), folder: o.folder.clone(), extra, agent: "codex".into(), thread: Some(o.thread.clone()) }),
                 agent: "codex",
             })?;
-            if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(b.sid.as_str())) {
-                st.helpers.set_terminal(&l.id, Some(&b.sid));
-            }
             Ok(json!({ "id": id, "sid": b.sid }))
-        })
-        .await,
-    )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -2845,6 +2982,16 @@ struct HostAnswerBody {
 async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
     reply(
         blocking(move || -> Result<Value, String> {
+            if st.acp_host.is_hosted(&b.sid) {
+                let d = match b.reply.as_str() {
+                    "allow" => acp_host::Decision::Accept,
+                    "allow_edits" => acp_host::Decision::AcceptAlways,
+                    "deny" => acp_host::Decision::Decline,
+                    _ => return Err("Antigravity 앱 세션은 허락·거절로만 답해요".into()),
+                };
+                st.acp_host.answer(&b.sid, &b.id, d)?;
+                return Ok(json!({ "ok": true }));
+            }
             if st.codex_host.is_hosted(&b.sid) {
                 let d = match b.reply.as_str() {
                     "allow" => codex_host::Decision::Accept,
@@ -2869,12 +3016,71 @@ async fn host_answer(State(st): S, Json(b): Json<HostAnswerBody>) -> Response {
     )
 }
 
-/// Codex 앱 세션의 이름: 도우미면 "Codex · 역할", 아니면 처음 보낸 말
-fn codex_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) -> String {
-    if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
-        return format!("Codex · {}", l.role);
+/// 앱 세션(정식 통로)의 이름: 사람이 붙인 이름 → 도우미면 "<에이전트> · 역할" → "<에이전트> · 처음 보낸 말"
+fn host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState, name: &str) -> String {
+    if let Some(t) = st.db.my_title(sid).filter(|t| !t.trim().is_empty()) {
+        return t;
     }
-    h.first.clone().map(|f| format!("Codex · {f}")).unwrap_or_else(|| "Codex 앱 세션".into())
+    if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
+        return format!("{name} · {}", l.role);
+    }
+    h.first.clone().map(|f| format!("{name} · {f}")).unwrap_or_else(|| format!("{name} 앱 세션"))
+}
+
+/// Claude Code 앱 세션의 이름: 사람이 붙인 이름 → 도우미면 "Claude Code · 역할" → Claude Code 가 붙인 제목 → 처음 보낸 말
+fn claude_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) -> String {
+    if let Some(t) = st.db.my_title(sid).filter(|t| !t.trim().is_empty()) {
+        return t;
+    }
+    if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
+        return format!("Claude Code · {}", l.role);
+    }
+    Some(st.live.title_of(sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into())
+}
+
+/// 앱 세션의 허락·질문 → 나를 기다리는 일의 고르기 (화면 메뉴와 같은 모양 {kind, sig, question, options}, 늘 허락 보기 이름은 always).
+/// 보기 질문은 하나짜리만 (여럿이면 그 세션에서 답한다)
+fn host_menu(st: &AppState, ch: helper::Chan, sid: &str, a: &fleet_core::host::Ask) -> Option<Value> {
+    let opt = |n: usize, label: &str| json!({ "n": n, "label": label, "desc": "", "kind": "pick" });
+    if a.question {
+        let qs = a.input["questions"].as_array()?;
+        if qs.len() != 1 {
+            return None;
+        }
+        let q = &qs[0];
+        let options: Vec<Value> = q["options"].as_array()?.iter().enumerate().filter_map(|(i, o)| Some(opt(i + 1, o["label"].as_str()?))).collect();
+        return Some(json!({ "kind": "question", "sig": a.id, "question": q["question"], "head": q["header"], "detail": [], "code": [], "tabs": [], "selected": 0, "options": options, "always": null }));
+    }
+    let always = match ch {
+        helper::Chan::Codex => Some("이 세션 동안 허락"),
+        helper::Chan::Claude => a.session_edits.then_some("이 세션 동안 파일 고치기 허락"),
+        helper::Chan::Agy => st.acp_host.can_always(sid).then_some("늘 허락"),
+    };
+    let what = a.description.clone().or_else(|| a.input["command"].as_str().map(String::from)).or_else(|| a.input["file_path"].as_str().map(String::from)).unwrap_or_default();
+    let question = match a.tool.as_str() {
+        "Bash" => format!("이 명령을 실행해도 될까요?\n{what}"),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => format!("파일을 바꿔도 될까요?\n{what}"),
+        t => format!("{t} 을(를) 써도 될까요?\n{what}"),
+    };
+    let mut labels = vec!["허락"];
+    labels.extend(always);
+    labels.push("거절");
+    let options: Vec<Value> = labels.iter().enumerate().map(|(i, l)| opt(i + 1, l)).collect();
+    Some(json!({ "kind": "permission", "sig": a.id, "question": question, "head": a.tool, "detail": [], "code": [], "tabs": [], "selected": 0, "options": options, "always": always }))
+}
+
+/// Antigravity 앱 세션(agy acp)에 줄 환경: 이 세션 번호·앱 포트·기록 폴더 (agy 가 작업 기록 도구 MCP 서버에 넘김)
+pub(crate) fn agy_env(st: &AppState, sid: &str) -> Vec<(String, String)> {
+    if let Some(agy) = which("agy") {
+        ensure_agy_mcp(&agy);
+    }
+    vec![
+        ("HUDSON_FLEET_MCP_SID".into(), sid.to_string()),
+        ("HUDSON_FLEET_MCP_AGENT".into(), "agy".into()),
+        ("HUDSON_FLEET_APP_PORT".into(), st.port.to_string()),
+        ("HUDSON_FLEET_APP_DATA".into(), st.data_dir.to_string_lossy().into_owned()),
+        ("HUDSON_FLEET_JOBS_DIR".into(), st.jobs_dir.to_string_lossy().into_owned()),
+    ]
 }
 
 /// 앱 안 터미널들 [{id, title, folder, cmd, pid, alive, code, started_at, sid, cols, rows}]
@@ -3407,15 +3613,38 @@ async fn session_answer(State(st): S, Json(b): Json<AnswerBody>) -> Response {
 /// 숫자 키나 y 로 바로 고르지 않는다: 메뉴마다 뜻이 달라 엉뚱한 보기를 고를 수 있다 (폴더 믿기는 기본이 "No, exit")
 fn answer_menu(st: &AppState, b: &AnswerBody) -> Result<Value, String> {
     use fleet_core::menu;
-    // Codex 앱 세션의 허락: 1 허락 · 2 이 세션 동안 허락 · 3 거절 (sig 는 그 허락의 번호)
-    if st.codex_host.is_hosted(&b.sid) {
-        let d = match b.pick {
-            1 => codex_host::Decision::Accept,
-            2 => codex_host::Decision::AcceptForSession,
-            3 => codex_host::Decision::Decline,
-            _ => return Err("없는 보기예요".into()),
-        };
-        st.codex_host.answer(&b.sid, &b.sig, d)?;
+    // 정식 통로(앱 세션)의 허락·질문: 나를 기다리는 일에 보인 고르기의 그 보기로 답한다 (sig 는 그 허락의 번호)
+    if let Some(ch) = helper::chan_of(st, &b.sid).or_else(|| st.host.is_hosted(&b.sid).then_some(helper::Chan::Claude)) {
+        let h = ch.state(st, &b.sid).ok_or("앱 세션이 아니에요")?;
+        let ask = h.asks.iter().find(|a| a.id == b.sig).ok_or("이미 답했거나 거둔 질문이에요")?;
+        let menu = host_menu(st, ch, &b.sid, ask).ok_or("여기서 답할 수 없는 질문이에요. 그 세션에서 답해 주세요")?;
+        let label = menu["options"].as_array().and_then(|o| o.get(b.pick.saturating_sub(1) as usize)).and_then(|o| o["label"].as_str()).ok_or("없는 보기예요")?.to_string();
+        let always = menu["always"].as_str().unwrap_or("");
+        match ch {
+            helper::Chan::Codex => {
+                let d = if label == "허락" { codex_host::Decision::Accept } else if label == always { codex_host::Decision::AcceptForSession } else { codex_host::Decision::Decline };
+                st.codex_host.answer(&b.sid, &b.sig, d)?;
+            }
+            helper::Chan::Agy => {
+                let d = if label == "허락" { acp_host::Decision::Accept } else if label == always { acp_host::Decision::AcceptAlways } else { acp_host::Decision::Decline };
+                st.acp_host.answer(&b.sid, &b.sig, d)?;
+            }
+            helper::Chan::Claude => {
+                let r = if ask.question {
+                    let q = ask.input["questions"][0]["question"].as_str().unwrap_or("").to_string();
+                    let mut m = serde_json::Map::new();
+                    m.insert(q, json!(label));
+                    HostReply::Answers(Value::Object(m))
+                } else if label == "허락" {
+                    HostReply::Allow
+                } else if label == always {
+                    HostReply::AllowEdits
+                } else {
+                    HostReply::Deny("")
+                };
+                st.host.answer(&b.sid, &b.sig, r)?;
+            }
+        }
         return Ok(json!({ "ok": true }));
     }
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4730,12 +4959,12 @@ async fn set_title(State(st): S, Json(b): Json<TitleRequest>) -> Response {
 
 /// 세션 끝내기: 백그라운드는 claude stop, 나머지는 SIGTERM
 async fn stop_session(State(st): S, Json(b): Json<SidQuery>) -> Response {
-    if st.codex_host.is_hosted(&b.sid) {
+    if let Some(ch) = helper::chan_of(&st, &b.sid).filter(|c| *c != helper::Chan::Claude) {
         let (st2, sid) = (st.clone(), b.sid.clone());
         return reply(
             blocking(move || {
-                st2.codex_host.stop(&sid);
-                Ok(json!({ "text": "Codex 앱 세션을 닫았어요 (대화는 Codex 기록에 남아요)" }))
+                ch.stop(&st2, &sid);
+                Ok(json!({ "text": format!("{} 앱 세션을 닫았어요 (대화는 {} 기록에 남아요)", ch.name(), ch.name()) }))
             })
             .await,
         );

@@ -3391,9 +3391,9 @@ ${parts.join('\n')}
         SOLO ? null : h('button', { class: 'btn quiet sm iconbtn', type: 'button', title: '새 창으로 열기', 'aria-label': '새 창으로 열기', onclick: () => openWindow(sst.sid) }, winIcon()),
         h('span', { class: 'sub' }, `${where}${d.folder || d.cwd ? `, ${tilde(d.folder || d.cwd, st.graph?.home)}` : ''}`),
         app && (d.group === 'work' || d.group === 'wait') ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'host-interrupt', onclick: () => hostAct('interrupt', '멈췄어요') }, '멈추기') : null,
-        // Codex 앱 세션(정식 통로): 같은 대화를 Codex 화면 그대로 앱 터미널에서 (닫으면 다시 정식 통로로)
-        app && codex && !HF.device ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'codex-term', title: '같은 대화를 Codex 화면 그대로 앱 터미널에서 열어요. 터미널을 닫으면 도우미는 다시 앱 통로로 같은 대화를 이어 가요', onclick: async () => {
-          try { await HF.api('/api/host/terminal', { sid: sst.sid }); HF.toast('Codex 터미널로 열었어요'); HF.changed('sess-head', null); HF.changed('sess-list', null); sst.refresh?.() } catch (e) { HF.toast(e.message) }
+        // 앱 세션(정식 통로): 같은 대화를 그 에이전트 화면 그대로 앱 터미널에서 (도우미는 터미널을 닫으면 다시 정식 통로로)
+        app && !HF.device ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'host-term', title: '같은 대화를 화면 그대로 앱 터미널에서 열어요. 도우미면 터미널을 닫았을 때 다시 앱 통로로 같은 대화를 이어 가요', onclick: async () => {
+          try { await HF.api('/api/host/terminal', { sid: sst.sid }); HF.toast('터미널로 열었어요'); HF.changed('sess-head', null); HF.changed('sess-list', null); sst.refresh?.() } catch (e) { HF.toast(e.message) }
         } }, '터미널로 열기') : null,
         app && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'host-stop', onclick: async () => {
           if (!(await HF.ask({ title: '이 앱 세션을 닫을까요?', body: '하던 일이 있으면 멈추고 세션을 끝내요. 대화는 남아서, 다시 보내면 같은 번호로 이어서 열어요.', ok: '세션 닫기', danger: true }))) return

@@ -1515,9 +1515,9 @@ struct SessionHeadBar: View {
         HStack(spacing: labels ? 2 : 0) {
             if head.acts.contains("move-in") { act("square.and.arrow.down", "앱으로 옮기기", "밖의 터미널에서 도는 이 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열어요 — 그다음부터는 앱 세션과 똑같이 써요", labels) { head.act("move-in") } }
             if head.acts.contains("resume") { act("terminal", "터미널로 이어 열기", "Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요", labels) { head.act("resume") } }
-            // Codex 앱 세션(정식 통로): 멈추기 · 같은 대화를 Codex 화면 그대로 앱 터미널에서
+            // 앱 세션(정식 통로): 멈추기 · 같은 대화를 그 에이전트 화면 그대로 앱 터미널에서
             if head.acts.contains("host-interrupt") { act("stop.circle", "멈추기", "이 세션이 하던 일을 멈춰요", labels) { head.act("host-interrupt") } }
-            if head.acts.contains("codex-term") { act("terminal", "터미널로 열기", "같은 대화를 Codex 화면 그대로 앱 터미널에서 열어요 — 터미널을 닫으면 도우미는 다시 앱 통로로 같은 대화를 이어 가요", labels) { head.act("codex-term") } }
+            if head.acts.contains("host-term") { act("terminal", "터미널로 열기", "같은 대화를 화면 그대로 앱 터미널에서 열어요 — 도우미면 터미널을 닫았을 때 다시 앱 통로로 같은 대화를 이어 가요", labels) { head.act("host-term") } }
             if head.acts.contains("rename") { act("pencil", "이름 바꾸기", "이 세션의 이름 바꾸기", labels) { head.act("rename") } }
             if head.acts.contains("diff") { act("plus.forwardslash.minus", "바뀐 내용", "이 세션이 바꾼 내용을 줄 단위로 보고, 줄에 메모를 달아 세션에 보내요", labels) { head.act("diff") } }
             if head.files > 0 {

@@ -41,6 +41,12 @@ pub struct HostState {
     pub first: Option<String>,
     /// 세션이 앱에 묻고 답을 기다리는 것들 (오래된 것 먼저)
     pub asks: Vec<Ask>,
+    /// 지금까지 온 결과(result)의 수 — 보낸 말이 몇 번째 결과 뒤에 보냈는지로 그 말의 결과를 찾는다
+    #[serde(skip)]
+    pub results: u64,
+    /// 최근 결과들 (번호, 결과 글, 오류인지, subtype). 30개까지
+    #[serde(skip)]
+    pub recent: Vec<(u64, String, bool, String)>,
 }
 
 /// 세션이 앱에 묻는 것: 도구를 써도 되는지, 또는 보기 중에 고르라는 질문(AskUserQuestion)
@@ -98,6 +104,8 @@ struct Hosted {
 pub struct Host {
     claude: String,
     live: Arc<Live>,
+    /// 상태가 바뀌면(결과·질문·끝남) 부르는 것: 도우미 기계가 1초를 기다리지 않고 바로 한 걸음 가게
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     map: Mutex<HashMap<String, Arc<Hosted>>>,
     /// 가장 최근에 받은 명령 목록 (끝난 세션 입력창의 자동완성에 쓴다)
     last_cmds: Arc<Mutex<Commands>>,
@@ -136,7 +144,35 @@ pub fn new_sid() -> String {
 
 impl Host {
     pub fn new(claude: &str, live: Arc<Live>) -> Self {
-        Self { claude: claude.to_string(), live, map: Mutex::default(), last_cmds: Arc::default(), probed: Mutex::default() }
+        Self { claude: claude.to_string(), live, on_change: Mutex::default(), map: Mutex::default(), last_cmds: Arc::default(), probed: Mutex::default() }
+    }
+
+    /// 상태가 바뀔 때 부를 것을 정한다
+    pub fn set_on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn changed_cb(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.on_change.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 보낸 말(send 가 돌려준 번호) 뒤에 온 첫 결과 → (결과 글, 오류인지, subtype)
+    pub fn result_after(&self, sid: &str, n: u64) -> Option<(String, bool, String)> {
+        let h = self.get(sid)?;
+        let st = h.st.lock().unwrap_or_else(|e| e.into_inner());
+        st.recent.iter().find(|r| r.0 > n).map(|r| (r.1.clone(), r.2, r.3.clone()))
+    }
+
+    /// 프로세스가 끝날 때까지 기다린다 (길어야 secs 초) → 끝났으면 true
+    pub fn wait_exit(&self, sid: &str, secs: u64) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if !self.is_hosted(sid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        !self.is_hosted(sid)
     }
 
     fn get(&self, sid: &str) -> Option<Arc<Hosted>> {
@@ -197,8 +233,8 @@ impl Host {
             });
         }
         {
-            let (h2, live, last) = (h.clone(), self.live.clone(), self.last_cmds.clone());
-            std::thread::spawn(move || read_loop(h2, stdout, live, last));
+            let (h2, live, last, cb) = (h.clone(), self.live.clone(), self.last_cmds.clone(), self.changed_cb());
+            std::thread::spawn(move || read_loop(h2, stdout, live, last, cb));
         }
         write_line(&h, &json!({ "type": "control_request", "request_id": "hf-init", "request": { "subtype": "initialize" } }))?;
         let t0 = Instant::now();
@@ -221,8 +257,9 @@ impl Host {
         Ok(sid)
     }
 
-    /// 사람의 말이나 `/` 명령을 보낸다. 일하는 중이면 Claude Code 가 받아 두었다가 차례로 처리한다
-    pub fn send(&self, sid: &str, text: &str) -> Result<(), String> {
+    /// 사람의 말이나 `/` 명령을 보낸다. 일하는 중이면 Claude Code 가 받아 두었다가 차례로 처리한다.
+    /// → 보낼 때까지 온 결과 수 (이 말의 결과는 그보다 큰 번호로 온다: result_after)
+    pub fn send(&self, sid: &str, text: &str) -> Result<u64, String> {
         let h = self.get(sid).ok_or("앱 세션이 아니에요")?;
         if !h.st.lock().unwrap_or_else(|e| e.into_inner()).alive {
             return Err("세션이 끝났어요. 다시 보내면 같은 번호로 이어서 열어요".into());
@@ -235,7 +272,7 @@ impl Host {
             st.first = Some(cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), 60));
         }
         st.error = None;
-        Ok(())
+        Ok(st.results)
     }
 
     /// 하던 일을 멈춘다 (Esc 와 같다)
@@ -392,10 +429,15 @@ fn write_line(h: &Hosted, v: &Value) -> Result<(), String> {
 }
 
 /// 출력 통로를 읽어 상태를 고친다. 끝나면 오류 출력을 남기고 앱 세션 표시를 지운다
-fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, last: Arc<Mutex<Commands>>) {
+fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, last: Arc<Mutex<Commands>>, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
     for line in BufReader::new(out).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         apply(&h, &v, &last, &live);
+        if let Some(f) = &cb
+            && matches!(v["type"].as_str(), Some("result" | "control_request" | "control_cancel_request"))
+        {
+            f();
+        }
     }
     let code = h.child.lock().unwrap_or_else(|e| e.into_inner()).wait().ok().and_then(|s| s.code());
     for _ in 0..20 {
@@ -416,6 +458,10 @@ fn read_loop(h: Arc<Hosted>, out: std::process::ChildStdout, live: Arc<Live>, la
         st.error = Some(why);
     }
     live.set_hosted(&st.sid, false);
+    drop(st);
+    if let Some(f) = &cb {
+        f();
+    }
 }
 
 fn apply(h: &Hosted, v: &Value, last: &Mutex<Commands>, live: &Live) {
@@ -479,13 +525,20 @@ fn apply(h: &Hosted, v: &Value, last: &Mutex<Commands>, live: &Live) {
             st.asks.retain(|a| v["request_id"] != a.id.as_str());
             live.set_asking(&st.sid, !st.asks.is_empty());
         }
-        ("result", _) => {
+        ("result", sub) => {
             let mut st = h.st.lock().unwrap_or_else(|e| e.into_inner());
             st.busy = false;
             st.asks.clear();
             live.set_asking(&st.sid, false);
+            let err = v["is_error"].as_bool() == Some(true) || (sub != "success" && !sub.is_empty());
             if v["is_error"].as_bool() == Some(true) {
                 st.error = Some(cut(v["result"].as_str().unwrap_or("오류로 끝났어요"), 400));
+            }
+            st.results += 1;
+            let n = st.results;
+            st.recent.push((n, v["result"].as_str().unwrap_or("").to_string(), err, sub.to_string()));
+            if st.recent.len() > 30 {
+                st.recent.remove(0);
             }
         }
         _ => {}

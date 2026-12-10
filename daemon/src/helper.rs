@@ -94,9 +94,9 @@ pub struct Link {
     /// 빌려준 쪽: 다른 Mac 이 보낸 부탁으로 생긴 연결이면 그 Mac 이름 (owner 는 그 Mac 의 세션 id)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    /// Codex 도우미의 대화 id (정식 통로로 열었던 대화 — 다시 열거나 터미널로 열 때 이어 쓴다)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codex_thread: Option<String>,
+    /// 정식 통로로 열었던 도우미 대화 id (Codex 대화 · Claude Code 세션 · Antigravity 대화 — 다시 열거나 터미널로 열 때 이어 쓴다)
+    #[serde(default, alias = "codex_thread", skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     /// [터미널로 열기]: 이 도우미를 지금은 앱 터미널(키 입력 방식)로 다룬다 (터미널을 닫으면 정식 통로로 돌아감)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
@@ -134,9 +134,12 @@ pub struct Ask {
     pub fresh: bool,
     /// 다른 Mac 의 도우미면 그 Mac 에서의 부탁 번호
     pub remote: Option<u64>,
-    /// Codex 앱 세션(정식 통로)으로 보낸 차례 id
+    /// 정식 통로로 보낸 차례 id
     #[serde(default)]
     pub turn: Option<String>,
+    /// 도우미 대화가 끊겨(앱을 다시 켬 등) 한 번 다시 보냈나
+    #[serde(default)]
+    pub retried: bool,
     /// 보내지 못하고 기다리는 까닭, 입력창에 남은 글을 지운 일 등 (화면·Claude 에게 보임)
     pub note: Option<String>,
     /// 입력창에 남아 있어 지운 글 (지운 뒤 보냈으면 부탁 카드에 남긴다)
@@ -288,7 +291,7 @@ impl Helpers {
             }
             None => {
                 let id = new_id(&all);
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: None, codex_thread: None, terminal: false });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role: role.to_string(), sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: None, thread: None, terminal: false });
                 id
             }
         };
@@ -323,7 +326,7 @@ impl Helpers {
             }
             None => {
                 let id = new_id(&all);
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: Some(peer.to_string()), peer_label: label, from: None, codex_thread: None, terminal: false });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: Some(peer.to_string()), peer_label: label, from: None, thread: None, terminal: false });
                 id
             }
         };
@@ -354,7 +357,7 @@ impl Helpers {
             }
             None => {
                 let id = new_id(&all);
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: Some(from.to_string()), codex_thread: None, terminal: false });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid, preset, spec, launched: false, auto: false, level: 0, wait_min, peer: None, peer_label: None, from: Some(from.to_string()), thread: None, terminal: false });
                 id
             }
         };
@@ -412,7 +415,7 @@ impl Helpers {
             }
             None => {
                 let id = new_id(&all);
-                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level, wait_min: None, peer: None, peer_label: None, from: None, codex_thread: None, terminal: false });
+                all.push(Link { id: id.clone(), owner: owner.to_string(), role, sid: None, preset: None, spec: Some(spec), launched: false, auto: true, level, wait_min: None, peer: None, peer_label: None, from: None, thread: None, terminal: false });
                 id
             }
         };
@@ -466,11 +469,11 @@ impl Helpers {
         }
     }
 
-    /// Codex 도우미의 대화 id 를 연결에 적는다
+    /// 도우미 대화 id 를 연결에 적는다
     fn set_thread(&self, id: &str, thread: Option<String>) {
         let mut all = self.links();
-        if let Some(l) = all.iter_mut().find(|l| l.id == id).filter(|l| thread.is_some() && l.codex_thread != thread) {
-            l.codex_thread = thread;
+        if let Some(l) = all.iter_mut().find(|l| l.id == id).filter(|l| thread.is_some() && l.thread != thread) {
+            l.thread = thread;
             let _ = self.write(&all);
         }
     }
@@ -542,6 +545,7 @@ impl Helpers {
             fresh,
             remote: None,
             turn: None,
+            retried: false,
             note: None,
             cleared: None,
             screen_sig: 0,
@@ -579,6 +583,7 @@ impl Helpers {
             fresh: false,
             remote: None,
             turn: None,
+            retried: false,
             note: None,
             cleared: None,
             screen_sig: 0,
@@ -649,12 +654,13 @@ impl Helpers {
         if let Some(run) = a.run {
             st.runner.stop(run);
         }
-        // Codex 앱 세션이면 그 차례를 멈춘다
+        // 정식 통로 도우미면 그 차례를 멈춘다
         if a.sent.is_some()
             && a.turn.is_some()
-            && let Some(h) = a.helper.as_deref().filter(|s| st.codex_host.is_hosted(s))
+            && let Some(h) = a.helper.as_deref()
+            && let Some(ch) = chan_of(st, h)
         {
-            let _ = st.codex_host.interrupt(h);
+            ch.interrupt(st, h);
         }
         // 보낸 부탁이면 도우미의 일을 멈춘다 (Esc)
         if a.sent.is_some()
@@ -686,29 +692,213 @@ fn waits_on(asks: &[Ask], from: &str, who: &str) -> bool {
 }
 
 /// 1초마다: 도는 부탁을 한 걸음씩
-pub fn tick(st: &AppState) {
+/// 부탁마다 한 걸음 → 다음 걸음까지 기다릴 ms. 정식 통로 도우미는 통로가 알려 줄 때 깨므로(helper_wake) 5초에 한 번만 살피고,
+/// 화면·기록을 봐야 하는 도우미(터미널·다른 Mac·뒤에서)가 있으면 1초, 막 대화를 연 부탁이 있으면 바로 (50ms)
+pub fn tick(st: &AppState) -> u64 {
     let active: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
-    if active.is_empty() {
-        return;
-    }
+    let mut pace = 5000;
     for a in active {
         let a = step(st, a);
+        let chan = a.helper.as_deref().and_then(|s| chan_of(st, s)).is_some();
+        if !a.active() {
+            st.helpers.put(a);
+            st.ask_done.notify_waiters();
+            continue;
+        }
+        {
+            pace = pace.min(match a.status {
+                "starting" if chan => 50,
+                "sent" | "working" | "waiting" if chan && a.turn.is_some() => 5000,
+                "queued" if chan => 5000,
+                _ => 1000,
+            });
+        }
         st.helpers.put(a);
+    }
+    pace
+}
+
+/// 정식 통로: 앱이 띄우는 도우미를 화면·키 입력 없이 그 에이전트의 프로그램용 통로로 돌린다
+/// (Codex `codex app-server` · Claude Code `claude -p` stream-json · Antigravity `agy acp`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Chan {
+    Codex,
+    Claude,
+    Agy,
+}
+
+impl Chan {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Chan::Codex => "Codex",
+            Chan::Claude => "Claude Code",
+            Chan::Agy => "Antigravity",
+        }
+    }
+
+    pub(crate) fn agent(self) -> &'static str {
+        match self {
+            Chan::Codex => "codex",
+            Chan::Claude => "claude",
+            Chan::Agy => "agy",
+        }
+    }
+
+    /// 이 세션을 이 통로가 들고 있나
+    pub(crate) fn hosted(self, st: &AppState, sid: &str) -> bool {
+        match self {
+            Chan::Codex => st.codex_host.is_hosted(sid),
+            Chan::Claude => st.host.is_hosted(sid),
+            Chan::Agy => st.acp_host.is_hosted(sid),
+        }
+    }
+
+    /// 대화 id (Claude Code 는 세션 번호 그대로)
+    pub(crate) fn thread(self, st: &AppState, sid: &str) -> Option<String> {
+        match self {
+            Chan::Codex => st.codex_host.thread(sid),
+            Chan::Claude => st.host.is_hosted(sid).then(|| sid.to_string()),
+            Chan::Agy => st.acp_host.thread(sid),
+        }
+    }
+
+    pub(crate) fn state(self, st: &AppState, sid: &str) -> Option<fleet_core::host::HostState> {
+        match self {
+            Chan::Codex => st.codex_host.state(sid),
+            Chan::Claude => st.host.state(sid).filter(|h| h.alive),
+            Chan::Agy => st.acp_host.state(sid),
+        }
+    }
+
+    pub(crate) fn running(self, st: &AppState, sid: &str) -> bool {
+        match self {
+            Chan::Codex => st.codex_host.running(sid),
+            Chan::Claude => st.host.state(sid).is_some_and(|h| h.alive && h.busy),
+            Chan::Agy => st.acp_host.running(sid),
+        }
+    }
+
+    pub(crate) fn interrupt(self, st: &AppState, sid: &str) {
+        let _ = match self {
+            Chan::Codex => st.codex_host.interrupt(sid),
+            Chan::Claude => st.host.interrupt(sid),
+            Chan::Agy => st.acp_host.interrupt(sid),
+        };
+    }
+
+    pub(crate) fn stop(self, st: &AppState, sid: &str) {
+        match self {
+            Chan::Codex => st.codex_host.stop(sid),
+            Chan::Claude => {
+                let _ = st.host.stop(sid);
+            }
+            Chan::Agy => st.acp_host.stop(sid),
+        }
+    }
+
+    /// 대화를 연다 (resume 이면 그 대화를 이어서) → 세션 번호 (Claude Code 는 새로 열면 번호를 Claude 쪽에서 정한다)
+    fn open(self, st: &AppState, sid: &str, folder: &str, p: &fleet_core::preset::Preset, resume: Option<&str>) -> Result<String, String> {
+        match self {
+            Chan::Codex => st.codex_host.start(codex_host::Start {
+                sid,
+                folder,
+                model: p.model.as_deref(),
+                effort: p.effort.as_deref(),
+                approval: p.approval.as_deref(),
+                sandbox: p.sandbox.as_deref(),
+                resume,
+                config: Some(super::codex_mcp_config(st, sid)),
+            }),
+            Chan::Claude => {
+                let mut extra = fleet_core::talk::model_args(p.model.as_deref(), p.effort.as_deref())?;
+                extra.extend(fleet_core::preset::perm_args("claude", p.mode.as_deref(), &p.tools, &p.deny, None, None)?);
+                st.host.start(fleet_core::host::Start { folder, resume, extra: &extra, text: None })
+            }
+            Chan::Agy => st.acp_host.start(super::acp_host::Start { sid, folder, model: p.model.as_deref(), mode: p.mode.as_deref(), resume, env: super::agy_env(st, sid) }),
+        }
+    }
+
+    /// 보낸다 → 차례 id
+    fn send(self, st: &AppState, sid: &str, text: &str) -> Result<String, String> {
+        match self {
+            Chan::Codex => st.codex_host.send(sid, text),
+            Chan::Claude => st.host.send(sid, text).map(|n| n.to_string()),
+            Chan::Agy => {
+                st.acp_host.reopen(sid, super::agy_env(st, sid))?;
+                st.acp_host.send(sid, text).map(|n| n.to_string())
+            }
+        }
+    }
+
+    /// 그 차례가 끝났으면 (completed · interrupted · failed · lost(대화가 끊겨 모름), 오류)
+    fn done(self, st: &AppState, sid: &str, turn: &str, sent: i64) -> Option<(String, Option<String>)> {
+        match self {
+            Chan::Codex => {
+                if let Some(d) = st.codex_host.turn_done(sid, turn) {
+                    return Some(d);
+                }
+                if st.codex_host.running(sid) || st.codex_host.knows_turn(sid, turn) || now() - sent < 3 {
+                    return None;
+                }
+                // 이 통로가 보낸 차례가 아니다(앱·통로를 다시 켬): 대화 기록의 그 차례 상태로
+                match codex_turn_status(st, sid, turn).as_deref() {
+                    Some("completed") => Some(("completed".into(), None)),
+                    Some("failed") => Some(("failed".into(), None)),
+                    _ => Some(("lost".into(), None)),
+                }
+            }
+            Chan::Claude => match st.host.result_after(sid, turn.parse().unwrap_or(u64::MAX)) {
+                Some((text, err, sub)) if !err => Some(("completed".into(), (!text.is_empty()).then_some(sub))),
+                Some((_, _, sub)) if sub == "error_during_execution" => Some(("interrupted".into(), None)),
+                Some((text, _, _)) => Some(("failed".into(), Some(fleet_core::records::cut(&text, 300)))),
+                None if !st.host.is_hosted(sid) => Some(("lost".into(), None)),
+                None => None,
+            },
+            Chan::Agy => match st.acp_host.turn_done(sid, turn.parse().unwrap_or(u64::MAX)) {
+                Some((r, _)) if ["end_turn", "max_tokens", "max_turn_requests"].contains(&r.as_str()) => Some(("completed".into(), None)),
+                Some((r, _)) if r == "cancelled" => Some(("interrupted".into(), None)),
+                Some((r, _)) if r == "refusal" => Some(("failed".into(), Some("Antigravity 가 거절했어요".into()))),
+                Some((_, e)) if e.as_deref() == Some("Antigravity 통로가 끊겼어요") => Some(("lost".into(), None)),
+                Some((_, e)) => Some(("failed".into(), e)),
+                None if !st.acp_host.alive(sid) => Some(("lost".into(), None)),
+                None => None,
+            },
+        }
+    }
+
+    /// 끝난 차례의 답과 만든 그림
+    fn answer(self, st: &AppState, sid: &str, turn: &str) -> Option<(String, Vec<String>)> {
+        let some = |t: String| Some((if t.trim().is_empty() { "(도우미가 글로 답하지 않았어요)".to_string() } else { fleet_core::records::cut(t.trim(), 8000) }, Vec::new()));
+        match self {
+            Chan::Codex => codex_answer(st, sid, turn),
+            Chan::Claude => st.host.result_after(sid, turn.parse().unwrap_or(u64::MAX)).and_then(|(t, _, _)| some(t)),
+            Chan::Agy => st.acp_host.answer_of(sid, turn.parse().unwrap_or(u64::MAX)).and_then(some),
+        }
     }
 }
 
-/// 이 연결의 도우미를 Codex 앱 세션(정식 통로)으로 다루나: 앱이 띄우는 Codex 도우미 (보이는 세션, worktree 아님, 다른 Mac 아님, 터미널로 연 것 아님).
-/// 사람이 고른 열린 세션은 그 사람의 터미널이라 키 입력 방식 그대로. 시험으로 HUDSON_FLEET_CODEX_TERMINAL 이면 예전 방식
-fn uses_codex_host(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> bool {
-    p.agent == "codex"
-        // 이미 앱 터미널로 떠 있는 도우미(이 기능 전에 띄운 것 등)는 닫힐 때까지 그 터미널로
-        && !link.sid.as_deref().is_some_and(|s| st.terms.by_sid(s).is_some_and(|t| t.alive))
+/// 이 세션을 들고 있는 정식 통로
+pub(crate) fn chan_of(st: &AppState, sid: &str) -> Option<Chan> {
+    [Chan::Codex, Chan::Claude, Chan::Agy].into_iter().find(|c| c.hosted(st, sid))
+}
+
+/// 이 연결의 도우미를 정식 통로로 다루나: 앱이 띄우는 도우미 (보이는 세션, worktree 아님, 다른 Mac 아님, 터미널로 연 것 아님).
+/// 사람이 고른 열린 세션은 그 사람의 터미널이라 키 입력 방식 그대로. 시험으로 HUDSON_FLEET_HELPER_TERMINAL 이면 예전 방식
+fn chan_for(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Option<Chan> {
+    let c = match p.agent.as_str() {
+        "codex" => Chan::Codex,
+        "claude" => Chan::Claude,
+        "agy" => Chan::Agy,
+        _ => return None,
+    };
+    let ok = !link.sid.as_deref().is_some_and(|s| st.terms.by_sid(s).is_some_and(|t| t.alive))
         && !p.background()
         && !p.workspace
         && link.peer.is_none()
         && !link.terminal
         && (link.auto || link.launched || link.sid.is_none())
-        && std::env::var_os("HUDSON_FLEET_CODEX_TERMINAL").is_none()
+        && std::env::var_os("HUDSON_FLEET_HELPER_TERMINAL").is_none();
+    ok.then_some(c)
 }
 
 /// Codex 앱 세션의 그 차례에서 답·그림
@@ -745,16 +935,26 @@ fn codex_turn_status(st: &AppState, sid: &str, turn: &str) -> Option<String> {
     turns.iter().find(|x| x["id"] == turn).and_then(|t| t["status"].as_str().map(String::from))
 }
 
-/// 앱이 띄우는 Codex 도우미를 정식 통로로: 대화를 열고(부탁한 세션의 폴더), 보내고, 끝남·허락은 Codex 가 알려 준 대로.
+/// 정식 통로 도우미: 대화를 열고(부탁한 세션의 폴더), 보내고, 끝남·허락은 그 에이전트가 알려 준 대로.
 /// 화면을 읽거나 키를 치지 않으므로 입력창·메뉴·안내 문구와 상관없다
-fn step_codex(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Preset) -> Ask {
-    let hosted = link.sid.clone().filter(|s| st.codex_host.is_hosted(s));
+fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Preset, ch: Chan) -> Ask {
+    // 다른 통로가 들고 있던 세션(에이전트를 바꾼 연결)은 놓는다
+    if let Some(s) = link.sid.as_deref()
+        && let Some(other) = chan_of(st, s).filter(|c| *c != ch)
+    {
+        other.stop(st, s);
+        st.helpers.clear_sid(&link.id);
+        st.helpers.set_thread(&link.id, None);
+        a.helper = None;
+        return a;
+    }
+    let hosted = link.sid.clone().filter(|s| ch.hosted(st, s));
     if a.sent.is_none() {
         // 새로 시작: 앱이 연 대화를 놓고 새 대화로
         if a.fresh && !a.renewed {
             a.renewed = true;
             if let Some(s) = &hosted {
-                st.codex_host.stop(s);
+                ch.stop(st, s);
                 st.helpers.clear_sid(&link.id);
                 st.helpers.set_thread(&link.id, None);
                 a.helper = None;
@@ -768,58 +968,42 @@ fn step_codex(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pr
                 Err(e) => return fail(a, &e),
             };
             // 대화 이어 가기면 예전 대화를 이어서 연다 (부탁마다 새로·새로 시작은 새 대화)
-            let resume = if p.once || a.fresh { None } else { link.codex_thread.clone() };
+            let resume = if p.once || a.fresh { None } else { link.thread.clone() };
             // 같은 대화를 다시 열면 세션 번호도 그대로 (터미널로 열었다 닫은 뒤·앱을 다시 켠 뒤 보던 탭이 이어지게)
             let sid = match (&resume, link.sid.as_deref()) {
-                (Some(_), Some(s)) if !st.terms.by_sid(s).is_some_and(|t| t.alive) && !st.codex_host.is_hosted(s) => s.to_string(),
+                (Some(_), Some(s)) if !st.terms.by_sid(s).is_some_and(|t| t.alive) && chan_of(st, s).is_none() => s.to_string(),
                 _ => fleet_core::host::new_sid(),
             };
-            let start = codex_host::Start {
-                sid: &sid,
-                folder: &folder,
-                model: p.model.as_deref(),
-                effort: p.effort.as_deref(),
-                approval: p.approval.as_deref(),
-                sandbox: p.sandbox.as_deref(),
-                resume: resume.as_deref(),
-                config: Some(super::codex_mcp_config(st, &sid)),
-            };
-            let opened = match st.codex_host.start(start) {
+            let opened = match ch.open(st, &sid, &folder, p, resume.as_deref()) {
                 Ok(s) => Ok(s),
                 // 예전 대화를 다시 열지 못하면 새 대화로
-                Err(_) if resume.is_some() => st.codex_host.start(codex_host::Start {
-                    sid: &sid,
-                    folder: &folder,
-                    model: p.model.as_deref(),
-                    effort: p.effort.as_deref(),
-                    approval: p.approval.as_deref(),
-                    sandbox: p.sandbox.as_deref(),
-                    resume: None,
-                    config: Some(super::codex_mcp_config(st, &sid)),
-                }),
+                Err(_) if resume.is_some() => ch.open(st, &fleet_core::host::new_sid(), &folder, p, None),
                 Err(e) => Err(e),
             };
-            if let Err(e) = opened {
-                return fail(a, &format!("Codex 도우미 대화를 열지 못했어요: {e}"));
-            }
+            let sid = match opened {
+                Ok(s) => s,
+                Err(e) => return fail(a, &format!("{} 도우미 대화를 열지 못했어요: {e}", ch.name())),
+            };
             st.helpers.set_sid(&link.id, &sid);
-            st.helpers.set_thread(&link.id, st.codex_host.thread(&sid));
-            // 그 아래 도우미 트리 (사람이 이은 연결은 1단계 아래 2단계부터)
-            attach_helpers(st, &sid, &p.helpers, link.level.max(1).saturating_add(1));
+            st.helpers.set_thread(&link.id, ch.thread(st, &sid));
+            // 그 아래 도우미 트리 (사람이 이은 연결은 1단계 아래 2단계부터). 이미 붙어 있으면 그대로
+            if !st.helpers.links().iter().any(|l| l.owner == sid) {
+                attach_helpers(st, &sid, &p.helpers, link.level.max(1).saturating_add(1));
+            }
             a.helper = Some(sid);
             a.status = "starting";
-            a.note = Some("Codex 도우미 대화를 열었어요".into());
+            a.note = Some(format!("{} 도우미 대화를 열었어요", ch.name()));
             return a;
         };
         a.helper = Some(sid.clone());
         let busy_with_other = lock(&st.helpers.asks).iter().any(|x| x.id != a.id && x.active() && x.sent.is_some() && x.helper == a.helper);
-        if busy_with_other || st.codex_host.running(&sid) {
+        if busy_with_other || ch.running(st, &sid) {
             a.status = "queued";
             a.note = Some(if busy_with_other { "같은 도우미가 앞 부탁을 하는 중이에요 (끝나면 보내요)" } else { "도우미가 다른 일을 하는 중이에요 (끝나면 보내요)" }.into());
             return a;
         }
         let text = format!("[{} 세션의 부탁] {}", a.owner_title, a.message);
-        return match st.codex_host.send(&sid, &text) {
+        return match ch.send(st, &sid, &text) {
             Ok(turn) => {
                 a.turn = Some(turn);
                 a.sent = Some(now());
@@ -830,20 +1014,15 @@ fn step_codex(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pr
             Err(e) => fail(a, &format!("도우미에게 보내지 못했어요: {e}")),
         };
     }
-    // 보낸 뒤: Codex 가 알려 준 끝남·허락
-    let Some(sid) = a.helper.clone().filter(|s| st.codex_host.is_hosted(s)) else {
-        return fail(a, "도우미 대화가 닫혔어요");
-    };
+    // 보낸 뒤: 그 에이전트가 알려 준 끝남·허락
+    let sid = a.helper.clone().unwrap_or_default();
     let Some(turn) = a.turn.clone() else {
         return fail(a, "보낸 차례를 모르겠어요");
     };
-    let done = st.codex_host.turn_done(&sid, &turn).map(|(s, e)| (s, e)).or_else(|| {
-        // 통로가 다시 켜져 끝남 알림을 놓쳤으면 대화에서 찾는다 (돌지 않는데 알림이 없을 때만)
-        (!st.codex_host.running(&sid) && now() - a.sent.unwrap_or(0) > 5).then(|| codex_turn_status(st, &sid, &turn)).flatten().filter(|s| s != "inProgress").map(|s| (s, None))
-    });
+    let done = if ch.hosted(st, &sid) { ch.done(st, &sid, &turn, a.sent.unwrap_or(0)) } else { Some(("lost".to_string(), None)) };
     if let Some((status, err)) = done {
         return match status.as_str() {
-            "completed" => match codex_answer(st, &sid, &turn) {
+            "completed" => match ch.answer(st, &sid, &turn) {
                 Some((answer, images)) => {
                     a.answer = Some(answer);
                     a.images = images;
@@ -864,16 +1043,27 @@ fn step_codex(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pr
                     a
                 }
             },
+            // 도우미 대화가 끊겼다 (앱을 다시 켬·통로가 꺼짐): 한 번은 같은 대화를 다시 열어 다시 보낸다
+            "lost" if !a.retried => {
+                a.retried = true;
+                a.sent = None;
+                a.turn = None;
+                a.status = "starting";
+                a.note = Some("도우미 대화가 끊겨 다시 열고 부탁을 다시 보내요".into());
+                a
+            }
+            "lost" => fail(a, "도우미 대화가 끊겼어요 (다시 부탁해 주세요)"),
             "interrupted" => fail(a, "도우미의 차례가 멈췄어요"),
             _ => fail(a, &format!("도우미가 끝내지 못했어요{}", err.map(|e| format!(": {e}")).unwrap_or_default())),
         };
     }
-    if let Some(h) = st.codex_host.state(&sid).filter(|h| !h.asks.is_empty()) {
+    if let Some(h) = ch.state(st, &sid).filter(|h| !h.asks.is_empty()) {
         a.status = "waiting";
-        a.note = Some(format!("도우미가 허락을 기다려요: {} — 나를 기다리는 일에서 답해 주세요", h.asks[0].description.clone().unwrap_or_default()));
+        let what = if h.asks[0].question { "질문에 답을 기다려요".to_string() } else { format!("허락을 기다려요: {}", h.asks[0].description.clone().unwrap_or_else(|| h.asks[0].tool.clone())) };
+        a.note = Some(format!("도우미가 {what} — 나를 기다리는 일에서 답해 주세요"));
         return a;
     }
-    a.status = if st.codex_host.running(&sid) { "working" } else { "sent" };
+    a.status = if ch.running(st, &sid) { "working" } else { "sent" };
     a.note = None;
     a
 }
@@ -1151,9 +1341,11 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         st.helpers.set_terminal(&link.id, None);
         return a;
     }
-    // 앱이 띄우는 Codex 도우미: 정식 통로(Codex 앱 세션)로 — 화면을 읽거나 키를 치지 않는다
-    if let Some(p) = spec.as_ref().filter(|p| uses_codex_host(st, &link, p)) {
-        return step_codex(st, a, &link, p);
+    // 앱이 띄우는 도우미: 정식 통로로 — 화면을 읽거나 키를 치지 않는다
+    if let Some(p) = spec.as_ref()
+        && let Some(ch) = chan_for(st, &link, p)
+    {
+        return step_chan(st, a, &link, p, ch);
     }
     // 보내기 전에는 지금 연결된 도우미(사람이 그 사이 다시 연결했을 수 있음), 보낸 뒤에는 보낸 그 도우미
     let pick = if a.sent.is_none() { link.sid.clone().or(a.helper.clone()) } else { a.helper.clone() };
@@ -1436,23 +1628,26 @@ pub fn tree_tick(st: &AppState) {
     }
     let asks: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
     let live: Vec<String> = super::live_agents(&st.live).iter().filter_map(|x| x["sessionId"].as_str().map(String::from)).collect();
-    let alive = |sid: &str| st.terms.by_sid(sid).is_some_and(|t| t.alive) || live.iter().any(|x| x == sid) || st.codex_host.is_hosted(sid) || st.host.is_hosted(sid);
+    let alive = |sid: &str| st.terms.by_sid(sid).is_some_and(|t| t.alive) || live.iter().any(|x| x == sid) || chan_of(st, sid).is_some();
     let presets = st.presets.list();
     let mut seen = lock(&st.helpers.active_at);
     for l in links {
         // 일회성이면 부탁을 마치고 잠깐 뒤 닫고, 지속이면 부탁한 세션이 끝날 때까지 둔다 (예전 프리셋은 10분 쉬면 닫던 그대로 일회성이 아니면 지속)
         let once = spec_of(&presets, &l).is_some_and(|p| p.once);
         let child = l.sid.clone().unwrap_or_default();
-        // Codex 앱 세션 도우미: 부탁한 세션이 끝나면 놓고, 부탁마다 새로면 쉬면 놓는다 (대화는 Codex 기록에 남음)
-        if st.codex_host.is_hosted(&child) {
+        // 정식 통로 도우미: 부탁한 세션이 끝나면 놓고, 부탁마다 새로면 쉬면 놓는다 (대화는 그 에이전트의 기록에 남음).
+        // 세션 번호는 남겨 둔다: 다음 부탁 때 같은 대화를 같은 번호로 다시 연다 (부탁마다 새로는 새 번호)
+        if let Some(ch) = chan_of(st, &child) {
             let lent = l.from.is_some();
-            let busy = asks.iter().any(|a| a.helper.as_deref() == Some(child.as_str()) || a.owner == child) || st.codex_host.running(&child);
+            let busy = asks.iter().any(|a| a.helper.as_deref() == Some(child.as_str()) || a.owner == child) || ch.running(st, &child);
             let at = seen.entry(child.clone()).or_insert_with(now);
             if busy {
                 *at = now();
             } else if (!lent && !alive(&l.owner)) || (once && now() - *at > once_close()) || (lent && now() - *at > LENT_IDLE) {
-                st.codex_host.stop(&child);
-                st.helpers.clear_sid(&l.id);
+                ch.stop(st, &child);
+                if once || !alive(&l.owner) {
+                    st.helpers.clear_sid(&l.id);
+                }
                 seen.remove(&child);
             }
             continue;
@@ -1603,18 +1798,21 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => String::new(),
             };
             let group = t.map(|t| term_group(st, t)).unwrap_or("closed");
-            // Codex 앱 세션 도우미: 터미널이 아니라 정식 통로로 도는 대화
-            let hosted = l.sid.as_deref().is_some_and(|s| st.codex_host.is_hosted(s));
-            let group = if hosted {
-                match l.sid.as_deref().and_then(|s| st.codex_host.state(s)) {
+            // 정식 통로 도우미: 터미널이 아니라 프로그램용 통로로 도는 대화
+            let chan = l.sid.as_deref().and_then(|s| chan_of(st, s));
+            let hosted = chan.is_some();
+            let group = match (chan, l.sid.as_deref()) {
+                (Some(ch), Some(s)) => match ch.state(st, s) {
                     Some(h) if !h.asks.is_empty() => "wait",
                     Some(h) if h.busy => "work",
                     _ => "idle",
-                }
-            } else {
-                group
+                },
+                _ => group,
             };
-            let title = if hosted && title.is_empty() { format!("Codex · {}", l.role) } else { title };
+            let title = match chan {
+                Some(ch) if title.is_empty() => format!("{} · {}", ch.name(), l.role),
+                _ => title,
+            };
             // 다른 Mac 의 도우미: 이 Mac 의 터미널이 아니니 이름은 연결할 때 적어 둔 것으로
             let title = match (&l.peer, &l.peer_label) {
                 (Some(_), Some(label)) => label.clone(),
@@ -1689,7 +1887,7 @@ mod tests {
         let h = Helpers::new(&dir);
         let mk = |id: u64, status: &'static str, age: i64, helper: Option<&str>, sent: Option<i64>| Ask {
             id, owner: "o".into(), owner_title: "t".into(), link: "h1".into(), role: "그림".into(), helper: helper.map(String::from), message: "m".into(),
-            status, created: now() - age, sent, done: None, answer: None, images: vec![], error: None, run: None, fresh: false, remote: None, turn: None,
+            status, created: now() - age, sent, done: None, answer: None, images: vec![], error: None, run: None, fresh: false, remote: None, turn: None, retried: false,
             note: Some("까닭".into()), cleared: None, screen_sig: 0, still_since: 0, clears: 0, polled: 0, misses: 0, renewed: false, calm: 0, launched: None,
         };
         lock(&h.asks).extend([
@@ -1716,7 +1914,7 @@ mod tests {
 
     #[test]
     fn wait_time_per_link() {
-        let base = Link { id: "h1".into(), owner: "o".into(), role: "그림".into(), sid: None, preset: None, spec: None, launched: false, auto: false, level: 0, wait_min: None, peer: None, peer_label: None, from: None, codex_thread: None, terminal: false };
+        let base = Link { id: "h1".into(), owner: "o".into(), role: "그림".into(), sid: None, preset: None, spec: None, launched: false, auto: false, level: 0, wait_min: None, peer: None, peer_label: None, from: None, thread: None, terminal: false };
         assert_eq!(wait_secs(&base), 30 * 60, "없으면 30분");
         assert_eq!(wait_secs(&Link { wait_min: Some(120), ..base.clone() }), 120 * 60, "연결마다 정한 시간");
         assert_eq!(wait_secs(&Link { wait_min: Some(0), ..base.clone() }), 30 * 60, "0 은 기본값");

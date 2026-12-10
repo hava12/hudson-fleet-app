@@ -139,6 +139,7 @@ pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
     st.helpers.link_lent(&b.owner, &b.role, &from, sid, preset, spec, b.wait_min)?;
     let title = fleet_core::records::cut(&format!("{from} · {}", b.owner_title.trim()), 60);
     let id = st.helpers.ask(&b.owner, &title, Some(b.role.trim()), message, b.fresh)?;
+    st.helper_wake.notify_one();
     // 시험: 도우미를 띄우지 않고 바로 답 (HUDSON_FLEET_LEND_ECHO=그림 파일 경로, 비면 그림 없이)
     if let Ok(img) = std::env::var("HUDSON_FLEET_LEND_ECHO") {
         let images = if img.is_empty() { vec![] } else { vec![img] };
