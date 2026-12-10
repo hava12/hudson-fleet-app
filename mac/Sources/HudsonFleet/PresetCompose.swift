@@ -1,7 +1,8 @@
 // 도우미 트리 캔버스 (네이티브): 프리셋 화면의 [캔버스] 와 새 세션 창의 도우미 칸이 같이 쓴다.
 // - 노드 오른쪽 점을 끌어 빈 곳에 놓으면 그 아래 새 도우미가 생기고, 다른 노드에 놓으면 그 노드를 이 아래로 옮긴다
-// - 왼쪽 칸의 새 도우미(Claude Code·Codex·Antigravity)·저장한 구성을 노드에 놓으면 그 아래 도우미로 (구성은 사본), 빈 곳에 놓으면 새 구성
-// - 노드를 끌어 다른 노드에 놓으면 그 아래로 옮긴다 (다른 구성이면 사본이 가고 원래 자리에서 빠짐)
+// - 판에는 고른 구성 하나의 트리만 그린다. 왼쪽 "구성" 목록에서 누르면 그 구성으로 바뀐다
+// - 왼쪽 칸의 새 도우미(Claude Code·Codex·Antigravity)·구성을 노드에 놓으면 그 아래 도우미로 (구성은 사본), 빈 곳에 놓으면 새 구성
+// - 노드를 끌어 다른 노드에 놓으면 그 아래로 옮긴다
 // - 노드를 누르면 오른쪽 칸에서 바로 고치고 잠시 뒤 저절로 저장한다 (편집 창 없음). 선을 누르면 그 도우미의 관계(보이게·뒤에서, 대화, worktree, 기다림)로
 // 자기 아래로 옮기기·4단계 넘기기는 놓기 전에 막고 까닭을 알린다 (서버도 단계와 겹친 역할 이름을 검사한다).
 // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" — 끌어 온 것은 a:<에이전트> · p:<프리셋id> · n:<노드> · port:<노드> · sel:<노드>(고르기만), 놓은 노드는 "프리셋id:자리", 비면 빈 곳
@@ -31,7 +32,22 @@ struct TreeNode: Identifiable {
     @Published var agents: [AgentInfo] = []
     /// 왼쪽 칸의 저장한 구성 (끌어 놓으면 사본)
     @Published var library: [[String: Any]] = []
-    @Published var sel: String?
+    /// 고른 노드 (다른 구성의 노드를 고르면 판도 그 구성으로)
+    @Published var sel: String? {
+        didSet {
+            if let k = sel, let rid = k.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init), rid != focusRoot { focusRoot = rid }
+        }
+    }
+    /// 판에 그리는 구성 (맨 위 노드 id). 없거나 지워졌으면 첫 구성
+    @Published var focusRoot: String? {
+        didSet { if let k = focusPref, let v = focusRoot { prefs.set(v, forKey: k) } }
+    }
+    /// 고른 구성을 기억할 설정 이름 (프리셋 화면만)
+    var focusPref: String? {
+        didSet { if let k = focusPref, focusRoot == nil { focusRoot = pref(k) as? String } }
+    }
+    /// 판에 그리는 구성
+    var shown: [String: Any]? { roots.first { $0["id"] as? String == focusRoot } ?? roots.first }
     /// 선을 눌러 고른 때: 옆 칸이 관계 칸으로 내려간다
     @Published var focusRel = 0
     @Published var linkDrag: (from: String, to: CGPoint)?
@@ -152,6 +168,7 @@ struct TreeNode: Identifiable {
             guard await asker.ask("프리셋을 지울까요?", "\"\(n["name"] as? String ?? "")\" 구성을 지워요. 이 구성으로 만든 세션·Job 은 그대로이고, 다른 구성에 가져간 사본도 그대로예요.", ok: "지우기", danger: true) != nil else { return }
             await del(rid)
             sel = nil
+            focusRoot = roots.first.flatMap { $0["id"] as? String }
             return
         }
         let below = presetCount(n["helpers"] as? [[String: Any]] ?? [])
@@ -201,7 +218,7 @@ struct TreeNode: Identifiable {
         }
     }
 
-    /// 나무를 자리 잡는다: 잎은 한 줄씩, 부모는 자식들의 가운데 (4단계까지)
+    /// 고른 구성의 나무를 자리 잡는다: 잎은 한 줄씩, 부모는 자식들의 가운데 (4단계까지)
     var layout: (nodes: [TreeNode], rows: CGFloat, depth: Int) {
         var out: [TreeNode] = []
         var leaf: CGFloat = 0
@@ -220,10 +237,7 @@ struct TreeNode: Identifiable {
             out[at].row = row
             return row
         }
-        for (i, r) in roots.enumerated() {
-            if i > 0 { leaf += 0.3 }   // 나무 사이를 조금 띄운다
-            _ = walk(r["id"] as? String ?? "", r, [], nil)
-        }
+        if let r = shown { _ = walk(r["id"] as? String ?? "", r, [], nil) }
         return (out, leaf, deepest)
     }
 }
@@ -456,7 +470,7 @@ struct TreeCanvas: View {
         return list.isEmpty ? [("claude", "Claude Code"), ("codex", "Codex")] : list
     }
 
-    func paletteItem(_ payload: String, _ agent: String, _ title: String, _ sub: String, help: String) -> some View {
+    func paletteItem(_ payload: String, _ agent: String, _ title: String, _ sub: String, help: String, on: Bool = false, tap: (() -> Void)? = nil) -> some View {
         HStack(spacing: 7) {
             Circle().fill(Color.agent(agent)).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 1) {
@@ -467,9 +481,10 @@ struct TreeCanvas: View {
             Image(systemName: "line.3.horizontal").font(.system(size: 9)).foregroundStyle(Color.uiInk3)
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(Color.uiPanel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.uiLine))
+        .background(on ? Color.accentColor.opacity(0.12) : Color.uiPanel, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(on ? Color.accentColor : Color.uiLine, lineWidth: on ? 1.5 : 1))
         .contentShape(Rectangle())
+        .onTapGesture { tap?() }
         .draggable(payload) { chip(["name": title, "agent": agent]) }
         .help(help)
     }
@@ -487,19 +502,22 @@ struct TreeCanvas: View {
             ForEach(agentList, id: \.0) { a in
                 paletteItem("a:\(a.0)", a.0, a.1, "", help: "노드에 놓으면 그 아래 \(a.1) 도우미, 빈 곳에 놓으면 새 구성")
             }
-            Text("저장한 구성").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.uiInk2).padding(.top, 6)
+            Text("구성").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Color.uiInk2).padding(.top, 6)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if m.library.isEmpty { Text("아직 없어요").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3) }
+                    let shownId = m.shown?["id"] as? String
                     ForEach(m.library.indices, id: \.self) { i in
                         let p = m.library[i]
+                        let id = p["id"] as? String ?? ""
                         let n = presetCount(p["helpers"] as? [[String: Any]] ?? [])
-                        paletteItem("p:\(p["id"] as? String ?? "")", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "도우미 없음",
-                                    help: "노드에 놓으면 이 구성의 사본이 그 아래 도우미로 (그 아래 도우미까지), 빈 곳에 놓으면 사본 구성")
+                        paletteItem("p:\(id)", p["agent"] as? String ?? "claude", p["name"] as? String ?? "", n > 0 ? "도우미 \(n)" : "도우미 없음",
+                                    help: "누르면 판에 이 구성만 보여요. 끌어서 노드에 놓으면 이 구성의 사본이 그 아래 도우미로 (그 아래 도우미까지), 빈 곳에 놓으면 사본 구성",
+                                    on: id == shownId, tap: { m.sel = treeKey(id, []) })
                     }
                 }
             }
-            Text("노드 오른쪽 점을 끌어 빈 곳에 놓으면 새 도우미, 다른 노드에 놓으면 그 노드를 이 아래로 옮겨요.")
+            Text("구성을 누르면 판에 그 구성만 보여요. 노드 오른쪽 점을 끌어 빈 곳에 놓으면 새 도우미, 다른 노드에 놓으면 그 노드를 이 아래로 옮겨요.")
                 .font(.system(size: 11)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
         }
         .padding(10)

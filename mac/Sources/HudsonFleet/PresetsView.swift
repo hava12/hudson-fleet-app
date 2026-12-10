@@ -1,7 +1,8 @@
 // 프리셋 (네이티브): 웹 #presets 와 같은 나무와 편집. 프리셋은 "저장해 둔 구성" — 맨 위 세션의 일하는 방식과 그 아래 도우미 트리.
 // 도우미 줄마다 일하는 방식(에이전트·모델·권한·맡는 일)과 관계(보이게·뒤에서, worktree, 대화 이어 가기·부탁마다 새로)를 직접 담는다 (4단계까지).
 // 맨 위 줄 [+ 도우미]·[새 세션]·[고치기]·[지우기], 도우미 줄 [+ 도우미]·[고치기]·[빼기].
-// 주소 #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> 로 그 동작을 바로 연다 (탐색의 우클릭·[새 프리셋] 이 쓴다).
+// 주소 #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> · #presets-pick-<id>:<자리> 로 그 동작을 바로 연다 (탐색의 누르기·우클릭·[새 프리셋] 이 쓴다).
+// 캔버스 보기에서는 고치기·고르기가 편집 창 대신 그 구성을 판에 띄우고 그 노드를 골라 옆 칸에서 고치게 한다.
 // 편집 창은 에이전트마다 보이는 칸이 다르다: Claude Code 권한 모드·도구, Codex 샌드박스·승인, Antigravity 권한 모드만 (effort 는 모델 이름에 들어 있음).
 import AppKit
 import SwiftUI
@@ -120,6 +121,7 @@ final class PresetEditRequest: Identifiable {
         canvas.commit = { [weak self] _, root in await self?.commitRoot(root) }
         canvas.createRoot = { [weak self] p in await self?.createRoot(p) }
         canvas.deleteRoot = { [weak self] id in await self?.deleteRoot(id) }
+        canvas.focusPref = "hf.presetsFocus"
     }
 
     func refresh() async {
@@ -350,19 +352,24 @@ struct PresetsView: View {
         .onReceive(m.$list.dropFirst()) { _ in Task { await store.loadPresets() } }
     }
 
-    /// 주소의 동작: #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> (같은 주소는 한 번만)
+    /// 주소의 동작: #presets-new · #presets-sub-<id> · #presets-edit-<id> · #presets-run-<id> · #presets-pick-<id>:<자리> (같은 주소는 한 번만)
     func act(_ h: String) {
         guard h != acted.last else { return }
         acted.last = h
-        guard let r = h.range(of: "^#presets-(new|sub|edit|run)(?:-(.+))?$", options: .regularExpression) else { return }
+        guard let r = h.range(of: "^#presets-(new|sub|edit|run|pick)(?:-(.+))?$", options: .regularExpression) else { return }
         let parts = String(h[r]).dropFirst("#presets-".count).split(separator: "-", maxSplits: 1).map(String.init)
         let what = parts.first ?? ""
         let id = parts.count > 1 ? parts[1].removingPercentEncoding ?? parts[1] : ""
         Task {
             switch what {
             case "new": _ = await m.edit([:])
-            case "sub": if m.byId(id) != nil { await m.addHelper(id, []) }
-            case "edit": if let p = m.byId(id) { _ = await m.edit(p) }
+            case "sub":
+                if m.mode == "compose" { m.canvas.sel = treeKey(id, []); await m.canvas.addChild(treeKey(id, []), m.canvas.blank("claude")) }
+                else if m.byId(id) != nil { await m.addHelper(id, []) }
+            case "edit":
+                if m.mode == "compose" { m.canvas.sel = treeKey(id, []) }
+                else if let p = m.byId(id) { _ = await m.edit(p) }
+            case "pick": if m.mode == "compose" { m.canvas.sel = id }
             case "run": wb.newSession(preset: id)
             default: break
             }

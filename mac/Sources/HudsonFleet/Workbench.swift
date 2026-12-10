@@ -876,7 +876,7 @@ struct Explorer: View {
                     }
                     section("프리셋", count: store.presets.count, toggle: $wb.showPresets)
                     if wb.showPresets {
-                        ForEach(presetTree(store.presets), id: \.key) { item in presetRow(item.preset, depth: item.depth, root: item.root) }
+                        ForEach(presetTree(store.presets), id: \.key) { item in presetRow(item.preset, depth: item.depth, root: item.root, key: item.key) }
                         if store.presets.isEmpty {
                             Button { wb.openWeb("#presets-new") } label: { Label("새 프리셋", systemImage: "plus").font(.system(size: 12)) }
                                 .buttonStyle(.plain).foregroundStyle(.secondary).padding(.leading, 8).padding(.vertical, 4)
@@ -909,13 +909,15 @@ struct Explorer: View {
         return out
     }
 
-    func presetRow(_ p: Preset, depth: Int, root: Preset) -> some View {
+    func presetRow(_ p: Preset, depth: Int, root: Preset, key: String) -> some View {
         let meta = [depth > 0 ? "\(depth + 1)단계" : nil, depth > 0 ? p.life : nil].compactMap { $0 }.joined(separator: " · ")
-        return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : "#presets") }
+        // 도우미 줄: 프리셋 화면(캔버스)에서 그 구성을 띄우고 그 줄을 고른다 ("구성id/자리" → "구성id:자리")
+        let pick = "#presets-pick-\(key.replacingOccurrences(of: "/", with: ":"))"
+        return row(icon: nil, color: Color.agent(p.agent), title: p.name, meta: meta.isEmpty ? nil : meta, on: false, depth: depth) { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : pick) }
             .contextMenu {
                 Button("\(depth == 0 ? "이" : "\"\(root.name)\"") 구성으로 새 세션…") { wb.newSession(preset: root.id) }
                 if depth == 0 { Button("도우미 더하기…") { wb.openWeb("#presets-sub-\(root.id)") } }
-                Button(depth == 0 ? "고치기…" : "프리셋 화면에서 고치기…") { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : "#presets") }
+                Button(depth == 0 ? "고치기…" : "프리셋 화면에서 고치기…") { wb.openWeb(depth == 0 ? "#presets-edit-\(root.id)" : pick) }
                 if depth == 0 { Divider(); Button("지우기…") { wb.deletePreset(root) } }
             }
             .help([p.name, depth > 0 ? "\"\(root.name)\" 구성의 도우미" : nil, p.helperCount > 0 ? "도우미 \(p.helperCount)개" : nil, depth == 0 ? "누르면 고치기 · 우클릭으로 도우미 더하기·새 세션" : "도우미는 프리셋 화면에서 고쳐요"].compactMap { $0 }.joined(separator: "\n"))
