@@ -739,6 +739,9 @@ struct Workbench: View {
                     if wb.showPanel {
                         Sash(axis: .horizontal, value: $wb.panelHeight, range: 90...640, defaultValue: 200, grows: -1) { wb.save() }
                         BottomPanel().frame(height: wb.panelHeight)
+                    } else {
+                        // 접었을 때도 그 자리에 머리줄만 남긴다: 누르면 다시 편다
+                        FoldedPanelBar()
                     }
                 }
                 .frame(minWidth: 420)
@@ -1616,6 +1619,39 @@ struct HoverBox<Content: View>: View {
 
 // ── 아래 패널: 나를 기다리는 일 ──
 
+/// 접힌 아래 패널: 머리줄만 (나를 기다리는 일 · 수 · [펴기]). 줄 어디를 눌러도 편다
+struct FoldedPanelBar: View {
+    @EnvironmentObject var store: Store
+    @EnvironmentObject var wb: WB
+
+    var body: some View {
+        let n = store.waiting.count + store.waitOthers.count
+        VStack(spacing: 0) {
+            Divider()
+            Button { wb.showPanel = true; wb.save() } label: {
+                HStack(spacing: 8) {
+                    Text("나를 기다리는 일").font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.primary)
+                    if n > 0 {
+                        Text("\(n)").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
+                            .padding(.horizontal, 6).background(Color(red: 0.76, green: 0.25, blue: 0.05), in: Capsule())
+                    }
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold))
+                        Text("펴기").font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14).frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("아래 패널 펴기 (⌃`)")
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
 struct BottomPanel: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var wb: WB
@@ -1630,7 +1666,13 @@ struct BottomPanel: View {
                         .padding(.horizontal, 6).background(Color(red: 0.76, green: 0.25, blue: 0.05), in: Capsule())
                 }
                 Spacer()
-                Button("접기") { wb.showPanel = false; wb.save() }.buttonStyle(.plain).foregroundStyle(.secondary).font(.system(size: 12)).help("아래 패널 접기 (⌃`)")
+                Button { wb.showPanel = false; wb.save() } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                        Text("접기").font(.system(size: 12))
+                    }
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary).help("아래 패널 접기 (⌃`) — 접어도 이 줄은 남아 [펴기]로 다시 펴요")
             }
             .padding(.horizontal, 14).frame(height: 32)
             Divider()
