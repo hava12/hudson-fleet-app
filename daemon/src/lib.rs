@@ -412,6 +412,23 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             }
         });
+        // 1분마다: 세션 대화 기록에서 git push 를 찾아 남긴다 (프로젝트 화면의 커밋 기록). 처음에는 지난 90일 치를 한 번 훑는다
+        let push_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let scanner = Arc::new(std::sync::Mutex::new(fleet_core::pushes::Scanner::new(fleet_core::job::home().join(".claude/projects"))));
+            loop {
+                let (st, sc) = (push_state.clone(), scanner.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    let n = sc.lock().unwrap_or_else(|e| e.into_inner()).tick(&st.db);
+                    if n > 0 {
+                        eprintln!("push 기록: {n}개 더함");
+                    }
+                })
+                .await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            }
+        });
         // 한 시간마다 기록 보관 정리: 설정에서 정한 기간이 지난 실행의 진행 기록·결과물 사본을 지운다 (꺼져 있으면 아무것도 안 함)
         let keep_state = state.clone();
         tokio::spawn(async move {
@@ -566,6 +583,7 @@ impl Server {
             .route("/api/resource", post(delete_resource))
             .route("/api/task", post(edit_task))
             .route("/api/project-flow", get(project_flow))
+            .route("/api/project-commits", get(project_commits))
             .route("/api/project-map", get(project_map).post(project_map_draw))
             .route("/api/project-map/task", post(project_map_task))
             .route("/api/project-map/export", post(project_map_export))
@@ -4563,6 +4581,28 @@ struct IdQuery {
 /// 프로젝트 흐름: 이 프로젝트 일을 한 세션들과 그 사이의 이어짐
 async fn project_flow(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
     Json(st.db.project_flow(q.id))
+}
+
+/// 프로젝트 커밋 기록 → {folder, pushes: [세션이 올린 push (최근 것부터)], graph: {rows, lanes, more, repo} | null}.
+/// graph 는 코드 폴더 저장소의 모든 브랜치 최근 커밋 나무 그림, 세션이 올린 커밋에는 push: {sid, title, ts}
+async fn project_commits(State(st): S, axum::extract::Query(q): axum::extract::Query<IdQuery>) -> Json<Value> {
+    Json(
+        blocking(move || {
+            let folder = st.db.project_code_folder(q.id);
+            let pushes = fleet_core::pushes::for_project(&st.db, q.id, folder.as_deref(), 80);
+            let mut pushed: HashMap<String, Value> = HashMap::new();
+            for p in &pushes {
+                for c in p["commits"].as_array().into_iter().flatten() {
+                    if let Some(sha) = c["sha"].as_str() {
+                        pushed.entry(sha.to_string()).or_insert_with(|| json!({ "sid": p["sid"], "title": p["title"], "ts": p["ts"] }));
+                    }
+                }
+            }
+            let graph = folder.as_deref().map(|f| fleet_core::pushes::graph(std::path::Path::new(f), &pushed, 150));
+            json!({ "folder": folder, "pushes": pushes, "graph": graph })
+        })
+        .await,
+    )
 }
 
 #[derive(Deserialize)]

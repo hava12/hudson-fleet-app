@@ -780,6 +780,13 @@ impl Db {
         Ok(id)
     }
 
+    /// 프로젝트의 코드 폴더 (사람이 정한 것, 없으면 작업을 가장 많이 기록한 세션의 폴더)
+    pub fn project_code_folder(&self, id: i64) -> Option<String> {
+        let explicit: Option<String> =
+            self.conn().query_row("SELECT folder FROM projects WHERE id = ?1", params![id], |r| r.get(0)).optional().ok().flatten().flatten();
+        self.code_folder(id, explicit.as_deref())
+    }
+
     /// 코드 폴더: 사람이 정한 폴더, 없으면 이 프로젝트 작업을 가장 많이 기록한 세션의 폴더(있을 때만)
     pub fn code_folder(&self, id: i64, explicit: Option<&str>) -> Option<String> {
         if let Some(f) = explicit.filter(|f| !f.is_empty()) {
@@ -810,6 +817,13 @@ impl Db {
         .pop()?;
         let name = p["name"].as_str().unwrap_or("").to_string();
         let folder = self.code_folder(id, p["folder"].as_str());
+        // 세션이 올린 push (코드 폴더의 저장소, 폴더가 없으면 이 프로젝트 작업을 한 세션) — 오래된 것부터
+        let mut pushes: Vec<Value> = crate::pushes::for_project(self, id, folder.as_deref(), 200)
+            .into_iter()
+            .rev()
+            .map(|x| json!({ "date": x["date"], "cwd": x["cwd"], "remote": x["remote"], "ref": x["ref"], "commits": x["commits"] }))
+            .collect();
+        pushes.retain(|x| x["commits"].as_array().is_some_and(|c| !c.is_empty()));
         let mut project = p;
         project["folder"] = json!(folder);
         let c = self.conn();
@@ -821,15 +835,6 @@ impl Db {
         );
         for t in &mut tasks {
             decode(t, &["details", "flow"]);
-        }
-        let mut pushes = rows_json(
-            &c,
-            "SELECT date(ts, 'localtime') AS date, cwd, remote, ref, commits FROM pushes
-             WHERE sid IN (SELECT DISTINCT sid FROM session_tasks WHERE project_id = ?1) AND commits != '[]' ORDER BY ts",
-            params![id],
-        );
-        for x in &mut pushes {
-            decode(x, &["commits"]);
         }
         let resources = rows_json(
             &c,

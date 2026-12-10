@@ -73,6 +73,10 @@ func fileChip(_ t: String) -> some View {
     @Published var areas: [[String: Any]] = []
     @Published var map: [String: Any]?
     @Published var flow: [String: Any]?
+    /// 커밋 기록: {folder, pushes, graph}
+    @Published var commits: [String: Any]?
+    /// 커밋 기록에서 보는 것: tree 나무 그림 · push 세션이 올린 push
+    @Published var commitTab = (pref("hf.commitTab") as? String) == "push" ? "push" : "tree" { didSet { prefs.set(commitTab, forKey: "hf.commitTab") } }
     @Published var agents: [AgentInfo] = []
     @Published var error: String?
     @Published var toast: String?
@@ -107,6 +111,7 @@ func fileChip(_ t: String) -> some View {
         }
         await loadMap(id)
         if let d = try? await Server.shared.raw("/api/project-flow?id=\(id)", device: device), changed("flow", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { flow = o }
+        if let d = try? await Server.shared.raw("/api/project-commits?id=\(id)", timeout: 20, device: device), changed("commits", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] { commits = o }
     }
     func loadMap(_ id: Int) async {
         guard let d = try? await Server.shared.raw("/api/project-map?id=\(id)", timeout: 30, device: device), changed("map", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
@@ -181,6 +186,7 @@ struct ProjectView: View {
                     if m.project != nil {
                         detailSection("구조도") { MapSection(m: m, id: id) }
                         detailSection("프로젝트 흐름") { ProjectFlowView(m: m) }
+                        detailSection("커밋 기록") { CommitsView(m: m) }
                         tasksSection
                     } else if m.error == nil { Text("불러오는 중…").font(.system(size: 13)).foregroundStyle(Color.uiInk3) }
                 }

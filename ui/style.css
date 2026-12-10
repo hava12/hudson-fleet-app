@@ -24,6 +24,7 @@
   --orange: #ff4f00;
   --blue: #1f5eff;
   --fail: #b3261e;
+  --c-ref-bg: #dbeafe; --c-tag-bg: #fef3c7; --c-tag-ink: #92400e;
   --ck-sym: #2449d8; --ck-hash: #7a3fd1; --ck-pub: #a35f00; --ck-sig: #c92f3b; --ck-kx: #16805a; --ck-kdf: #565d70; --ck-rnd: #0e7490;
   --sans: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
@@ -220,6 +221,7 @@
   --orange: #ff6a26;
   --blue: #7392ff;
   --fail: #ff8a80;
+  --c-ref-bg: rgba(59, 130, 246, .2); --c-tag-bg: rgba(245, 158, 11, .18); --c-tag-ink: #fcd34d;
   --ck-sym: #86a0ff; --ck-hash: #b892ff; --ck-pub: #f0ae4c; --ck-sig: #ff7d86; --ck-kx: #4fd29b; --ck-kdf: #a2aabf; --ck-rnd: #67e8f9;
   --c-line: #42454c;
   --c-hover: rgba(255, 255, 255, .06);
@@ -404,6 +406,7 @@
   --orange: #ff6a26;
   --blue: #7392ff;
   --fail: #ff8a80;
+  --c-ref-bg: rgba(59, 130, 246, .2); --c-tag-bg: rgba(245, 158, 11, .18); --c-tag-ink: #fcd34d;
   --ck-sym: #86a0ff; --ck-hash: #b892ff; --ck-pub: #f0ae4c; --ck-sig: #ff7d86; --ck-kx: #4fd29b; --ck-kdf: #a2aabf; --ck-rnd: #67e8f9;
   --c-line: #42454c;
   --c-hover: rgba(255, 255, 255, .06);
@@ -1840,6 +1843,29 @@ body.fed-dragging, body.fed-dragging * { cursor: grabbing !important; user-selec
 .pill.sevp.sev-low { background: var(--kf1f2f4); color: var(--ink3); }
 .msecb { margin-left: auto; padding: 0 7px; border-radius: 999px; background: var(--ke9eaec); color: var(--ink2); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
 .msecb.high { background: var(--kfbeceb); color: var(--fail); }
+/* 커밋 기록: 나무 그림 · 세션이 올린 push */
+.commits { display: flex; flex-direction: column; gap: 10px; }
+.chead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; }
+.cseg { display: inline-flex; flex: none; border: 1px solid var(--line2); border-radius: 8px; overflow: hidden; }
+.cseg button { font: inherit; font-size: 13px; padding: 4px 12px; border: 0; background: transparent; color: var(--ink2); cursor: pointer; }
+.cseg button.on { background: var(--soft); color: var(--ink); font-weight: 600; }
+.crepo { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 0; }
+.ctree { border: 1px solid var(--line2); border-radius: 10px; background: var(--kffffff); padding: 4px 0; overflow-x: auto; }
+.crow { display: flex; align-items: center; gap: 7px; height: 26px; padding-right: 10px; min-width: 0; white-space: nowrap; font-size: 13px; }
+.cgraph { flex: none; display: block; }
+.csha { font-family: var(--mono); font-size: 12px; color: var(--ink3); }
+.csubj { overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+.cwho { margin-left: auto; padding-left: 8px; font-size: 12px; flex: none; }
+.cref { font-size: 11.5px; padding: 0 5px; border-radius: 4px; line-height: 18px; background: var(--c-ref-bg); color: var(--blue); flex: none; }
+.cref.remote { background: var(--soft); color: var(--ink2); }
+.cref.tag { background: var(--c-tag-bg); color: var(--c-tag-ink); }
+.cref.head { font-weight: 600; }
+.pill.cses { font-size: 11.5px; min-height: 20px; flex: none; text-decoration: none; }
+.cring { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--ink2); margin-right: 6px; vertical-align: -1px; }
+.cpushes { display: flex; flex-direction: column; gap: 8px; }
+.cpush { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 10px; background: var(--kffffff); font-size: 14px; }
+.cline { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.cline span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 /* 보안 점검 맨 위: 암호화 정리 */
 .scrypto { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--line2); border-radius: 10px; background: var(--kffffff); font-size: 14px; }
 .scuse { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--line2); }

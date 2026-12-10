@@ -26,6 +26,7 @@ pub mod live;
 pub mod menu;
 pub mod maps;
 pub mod preset;
+pub mod pushes;
 pub mod records;
 pub mod retention;
 pub mod secret;

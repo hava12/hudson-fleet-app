@@ -589,6 +589,81 @@ window.HFViews = (() => {
     } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)) }
   }
 
+  // ── 커밋 기록: 코드 폴더 저장소의 나무 그림(모든 브랜치 최근 커밋) · 세션이 올린 push ──
+  // 서버 /api/project-commits — graph.rows 마다 lane·pass(지나가는 줄)·ins(위에서 들어오는 줄)·outs(아래로 나가는 줄), 세션이 올린 커밋은 push
+  const LANE_COLORS = ['#3b82f6', '#22c55e', '#f59e0b', '#a855f7', '#ec4899', '#06b6d4', '#84cc16', '#ef4444']
+  const laneColor = (i) => LANE_COLORS[((i % LANE_COLORS.length) + LANE_COLORS.length) % LANE_COLORS.length]
+  const SVGNS = 'http://www.w3.org/2000/svg'
+  const svgEl = (tag, attrs) => { const e = document.createElementNS(SVGNS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v)); return e }
+
+  async function projectCommits(pid, host) {
+    try {
+      const d = await HF.api(`/api/project-commits?id=${pid}`)
+      pst.commits = pst.commits || {}
+      pst.commits[pid] = d
+      host.replaceChildren(commitsView(pid, d, host))
+    } catch (e) { host.replaceChildren(HF.h('p', { class: 'sub' }, e.message)) }
+  }
+
+  function commitsView(pid, d, host) {
+    const { h } = HF
+    const tab = store.get('committab', 'tree') === 'push' ? 'push' : 'tree'
+    const pick = (t) => { store.set('committab', t); if (host) host.replaceChildren(commitsView(pid, d, host)) }
+    const g = d.graph
+    const pushes = d.pushes || []
+    const head = h('div', { class: 'chead' },
+      h('div', { class: 'cseg' },
+        h('button', { type: 'button', class: tab === 'tree' ? 'on' : '', onclick: () => pick('tree') }, '나무 그림'),
+        h('button', { type: 'button', class: tab === 'push' ? 'on' : '', onclick: () => pick('push') }, pushes.length ? `세션이 올린 push ${pushes.length}` : '세션이 올린 push')),
+      g?.repo || d.folder ? h('code', { class: 'sub crepo' }, g?.repo || d.folder) : null)
+    return h('div', { class: 'commits' }, head, tab === 'tree' ? commitTree(g) : pushList(pushes))
+  }
+
+  function commitTree(g) {
+    const { h } = HF
+    if (!g) return h('p', { class: 'sub' }, '코드 폴더를 정하면 그 저장소의 커밋을 나무 그림으로 보여 줘요.')
+    if (!g.rows?.length) return h('p', { class: 'sub' }, g.error || '커밋이 아직 없어요.')
+    const W = 14, H = 26, mid = 13, x = (l) => 9 + l * W
+    const gw = Math.min(Math.max(g.lanes, 1), 12) * W + 10
+    const rows = g.rows.map((r) => {
+      const svg = svgEl('svg', { width: gw, height: H, viewBox: `0 0 ${gw} ${H}`, class: 'cgraph', 'aria-hidden': 'true' })
+      for (const j of r.pass) svg.appendChild(svgEl('line', { x1: x(j), y1: 0, x2: x(j), y2: H, stroke: laneColor(j), 'stroke-width': 2 }))
+      for (const j of r.ins) svg.appendChild(svgEl('path', { d: `M${x(j)} 0 C${x(j)} ${mid * 0.6} ${x(r.lane)} ${mid * 0.4} ${x(r.lane)} ${mid}`, stroke: laneColor(j), 'stroke-width': 2, fill: 'none' }))
+      for (const k of r.outs) svg.appendChild(svgEl('path', { d: `M${x(r.lane)} ${mid} C${x(r.lane)} ${mid + mid * 0.6} ${x(k)} ${mid + mid * 0.4} ${x(k)} ${H}`, stroke: laneColor(k), 'stroke-width': 2, fill: 'none' }))
+      svg.appendChild(r.push
+        ? svgEl('circle', { cx: x(r.lane), cy: mid, r: 4, fill: 'var(--kffffff)', stroke: laneColor(r.lane), 'stroke-width': 2.2 })
+        : svgEl('circle', { cx: x(r.lane), cy: mid, r: 4.5, fill: laneColor(r.lane) }))
+      return h('div', { class: 'crow' }, svg,
+        h('code', { class: 'csha' }, r.short),
+        ...(r.refs || []).map((x) => h('span', { class: `cref ${x.kind}` }, x.kind === 'head' ? `● ${x.name}` : x.name)),
+        h('span', { class: 'csubj', title: r.subject }, r.subject),
+        r.push ? h('a', { class: 'pill cses', href: `#session-${r.push.sid}`, title: '이 커밋을 올린 세션 열기' }, short(r.push.title || '세션', 24)) : null,
+        h('span', { class: 'sub cwho' }, `${r.author} · ${ago(r.at)}`))
+    })
+    return h('div', {},
+      h('div', { class: 'ctree' }, ...rows),
+      h('p', { class: 'sub' }, h('span', { class: 'cring' }), '세션이 올린 커밋', g.more ? ` · 최근 ${g.rows.length}개만 보여요` : ''))
+  }
+
+  function pushList(pushes) {
+    const { h } = HF
+    if (!pushes.length) return h('p', { class: 'sub' }, '세션이 이 저장소에 올린 push 가 아직 없어요. 세션에서 git push 하면 1분 안에 여기에 남아요 (지난 90일 치도 찾아 둬요).')
+    return h('div', { class: 'cpushes' }, ...pushes.map((p) => {
+      const commits = p.commits || []
+      const link = (c) => p.web ? h('a', { href: `${p.web}/commit/${c.sha}`, target: '_blank', rel: 'noopener' }, h('code', {}, c.short)) : h('code', { class: 'sub' }, c.short)
+      return h('section', { class: 'cpush' },
+        h('div', { class: 'sfhead' },
+          h('span', { class: 'cref branch' }, p.ref),
+          h('b', {}, p.old ? `커밋 ${commits.length}개` : `새 브랜치 · 커밋 ${commits.length}개`),
+          p.sid ? h('a', { class: 'pill cses', href: `#session-${p.sid}`, title: '이 push 를 한 세션 열기' }, short(p.title || p.sid.slice(0, 8), 30)) : null,
+          h('span', { class: 'sub', style: 'margin-left:auto' }, ago(p.ts)),
+          p.web ? h('a', { class: 'sub', href: `${p.web}/commits/${encodeURIComponent(p.ref)}`, target: '_blank', rel: 'noopener' }, 'GitHub') : null),
+        ...commits.slice(0, 6).map((c) => h('div', { class: 'cline' }, link(c), h('span', {}, c.subject))),
+        commits.length > 6 ? h('p', { class: 'sub' }, `외 ${commits.length - 6}개`) : null,
+        p.tasks?.length ? h('div', { class: 'chips' }, p.tasks.map((t) => h('a', { class: 'mfile', href: `#tasks-${t.id}`, title: '이때 한 작업' }, `#${t.id} ${short(t.text, 40)}`))) : null)
+    }))
+  }
+
   const post = async (path, body) => {
     try { await HF.api(path, body) } catch (e) { HF.toast(e.message); return false }
     HF.changed('para', null)
@@ -1836,6 +1911,8 @@ ${parts.join('\n')}
         mapBox(p.id),
         h('h3', {}, '프로젝트 흐름'),
         (() => { const host = h('div', {}, pst.flows?.[p.id] ? flowGraph(p.id, pst.flows[p.id]) : h('p', { class: 'sub' }, '불러오는 중…')); projectFlow(p.id, host); return host })(),
+        h('h3', {}, '커밋 기록'),
+        (() => { const host = h('div', {}); host.replaceChildren(pst.commits?.[p.id] ? commitsView(p.id, pst.commits[p.id], host) : h('p', { class: 'sub' }, '불러오는 중…')); projectCommits(p.id, host); return host })(),
         h('h3', {}, `작업 ${tasks.length}개`),
         tasks.length ? taskList(tasks, { edit: 'status', onChange: () => { HF.changed('para', null); para.tick() }, lead: null }) : h('p', { class: 'sub' }, '아직 이 프로젝트로 기록한 작업이 없어요.')) : null)
     return row
