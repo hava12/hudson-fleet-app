@@ -37,6 +37,51 @@ const MARK: &str = "hudson-fleet-app:";
 /// 연결 코드의 머리
 const PAIR: &str = "hudson-fleet://pair?";
 
+/// 키 교환 선호 순서: 양자 내성 혼합(ML-KEM·NTRU Prime + X25519)을 앞에, 그 뒤는 OpenSSH 기본 목록 그대로.
+/// macOS 의 ssh 설정(/etc/ssh/crypto/apple.conf)은 ECDH P-256 을 맨 앞에 둬서, 지금 녹화한 것을 나중에 양자 컴퓨터로
+/// 푸는 경우를 막으려고 앱이 띄우는 ssh 마다 이 순서를 준다. 상대가 모르는 것은 건너뛰고 아는 것 중 앞의 것이 골라진다
+const KEX_PREFER: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256",
+    "ecdh-sha2-nistp384",
+    "ecdh-sha2-nistp521",
+    "diffie-hellman-group-exchange-sha256",
+    "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512",
+    "diffie-hellman-group14-sha256",
+];
+
+/// `ssh -Q kex` 결과들(쓰는 ssh 마다 하나)에서 모두 아는 것만 선호 순서로 → "KexAlgorithms=…".
+/// 모르는 이름을 주면 ssh 가 아예 안 뜨므로 거른다. 양자 내성이 하나도 없으면(옛 ssh) None — 손대지 않는다
+fn kex_option(supported: &[String]) -> Option<String> {
+    let known = |k: &str| !supported.is_empty() && supported.iter().all(|out| out.lines().any(|l| l.trim() == k));
+    let list: Vec<&str> = KEX_PREFER.iter().copied().filter(|k| known(k)).collect();
+    if !list.iter().any(|k| k.starts_with("mlkem") || k.starts_with("sntrup")) {
+        return None;
+    }
+    Some(format!("KexAlgorithms={}", list.join(",")))
+}
+
+/// 이 Mac 의 ssh 두 개(PATH 의 ssh, 종단 간 암호화 바깥 겹의 /usr/bin/ssh)가 모두 아는 키 교환으로 만든 옵션 (한 번만 묻는다)
+fn kex_opt() -> Option<&'static str> {
+    static OPT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    OPT.get_or_init(|| {
+        let mut outs = Vec::new();
+        for bin in ["ssh", "/usr/bin/ssh"] {
+            match Command::new(bin).args(["-Q", "kex"]).stdin(Stdio::null()).stderr(Stdio::null()).output() {
+                Ok(o) if o.status.success() => outs.push(String::from_utf8_lossy(&o.stdout).into_owned()),
+                _ => return None,
+            }
+        }
+        kex_option(&outs)
+    })
+    .as_deref()
+}
+
 /// 붙을 다른 컴퓨터
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
@@ -1114,6 +1159,9 @@ impl Remote {
         ] {
             a.extend(o(opt));
         }
+        if let Some(k) = kex_opt() {
+            a.extend(o(k.to_string()));
+        }
         a.extend(["-N".into(), "-p".into(), r.port.to_string(), "-L".into(), format!("127.0.0.1:{local}:127.0.0.1:{}", p.app_port), format!("{user}@{}", r.host)]);
         a
     }
@@ -1145,6 +1193,9 @@ impl Remote {
             format!("ProxyCommand={proxy}"),
         ] {
             a.extend(o(opt));
+        }
+        if let Some(k) = kex_opt() {
+            a.extend(o(k.to_string()));
         }
         a.extend(["-N".into(), "-L".into(), format!("127.0.0.1:{local}:127.0.0.1:{}", e.port), format!("{}@127.0.0.1", e.user)]);
         a
@@ -1311,6 +1362,9 @@ impl Remote {
             "-o".into(),
             "ConnectTimeout=10".into(),
         ];
+        if let Some(k) = kex_opt() {
+            a.extend(["-o".into(), k.to_string()]);
+        }
         if let Some(port) = ssh_port {
             a.extend(["-p".into(), port.to_string()]);
         }
@@ -2017,6 +2071,22 @@ fn relay_e2e_error(err: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn prefers_post_quantum_key_exchange_the_local_ssh_knows() {
+        // OpenSSH 10.x: ML-KEM 혼합이 맨 앞, P-256 은 뒤에 남는다
+        let new = "sntrup761x25519-sha512\nsntrup761x25519-sha512@openssh.com\nmlkem768x25519-sha256\ncurve25519-sha256\ncurve25519-sha256@libssh.org\necdh-sha2-nistp256\necdh-sha2-nistp384\necdh-sha2-nistp521\ndiffie-hellman-group14-sha256\n".to_string();
+        let opt = kex_option(&[new.clone(), new.clone()]).unwrap();
+        assert!(opt.starts_with("KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512,"), "{opt}");
+        assert!(opt.contains(",ecdh-sha2-nistp256,") && !opt.contains("group16"), "{opt}");
+        // 두 ssh 중 하나가 9.6 이면 둘 다 아는 것만 (모르는 이름을 주면 ssh 가 안 뜬다)
+        let old96 = "sntrup761x25519-sha512@openssh.com\ncurve25519-sha256\necdh-sha2-nistp256\n".to_string();
+        let opt = kex_option(&[new, old96]).unwrap();
+        assert_eq!(opt, "KexAlgorithms=sntrup761x25519-sha512@openssh.com,curve25519-sha256,ecdh-sha2-nistp256");
+        // 양자 내성이 없는 옛 ssh·물어보지 못함 → 손대지 않음
+        assert_eq!(kex_option(&["curve25519-sha256\necdh-sha2-nistp256\n".to_string()]), None);
+        assert_eq!(kex_option(&[]), None);
+    }
 
     #[test]
     fn visitors_cannot_touch_host_only_paths() {
