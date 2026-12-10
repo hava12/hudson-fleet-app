@@ -432,7 +432,8 @@ fn helper_wait(port: u16, sid: &str, id: u64, wait: u64) -> Result<(String, bool
         "cancelled" => (format!("사용자가 도우미 \"{role}\" 에게 맡긴 부탁 #{id} 를 취소했어요"), true),
         s => {
             let label = STATUS.iter().find(|(k, _)| *k == s).map(|(_, l)| *l).unwrap_or(s);
-            (format!("부탁 #{id} 는 아직 {label} (도우미 \"{role}\"). helper_wait 에 id {id} 를 주어 이어서 기다려요."), false)
+            let why = a["note"].as_str().filter(|n| !n.is_empty()).map(|n| format!(" — {n}")).unwrap_or_default();
+            (format!("부탁 #{id} 는 아직 {label}{why} (도우미 \"{role}\"). helper_wait 에 id {id} 를 주어 이어서 기다려요."), false)
         }
     })
 }

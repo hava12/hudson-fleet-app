@@ -1327,7 +1327,14 @@ async fn waiting(State(st): S) -> Json<Value> {
         })
         .await
     };
-    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews, "failures": failures, "sessions": sessions }))
+    // 도우미에게 넘어가지 않고 멈춘 부탁 (3분 넘게): [화면 보기]·[취소]
+    let stuck: Vec<Value> = st
+        .helpers
+        .stuck()
+        .into_iter()
+        .map(|a| json!({ "id": a.id, "role": a.role, "owner": a.owner, "owner_title": a.owner_title, "helper": a.helper, "note": a.note, "since": a.created }))
+        .collect();
+    Json(json!({ "waiting": st.db.waiting(), "reviews": reviews, "failures": failures, "sessions": sessions, "helper_stuck": stuck }))
 }
 
 // ── 남은 일 맡기기 ──

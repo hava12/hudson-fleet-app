@@ -3461,7 +3461,7 @@ ${parts.join('\n')}
     const incoming = (hp.incoming || []).filter(askActive).slice(0, 3)
     // Claude Code·Codex 세션 모두 도우미를 둘 수 있다 (Codex 는 앱이 띄운 세션이어야 도우미 도구가 붙는다: can_call)
     const canOwn = d.kind !== 'auto' && d.agent !== 'shell' && (d.live || links.length)
-    const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
+    const sig = JSON.stringify([d.sid, canOwn, hp.can_call, links, asks.map((a) => [a.id, a.status, a.answer, a.images, a.error, a.note]), incoming.map((a) => [a.id, a.status]), [...dismissed]])
     // 걸린 시간은 글자만 바꾼다 (통째로 다시 그리면 크게 본 그림이 작아진다)
     const times = () => { for (const t of box.querySelectorAll('[data-from]')) t.textContent = mmss((Number(t.dataset.to) || Date.now() / 1000) - Number(t.dataset.from)) }
     if (box.dataset.sig === sig) { times(); return }
@@ -3500,6 +3500,8 @@ ${parts.join('\n')}
         h('p', { class: 'shmsg' }, short(a.message, 220)),
         a.status === 'done' ? h('div', { class: 'shans' }, h('div', { class: 'md' }, HF.md(short(a.answer || '', 1200))), imgs.length ? h('div', { class: 'shimgs' }, imgs) : null) : null,
         a.error ? h('p', { class: 'sherr' }, a.error) : null,
+        // 넘어가지 않는 까닭·입력창을 비운 일 (도우미에게 보내기 전·보낸 뒤)
+        a.note && !a.error ? h('p', { class: 'sub' }, a.note) : null,
         h('div', { class: 'shacts' },
           a.helper ? h('a', { class: 'btn quiet sm', href: `#session-${a.helper}` }, '도우미 보기') : null,
           a.helper && !SOLO ? h('button', { class: 'btn quiet sm', type: 'button', title: '도우미 세션을 새 창으로 띄워 나란히 봐요', onclick: () => openWindow(a.helper) }, '같이 보기') : null,

@@ -47,7 +47,13 @@ struct WaitSession: Decodable, Identifiable, Hashable {
 }
 struct Waiting: Decodable { let sessions: [WaitSession]? }
 /// 세션 말고 기다리는 일: 워크플로우 승인 · 맡긴 일 확인 · 예약·연계 실행 실패 (누르면 그 화면을 연다)
-struct WaitItem: Identifiable, Hashable { let id: String; let title: String; let sub: String; let hash: String; var device: String? = nil }
+struct WaitItem: Identifiable, Hashable {
+    let id: String; let title: String; let sub: String; let hash: String; var device: String? = nil
+    /// 누르면 열 세션 (도우미에게 넘어가지 않은 부탁: 그 도우미)
+    var session: String? = nil
+    /// [취소] 로 멈출 도우미 부탁 번호
+    var cancelAsk: Int? = nil
+}
 
 struct Limit: Decodable, Hashable { let label: String; let used: Double; let resets: String?; let resets_at: Double? }
 struct AgentUsage: Decodable, Hashable { let limits: [Limit]?; let plan: String? }
@@ -295,6 +301,13 @@ final class Store: ObservableObject {
         }
         for f in d["failures"] as? [[String: Any]] ?? [] {
             out.append(WaitItem(id: "f\(str(f["id"]))", title: "\(str(f["trigger_label"]) == "예약" ? "예약" : "연계") 실행 \(str(f["status"]) == "stopped" ? "멈춤" : "실패")", sub: str(f["flow_name"]), hash: "#flow-\(str(f["id"]))"))
+        }
+        // 도우미에게 넘어가지 않고 멈춘 부탁 (3분 넘게)
+        for s in d["helper_stuck"] as? [[String: Any]] ?? [] {
+            let note = str(s["note"])
+            let helper = str(s["helper"])
+            out.append(WaitItem(id: "h\(str(s["id"]))", title: "도우미에게 부탁이 넘어가지 않아요", sub: "\(str(s["role"])) · \(note.isEmpty ? "도우미가 쉬는데 부탁을 받지 않아요" : note)",
+                                hash: "#session-\(helper)", session: helper.isEmpty ? nil : helper, cancelAsk: (s["id"] as? NSNumber)?.intValue))
         }
         for w in d["waiting"] as? [[String: Any]] ?? [] {
             let m = str(w["message"])

@@ -124,6 +124,18 @@ pub struct Ask {
     pub fresh: bool,
     /// 다른 Mac 의 도우미면 그 Mac 에서의 부탁 번호
     pub remote: Option<u64>,
+    /// 보내지 못하고 기다리는 까닭, 입력창에 남은 글을 지운 일 등 (화면·Claude 에게 보임)
+    pub note: Option<String>,
+    /// 입력창에 남아 있어 지운 글 (지운 뒤 보냈으면 부탁 카드에 남긴다)
+    pub cleared: Option<String>,
+    /// 도우미 화면이 그대로인 채 이어진 때와 그 화면 (쉬는데 준비로 안 보이면 입력창을 비울지 볼 때)
+    #[serde(skip)]
+    screen_sig: u64,
+    #[serde(skip)]
+    still_since: i64,
+    /// 입력창을 비운 횟수 (많아야 STUCK_CLEARS 번)
+    #[serde(skip)]
+    clears: u32,
     /// 다른 Mac 에 마지막으로 물은 때 · 이어서 닿지 않은 횟수
     #[serde(skip)]
     polled: i64,
@@ -306,6 +318,12 @@ impl Helpers {
         Ok(id)
     }
 
+    /// 도우미가 있는데 stuck_after() 초 넘게 넘어가지 않은 부탁 (나를 기다리는 일에 [화면 보기]·[취소] 로)
+    pub fn stuck(&self) -> Vec<Ask> {
+        let cut = now() - stuck_after();
+        lock(&self.asks).iter().filter(|a| a.active() && a.sent.is_none() && a.remote.is_none() && a.helper.is_some() && a.status == "queued" && a.created < cut).cloned().collect()
+    }
+
     /// 빌려준 쪽: 다른 Mac 이 보낸 부탁들 (연결의 from 과 함께), 최근 것부터
     pub fn lent_asks(&self) -> Vec<(Ask, String)> {
         let from: HashMap<String, String> = self.links().into_iter().filter_map(|l| l.from.map(|f| (l.id, f))).collect();
@@ -455,6 +473,11 @@ impl Helpers {
             run: None,
             fresh,
             remote: None,
+            note: None,
+            cleared: None,
+            screen_sig: 0,
+            still_since: 0,
+            clears: 0,
             polled: 0,
             misses: 0,
             renewed: false,
@@ -485,6 +508,11 @@ impl Helpers {
             run: None,
             fresh: false,
             remote: None,
+            note: None,
+            cleared: None,
+            screen_sig: 0,
+            still_since: 0,
+            clears: 0,
             polled: 0,
             misses: 0,
             renewed: false,
@@ -587,6 +615,83 @@ pub fn tick(st: &AppState) {
         let a = step(st, a);
         st.helpers.put(a);
     }
+}
+
+/// 이만큼(초) 넘게 넘어가지 않은 부탁은 나를 기다리는 일에 보인다. 시험은 HUDSON_FLEET_STUCK_AFTER 로 줄인다
+fn stuck_after() -> i64 {
+    std::env::var("HUDSON_FLEET_STUCK_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(180)
+}
+/// 도우미 화면이 이만큼(초) 그대로이고 쉬는데 준비로 안 보이면 입력창에 남은 글이 있다고 보고 비운다
+const STUCK_STILL: i64 = 5;
+/// 입력창을 비우는 것은 부탁 하나에 이만큼까지
+const STUCK_CLEARS: u32 = 2;
+
+/// 도우미 입력창에 남은 글 (화면에서 읽을 수 있을 때): Claude Code 는 ❯ 줄, Codex 는 › 줄 (메뉴의 "› 1." 은 뺌)
+fn leftover(agent: &str, screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mark = if agent == "codex" { '›' } else { '❯' };
+    let line = lines.iter().rev().take(10).find(|l| l.trim_start().starts_with(mark))?;
+    let typed = line.trim_start().trim_start_matches(mark).trim();
+    let menu = typed.split('.').next().is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    (!typed.is_empty() && !typed.starts_with("Try \"") && !typed.starts_with("Ask Codex") && !menu).then(|| typed.to_string())
+}
+
+/// 도우미가 입력을 받을 준비로 보이지 않을 때: 까닭을 적고, 쉬는데 화면이 STUCK_STILL 초 넘게 그대로면
+/// 입력창에 남은 글(보내지 않은 글)을 지운다 — 줄 끝으로·줄 앞까지 지우기·뒤로 지우기 (비어 있으면 아무 일도 없는 키). 다음 차례에 준비로 보이면 보낸다
+fn unready(st: &AppState, mut a: Ask, t: &TermInfo, screen: &str) -> Ask {
+    if helper_busy(st, t, screen) {
+        a.note = Some("도우미가 다른 일을 하는 중이에요 (끝나면 보내요)".into());
+        a.still_since = now();
+        return a;
+    }
+    // 막 띄운 도우미는 아직 켜지는 중
+    if a.launched.is_some_and(|at| now() - at < 15) {
+        a.note = Some("도우미를 띄우는 중이에요".into());
+        return a;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    screen.hash(&mut h);
+    let sig = h.finish();
+    if sig != a.screen_sig {
+        a.screen_sig = sig;
+        a.still_since = now();
+    }
+    let left = leftover(&t.agent, screen);
+    if now() - a.still_since < STUCK_STILL {
+        if left.is_some() {
+            a.note = Some("도우미 입력창에 쓰다 만 글이 있어요 (잠시 그대로면 지우고 보내요)".into());
+        }
+        return a;
+    }
+    if a.clears >= STUCK_CLEARS {
+        a.note = Some("도우미가 쉬는데 입력을 받을 준비로 보이지 않아요. 그 세션을 열어 화면을 확인해 주세요".into());
+        return a;
+    }
+    let n = left.as_ref().map(|l| l.chars().count()).unwrap_or(0).clamp(48, 2000) + 16;
+    let mut keys = Vec::new();
+    if t.agent == "codex" {
+        for _ in 0..10 {
+            keys.extend_from_slice(b"\x05\x15"); // 줄 끝으로 · 줄 앞까지 지우기 (여러 줄이면 줄마다)
+        }
+    } else {
+        keys.extend_from_slice(b"\x1b[F"); // End: 글 끝으로 (Claude Code 의 ctrl 키는 다른 일에 쓰일 수 있어 쓰지 않음)
+    }
+    keys.extend(std::iter::repeat_n(0x7fu8, n)); // 뒤로 지우기 (줄 사이도)
+    if let Err(e) = st.terms.write(&t.id, &keys) {
+        a.note = Some(format!("도우미 입력창을 비우지 못했어요: {e}"));
+        return a;
+    }
+    a.clears += 1;
+    if left.is_some() {
+        a.cleared = left;
+    }
+    a.note = Some(match &a.cleared {
+        Some(c) => format!("도우미 입력창에 쓰다 만 글이 있어 지웠어요: «{}» — 곧 보내요", fleet_core::records::cut(c, 80)),
+        None => "도우미 입력창을 비웠어요 — 준비로 보이면 보내요".into(),
+    });
+    a.still_since = now();
+    a
 }
 
 /// 빌려준 도우미가 쉬면 닫는 시간 (초): 부탁한 세션이 다른 Mac 에 있어 끝났는지 모르므로
@@ -816,12 +921,14 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         let busy_with_other = lock(&st.helpers.asks).iter().any(|x| x.id != a.id && x.active() && x.sent.is_some() && x.helper == a.helper);
         if busy_with_other {
             a.status = "queued";
+            a.note = Some("같은 도우미가 앞 부탁을 하는 중이에요 (끝나면 보내요)".into());
             return a;
         }
         let screen = st.terms.screen_text(&t.id);
         if menu_on_screen(&screen) {
             // 폴더 믿기·허락 메뉴: 사람이 답할 때까지
             a.status = "waiting";
+            a.note = Some("도우미가 메뉴를 띄워 두었어요 — 그 세션에서 답하면 보내요".into());
             a.calm = 0;
             return a;
         }
@@ -830,7 +937,7 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
                 a.status = if a.launched.is_some() { "starting" } else { "queued" };
             }
             a.calm = 0;
-            return a;
+            return unready(st, a, &t, &screen);
         }
         a.calm += 1;
         if a.calm < 2 {
@@ -843,6 +950,11 @@ fn step(st: &AppState, mut a: Ask) -> Ask {
         a.sent = Some(now());
         a.status = "sent";
         a.calm = 0;
+        // 입력창을 비우고 보냈으면 그 일을 남기고, 아니면 기다리던 까닭을 지운다
+        a.note = a.cleared.as_ref().map(|c| format!("도우미 입력창에 쓰다 만 글이 있어 지우고 보냈어요: «{}»", fleet_core::records::cut(c, 80)));
+        if a.note.is_none() && a.clears > 0 {
+            a.note = Some("도우미 입력창에 쓰다 만 글이 있어 지우고 보냈어요".into());
+        }
         return a;
     }
     // 보낸 뒤: 일하는 중·메뉴·쉬는 중을 보고, 쉬는 중이 이어지면 답을 모은다
@@ -1234,6 +1346,39 @@ pub fn view(st: &AppState, sid: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_stuck_asks() {
+        let dir = std::env::temp_dir().join(format!("fleet-helper-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Helpers::new(&dir);
+        let mk = |id: u64, status: &'static str, age: i64, helper: Option<&str>, sent: Option<i64>| Ask {
+            id, owner: "o".into(), owner_title: "t".into(), link: "h1".into(), role: "그림".into(), helper: helper.map(String::from), message: "m".into(),
+            status, created: now() - age, sent, done: None, answer: None, images: vec![], error: None, run: None, fresh: false, remote: None,
+            note: Some("까닭".into()), cleared: None, screen_sig: 0, still_since: 0, clears: 0, polled: 0, misses: 0, renewed: false, calm: 0, launched: None,
+        };
+        lock(&h.asks).extend([
+            mk(1, "queued", 400, Some("s1"), None),          // 멈춤
+            mk(2, "queued", 30, Some("s1"), None),           // 아직 짧음
+            mk(3, "working", 400, Some("s1"), Some(now())),  // 보냄
+            mk(4, "queued", 400, None, None),                // 도우미 아직 없음 (띄우기 전)
+            mk(5, "waiting", 400, Some("s1"), None),         // 메뉴: 세션 쪽 알림으로 보임
+        ]);
+        let ids: Vec<u64> = h.stuck().iter().map(|a| a.id).collect();
+        assert_eq!(ids, vec![1]);
+    }
+
+    #[test]
+    fn reads_leftover_input() {
+        let codex = "  Some output\n\n› 그림 다시 그려 줘 abc\n\n  100% context left\n";
+        assert_eq!(leftover("codex", codex).as_deref(), Some("그림 다시 그려 줘 abc"));
+        assert_eq!(leftover("codex", "› Ask Codex to do anything\n  ? for shortcuts\n"), None, "빈 입력창 안내");
+        assert_eq!(leftover("codex", "  Update available\n› 1. Update now\n  2. Skip\n"), None, "메뉴의 고른 줄");
+        assert_eq!(leftover("claude", "────\n❯ 쓰다 만 글\n────\n  ⏵⏵ accept edits on\n").as_deref(), Some("쓰다 만 글"));
+        assert_eq!(leftover("claude", "❯ Try \"fix lint errors\"\n"), None);
+        assert_eq!(leftover("claude", "❯ \n  ? for shortcuts\n"), None);
+    }
 
     #[test]
     fn wait_time_per_link() {

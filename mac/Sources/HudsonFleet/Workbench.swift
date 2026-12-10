@@ -1633,7 +1633,7 @@ struct BottomPanel: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 8)], spacing: 8) {
                     ForEach(store.waiting) { w in card(w) }
                     ForEach(store.waitOthers) { it in
-                        WaitCard(accent: false, open: { wb.openWeb(it.hash) }) {
+                        WaitCard(accent: it.cancelAsk != nil, open: { if let s = it.session, it.device == nil { wb.openSession(s) } else { wb.openWeb(it.hash) } }, content: {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
                                     Circle().fill(Color.hfOrange).frame(width: 8, height: 8)
@@ -1641,10 +1641,18 @@ struct BottomPanel: View {
                                     Spacer(minLength: 0)
                                     if let d = it.device { panelRemoteChip(store.peerName(d)) }
                                 }
-                                Text(it.sub).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                                Text(it.sub).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(it.cancelAsk != nil ? 3 : 1)
                             }
-                        }
-                        .help("눌러서 열기")
+                        }, extra: {
+                            // 도우미에게 넘어가지 않은 부탁: 도우미 화면을 보거나 부탁을 멈춘다
+                            if let id = it.cancelAsk {
+                                HStack(spacing: 6) {
+                                    if let s = it.session, it.device == nil { Button("화면 보기") { wb.openSession(s) }.controlSize(.small) }
+                                    Button("취소") { Task { _ = try? await Server.shared.post("/api/helper/cancel", ["id": id], device: it.device) } }.controlSize(.small)
+                                }
+                            }
+                        })
+                        .help(it.cancelAsk != nil ? "도우미 세션을 열어 화면을 확인해요" : "눌러서 열기")
                     }
                 }
                 .padding(10)
