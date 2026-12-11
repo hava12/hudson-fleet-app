@@ -17,6 +17,14 @@ const WAIT: Duration = Duration::from_secs(15);
 const PID_TTL: Duration = Duration::from_secs(3);
 /// 대화 이름·모델을 다시 읽는 간격
 const INFO_TTL: Duration = Duration::from_secs(10);
+/// 대화 기록 파일이 바뀌었을 때 다시 받는 최근 차례 수 (기억해 둔 차례에 잇는다. 다 끝난 차례는 바뀌지 않는다)
+const RECENT: u32 = 4;
+/// 대화마다 기억해 두는 가장 많은 차례
+const KEEP_TURNS: usize = 50;
+/// 대화 기록 파일을 모를 때 기억해 둔 차례를 쓰는 시간 (한 화면이 대화·바뀐 파일을 연달아 물을 때)
+const TURNS_TTL: Duration = Duration::from_secs(2);
+/// 이보다 긴 글 칸은 앞부분만 기억한다 (명령 출력·고친 내용. 화면에는 2000자까지만 쓴다)
+const LONG: usize = 16_000;
 
 enum Fail {
     /// 통로가 끊김 (다시 띄워 한 번 더 해 본다)
@@ -87,7 +95,7 @@ impl Conn {
         self.send(&json!({ "id": id, "method": method, "params": params }))?;
         let end = Instant::now() + WAIT;
         loop {
-            let v = self
+            let mut v = self
                 .rx
                 .recv_timeout(end.saturating_duration_since(Instant::now()))
                 .map_err(|_| Fail::Dead(format!("codex app-server 가 답하지 않음 ({method})")))?;
@@ -98,7 +106,8 @@ impl Conn {
             if let Some(e) = v.get("error") {
                 return Err(Fail::Rpc(format!("Codex {method}: {}", e["message"].as_str().unwrap_or("오류"))));
             }
-            return Ok(v["result"].clone());
+            // 큰 답(차례 목록)을 한 벌 더 만들지 않게 꺼내 넘긴다
+            return Ok(v["result"].take());
         }
     }
 }
@@ -110,6 +119,20 @@ pub struct Codex {
     by_pid: Mutex<HashMap<i32, (Option<String>, Instant)>>,
     /// 대화 id → (대화 정보, 읽은 때)
     info: Mutex<HashMap<String, (Value, Instant)>>,
+    /// 대화 id → 기억해 둔 최근 차례. 대화 기록 파일이 그대로면 Codex 에 다시 묻지 않는다
+    /// (그림을 만든 대화는 차례 목록이 수백 MB 라, 화면이 몇 초마다 물으면 메모리·CPU 를 크게 쓴다)
+    turn_cache: Mutex<HashMap<String, Turns>>,
+}
+
+/// 기억해 둔 차례
+struct Turns {
+    /// 받을 때의 대화 기록 파일 (크기, 바뀐 때)
+    stamp: Option<(u64, std::time::SystemTime)>,
+    at: Instant,
+    /// 오래된 것부터, 큰 칸은 덜어 낸 것
+    list: Vec<Value>,
+    /// 대화의 차례를 다 가졌나 (더 앞 차례가 없음)
+    all: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -201,13 +224,64 @@ impl Codex {
         lock(&self.info).get(thread).map(|(v, _)| v.clone())
     }
 
-    /// 대화 보기에 그릴 줄 (마지막 max 줄)과 지금 답하는 중인지
-    /// 최근 차례들 (오래된 것부터, 항목까지 다)
+    /// 최근 차례들 (오래된 것부터, 항목까지. 그림 원본·긴 출력은 덜어 냄).
+    /// 대화 기록 파일(크기·바뀐 때)이 그대로면 기억해 둔 것을 주고, 바뀌었으면 최근 몇 차례만 받아 잇는다
     pub fn turns(&self, program: &str, thread: &str, limit: u32) -> Result<Vec<Value>, String> {
-        // 기본은 최근 차례부터 온다
-        let r = self.call(program, "thread/turns/list", json!({ "threadId": thread, "itemsView": "full", "limit": limit }))?;
-        let mut turns = r["data"].as_array().cloned().unwrap_or_default();
+        let n = (limit as usize).max(1);
+        let stamp = self.info(program, thread).and_then(|t| t["path"].as_str().and_then(file_stamp));
+        let old = {
+            let g = lock(&self.turn_cache);
+            match g.get(thread) {
+                Some(c) => {
+                    let fresh = match (stamp, c.stamp) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => c.at.elapsed() < TURNS_TTL,
+                    };
+                    if fresh && (c.all || c.list.len() >= n) {
+                        return Ok(tail(&c.list, n));
+                    }
+                    Some((c.list.clone(), c.all))
+                }
+                None => None,
+            }
+        };
+        let mut got = None;
+        if let Some((list, all)) = &old
+            && !list.is_empty()
+            && (*all || list.len() >= n)
+        {
+            got = merge(list, *all, self.fetch(program, thread, RECENT)?, RECENT as usize);
+        }
+        let (mut list, mut all) = match got {
+            Some(x) => x,
+            // 처음이거나 사이에 차례가 더 생겼으면: 필요한 만큼 다시
+            None => {
+                let want = n.max(old.as_ref().map_or(0, |(l, _)| l.len())).min(KEEP_TURNS);
+                let page = self.fetch(program, thread, want as u32)?;
+                let all = page.len() < want;
+                (page, all)
+            }
+        };
+        if list.len() > KEEP_TURNS {
+            list.drain(..list.len() - KEEP_TURNS);
+            all = false;
+        }
+        let out = tail(&list, n);
+        let mut g = lock(&self.turn_cache);
+        g.retain(|_, c| c.at.elapsed() < Duration::from_secs(1800));
+        g.insert(thread.to_string(), Turns { stamp, at: Instant::now(), list, all });
+        Ok(out)
+    }
+
+    /// Codex 에 최근 limit 차례를 묻는다 (기본은 최근 것부터 와서 뒤집는다. 큰 칸은 덜어 냄)
+    fn fetch(&self, program: &str, thread: &str, limit: u32) -> Result<Vec<Value>, String> {
+        let mut r = self.call(program, "thread/turns/list", json!({ "threadId": thread, "itemsView": "full", "limit": limit }))?;
+        let mut turns = match r["data"].take() {
+            Value::Array(a) => a,
+            _ => Vec::new(),
+        };
         turns.reverse();
+        turns.iter_mut().for_each(slim);
         Ok(turns)
     }
 
@@ -221,6 +295,62 @@ impl Codex {
         let skip = out.len().saturating_sub(max);
         out.drain(..skip);
         Ok((out, busy))
+    }
+}
+
+/// 대화 기록 파일의 크기·바뀐 때 (Codex 가 대화를 이어 쓰면 바뀐다)
+fn file_stamp(path: &str) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// 끝에서 n 개
+fn tail(list: &[Value], n: usize) -> Vec<Value> {
+    list[list.len().saturating_sub(n)..].to_vec()
+}
+
+/// 기억해 둔 차례(old)에 새로 받은 최근 차례(page, limit 만큼 물은 것)를 잇는다.
+/// page 가 limit 보다 적으면 대화 전체다. 이을 자리가 없으면(사이에 차례가 더 있음) None
+fn merge(old: &[Value], all: bool, page: Vec<Value>, limit: usize) -> Option<(Vec<Value>, bool)> {
+    if page.len() < limit {
+        return Some((page, true));
+    }
+    let first = page.first()?["id"].clone();
+    let i = old.iter().position(|t| t["id"] == first)?;
+    let mut l = old[..i].to_vec();
+    l.extend(page);
+    Some((l, all))
+}
+
+/// 기억해 둘 차례에서 큰 칸을 덜어 낸다: 그림 원본(base64, 한 장에 1MB 넘게)은 빼고(저장 경로 savedPath 는 둔다),
+/// 명령 출력·고친 내용 같은 긴 글은 앞부분만. 에이전트의 말은 그대로 (도우미 답으로 쓴다)
+fn slim(turn: &mut Value) {
+    for it in turn.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten() {
+        if it["type"] == "agentMessage" {
+            continue;
+        }
+        if it["type"] == "imageGeneration"
+            && let Some(o) = it.as_object_mut()
+        {
+            o.remove("result");
+        }
+        cap(it);
+    }
+}
+
+fn cap(v: &mut Value) {
+    match v {
+        Value::String(s) if s.len() > LONG => {
+            let mut i = LONG;
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            s.truncate(i);
+            s.push('…');
+        }
+        Value::Array(a) => a.iter_mut().for_each(cap),
+        Value::Object(o) => o.values_mut().for_each(cap),
+        _ => {}
     }
 }
 
@@ -418,6 +548,38 @@ fn turn_events(out: &mut Vec<Event>, turn: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slims_images_and_long_output() {
+        let mut t = json!({ "id": "t1", "items": [
+            { "type": "imageGeneration", "result": "A".repeat(2_000_000), "savedPath": "/x/a.png", "status": "completed" },
+            { "type": "commandExecution", "aggregatedOutput": "가".repeat(10_000), "command": "ls", "status": "completed" },
+            { "type": "agentMessage", "text": "나".repeat(10_000) },
+        ]});
+        slim(&mut t);
+        let it = &t["items"];
+        assert!(it[0].get("result").is_none() && it[0]["savedPath"] == "/x/a.png");
+        let out = it[1]["aggregatedOutput"].as_str().unwrap();
+        assert!(out.len() <= LONG + 3 && out.ends_with('…') && out.starts_with("가가"));
+        assert_eq!(it[2]["text"].as_str().unwrap().chars().count(), 10_000);
+    }
+
+    #[test]
+    fn merges_recent_turns() {
+        let t = |id: &str, s: &str| json!({ "id": id, "status": s });
+        let old = vec![t("a", "completed"), t("b", "completed"), t("c", "inProgress")];
+        // 이어지는 최근 차례: c 를 새 것으로 바꾸고 d 를 붙인다
+        let (l, all) = merge(&old, false, vec![t("c", "completed"), t("d", "inProgress")], 2).unwrap();
+        assert_eq!(l.iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        assert!(!all && l[2]["status"] == "completed");
+        // 사이에 차례가 더 있으면 이을 수 없다
+        assert!(merge(&old, false, vec![t("x", "completed"), t("y", "completed")], 2).is_none());
+        // 물은 것보다 적게 오면 그것이 대화 전체
+        let (l, all) = merge(&old, false, vec![t("a", "completed")], 4).unwrap();
+        assert!(all && l.len() == 1);
+        assert_eq!(tail(&old, 2).len(), 2);
+        assert_eq!(tail(&old, 9).len(), 3);
+    }
 
     #[test]
     fn finds_thread_ids_in_lsof_output() {

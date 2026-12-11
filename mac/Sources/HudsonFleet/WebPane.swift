@@ -106,6 +106,19 @@ import WebKit
     }
 
     func reload() { view.reload() }
+
+    /// 안 보이는 탭: 웹 화면의 2초 새로 고침을 멈춘다 (안 보이는 탭도 창 안에 투명하게 남아 있어 웹은 스스로 알 수 없다).
+    /// 다시 보이면 바로 한 번 읽는다
+    var paused = false {
+        didSet { if paused != oldValue { applyPause(wake: !paused) } }
+    }
+    private func applyPause(wake: Bool) {
+        view.evaluateJavaScript("window.hfPaused=\(paused);" + (wake ? "window.hfWake&&window.hfWake()" : ""))
+    }
+    // 페이지를 (다시) 읽으면 멈춤 상태를 다시 알린다
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if paused { applyPause(wake: false) }
+    }
     /// 숨은 웹 머리줄의 단추를 누른다 (이름 바꾸기·바뀐 내용·파일·도우미 연결·터미널 닫기·옮기기)
     func act(_ a: String) { view.evaluateJavaScript("window.hfAct && window.hfAct('\(a)')") }
 

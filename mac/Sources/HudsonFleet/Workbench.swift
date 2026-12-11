@@ -642,10 +642,21 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     /// 세션 머리줄 아래에 알림 글 (그 세션 탭이 열려 있으면)
     func flashHead(_ sid: String, _ t: String) { heads[sid]?.flash(t) }
 
+    /// 안 보이는 탭 (그 탭의 웹 화면은 새로 고침을 멈춤)
+    private var hiddenTabs: Set<String> = []
+    /// 탭이 보이는지 알린다: 안 보이는 탭의 웹 화면(머리줄·대화 글·웹 탭)은 2초 새로 고침을 멈춘다
+    func setActive(_ t: WTab, _ on: Bool) {
+        if on { hiddenTabs.remove(t.id) } else { hiddenTabs.insert(t.id) }
+        var links = [webs[t.id], webs["\(t.id)#body"]]
+        if case .session(let sid) = t.kind { links.append(heads[sid]) }
+        for w in links.compactMap({ $0 }) where w.paused == on { w.paused = !on }
+    }
+
     func headLink(_ sid: String) -> WebLink {
         if let w = heads[sid] { return w }
         let dev = store?.session(sid)?.device
         let w = WebLink(hash: "#session-\(sid)", theme: theme, head: true, device: dev)
+        w.paused = hiddenTabs.contains("session:\(sid)")
         w.onOpen = { [weak self] to in self?.open(tagDevice(to, dev)) }
         w.onFocus = { [weak self] in self?.focusTab("session:\(sid)") }
         // 이 Mac 의 Claude Code 세션에 도우미를 붙이면: [도우미 알림] 훅이 꺼져 있을 때 켤지 한 번 묻는다
@@ -692,6 +703,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func webLink(_ tab: WTab, hash: String, key: String? = nil, body: Bool = false, feed: Bool = false, device: String? = nil) -> WebLink {
         if let w = webs[key ?? tab.id] { return w }
         let w = WebLink(hash: hash, theme: theme, body: body, feed: feed, device: device)
+        w.paused = hiddenTabs.contains(tab.id)
         let tid = tab.id
         w.onFocus = { [weak self] in self?.focusTab(tid) }
         w.onNewSession = { [weak self] id in self?.newSession(preset: id) }
@@ -1217,6 +1229,9 @@ struct TabGroup: View {
                     content(t, selected: selected)
                         .opacity(t.id == selected ? 1 : 0)
                         .allowsHitTesting(t.id == selected)
+                        // 안 보이는 탭(투명하게 남겨 둠)의 웹 화면은 새로 고침을 멈춘다
+                        .onAppear { wb.setActive(t, t.id == selected) }
+                        .onChange(of: selected) { _, s in wb.setActive(t, t.id == s) }
                 }
                 if ids.isEmpty {
                     VStack(spacing: 10) {

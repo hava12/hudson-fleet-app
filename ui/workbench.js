@@ -414,7 +414,7 @@ window.HFWB = (() => {
     return true
   }
   // 옆 묶음의 화면은 따로 새로 읽는다 (app.js 의 2초 읽기는 가운데 화면만)
-  setInterval(() => { const d = sideViewDoc(); if (d) HFViews[d.view]?.tick?.(viewOf(d.hash).param) }, 2500)
+  setInterval(() => { if (window.hfPaused) return; const d = sideViewDoc(); if (d) HFViews[d.view]?.tick?.(viewOf(d.hash).param) }, 2500)
 
   // ── 끌어서 나누기: 탭·탐색 줄을 끌면 가운데에 놓을 곳(오른쪽·아래·그 자리)이 보인다 ──
   let drop = null

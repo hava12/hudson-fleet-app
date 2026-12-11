@@ -1447,6 +1447,8 @@
   let busy = false
   let again = false // 새로 읽는 중에 주소가 바뀌면, 끝나자마자 한 번 더 읽는다 (바뀐 화면이 2초 늦게 보이지 않게)
   async function tick() {
+    // Mac 앱이 이 화면을 안 보이는 탭에 두면(hfPaused) 새로 읽지 않는다. 다시 보이면 앱이 hfWake 로 바로 한 번 읽게 한다
+    if (window.hfPaused) return
     if (busy) { again = true; return }
     busy = true
     try {
@@ -1496,7 +1498,8 @@
   route()
   setInterval(tick, 2000)
   renderDevices().then(renderDeviceBar)
-  setInterval(() => renderDevices().then(renderDeviceBar), 5000)
+  setInterval(() => { if (!window.hfPaused) renderDevices().then(renderDeviceBar) }, 5000)
+  window.hfWake = () => { tick(); renderDevices().then(renderDeviceBar) }
   // 새 버전이 있으면 사이드바 아래 버전 옆에 [업데이트] (설정 → 업데이트로)
   const updDot = async () => { try { const u = await api('/api/update', null, { local: true }); $('upd').hidden = !u.newer; $('upd').title = u.newer ? `새 버전 ${u.latest}` : '' } catch { /* 그대로 */ } }
   updDot()
