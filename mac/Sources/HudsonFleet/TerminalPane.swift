@@ -39,6 +39,24 @@ import SwiftUI
 final class TermView: AppTerminalView {
     /// 이 터미널을 누르면(초점을 받으면): 그 칸에 초점을 옮긴다
     var focusHook: (() -> Void)?
+    /// 한글 등 입력기로 조합 중인 글자 (미리 그리기가 미리 그린 글자 뒤에 이어 그린다 — 터미널은 커서 칸에 그리므로 겹치지 않게)
+    private(set) var composing = ""
+    var onComposing: (() -> Void)?
+    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        composing = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        onComposing?()
+    }
+    override func unmarkText() {
+        super.unmarkText()
+        composing = ""
+        onComposing?()
+    }
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        composing = ""
+        super.insertText(string, replacementRange: replacementRange)
+        onComposing?()
+    }
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok { focusHook?() }
@@ -149,7 +167,12 @@ struct MouseModes {
     }
 }
 
-@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate, TerminalSurfaceHoverLinkDelegate {
+@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate, TerminalSurfaceHoverLinkDelegate, TerminalSurfaceGridResizeDelegate {
+    /// 칸 크기가 바뀜 (화소: 칸 너비). 미리 그리기가 글자 폭을 맞추는 데 쓴다
+    var onCell: ((UInt32) -> Void)?
+    func terminalDidResize(_ size: TerminalGridMetrics) {
+        if size.cellWidthPixels > 0 { onCell?(size.cellWidthPixels) }
+    }
     /// 시험: HF_LINK_PROBE=<파일> 이면 브라우저를 열지 않고 그 파일에 적는다
     static let probeOut = ProcessInfo.processInfo.environment["HF_LINK_PROBE"]
     static func probeLog(_ s: String) {
@@ -336,14 +359,31 @@ extension TermSurface {
     /// 다른 Mac 의 세션이면 그 기기 id (터미널을 그 Mac 으로 잇는다)
     let device: String?
 
+    // ── 내 화면에 먼저 그리기 (다른 Mac 의 세션) ──
+    // 친 글자를 그 Mac 의 되울림(중계 왕복) 전에 커서 자리에 흐리게 그려 둔다 (mosh 방식). 터미널(Ghostty)은 그대로, 위에 투명한 겹만.
+    // 바로 앞에 친 글자의 되울림이 왔을 때만 그린다 (비밀번호처럼 되울림이 없는 곳에서는 그리지 않음). 엔터 뒤에는 다시 확인부터.
+    // 되울림이 왔을 글자(보낸 지 왕복 시간의 60%)는 지우고 남은 것은 새 커서 자리에 다시 그린다. 1초 넘게 안 오면 다 지운다
+    private var echoView: EchoOverlay?
+    private var predicted: [(text: String, at: TimeInterval)] = []
+    /// 바로 앞 글자의 되울림이 왔나
+    private var echoOK = false
+    /// 되울림을 기다리는 글자를 처음 보낸 때 (왕복 시간 재기)
+    private var keyAt: TimeInterval?
+    /// 되울림까지 걸린 시간 (지수 평균)
+    private var rtt: TimeInterval = 0.15
+    private var echoTimer: Timer?
+    /// 터미널 칸 너비 (화소, 크기가 바뀔 때 터미널이 알려 준다. 커서 칸 자리에는 너비가 오지 않는다)
+    private var cellPx: UInt32 = 0
+
     init(termId: String, device: String? = nil) {
         self.termId = termId
         self.device = device
         var sendRef: ((String) -> Void)?
         var sizeRef: ((UInt16, UInt16) -> Void)?
+        var cellRef: ((UInt32) -> Void)?
         session = InMemoryTerminalSession(
             write: { data in let s = String(decoding: data, as: UTF8.self); DispatchQueue.main.async { sendRef?(s) } },
-            resize: { vp in let c = vp.columns, r = vp.rows; DispatchQueue.main.async { sizeRef?(c, r) } },
+            resize: { vp in let c = vp.columns, r = vp.rows, cw = vp.cellWidthPixels; DispatchQueue.main.async { sizeRef?(c, r); cellRef?(cw) } },
             suppressesPixelOnlyResizes: true
         )
         controller = TerminalController(configuration: termConfig(), theme: TermLook.theme.ghostty)
@@ -353,6 +393,16 @@ extension TermSurface {
         view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
         view.autoresizingMask = [.width, .height]
         sendRef = { [weak self] s in self?.typedInput(s) }
+        cellRef = { [weak self] px in if px > 0 { self?.cellPx = px } }
+        links.onCell = { [weak self] px in self?.cellPx = px }
+        if (device != nil || ProcessInfo.processInfo.environment["HF_PREDICT"] != nil) && ProcessInfo.processInfo.environment["HF_NO_PREDICT"] == nil {
+            let o = EchoOverlay(frame: view.bounds)
+            o.autoresizingMask = [.width, .height]
+            view.addSubview(o)
+            echoView = o
+            view.onComposing = { [weak self] in self?.drawPredicted() }
+        }
+        if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("termlink \(termId) device=\(device ?? "-") predict=\(echoView != nil)\n".data(using: .utf8)!) }
         // 크기 바뀜은 잠깐(0.15초) 모았다가 진짜로 달라졌을 때만 한 번 보낸다.
         // (자주 보내면 Claude Code 가 그때마다 화면을 다시 그려 윗줄이 겹치거나 밀린다)
         sizeRef = { [weak self] c, r in
@@ -425,7 +475,7 @@ extension TermSurface {
                     switch msg {
                     case .data(let d):
                         self.view.mouseModes.feed(d)
-                        if self.replaying { self.session.receiveReplay(d) } else { self.session.receive(d) }
+                        if self.replaying { self.session.receiveReplay(d) } else { self.session.receive(d); self.echoArrived() }
                     case .string(let s):
                         if let v = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any], let t = v["t"] as? String {
                             switch t {
@@ -455,6 +505,7 @@ extension TermSurface {
 
     private func connected() {
         live = true
+        clearPredicted()
         flushOutbox()
         everLive = true
         tries = 0
@@ -467,6 +518,7 @@ extension TermSurface {
     private func dropped() {
         guard !closed, !exited else { return }
         live = false
+        clearPredicted()
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         let now = ProcessInfo.processInfo.systemUptime
@@ -513,6 +565,84 @@ extension TermSurface {
         }
         claimSize()
         sendJSON(["t": "i", "d": s])
+        predictTyped(s)
+    }
+
+    /// 친 글자를 미리 그린다 (글자만. 엔터·화살표·지우기 같은 것은 미리 그린 것을 지우고 되울림 확인부터 다시)
+    private func predictTyped(_ s: String) {
+        guard echoView != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let plain = !s.isEmpty && s.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
+        guard plain else {
+            clearPredicted()
+            if s.contains("\r") || s.contains("\n") { echoOK = false }
+            keyAt = nil
+            return
+        }
+        if keyAt == nil { keyAt = now }
+        startEchoTimer()
+        guard echoOK else { return }
+        predicted.append((s, now))
+        drawPredicted()
+    }
+
+    /// 출력이 왔다: 왕복 시간을 재고, 되울림이 왔을 글자는 지우고 남은 것은 새 커서 자리에
+    private func echoArrived() {
+        guard echoView != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let k = keyAt {
+            let d = now - k
+            if d < 2 {
+                rtt = rtt * 0.7 + d * 0.3
+                echoOK = true
+            }
+            keyAt = nil
+        }
+        guard !predicted.isEmpty else { return }
+        predicted.removeAll { now - $0.at >= rtt * 0.6 }
+        // 터미널이 출력을 그려 커서가 옮겨 간 뒤에 그 자리에서
+        DispatchQueue.main.async { [weak self] in self?.drawPredicted() }
+    }
+
+    /// 되울림이 1초(또는 왕복 시간의 4배) 넘게 안 오면: 미리 그린 것을 지우고 다시 확인될 때까지 그리지 않는다
+    private func startEchoTimer() {
+        guard echoTimer == nil else { return }
+        echoTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                let limit = max(1.0, self.rtt * 4)
+                if let k = self.keyAt, now - k > limit { self.keyAt = nil; self.echoOK = false }
+                if let first = self.predicted.first, now - first.at > limit { self.echoOK = false; self.clearPredicted() }
+                if self.keyAt == nil && self.predicted.isEmpty { self.echoTimer?.invalidate(); self.echoTimer = nil }
+            }
+        }
+    }
+
+    private func clearPredicted() {
+        predicted.removeAll()
+        echoView?.clear()
+    }
+
+    /// 미리 그린 글자(와 그 뒤의 조합 중인 글자)를 지금 커서 칸부터 그린다. 커서 칸은 입력기 후보창 자리(firstRect)로 안다
+    private func drawPredicted() {
+        guard let o = echoView else { return }
+        let text = predicted.map { $0.text }.joined()
+        guard !text.isEmpty, let win = view.window else { o.clear(); return }
+        let screen = view.firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
+        var cell = view.convert(win.convertFromScreen(screen), from: nil)
+        guard cell.height > 1 else { o.clear(); return }
+        // 입력기 자리(firstRect)는 너비가 0 이고 x 가 커서 칸의 가운데쯤이다: 칸 너비를 알면 반 칸 당겨 칸 왼쪽에 맞춘다
+        if cellPx > 0 {
+            cell.size.width = CGFloat(cellPx) / win.backingScaleFactor
+            cell.origin.x -= cell.size.width / 2
+        }
+        let t = TermLook.theme
+        let hex = { (s: String) -> UInt32 in UInt32(s.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? 0 }
+        let size = CGFloat(TermLook.size)
+        let font = TermLook.font.isEmpty ? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) : (NSFont(name: TermLook.font, size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular))
+        o.show(text, composing: view.composing, cell: cell, font: font, fg: NSColor(hex: hex(t.fg)), bg: NSColor(hex: hex(t.bg)))
+        if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("predict \(text.count)자 at \(Int(cell.minX)),\(Int(cell.minY)) cell=\(cell.width) rtt=\(Int(rtt * 1000))ms\n".data(using: .utf8)!) }
     }
 
     /// 모아 둔 글자를 보낸다. 10초 넘게 지난 것은 버린다 (한참 뒤에 엔터가 들어가 뜻밖의 명령이 실행되지 않게)
@@ -540,6 +670,35 @@ extension TermSurface {
 
     /// 시험: HF_TYPE 의 글자를 터미널에 친다 (사람이 친 것과 같은 길: Ghostty → 웹소켓 → 서버)
     private func testType() {
+        if !typed, let steps = ProcessInfo.processInfo.environment["HF_TYPE_STEPS"] {
+            typed = true
+            let parts = steps.split(separator: "|").map(String.init)
+            for (i, p) in parts.enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8 + Double(i) * 1.2) { [weak self] in
+                    guard let self else { return }
+                    self.view.window?.makeFirstResponder(self.view)
+                    // 한 덩어리 안의 쉼표로 나눈 글자는 30ms 간격으로 하나씩 키 누름으로 (사람이 치듯. 키 누름 밖의 글자 넣기는 붙여넣기로 간다)
+                    let keys = p.split(separator: ",").map(String.init)
+                    for (j, k) in keys.enumerated() {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(j) * 0.03) { [weak self] in
+                            guard let self else { return }
+                            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                                if let e = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: self.view.window?.windowNumber ?? 0, context: nil, characters: k, charactersIgnoringModifiers: k, isARepeat: false, keyCode: 0) {
+                                    if type == .keyDown { self.view.keyDown(with: e) } else { self.view.keyUp(with: e) }
+                                }
+                            }
+                        }
+                    }
+                    guard i == parts.count - 1, let snap = ProcessInfo.processInfo.environment["HF_TYPE_SNAP"] else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(keys.count - 1) * 0.03 + 0.04) { [weak self] in
+                        guard let v = self?.view.window?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+                        v.cacheDisplay(in: v.bounds, to: rep)
+                        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: snap))
+                    }
+                }
+            }
+            return
+        }
         guard !typed, let t = ProcessInfo.processInfo.environment["HF_TYPE"] else { return }
         typed = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -663,5 +822,69 @@ struct TerminalPane<L: TermSurface>: NSViewRepresentable {
             // 초점이 아무 데도 없으면(창 자신 — 잡고 있던 칸이 사라짐 등) 이 터미널이 다시 받는다. 입력칸 등 다른 곳에 있으면 그대로
             DispatchQueue.main.async { link.takeKeysIfOrphaned() }
         }
+    }
+}
+
+/// 미리 그린 글자 (TermLink 가 쓴다): 커서 칸부터 글자마다 칸 폭(한글·한자·그림 글자는 두 칸)으로 배경을 깔고 흐리게,
+/// 그 뒤에 조합 중인 글자(밑줄)와 커서. 눌러도 아래 터미널로 간다
+final class EchoOverlay: NSView {
+    private var text = ""
+    private var composing = ""
+    private var cell = NSRect.zero
+    private var font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+    private var fg = NSColor.textColor
+    private var bg = NSColor.textBackgroundColor
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func show(_ text: String, composing: String, cell: NSRect, font: NSFont, fg: NSColor, bg: NSColor) {
+        self.text = text
+        self.composing = composing
+        self.cell = cell
+        self.font = font
+        self.fg = fg
+        self.bg = bg
+        needsDisplay = true
+    }
+
+    func clear() {
+        guard !text.isEmpty else { return }
+        text = ""
+        composing = ""
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !text.isEmpty else { return }
+        let w = cell.width > 1 ? cell.width : cell.height * 0.6
+        var x = cell.minX
+        func put(_ s: String, alpha: CGFloat, underline: Bool) {
+            for ch in s {
+                let cw = w * CGFloat(Self.cells(ch))
+                let r = NSRect(x: x, y: cell.minY, width: cw, height: cell.height)
+                bg.setFill()
+                r.fill()
+                var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: fg.withAlphaComponent(alpha)]
+                if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+                let a = NSAttributedString(string: String(ch), attributes: attrs)
+                let sz = a.size()
+                // 터미널처럼 칸 왼쪽에 붙여 (한 칸 글자는 글자 폭이 칸과 거의 같다)
+                a.draw(at: NSPoint(x: x + (Self.cells(ch) == 1 ? max(0, (cw - sz.width) / 2) : 0), y: cell.minY + (cell.height - sz.height) / 2))
+                x += cw
+            }
+        }
+        put(text, alpha: 0.7, underline: false)
+        put(composing, alpha: 1, underline: true)
+        // 커서는 미리 그린 글자 뒤로
+        fg.withAlphaComponent(0.55).setFill()
+        NSRect(x: x, y: cell.minY, width: max(2, w * 0.12), height: cell.height).fill()
+    }
+
+    /// 터미널에서 차지하는 칸 수 (한글·한자·전각·그림 글자는 두 칸)
+    static func cells(_ ch: Character) -> Int {
+        guard let v = ch.unicodeScalars.first?.value else { return 1 }
+        let wide: [ClosedRange<UInt32>] = [0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xA000...0xA4CF,
+                                           0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60, 0xFFE0...0xFFE6, 0x1F300...0x1FAFF, 0x20000...0x3FFFD]
+        return wide.contains { $0.contains(v) } ? 2 : 1
     }
 }
