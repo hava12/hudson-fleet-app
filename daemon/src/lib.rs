@@ -1314,6 +1314,10 @@ async fn waiting(State(st): S) -> Json<Value> {
                         title = a["name"].as_str().unwrap_or("").to_string();
                     }
                     let mut v = json!({ "sid": sid, "title": title, "group": group, "since": pid.and_then(|p| st.live.status_since(p)), "helper": helpers.contains(&sid) });
+                    // 일을 마친 세션: 그 차례를 사람이 시켰나 (백그라운드 작업 알림 등으로 스스로 한 차례는 화면이 따로 적는다)
+                    if group == "idle" {
+                        v["by"] = json!(st.live.turn_origin(&sid));
+                    }
                     if group == "wait" {
                         match &term {
                             // 바로 답하기: 앱 터미널 화면에 뜬 메뉴
@@ -1336,7 +1340,7 @@ async fn waiting(State(st): S) -> Json<Value> {
                     let sid = t.sid.clone()?;
                     let m = fleet_core::menu::parse(&st.terms.screen_text(&t.id))?;
                     let title = st.db.my_title(&sid).filter(|x| !x.is_empty()).unwrap_or_else(|| format!("Claude Code · {}", t.folder.rsplit('/').next().unwrap_or("")));
-                    Some(json!({ "sid": sid, "title": title, "group": "wait", "since": t.started_at, "agent": "claude", "menu": m }))
+                    Some(json!({ "sid": sid, "title": title, "group": "wait", "since": t.started_at, "agent": "claude", "menu": m, "helper": helpers.contains(&sid) }))
                 }))
                 // 앱 터미널의 Codex: 화면으로 칸을 정하고, 마지막으로 대화가 바뀐 때부터 기다린 것으로
                 .chain(st.terms.list().into_iter().filter(|t| t.alive && t.agent == "codex").filter_map(|t| {
@@ -1346,7 +1350,8 @@ async fn waiting(State(st): S) -> Json<Value> {
                         return None;
                     }
                     let since = t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["updatedAt"].as_i64()).unwrap_or(t.started_at);
-                    let mut v = json!({ "sid": sid, "title": codex_title(&st, &sid, &t), "group": group, "since": since, "agent": "codex" });
+                    // 터미널로 연결한 도우미도 도우미 (답은 부탁한 세션이 받으니 "일을 마쳤어요" 에서 빠진다)
+                    let mut v = json!({ "sid": sid, "title": codex_title(&st, &sid, &t), "group": group, "since": since, "agent": "codex", "helper": helpers.contains(&sid) });
                     if group == "wait"
                         && let Some(m) = fleet_core::menu::parse(&st.terms.screen_text(&t.id))
                     {
@@ -1373,7 +1378,7 @@ async fn waiting(State(st): S) -> Json<Value> {
                         return None;
                     }
                     let since = t.thread.as_deref().and_then(fleet_core::agy::updated_at).unwrap_or(t.started_at);
-                    let mut v = json!({ "sid": sid, "title": agy_title(&st, &sid, &t), "group": group, "since": since, "agent": "agy" });
+                    let mut v = json!({ "sid": sid, "title": agy_title(&st, &sid, &t), "group": group, "since": since, "agent": "agy", "helper": helpers.contains(&sid) });
                     if group == "wait"
                         && let Some(m) = fleet_core::menu::parse(&st.terms.screen_text(&t.id))
                     {
@@ -1793,7 +1798,7 @@ fn codex_title(st: &AppState, sid: &str, t: &TermInfo) -> String {
     st.db
         .my_title(sid)
         .filter(|x| !x.is_empty())
-        .or_else(|| st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)).map(|l| format!("{} 도우미", l.role)))
+        .or_else(|| st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)).map(|l| helper::role_title(&l.role)))
         .or_else(|| t.thread.as_deref().and_then(|th| st.codex.cached(th)).and_then(|i| i["name"].as_str().or(i["preview"].as_str()).map(|n| fleet_core::records::cut(n, 80))))
         .filter(|x| !x.trim().is_empty())
         .unwrap_or_else(|| format!("Codex · {}", std::path::Path::new(&t.folder).file_name().and_then(|n| n.to_str()).unwrap_or("")))
@@ -3072,7 +3077,7 @@ fn host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState, name: &
         return t;
     }
     if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
-        return format!("{} 도우미", l.role);
+        return helper::role_title(&l.role);
     }
     h.first.clone().map(|f| format!("{name} · {f}")).unwrap_or_else(|| format!("{name} 앱 세션"))
 }
@@ -3083,7 +3088,7 @@ fn claude_host_title(st: &AppState, sid: &str, h: &fleet_core::host::HostState) 
         return t;
     }
     if let Some(l) = st.helpers.links().into_iter().find(|l| l.sid.as_deref() == Some(sid)) {
-        return format!("{} 도우미", l.role);
+        return helper::role_title(&l.role);
     }
     Some(st.live.title_of(sid)).filter(|t| !t.is_empty()).or(h.first.clone()).unwrap_or_else(|| "새 앱 세션".into())
 }

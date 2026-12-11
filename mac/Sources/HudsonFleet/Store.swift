@@ -44,6 +44,8 @@ struct WaitSession: Decodable, Identifiable, Hashable {
     let since: Double?
     let menu: WaitMenu?
     let helper: Bool?
+    /// 일을 마친 차례를 무엇이 시작했나: human 사람이 시킴 · auto 백그라운드 작업 알림 등으로 스스로
+    let by: String?
     /// 다른 Mac 의 세션이면 그 기기 id
     var device: String? = nil
     var id: String { sid }
@@ -305,8 +307,10 @@ final class Store: ObservableObject {
 
     private func refilter() {
         let now = Date().timeIntervalSince1970
+        // 지금 보고 있는 세션(앱이 앞에 있을 때)은 일을 마쳐도 띄우지 않는다 (봤음 기록은 5초에 한 번이라 그 사이에 잠깐 떴다)
+        let looking: Set<String> = NSApp.isActive ? Set(visibleSessions()) : []
         let list = (rawWaiting + peers.flatMap { remoteWaiting[$0.id] ?? [] })
-            .filter { $0.group == "wait" || ($0.group == "idle" && !($0.helper ?? false) && session($0.sid)?.helper_of == nil && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
+            .filter { $0.group == "wait" || ($0.group == "idle" && !($0.helper ?? false) && session($0.sid)?.helper_of == nil && !looking.contains($0.sid) && now - ($0.since ?? 0) < 12 * 3600 && ($0.since ?? 0) > (seen[$0.sid] ?? 0)) }
             .sorted { ($0.group == "wait" ? 0 : 1, -($0.since ?? 0)) < ($1.group == "wait" ? 0 : 1, -($1.since ?? 0)) }
         if list != waiting { waiting = list }
     }

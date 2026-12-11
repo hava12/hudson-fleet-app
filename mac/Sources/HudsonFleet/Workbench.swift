@@ -1778,7 +1778,7 @@ struct BottomPanel: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle().fill(w.menu != nil || w.group == "wait" ? Color.hfOrange : Color.secondary).frame(width: 8, height: 8)
-                    Text(w.menu != nil ? (w.menu?.question.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? "하나 골라 주세요") : (w.group == "wait" ? "세션이 답을 기다려요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
+                    Text(w.menu != nil ? (w.menu?.question.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? "하나 골라 주세요") : (w.group == "wait" ? "세션이 답을 기다려요" : w.by == "auto" ? "알림을 받고 스스로 한 차례 일했어요" : "세션이 일을 마쳤어요")).font(.system(size: 13, weight: .semibold)).lineLimit(2)
                     Spacer(minLength: 0)
                     if let d = w.device { panelRemoteChip(store.peerName(d)) }
                 }

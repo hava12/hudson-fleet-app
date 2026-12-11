@@ -87,7 +87,16 @@ pub struct Live {
     acts: Mutex<HashMap<(PathBuf, usize), ActsAt>>,
     /// 대화 기록 → 요약 (늘어난 만큼만 이어 읽는다)
     ovs: Mutex<HashMap<PathBuf, Overview>>,
+    /// 대화 기록 → (길이, 바뀐 때, 마지막 차례를 시작한 것)
+    origins: Mutex<HashMap<PathBuf, OriginAt>>,
 }
+
+/// 기억해 둔 마지막 차례의 시작: (기록 길이, 바뀐 때, human·auto)
+type OriginAt = (u64, std::time::SystemTime, Option<&'static str>);
+
+/// 사람이 시키지 않고 스스로 시작하는 차례의 첫 글 (백그라운드 작업 알림·예약 깨우기·다른 세션의 메시지).
+/// `<` 로 시작해도 붙여넣기(<pasted_content>)·! 명령(<bash-input>)·/명령(<command-name>)은 사람이 친 것
+const AUTO_TURN: [&str; 4] = ["<task-notification", "<scheduled-", "<cross-session-message", "<teammate-message"];
 
 /// 기억해 둔 최근 활동: (기록 길이, 바뀐 때, 활동)
 type ActsAt = (u64, std::time::SystemTime, Vec<crate::events::Event>);
@@ -262,6 +271,7 @@ impl Live {
             misses: Mutex::default(),
             acts: Mutex::default(),
             ovs: Mutex::default(),
+            origins: Mutex::default(),
         }
     }
 
@@ -475,6 +485,41 @@ impl Live {
         self.misses.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
         self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), p.clone());
         Some(p)
+    }
+
+    /// 마지막 차례를 무엇이 시작했나: "human" 사람이 친 말 · "auto" 백그라운드 작업 알림처럼 스스로 (모르면 None).
+    /// 기록 끝부분에서 도구 결과·메타(훅·명령 출력)·압축 요약이 아닌 마지막 user 줄을 본다. 기록이 그대로면 지난 결과
+    pub fn turn_origin(&self, sid: &str) -> Option<&'static str> {
+        let path = self.transcript(sid)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        let (len, modified) = (meta.len(), meta.modified().ok()?);
+        if let Some((l, m, v)) = self.origins.lock().unwrap_or_else(|e| e.into_inner()).get(&path)
+            && *l == len
+            && *m == modified
+        {
+            return *v;
+        }
+        let mut f = std::fs::File::open(&path).ok()?;
+        // 끝 1MB 부터, 못 찾으면 4·16MB (그림·긴 도구 결과로 줄이 커서 끝부분에 user 줄이 적다)
+        let mut v = None;
+        for size in [1_000_000u64, 4_000_000, 16_000_000] {
+            let from = len.saturating_sub(size);
+            let mut buf = Vec::new();
+            f.seek(SeekFrom::Start(from)).ok()?;
+            f.read_to_end(&mut buf).ok()?;
+            let text = String::from_utf8_lossy(&buf);
+            let text = if from > 0 { text.split_once('\n').map(|(_, r)| r).unwrap_or("") } else { &text };
+            v = text.lines().rev().filter(|l| l.contains("\"type\":\"user\"")).find_map(turn_start);
+            if v.is_some() || from == 0 {
+                break;
+            }
+        }
+        let mut g = self.origins.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 200 {
+            g.clear();
+        }
+        g.insert(path, (len, modified, v));
+        v
     }
 
     /// 대화 기록 요약 (제목·내가 한 말·처음·마지막 시각). 늘어난 만큼만 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에)
@@ -993,6 +1038,45 @@ fn old_four(model: &str) -> bool {
         let next = b.get(i + 4).copied();
         matches!(d, Some(b'0'..=b'5')) && !next.is_some_and(|c| c.is_ascii_digit())
     })
+}
+
+/// 대화 기록 한 줄이 차례를 시작한 user 줄이면 그것을 무엇이 시작했나 ("human" · "auto"). 도구 결과·메타·압축 요약·빈 글은 None
+fn turn_start(line: &str) -> Option<&'static str> {
+    let rec: Value = serde_json::from_str(line).ok()?;
+    if rec["type"] != "user" || rec["isMeta"] == true || rec["isCompactSummary"] == true {
+        return None;
+    }
+    let t = match &rec["message"]["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => {
+            if a.iter().any(|b| b["type"] == "tool_result") {
+                return None;
+            }
+            a.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" ")
+        }
+        _ => return None,
+    };
+    let t = t.trim_start();
+    if t.is_empty() {
+        return None;
+    }
+    Some(if AUTO_TURN.iter().any(|p| t.starts_with(p)) { "auto" } else { "human" })
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::turn_start;
+
+    #[test]
+    fn tells_who_started_the_turn() {
+        assert_eq!(turn_start(r#"{"type":"user","message":{"content":"배포해 줘"}}"#), Some("human"));
+        assert_eq!(turn_start(r#"{"type":"user","message":{"content":[{"type":"text","text":"<task-notification> 끝남"}]}}"#), Some("auto"));
+        assert_eq!(turn_start(r#"{"type":"user","message":{"content":"<pasted_content id=\"a\">x</pasted_content> 봐 줘"}}"#), Some("human"));
+        assert_eq!(turn_start(r#"{"type":"user","message":{"content":"<bash-input>ls</bash-input>"}}"#), Some("human"));
+        assert_eq!(turn_start(r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#), None);
+        assert_eq!(turn_start(r#"{"type":"user","isMeta":true,"message":{"content":"hook"}}"#), None);
+        assert_eq!(turn_start(r#"{"type":"assistant","message":{"content":"hi"}}"#), None);
+    }
 }
 
 /// 대화 기록 요약을 읽어 가는 중의 상태 (이어 읽기용)

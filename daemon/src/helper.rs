@@ -30,6 +30,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const ASK_TIMEOUT: i64 = 30 * 60;
 /// 연결에 적을 수 있는 기다리는 시간의 범위 (분)
 const WAIT_MIN_MAX: u32 = 24 * 60;
+/// 도우미 세션의 이름: "<역할> 도우미" (역할이 이미 "도우미" 로 끝나면 겹치지 않게 그대로)
+pub(crate) fn role_title(role: &str) -> String {
+    let r = role.trim();
+    if r.ends_with("도우미") { r.to_string() } else { format!("{r} 도우미") }
+}
+
 /// 정식 통로로 도는 Antigravity 도우미의 권한 모드 (프리셋에서 비워 두었을 때)
 const AGY_HELPER_MODE: &str = "auto";
 
@@ -1014,7 +1020,7 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
             match (copy, &prev) {
                 (Some(c), _) => {
                     st.workspaces.attach(&sid, &origin, c);
-                    st.workspaces.label(&sid, &p.agent, &format!("{} 도우미", link.role));
+                    st.workspaces.label(&sid, &p.agent, &role_title(&link.role));
                 }
                 // 이어 연 대화의 세션 번호가 바뀌었으면 복사본 기록도 새 번호로
                 (None, Some(w)) if folder == w.copy.dir && w.sid != sid => st.workspaces.rekey(&w.sid, &sid),
@@ -1744,7 +1750,7 @@ fn launch(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Result<
     };
     let sid = r["sid"].as_str().map(String::from).ok_or_else(|| "도우미 세션 id 를 받지 못했어요".to_string())?;
     if r.get("workspace").is_some() {
-        st.workspaces.label(&sid, &p.agent, &format!("{} 도우미", link.role));
+        st.workspaces.label(&sid, &p.agent, &role_title(&link.role));
     }
     // 사람이 이은 연결(단계 0)은 부탁한 세션을 1단계로 보고 그 아래 2단계부터
     attach_helpers(st, &sid, &p.helpers, link.level.max(1).saturating_add(1));
@@ -1857,7 +1863,7 @@ pub fn view(st: &AppState, sid: &str) -> Value {
                 _ => group,
             };
             let title = match chan {
-                Some(_) if title.is_empty() => format!("{} 도우미", l.role),
+                Some(_) if title.is_empty() => role_title(&l.role),
                 _ => title,
             };
             // 다른 Mac 의 도우미: 이 Mac 의 터미널이 아니니 이름은 연결할 때 적어 둔 것으로
