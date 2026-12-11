@@ -307,7 +307,7 @@ job = "summarize"
 
 ## Sessions (대화 보기·이어서 말하기)
 
-메뉴의 **Sessions** 에서 세션을 고르면 (앱 터미널 세션은 Claude Code 화면 그대로, 나머지는) 그 세션의 대화(요청, Claude 의 말, 쓴 도구와 결과, `/` 명령과 그 결과)가 2초마다 새로 읽혀 보이고, 아래 입력창으로 이어서 말할 수 있습니다. 열린 세션이 먼저, 그 아래 대화 기록이 남은 최근 세션이 나옵니다. Mac 앱은 안 보이는 탭(창 안에 투명하게 남겨 둠)의 웹 화면에 `window.hfPaused` 를 알려 새로 고침을 멈추고, 다시 보이면 `hfWake` 로 바로 한 번 읽습니다 (`WB.setActive`).
+메뉴의 **Sessions** 에서 세션을 고르면 (앱 터미널 세션은 Claude Code 화면 그대로, 나머지는) 그 세션의 대화(요청, Claude 의 말, 쓴 도구와 결과, `/` 명령과 그 결과)가 바뀌면 바로 보이고 (알림 통로 `/api/stream`: 웹 화면 `HF.api` 와 Mac 앱 `Server.get` 이 한 번 물은 길을 구독해 두고 받아 둔 답을 쓰며, 바뀐 답이 오면 바로 다시 그립니다. 20초 동안 묻지 않은 길은 구독을 풀고, 통로가 끊기면 예전처럼 2초마다 묻습니다), 아래 입력창으로 이어서 말할 수 있습니다. 열린 세션이 먼저, 그 아래 대화 기록이 남은 최근 세션이 나옵니다. Mac 앱은 안 보이는 탭(창 안에 투명하게 남겨 둠)의 웹 화면에 `window.hfPaused` 를 알려 새로 고침을 멈추고, 다시 보이면 `hfWake` 로 바로 한 번 읽습니다 (`WB.setActive`).
 
 ### 앱 터미널
 
@@ -522,6 +522,8 @@ job = "summarize"
 | `POST /api/remote/op` `{op, …}` | 받는 쪽: `pair_gate {name}` → `{text, name, lan, wan}` · `gate_on` · `gate_off` · `gate_save {upnp, wan_host, wan_port}` · `nat_check` · `pair_direct {name, addr}` → `{text, name}` · `disallow {key}` · `relay_save {target, relay_port, domain}` · `relay_on` · `relay_off` · `relay_clear` · `pair_relay {name}` → `{text, url, qr, name}` · `visit_revoke {id}` · `visits_clear` · `open_sharing` / 붙는 쪽: `add {name, target}` (target: 연결 코드 · 휴대폰용 https 주소 · `user@주소`) · `update {id, target}` · `remove {id}` · `connect {id}` → `{url, local?}` · `disconnect {id}` |
 | `POST /api/session/answer` `{sid, sig, pick, text?}` | 바로 답하기: 앱 터미널에 뜬 메뉴에서 `pick` 번 보기를 고른다 (`sig` 는 `/api/waiting`·`/api/live` 의 `menu.sig`, 다르면 고르지 않음). `text`: 직접 적기 글이나 거절 뒤 시킬 말 → `{ok, picked, next}` (`next`: 이어서 뜬 메뉴) |
 | `POST /api/session/move` `{sid}` | 밖의 터미널·뒤에서 도는 세션을 끝내고 같은 세션을 앱 터미널에서 이어 열기 → `{id, sid, from}`. 세션 목록의 `movable` 이 옮길 수 있는지 |
+| `GET /api/stream` (웹소켓) | 알림 통로: 화면이 `{"sub": 길}`·`{"unsub": 길}` 로 자주 묻는 길(세션 목록·기다리는 일·현황·남은 일·맡긴 일·프리셋·프로젝트·Tasks 보드·세션 자세히·대화·바뀐 파일·도우미)을 구독하면, 서버가 그 길을 서버 안에서 불러 답을 견주다가 바뀌었을 때만 `{"p": 길, "b": 답}` 으로 보냅니다 (`daemon/src/stream.rs`). 여러 화면이 같은 길을 구독하면 한 번만 부르고, 0.5초부터 부르는 데 걸린 시간의 100배 간격(길마다 CPU 1% 안쪽, 길어야 15초), 큰 답은 초당 200KB 안쪽으로 보냅니다. 시각이 든 `/api/status`·`/api/remote` 와 오래 기다리는 물음(`wait=`)은 구독하지 않습니다. 같은 출처(Origin)만 받음 |
+| `GET /api/peer/{id}/stream` (웹소켓) | 기기 고르기: 그 기기의 알림 통로 (구독·답을 그대로 넘겨, 바뀐 것만 중계를 건넘) |
 | `GET /api/term/ws?id=` (웹소켓) | 터미널 화면 붙이기. 서버→화면: 바이너리 = 출력, 글 `{"t":"replay"}`…`{"t":"live"}`(지난 출력 다시 틀기)·`{"t":"exit","code"}`·`{"t":"gone"}`. 화면→서버: `{"t":"i","d":키}`·`{"t":"r","c":열,"r":줄}`. 같은 출처(Origin)만 받음. 키 입력은 따로 읽어 출력을 보내느라 기다리는 동안에도 바로 PTY 로 가고, 이미 쌓인 출력은 128KB 까지 한 덩어리로 보냅니다 (`term_socket`, 기다려서 모으지는 않음). 기기 고르기 다리(`peer_term_socket`)도 키 입력·핑을 따로 보냅니다. Mac 앱 터미널은 끊겨 다시 잇는 동안 친 글자를 모아 두었다가 다시 붙으면 보내고, 10초 넘게 지난 것은 버립니다 (`TermLink.outbox`) |
 | `POST /api/title` `{sid, title}` | 끝난 세션의 Claude Code 이름을 바꿈 (대화 기록에 custom-title 줄). 열린 세션이면 오류 (`/rename` 안내) |
 | `GET /api/session/files?sid=` | 세션이 만들거나 고친 파일 `{total, unseen, files: [{path, name, dir, kind: new·edit, at, exists, size, type, seen}]}` |

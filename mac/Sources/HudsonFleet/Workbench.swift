@@ -644,6 +644,9 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     /// 안 보이는 탭 (그 탭의 웹 화면은 새로 고침을 멈춤)
     private var hiddenTabs: Set<String> = []
+    /// 안 보이는 탭인가 (네이티브 화면도 숨어 있으면 새로 읽지 않게)
+    func isHidden(_ id: String) -> Bool { hiddenTabs.contains(id) }
+
     /// 탭이 보이는지 알린다: 안 보이는 탭의 웹 화면(머리줄·대화 글·웹 탭)은 2초 새로 고침을 멈춘다
     func setActive(_ t: WTab, _ on: Bool) {
         if on { hiddenTabs.remove(t.id) } else { hiddenTabs.insert(t.id) }

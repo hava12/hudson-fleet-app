@@ -1143,7 +1143,8 @@ impl Db {
     /// review 맡긴 일 확인 대기 · stopped 중단 · done 완료·반려. 세션에 요청한 일은 그 세션이 살아 있으면 하는 중
     pub fn board(&self, days: i64, is_live: &dyn Fn(&str) -> bool) -> Value {
         let days = days.clamp(1, 365);
-        let since = iso_utc(crate::now() - days * 86400);
+        // 분 단위로 (알림 통로가 지켜볼 때 답이 초마다 바뀌지 않게)
+        let since = iso_utc((crate::now() - days * 86400) / 60 * 60);
         let mut rows = rows_json(
             &self.conn(),
             "SELECT t.id, t.sid, t.status, t.text, t.source, t.tag, t.details, t.note, t.flow, t.brief, t.project_id, p.name AS project,

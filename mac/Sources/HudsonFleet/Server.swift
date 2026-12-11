@@ -108,12 +108,15 @@ final class Server: @unchecked Sendable {
     }
 
     func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 20, device: String? = nil) async throws -> T {
+        // 알림 통로로 받아 둔 답이 있으면 그것 (LiveFeed)
+        if let d = LiveFeed.shared.get(path, device: device), let v = try? JSONDecoder().decode(T.self, from: d) { return v }
         let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
         try check(resp, data)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
     func raw(_ path: String, timeout: TimeInterval = 20, device: String? = nil) async throws -> Data {
+        if let d = LiveFeed.shared.get(path, device: device) { return d }
         let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
         try check(resp, data)
         return data
@@ -122,6 +125,8 @@ final class Server: @unchecked Sendable {
     @discardableResult
     func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60, device: String? = nil) async throws -> [String: Any] {
         let (data, resp) = try await URLSession.shared.data(for: request(path, method: "POST", body: body, timeout: timeout, device: device))
+        // 쓴 뒤 바로 묻는 것은 서버에서 새로 (받아 둔 답은 바뀌기 전 것일 수 있다)
+        LiveFeed.shared.dirty(device)
         try check(resp, data)
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
@@ -145,6 +150,18 @@ final class Server: @unchecked Sendable {
         // dev: 그 Mac 의 화면 (웹 화면이 API 를 /api/peer/<id>/… 로 보냄)
         c.queryItems = [URLQueryItem(name: "k", value: key), URLQueryItem(name: "embed", value: "1")] + (head ? [URLQueryItem(name: "head", value: "1")] : []) + (body ? [URLQueryItem(name: "body", value: "1")] : []) + (feed ? [URLQueryItem(name: "feed", value: "1")] : []) + (dev.map { [URLQueryItem(name: "dev", value: $0)] } ?? [])
         c.fragment = hash.hasPrefix("#") ? String(hash.dropFirst()) : hash
+        return c.url!
+    }
+
+    /// 알림 통로 주소 (다른 Mac 이면 이 앱 서버가 그 Mac 으로 이어 준다)
+    func streamURL(device: String? = nil) -> URL {
+        var c = URLComponents()
+        c.scheme = "ws"; c.host = "127.0.0.1"; c.port = port; c.path = "/api/stream"
+        var key = secret
+        if let d = device {
+            if let f = fakePeer, f.id == d { c.port = f.port; key = f.secret } else { c.path = "/api/peer/\(d)/stream" }
+        }
+        c.queryItems = [URLQueryItem(name: "k", value: key)]
         return c.url!
     }
 

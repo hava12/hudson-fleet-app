@@ -44,6 +44,7 @@ mod helper;
 pub mod hook;
 mod lend;
 mod remote;
+mod stream;
 mod update;
 pub mod mcp;
 pub mod mcp_link;
@@ -148,6 +149,8 @@ struct AppState {
     mcp_link: mcp_link::McpLink,
     /// [도우미 알림]: Claude Code 훅으로 말할 때마다 연결된 도우미를 알림
     hook_link: hook::HookLink,
+    /// 알림 통로: 화면이 구독한 길을 지켜보다가 바뀌면 보낸다 (/api/stream)
+    stream: Arc<stream::Hub>,
 }
 
 type S = State<Arc<AppState>>;
@@ -347,6 +350,7 @@ pub async fn bind(cfg: Config, hooks: Hooks) -> Result<Start, String> {
         notes,
         mcp_link,
         hook_link,
+        stream: Arc::default(),
     });
     Ok(Start::Ready(Server { listener, state }))
 }
@@ -514,6 +518,7 @@ impl Server {
                 let _ = tokio::task::spawn_blocking(move || helper::tree_tick(&st)).await;
             }
         });
+        let (hub, hub_key) = (state.stream.clone(), state.secret.clone());
         let app = Router::new()
             .route("/", get(|| async { Html(INDEX) }))
             .route("/app.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], APP_JS) }))
@@ -602,6 +607,8 @@ impl Server {
             // 입구로 붙은 기기가 붙을 때마다 지금 길 목록(집 안·바깥 주소·입구 지문)을 받아 간다
             .route("/api/remote/routes", get(remote_routes))
             .route("/api/peer/{id}/term/ws", get(peer_term_ws))
+            .route("/api/peer/{id}/stream", get(peer_stream_ws))
+            .route("/api/stream", get(stream_ws))
             .route("/api/peer/{id}/{*rest}", get(peer_get).post(peer_post))
             .route("/api/update", get(update_view).post(update_op))
             .route("/api/session/to-terminal", post(session_to_terminal))
@@ -644,6 +651,9 @@ impl Server {
             .route("/api/assignments/{id}/open", post(assignment_open))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
             .with_state(state);
+        // 알림 통로가 구독한 길을 이 Router 로 서버 안에서 부른다
+        hub.set_router(app.clone());
+        tokio::spawn(hub.run(hub_key));
         // 끄라는 신호가 오면 하던 요청을 길어야 5초 기다린다 (도우미 답을 기다리는 긴 요청 때문에 몇 분씩 꺼지지 않는 일이 없게)
         let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
         let signal = async move {
@@ -3463,22 +3473,58 @@ async fn peer_term_ws(
     let peer = id;
     ws.on_upgrade(move |socket| async move {
         // 그 기기와의 연결이 끊겨 끝났으면 터널이 죽었는지 보고, 죽었으면 닫는다 (화면이 다시 이을 때 새 터널로)
-        if peer_term_socket(socket, local, key, q.id).await {
+        let term: String = q.id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+        if peer_socket(socket, local, key, format!("/api/term/ws?id={term}"), term_msg_ok).await {
             let _ = blocking(move || st.remote.tunnel_broken(&peer)).await;
         }
     })
 }
 
-/// → 그 기기 쪽 연결이 실패하거나 끊겨 끝났는지 (화면이 닫아 끝난 것은 false)
-async fn peer_term_socket(socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) -> bool {
+/// 알림 통로 (stream.rs): 화면이 구독한 길을 서버가 지켜보다가 바뀌면 보낸다
+async fn stream_ws(State(st): S, ws: axum::extract::ws::WebSocketUpgrade) -> Response {
+    let hub = st.stream.clone();
+    ws.on_upgrade(move |s| stream::socket(hub, s))
+}
+
+/// 기기 고르기: 그 기기의 알림 통로 (구독과 답을 그대로 넘긴다. 바뀐 것만 중계를 건넌다)
+async fn peer_stream_ws(State(st): S, axum::extract::Path(id): axum::extract::Path<String>, ws: axum::extract::ws::WebSocketUpgrade) -> Response {
+    let link = {
+        let (st, id) = (st.clone(), id.clone());
+        blocking(move || st.remote.peer_link(&id)).await
+    };
+    let (local, key) = match link {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_GATEWAY, &e),
+    };
+    let peer = id;
+    ws.on_upgrade(move |socket| async move {
+        if peer_socket(socket, local, key, "/api/stream".into(), stream_msg_ok).await {
+            let _ = blocking(move || st.remote.tunnel_broken(&peer)).await;
+        }
+    })
+}
+
+/// 터미널 화면이 그 기기로 보내도 되는 것: 키 입력 · 크기
+fn term_msg_ok(v: &Value) -> bool {
+    (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64())
+}
+
+/// 알림 통로 화면이 그 기기로 보내도 되는 것: 구독(구독할 수 있는 길만) · 풀기
+fn stream_msg_ok(v: &Value) -> bool {
+    v["sub"].as_str().is_some_and(stream::allowed) || v["unsub"].is_string()
+}
+
+/// 이 앱 화면의 웹소켓을 그 기기 서버의 웹소켓(upstream: 길과 물음표 뒤, 비밀 값은 붙여 준다)에 잇는다.
+/// ok: 화면이 보낸 글 중 그 기기로 넘길 것. → 그 기기 쪽 연결이 실패하거나 끊겨 끝났는지 (화면이 닫아 끝난 것은 false)
+async fn peer_socket(socket: axum::extract::ws::WebSocket, local: u16, key: String, upstream: String, ok: fn(&Value) -> bool) -> bool {
     use axum::extract::ws::Message as M;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as T, client::IntoClientRequest};
-    let term: String = term.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
     let gone = || M::Text(json!({ "t": "gone" }).to_string().into());
     let (mut screen, mut keys_in) = socket.split();
     let up = async {
-        let mut req = format!("ws://127.0.0.1:{local}/api/term/ws?id={term}&k={key}").into_client_request().ok()?;
+        let sep = if upstream.contains('?') { '&' } else { '?' };
+        let mut req = format!("ws://127.0.0.1:{local}{upstream}{sep}k={key}").into_client_request().ok()?;
         // 그 기기 서버는 웹소켓을 같은 출처에서 온 것만 받는다 (Origin = 그 기기 쪽에서 본 주소)
         req.headers_mut().insert(header::ORIGIN, header::HeaderValue::from_str(&format!("http://127.0.0.1:{local}")).ok()?);
         // 죽은 터널은 이어지지도 끊기지도 않고 멈춘다: 15초 안에 안 붙으면 실패로
@@ -3505,8 +3551,8 @@ async fn peer_term_socket(socket: axum::extract::ws::WebSocket, local: u16, key:
         while let Some(Ok(m)) = keys_in.next().await {
             match m {
                 M::Text(t) => {
-                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64()));
-                    if ok && keys.send(T::Text(t.as_str().to_owned().into())).is_err() {
+                    let pass = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| ok(&v));
+                    if pass && keys.send(T::Text(t.as_str().to_owned().into())).is_err() {
                         break;
                     }
                 }

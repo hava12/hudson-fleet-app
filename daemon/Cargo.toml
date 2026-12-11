@@ -25,4 +25,6 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # 기기 고르기: 다른 기기 터미널(웹소켓)을 터널로 받아 보기만 (axum 이 쓰는 것과 같은 판)
 tokio-tungstenite = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+# 알림 통로가 길을 서버 안에서 부를 때 (Router::oneshot)
+tower = { version = "0.5", default-features = false, features = ["util"] }
 igd-next = "0.18.0"

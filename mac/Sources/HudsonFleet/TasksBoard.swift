@@ -436,13 +436,18 @@ struct TasksView: View {
             pick(hash)
             var n = 0
             while !Task.isCancelled {
-                // 이 Mac 은 3초마다, 다른 Mac 은 6초마다 (중계가 느려도 이 Mac 의 보드가 늦지 않게)
-                await m.refresh(remoteToo: n % 2 == 0)
+                // 이 Mac 은 3초마다, 다른 Mac 은 6초마다 (중계가 느려도 이 Mac 의 보드가 늦지 않게). 숨은 탭이면 묻지 않는다
+                if !wb.isHidden("web:tasks") { await m.refresh(remoteToo: n % 2 == 0) }
                 n += 1
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
         .onChange(of: hash) { _, h in pick(h) }
+        // 알림 통로로 보드가 바뀌어 오면 바로 (보이는 탭일 때)
+        .onReceive(NotificationCenter.default.publisher(for: LiveFeed.changed)) { n in
+            guard (n.userInfo?["path"] as? String)?.hasPrefix("/api/board") == true, !wb.isHidden("web:tasks") else { return }
+            Task { await m.refresh(remoteToo: !((n.userInfo?["device"] as? String) ?? "").isEmpty) }
+        }
     }
 
     /// #task-12 → "12" · #task-12@<기기> → "12@<기기>" · #tasks → 고르지 않음

@@ -90,9 +90,62 @@
   const viaDevice = (path) => !!device && path.startsWith('/api/') && !LOCAL_ONLY.test(path)
   const apiPath = (path) => (viaDevice(path) ? `/api/peer/${encodeURIComponent(device)}${path.slice(4)}` : path)
 
+  // ── 알림 통로 (/api/stream): 자주 묻는 것(세션 목록·대화·바뀐 파일·Tasks…)은 서버가 지켜보다가 바뀌면 바로 보내 준다 ──
+  // 한 번 물은 길을 구독해 두고 그다음부터는 받아 둔 답을 쓴다 (서버에 다시 묻지 않음). 바뀐 답이 오면 바로 다시 그린다.
+  // 20초 동안 다시 묻지 않은 길(숨은 탭·닫은 화면)은 구독을 푼다. 통로가 끊기면 다시 이을 때까지 예전처럼 묻는다
+  const LIVE_PATH = /^\/api\/(sessions|waiting|live|todo|assignments|presets|projects|board|session|session\/activity|session\/files|helpers)(\?[^#]*)?$/
+  const live = { ws: null, open: false, got: new Map(), subs: new Set(), used: new Map(), retry: 0, next: 0, kick: null }
+  const liveable = (path, local) => !local && path.length <= 400 && LIVE_PATH.test(path) && !/[?&]wait=/.test(path) && (!device || viaDevice(path))
+  function liveConnect() {
+    if (live.ws || typeof WebSocket === 'undefined' || Date.now() < live.next) return
+    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${device ? `/api/peer/${encodeURIComponent(device)}/stream` : '/api/stream'}`
+    let ws
+    try { ws = new WebSocket(url) } catch { return }
+    live.ws = ws
+    ws.onopen = () => { live.open = true; for (const p of live.used.keys()) { live.subs.add(p); ws.send(JSON.stringify({ sub: p })) } }
+    ws.onmessage = (e) => {
+      // {"p": 길, "b": 답} — 답은 맨 뒤라 잘라서 글 그대로 둔다 (쓸 때마다 새로 풀어, 화면끼리 같은 것을 고치지 않게)
+      const s = typeof e.data === 'string' ? e.data : ''
+      const i = s.indexOf(',"b":')
+      if (!s.startsWith('{"p":') || i < 0) return
+      let p
+      try { p = JSON.parse(s.slice(5, i)) } catch { return }
+      if (!live.subs.has(p)) return
+      live.retry = 0
+      live.got.set(p, s.slice(i + 5, -1))
+      clearTimeout(live.kick)
+      live.kick = setTimeout(() => { if (!window.hfPaused) tick() }, 30)
+    }
+    ws.onclose = () => {
+      if (live.ws !== ws) return
+      live.ws = null; live.open = false; live.got.clear(); live.subs.clear()
+      live.next = Date.now() + Math.min(1000 * 2 ** live.retry++, 60000)
+    }
+  }
+  function liveGet(path) {
+    live.used.set(path, Date.now())
+    if (!live.ws) liveConnect()
+    if (!live.open) return undefined
+    if (!live.subs.has(path)) { live.subs.add(path); live.ws.send(JSON.stringify({ sub: path })); return undefined }
+    const t = live.got.get(path)
+    if (t === undefined) return undefined
+    try { return JSON.parse(t) } catch { return undefined }
+  }
+  setInterval(() => {
+    const old = Date.now() - 20000
+    for (const [p, at] of live.used) {
+      if (at >= old) continue
+      live.used.delete(p); live.got.delete(p)
+      if (live.subs.delete(p) && live.open) live.ws.send(JSON.stringify({ unsub: p }))
+    }
+  }, 10000)
+
   async function api(path, body, { timeout = body ? 0 : 20000, local = false } = {}) {
     // 폴더 고르는 창은 이 Mac 화면에 떠 이 Mac 의 폴더를 고르므로, 다른 기기를 볼 때는 경로를 적게 한다
     if (!local && device && path === '/api/pick-folder') throw new Error('다른 Mac 을 볼 때는 폴더 고르는 창을 쓸 수 없어요. 그 Mac 의 폴더 경로를 적어 주세요')
+    // 알림 통로로 받아 둔 답이 있으면 그것 (쓰기 뒤에는 비워 서버에서 새로)
+    if (!body && liveable(path, local)) { const v = liveGet(path); if (v !== undefined) return v }
+    if (body) live.got.clear()
     const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }
     const ctl = timeout ? new AbortController() : null
     const timer = ctl ? setTimeout(() => ctl.abort(), timeout) : null

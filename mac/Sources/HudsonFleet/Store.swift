@@ -138,7 +138,24 @@ final class Store: ObservableObject {
         }
     }
 
+    /// 알림 통로로 바뀐 답이 오면 바로 다시 읽는다 (2초를 기다리지 않게)
+    private var liveWatch: NSObjectProtocol?
+    private var liveKick = false
+
     private func start() {
+        if liveWatch == nil {
+            liveWatch = NotificationCenter.default.addObserver(forName: LiveFeed.changed, object: nil, queue: .main) { [weak self] n in
+                let path = n.userInfo?["path"] as? String ?? ""
+                let dev = n.userInfo?["device"] as? String ?? ""
+                guard path.hasPrefix("/api/sessions") || path.hasPrefix("/api/waiting") else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, !self.liveKick else { return }
+                    self.liveKick = true
+                    if dev.isEmpty { await self.fast() } else { await self.loadRemote(full: false) }
+                    self.liveKick = false
+                }
+            }
+        }
         loop?.cancel()
         loop = Task { [weak self] in
             var n = 0
