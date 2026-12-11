@@ -57,11 +57,14 @@ import WebKit
         }
         view = WKWebView(frame: .zero, configuration: cfg)
         super.init()
-        uc.add(self, name: "hf")
+        // 처리기를 약하게 붙잡는다: 그대로 넣으면 WKUserContentController 가 WebLink 를 붙잡아(서로 붙잡음) 탭을 닫아도 웹 화면·WebKit 프로세스가 풀리지 않았다
+        uc.add(WeakHandler(self), name: "hf")
         view.navigationDelegate = self
         view.setValue(false, forKey: "drawsBackground")
         view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body, feed: feed, device: device)))
+        if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("weblink init \(hash) head=\(head) body=\(body)\n".data(using: .utf8)!) }
     }
+    deinit { if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("weblink deinit \(startHash)\n".data(using: .utf8)!) } }
 
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
         dbg("msg \(message.name) \(message.body) onOpen=\(onOpen != nil)")
@@ -145,3 +148,12 @@ struct WebPane: NSViewRepresentable {
 }
 
 func dbg(_ m: String) { if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write((m + "\n").data(using: .utf8)!) } }
+
+/// WKUserContentController 가 처리기를 강하게 붙잡으므로, WebLink 를 약하게 붙잡는 대리로 넣는다 (서로 붙잡아 풀리지 않는 것 막기)
+final class WeakHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ t: WKScriptMessageHandler) { target = t }
+    func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(uc, didReceive: message)
+    }
+}

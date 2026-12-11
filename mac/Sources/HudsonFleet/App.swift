@@ -126,6 +126,12 @@ struct Root: View {
 
     func testHooks() {
         let env = ProcessInfo.processInfo.environment
+        if let later = env["HF_OPEN_LATER"], let bar = later.firstIndex(of: "|"), let secs = Double(later[..<bar]) {
+            let s = String(later[later.index(after: bar)...])
+            DispatchQueue.main.asyncAfter(deadline: .now() + secs) { [weak wb] in
+                if s.hasPrefix("session:") { wb?.openSession(String(s.dropFirst(8))) } else if s.hasPrefix("web:") { wb?.openWeb(String(s.dropFirst(4))) }
+            }
+        }
         if let open = env["HF_OPEN"] {
             Task { @MainActor in
                 for _ in 0..<40 where !store.ready || store.sessions.isEmpty { try? await Task.sleep(nanoseconds: 250_000_000) }

@@ -1637,6 +1637,9 @@ fn codex_thread(st: &AppState, t: &TermInfo) -> Option<String> {
 
 /// 5초마다: 살아 있는 Codex 터미널의 대화와 그 정보(이름·모델)를 읽어 둔다
 fn refresh_codex(st: &AppState) {
+    // Codex 읽기 통로는 2분 동안 물을 일이 없으면 닫는다 (시험: HUDSON_FLEET_CODEX_IDLE=초)
+    let idle = std::env::var("HUDSON_FLEET_CODEX_IDLE").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    st.codex.reap(std::time::Duration::from_secs(idle));
     for t in st.terms.list().into_iter().filter(|t| t.alive && t.agent == "agy") {
         agy_thread(st, &t);
         if let Some(sid) = t.sid.clone() {

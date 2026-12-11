@@ -17,6 +17,10 @@ const WAIT: Duration = Duration::from_secs(15);
 const PID_TTL: Duration = Duration::from_secs(3);
 /// 대화 이름·모델을 다시 읽는 간격
 const INFO_TTL: Duration = Duration::from_secs(10);
+/// 대화 기록 파일이 그대로면 이만큼은 다시 묻지 않는다 (이름만 바꾼 것은 이만큼 늦게 따라간다)
+const INFO_STALE: Duration = Duration::from_secs(1800);
+/// 차례를 한 번에 받는 수 (그림을 만든 대화는 차례 하나가 수십 MB 라 나눠 받고 받는 대로 덜어 낸다)
+const PAGE: u32 = 8;
 /// 대화 기록 파일이 바뀌었을 때 다시 받는 최근 차례 수 (기억해 둔 차례에 잇는다. 다 끝난 차례는 바뀌지 않는다)
 const RECENT: u32 = 4;
 /// 대화마다 기억해 두는 가장 많은 차례
@@ -62,16 +66,31 @@ impl Conn {
         };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                // 알림(method 만 있음)과 Codex 가 묻는 요청(method + id)은 버리고 답만 넘긴다
-                if let Ok(v) = serde_json::from_str::<Value>(&line)
-                    && v.get("id").is_some()
-                    && v.get("method").is_none()
-                    && tx.send(v).is_err()
-                {
-                    break;
-                }
+            // 읽으면서 1MB 넘는 글 값(그림 원본)은 비운다: 통째로 받아 풀면 줄 하나가 수백 MB 라 메모리가 크게 튄다
+            let mut r = BufReader::new(stdout);
+            let mut lines = LineFilter::default();
+            loop {
+                let n = match r.fill_buf() {
+                    Ok(b) if !b.is_empty() => {
+                        let mut gone = false;
+                        lines.feed(b, |line| {
+                            // 알림(method 만 있음)과 Codex 가 묻는 요청(method + id)은 버리고 답만 넘긴다
+                            if let Ok(v) = serde_json::from_slice::<Value>(line)
+                                && v.get("id").is_some()
+                                && v.get("method").is_none()
+                                && tx.send(v).is_err()
+                            {
+                                gone = true;
+                            }
+                        });
+                        if gone {
+                            return;
+                        }
+                        b.len()
+                    }
+                    _ => return,
+                };
+                r.consume(n);
             }
         });
         let mut c = Conn { child, stdin, rx, next: 1 };
@@ -117,12 +136,17 @@ pub struct Codex {
     conn: Mutex<Option<Conn>>,
     /// 터미널 프로그램 pid → (그 Codex 가 지금 쓰는 대화, 확인한 때)
     by_pid: Mutex<HashMap<i32, (Option<String>, Instant)>>,
-    /// 대화 id → (대화 정보, 읽은 때)
-    info: Mutex<HashMap<String, (Value, Instant)>>,
+    /// 대화 id → (대화 정보, 읽은 때, 그때의 대화 기록 파일)
+    info: Mutex<HashMap<String, InfoAt>>,
+    /// 마지막으로 Codex 에 물은 때 (오래 쉬면 통로를 닫는다: reap)
+    last_call: Mutex<Option<Instant>>,
     /// 대화 id → 기억해 둔 최근 차례. 대화 기록 파일이 그대로면 Codex 에 다시 묻지 않는다
     /// (그림을 만든 대화는 차례 목록이 수백 MB 라, 화면이 몇 초마다 물으면 메모리·CPU 를 크게 쓴다)
     turn_cache: Mutex<HashMap<String, Turns>>,
 }
+
+/// 기억해 둔 대화 정보: (정보, 읽은 때, 그때의 대화 기록 파일 크기·바뀐 때)
+type InfoAt = (Value, Instant, Option<(u64, std::time::SystemTime)>);
 
 /// 기억해 둔 차례
 struct Turns {
@@ -142,6 +166,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Codex {
     /// Codex 에 묻는다. 통로가 없거나 끊겼으면 새로 띄워 한 번 더 해 본다
     pub fn call(&self, program: &str, method: &str, params: Value) -> Result<Value, String> {
+        *lock(&self.last_call) = Some(Instant::now());
         let mut g = lock(&self.conn);
         for _ in 0..2 {
             if g.is_none() {
@@ -204,10 +229,11 @@ impl Codex {
             .map(String::from)
     }
 
-    /// 대화 정보 (이름 name, 모델 model, effort reasoningEffort, 폴더 cwd …). 10초 동안은 읽어 둔 것
+    /// 대화 정보 (이름 name, 모델 model, effort reasoningEffort, 폴더 cwd …). 10초 동안은 읽어 둔 것,
+    /// 그 뒤에도 대화 기록 파일(path)이 그대로면 30분까지 읽어 둔 것 (Codex 에 묻지 않아 읽기 프로세스가 쉬다 꺼질 수 있게)
     pub fn info(&self, program: &str, thread: &str) -> Option<Value> {
-        if let Some((v, at)) = lock(&self.info).get(thread)
-            && at.elapsed() < INFO_TTL
+        if let Some((v, at, stamp)) = lock(&self.info).get(thread)
+            && (at.elapsed() < INFO_TTL || (at.elapsed() < INFO_STALE && stamp.is_some() && *stamp == v["path"].as_str().and_then(file_stamp)))
         {
             return Some(v.clone());
         }
@@ -215,13 +241,24 @@ impl Codex {
         if t.is_null() {
             return None;
         }
-        lock(&self.info).insert(thread.to_string(), (t.clone(), Instant::now()));
+        let stamp = t["path"].as_str().and_then(file_stamp);
+        lock(&self.info).insert(thread.to_string(), (t.clone(), Instant::now(), stamp));
         Some(t)
     }
 
     /// 읽어 둔 대화 정보만 (Codex 에 묻지 않음. 목록처럼 자주 그리는 곳에서)
     pub fn cached(&self, thread: &str) -> Option<Value> {
-        lock(&self.info).get(thread).map(|(v, _)| v.clone())
+        lock(&self.info).get(thread).map(|(v, _, _)| v.clone())
+    }
+
+    /// idle 넘게 묻지 않았으면 Codex 읽기 통로(codex app-server)를 닫는다 → 닫았나. 다음에 물을 때 다시 띄운다.
+    /// 그림을 만든 대화를 한 번 받으면 그 프로세스가 수백 MB 를 붙잡고 있어서, 쉴 때 내려놓는다 (묻는 중이면 그대로)
+    pub fn reap(&self, idle: Duration) -> bool {
+        if lock(&self.last_call).is_none_or(|t| t.elapsed() < idle) {
+            return false;
+        }
+        let Ok(mut g) = self.conn.try_lock() else { return false };
+        g.take().is_some()
     }
 
     /// 최근 차례들 (오래된 것부터, 항목까지. 그림 원본·긴 출력은 덜어 냄).
@@ -273,16 +310,34 @@ impl Codex {
         Ok(out)
     }
 
-    /// Codex 에 최근 limit 차례를 묻는다 (기본은 최근 것부터 와서 뒤집는다. 큰 칸은 덜어 냄)
+    /// Codex 에 최근 limit 차례를 묻는다: 8개씩 나눠(nextCursor 로 더 오래된 쪽) 받고 받는 대로 큰 칸을 덜어 낸다
+    /// (한 번에 받으면 그림을 만든 대화는 답 한 줄이 200MB 가 넘는다). 최근 것부터 오니 다 받고 뒤집는다
     fn fetch(&self, program: &str, thread: &str, limit: u32) -> Result<Vec<Value>, String> {
-        let mut r = self.call(program, "thread/turns/list", json!({ "threadId": thread, "itemsView": "full", "limit": limit }))?;
-        let mut turns = match r["data"].take() {
-            Value::Array(a) => a,
-            _ => Vec::new(),
-        };
-        turns.reverse();
-        turns.iter_mut().for_each(slim);
-        Ok(turns)
+        let mut out: Vec<Value> = Vec::new();
+        let mut cursor: Option<Value> = None;
+        while (out.len() as u32) < limit {
+            let mut params = json!({ "threadId": thread, "itemsView": "full", "limit": (limit - out.len() as u32).min(PAGE) });
+            if let Some(c) = &cursor {
+                params["cursor"] = c.clone();
+            }
+            let mut r = self.call(program, "thread/turns/list", params)?;
+            let mut page = match r["data"].take() {
+                Value::Array(a) => a,
+                _ => Vec::new(),
+            };
+            page.iter_mut().for_each(slim);
+            let got = page.len();
+            out.extend(page);
+            cursor = match r["nextCursor"].take() {
+                Value::Null => None,
+                c => Some(c),
+            };
+            if cursor.is_none() || got == 0 {
+                break;
+            }
+        }
+        out.reverse();
+        Ok(out)
     }
 
     pub fn events(&self, program: &str, thread: &str, max: usize) -> Result<(Vec<Event>, bool), String> {
@@ -295,6 +350,55 @@ impl Codex {
         let skip = out.len().saturating_sub(max);
         out.drain(..skip);
         Ok((out, busy))
+    }
+}
+
+/// 이보다 긴 글 값은 읽으면서 비운다 (그림 원본 base64 — 화면에는 저장 경로 savedPath 만 쓴다)
+const BIG_STRING: usize = 1 << 20;
+
+/// 한 줄에 JSON 하나씩 오는 답을 바이트로 읽으며 줄을 나누고, BIG_STRING 넘는 글 값은 "" 로 비운다.
+/// 따옴표 안의 \\ 이스케이프를 따라가 글의 끝을 찾는다 (글 안의 줄바꿈은 \\n 으로 오므로 날 줄바꿈은 줄 끝뿐)
+#[derive(Default)]
+struct LineFilter {
+    out: Vec<u8>,
+    in_str: bool,
+    esc: bool,
+    start: usize,
+    skip: bool,
+}
+
+impl LineFilter {
+    fn feed(&mut self, bytes: &[u8], mut done: impl FnMut(&[u8])) {
+        for &b in bytes {
+            if self.in_str {
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' {
+                    self.esc = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                    self.skip = false;
+                    self.out.push(b);
+                    continue;
+                }
+                if !self.skip {
+                    self.out.push(b);
+                    if self.out.len() - self.start > BIG_STRING {
+                        self.out.truncate(self.start + 1);
+                        self.skip = true;
+                    }
+                }
+            } else if b == b'"' {
+                self.in_str = true;
+                self.start = self.out.len();
+                self.out.push(b);
+            } else if b == b'\n' {
+                done(&self.out);
+                self.out.clear();
+            } else {
+                self.out.push(b);
+            }
+        }
     }
 }
 
@@ -548,6 +652,62 @@ fn turn_events(out: &mut Vec<Event>, turn: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 이 프로세스만의 최고 메모리 (MB, getrusage RUSAGE_SELF)
+    fn self_peak_mb() -> i64 {
+        // macOS 의 ru_maxrss 는 바이트
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        u.ru_maxrss / 1_048_576
+    }
+
+    /// 실제 Codex 대화로 나눠 받기 (읽기만): CODEX_TEST_THREAD=<대화 id> cargo test -p fleet-core pages_real_thread -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pages_real_thread() {
+        let Ok(th) = std::env::var("CODEX_TEST_THREAD") else { return };
+        let c = Codex::default();
+        let t0 = Instant::now();
+        let turns = c.turns("codex", &th, 40).unwrap();
+        let images = turns.iter().flat_map(|t| t["items"].as_array().cloned().unwrap_or_default()).filter(|i| i["type"] == "imageGeneration").count();
+        let leftover = turns.iter().flat_map(|t| t["items"].as_array().cloned().unwrap_or_default()).filter(|i| i.get("result").is_some()).count();
+        let ids: std::collections::HashSet<String> = turns.iter().filter_map(|t| t["id"].as_str().map(String::from)).collect();
+        println!("turns={} unique={} images={} leftover_result={} took={:?}", turns.len(), ids.len(), images, leftover, t0.elapsed());
+        println!("self peak {}MB", self_peak_mb());
+        assert_eq!(ids.len(), turns.len());
+        assert_eq!(leftover, 0);
+    }
+
+    /// 비교용: 예전처럼 한 번에 40차례를 받고 나서 덜어 내기 (메모리 최고치 비교)
+    #[test]
+    #[ignore]
+    fn oneshot_real_thread() {
+        let Ok(th) = std::env::var("CODEX_TEST_THREAD") else { return };
+        let c = Codex::default();
+        let mut r = c.call("codex", "thread/turns/list", json!({ "threadId": th, "itemsView": "full", "limit": 40 })).unwrap();
+        let mut turns = match r["data"].take() { Value::Array(a) => a, _ => Vec::new() };
+        turns.iter_mut().for_each(slim);
+        println!("oneshot turns={}", turns.len());
+        println!("self peak {}MB", self_peak_mb());
+    }
+
+    #[test]
+    fn filters_big_strings_while_reading() {
+        let big = "Q".repeat(20 << 20);
+        let line = format!("{{\"id\":1,\"result\":{{\"data\":[{{\"type\":\"imageGeneration\",\"result\":\"{big}\",\"savedPath\":\"/x/a \\\"q\\\".png\"}}]}}}}\n{{\"id\":2,\"result\":{{\"t\":\"a\\\\b\\nc\"}}}}\n");
+        let mut f = LineFilter::default();
+        let mut got: Vec<Value> = Vec::new();
+        // 조각조각 넣어도 (이스케이프·따옴표가 조각 경계에 걸려도) 같게
+        for chunk in line.as_bytes().chunks(7777) {
+            f.feed(chunk, |l| got.push(serde_json::from_slice(l).unwrap()));
+        }
+        assert_eq!(got.len(), 2);
+        let it = &got[0]["result"]["data"][0];
+        assert_eq!(it["result"], "");
+        assert_eq!(it["savedPath"], "/x/a \"q\".png");
+        assert_eq!(got[1]["result"]["t"], "a\\b\nc");
+        assert!(f.out.capacity() <= 4 << 20, "버퍼가 글 크기만큼 자라지 않음: {}", f.out.capacity());
+    }
 
     #[test]
     fn slims_images_and_long_output() {

@@ -459,6 +459,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         webs[t.id] = nil
         webs["\(t.id)#body"] = nil
         if case .session(let sid) = t.kind { convs[sid]?.close(); convs[sid] = nil }
+        hiddenSince[t.id] = nil
+        unloaded.remove(t.id)
         if let wi = win(of: id) {
             let w = windows[wi]
             let j = w.tabs.firstIndex(of: id) ?? 0
@@ -644,15 +646,67 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     /// 안 보이는 탭 (그 탭의 웹 화면은 새로 고침을 멈춤)
     private var hiddenTabs: Set<String> = []
+    /// 안 보이게 된 때 (탭 id → 그때)
+    private var hiddenSince: [String: Date] = [:]
+    /// 웹 화면을 내려놓은 탭: 그 탭 화면은 빈칸이고, 다시 보면 새로 연다
+    @Published var unloaded: Set<String> = []
+    private var reaper: Timer?
+    /// 이만큼 안 본 탭은 웹 화면을 내려놓는다 (시험: HF_UNLOAD_SECS)
+    private let unloadAfter: TimeInterval = Double(ProcessInfo.processInfo.environment["HF_UNLOAD_SECS"] ?? "") ?? 600
     /// 안 보이는 탭인가 (네이티브 화면도 숨어 있으면 새로 읽지 않게)
     func isHidden(_ id: String) -> Bool { hiddenTabs.contains(id) }
 
     /// 탭이 보이는지 알린다: 안 보이는 탭의 웹 화면(머리줄·대화 글·웹 탭)은 2초 새로 고침을 멈춘다
     func setActive(_ t: WTab, _ on: Bool) {
-        if on { hiddenTabs.remove(t.id) } else { hiddenTabs.insert(t.id) }
+        if on {
+            hiddenTabs.remove(t.id)
+            hiddenSince[t.id] = nil
+            // 내려놓았던 탭을 다시 보면 새로 연다 (화면을 그리는 중에 바꾸지 않게 다음 차례에)
+            if unloaded.contains(t.id) {
+                if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("reload \(t.id)\n".data(using: .utf8)!) }
+                DispatchQueue.main.async { self.unloaded.remove(t.id) }
+            }
+        } else {
+            hiddenTabs.insert(t.id)
+            if hiddenSince[t.id] == nil { hiddenSince[t.id] = Date() }
+        }
+        startReaper()
         var links = [webs[t.id], webs["\(t.id)#body"]]
         if case .session(let sid) = t.kind { links.append(heads[sid]) }
         for w in links.compactMap({ $0 }) where w.paused == on { w.paused = !on }
+    }
+
+    private func startReaper() {
+        guard reaper == nil else { return }
+        reaper = Timer.scheduledTimer(withTimeInterval: min(60, max(1, unloadAfter / 3)), repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reapHidden() }
+        }
+    }
+
+    /// 오래 안 본 탭의 웹 화면(세션 머리줄·대화 글·웹 탭)을 내려놓는다: WebKit 프로세스 하나가 60MB 쯤이라, 탭을 많이 열어 두면 쌓인다.
+    /// 터미널(TermLink)은 그대로 둔다 (다시 열 때 지난 출력을 다시 받지 않게)
+    private func reapHidden() {
+        let now = Date()
+        for (id, since) in hiddenSince where now.timeIntervalSince(since) >= unloadAfter && !unloaded.contains(id) {
+            guard tabs.contains(where: { $0.id == id }) else { hiddenSince[id] = nil; continue }
+            // 먼저 탭 화면을 빈칸으로 바꾸고, 화면이 정리된 뒤(1초) 웹 화면을 놓는다
+            // (바로 놓으면 사라지기 직전에 한 번 더 그려지는 화면이 머리줄을 새로 만들어 붙잡는다)
+            unloaded.insert(id)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.dropLinks(id) }
+            if ProcessInfo.processInfo.environment["HF_DEBUG"] != nil { FileHandle.standardError.write("unload \(id)\n".data(using: .utf8)!) }
+        }
+    }
+
+    /// 내려놓은 탭의 웹 화면을 놓는다 (그사이 다시 열었으면 그대로)
+    private func dropLinks(_ id: String) {
+        guard unloaded.contains(id), let t = tabs.first(where: { $0.id == id }) else { return }
+        webs[t.id] = nil
+        webs["\(t.id)#body"] = nil
+        if case .session(let sid) = t.kind {
+            heads[sid] = nil
+            convs[sid]?.close()
+            convs[sid] = nil
+        }
     }
 
     func headLink(_ sid: String) -> WebLink {
@@ -1229,7 +1283,10 @@ struct TabGroup: View {
             Divider()
             ZStack {
                 ForEach(list) { t in
-                    content(t, selected: selected)
+                    Group {
+                        // 오래 안 본 탭은 화면을 내려놓는다 (빈칸 → 웹 화면·WebKit 프로세스가 놓임). 다시 보면 새로 그린다
+                        if wb.unloaded.contains(t.id) && t.id != selected { Color.clear } else { content(t, selected: selected) }
+                    }
                         .opacity(t.id == selected ? 1 : 0)
                         .allowsHitTesting(t.id == selected)
                         // 안 보이는 탭(투명하게 남겨 둠)의 웹 화면은 새로 고침을 멈춘다
