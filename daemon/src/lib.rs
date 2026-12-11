@@ -2451,6 +2451,20 @@ async fn session_activity(State(st): S, axum::extract::Query(q): axum::extract::
     v["helpers"] = helpers;
     if let Some(w) = ws {
         v["workspace"] = json!({ "origin": w.origin, "dir": w.copy.dir, "created": w.created });
+        // 닫혀 기록이 없는 worktree 세션(정식 통로로 돌다 닫힌 Codex·Antigravity 도우미 등): 폴더·에이전트·이름은 복사본 기록으로
+        if v["live"] != true && v["kind"].is_null() {
+            if v["cwd"].is_null() {
+                v["cwd"] = json!(w.copy.dir);
+            }
+            if let Some(ag) = &w.agent {
+                v["agent"] = json!(ag);
+            }
+            if v["title"].as_str().is_none_or(str::is_empty)
+                && let Some(t) = &w.title
+            {
+                v["title"] = json!(t);
+            }
+        }
     }
     Json(v)
 }
@@ -2682,12 +2696,34 @@ async fn sessions_list(State(st): S) -> Json<Value> {
                     break;
                 }
             }
+            // 닫힌 worktree 도우미 (정식 통로로 돌다 닫힌 Codex·Antigravity 도우미 등): 복사본이 남아 있으면 넣기·남기기·버리기 하도록 목록에 둔다.
+            // 이름을 적어 둔 것(도우미로 띄운 것)만: 예전 기록까지 갑자기 목록에 쏟아지지 않게
+            for w in st.workspaces.all() {
+                if w.title.is_none() || out.iter().any(|x| x["sid"] == w.sid.as_str()) {
+                    continue;
+                }
+                out.push(json!({
+                    "sid": w.sid, "title": w.title, "cwd": w.copy.dir, "live": false,
+                    "group": "closed", "kind": "app", "app": null, "last": null, "agent": w.agent,
+                }));
+            }
             // 도우미: 도우미 세션에는 부탁하는 세션과 역할, 부탁하는 세션에는 도우미 수 (목록에서 묶어 보인다)
             let links = st.helpers.links();
             for x in out.iter_mut() {
                 let sid = x["sid"].as_str().unwrap_or("").to_string();
                 if let Some(w) = st.workspaces.get(&sid) {
                     x["workspace"] = json!({ "origin": w.origin });
+                    // 닫힌 도우미는 연결에서 빠져 이름을 모른다: 복사본 기록의 이름으로
+                    if x["live"] != true
+                        && let Some(t) = &w.title
+                    {
+                        x["title"] = json!(t);
+                    }
+                    if x["agent"].is_null()
+                        && let Some(ag) = &w.agent
+                    {
+                        x["agent"] = json!(ag);
+                    }
                 }
                 // 지금 도는 서브에이전트 (열린 Claude Code 세션만)
                 if x["live"] == true && x["agent"] != "codex" && x["agent"] != "agy" && x["agent"] != "shell" {

@@ -15,6 +15,11 @@ pub struct Ws {
     pub origin: String,
     pub copy: Copy,
     pub created: i64,
+    /// 이 세션의 에이전트·이름 (도우미면 "<역할> 도우미"). 세션이 닫혀 목록에서 빠져도 복사본이 남으면 이것으로 보인다
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 pub struct Workspaces {
@@ -52,8 +57,21 @@ impl Workspaces {
     pub fn attach(&self, sid: &str, origin: &str, copy: Copy) {
         let mut l = lock(&self.list);
         l.retain(|w| w.sid != sid);
-        l.push(Ws { sid: sid.to_string(), origin: origin.to_string(), copy, created: crate::now() });
+        l.push(Ws { sid: sid.to_string(), origin: origin.to_string(), copy, created: crate::now(), agent: None, title: None });
         self.save(&l);
+    }
+
+    /// 에이전트·이름을 적는다 (닫힌 뒤에도 목록에 그 이름으로)
+    pub fn label(&self, sid: &str, agent: &str, title: &str) {
+        let mut l = lock(&self.list);
+        let Some(w) = l.iter_mut().find(|w| w.sid == sid) else { return };
+        w.agent = Some(agent.to_string());
+        w.title = Some(title.to_string());
+        self.save(&l);
+    }
+
+    pub fn all(&self) -> Vec<Ws> {
+        lock(&self.list).clone()
     }
 
     pub fn get(&self, sid: &str) -> Option<Ws> {
@@ -101,8 +119,71 @@ impl Workspaces {
         self.save(&l);
     }
 
+    /// 만들 때 모습에서 바뀐 것이 없으면(또는 복사본이 이미 없으면) 지우고 기록에서 뺀다 → 지웠나.
+    /// 부탁마다 새로인 도우미가 닫힐 때: 그 대화는 다시 열리지 않으니 빈 복사본만 쌓인다. 바뀐 것이 있으면 사람이 고르게 둔다
+    pub fn discard_if_clean(&self, sid: &str) -> bool {
+        let Some(w) = self.get(sid) else { return false };
+        let v = worktree::changes(&w.copy, 1);
+        let gone = v["gone"] == true;
+        let clean = v.get("error").is_none() && v["stat"].as_str().is_some_and(|s| s.trim().is_empty()) && v["new_files"].as_array().is_some_and(|a| a.is_empty());
+        if gone || clean {
+            self.discard(sid);
+        }
+        gone || clean
+    }
+
     /// 만들다 만 복사본 정리 (세션을 띄우지 못했을 때)
     pub fn drop_copy(&self, copy: &Copy) {
         worktree::discard(Path::new(&copy.root));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let o = Command::new("git").arg("-C").arg(dir).args(["-c", "user.email=t@t", "-c", "user.name=t"]).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn discards_only_clean_copies() {
+        let dir = std::env::temp_dir().join(format!("fleet-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        sh(&repo, &["init", "-q"]);
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["commit", "-q", "-m", "처음"]);
+        let ws = Workspaces::open(&dir.join("data"));
+        let origin = repo.to_string_lossy().into_owned();
+        // 바뀐 것 없음 → 지움
+        let c = ws.create(&origin).unwrap();
+        let root = c.root.clone();
+        ws.attach("s1", &origin, c);
+        assert!(ws.discard_if_clean("s1"));
+        assert!(ws.get("s1").is_none() && !Path::new(&root).exists());
+        // 고친 파일 → 둠
+        let c = ws.create(&origin).unwrap();
+        std::fs::write(Path::new(&c.dir).join("a.txt"), "b\n").unwrap();
+        let root = c.root.clone();
+        ws.attach("s2", &origin, c);
+        assert!(!ws.discard_if_clean("s2"));
+        assert!(ws.get("s2").is_some() && Path::new(&root).exists());
+        // 새 파일만 → 둠
+        let c = ws.create(&origin).unwrap();
+        std::fs::write(Path::new(&c.dir).join("new.txt"), "n\n").unwrap();
+        ws.attach("s3", &origin, c);
+        assert!(!ws.discard_if_clean("s3"));
+        // 복사본이 이미 없음 → 기록만 뺌
+        let c = ws.create(&origin).unwrap();
+        let root = c.root.clone();
+        ws.attach("s4", &origin, c);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(ws.discard_if_clean("s4") && ws.get("s4").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1004,7 +1004,10 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
                 }
             };
             match (copy, &prev) {
-                (Some(c), _) => st.workspaces.attach(&sid, &origin, c),
+                (Some(c), _) => {
+                    st.workspaces.attach(&sid, &origin, c);
+                    st.workspaces.label(&sid, &p.agent, &format!("{} 도우미", link.role));
+                }
                 // 이어 연 대화의 세션 번호가 바뀌었으면 복사본 기록도 새 번호로
                 (None, Some(w)) if folder == w.copy.dir && w.sid != sid => st.workspaces.rekey(&w.sid, &sid),
                 _ => {}
@@ -1673,6 +1676,10 @@ pub fn tree_tick(st: &AppState) {
                 if once || !alive(&l.owner) {
                     st.helpers.clear_sid(&l.id);
                 }
+                // 부탁마다 새로인 worktree 도우미: 바뀐 것 없는 복사본은 지운다 (바뀐 것이 있으면 넣기·남기기·버리기를 사람이 고름)
+                if once {
+                    st.workspaces.discard_if_clean(&child);
+                }
                 seen.remove(&child);
             }
             continue;
@@ -1685,6 +1692,9 @@ pub fn tree_tick(st: &AppState) {
         let lent = l.from.is_some();
         if !lent && !alive(&l.owner) {
             let _ = st.terms.close(&t.id);
+            if once {
+                st.workspaces.discard_if_clean(&child);
+            }
             seen.remove(&child);
             continue;
         }
@@ -1694,6 +1704,7 @@ pub fn tree_tick(st: &AppState) {
             *at = now();
         } else if once && now() - *at > once_close() {
             let _ = st.terms.close(&t.id);
+            st.workspaces.discard_if_clean(&child);
             seen.remove(&child);
         } else if !once && (keep_idle() || lent) && now() - *at > if lent { LENT_IDLE } else { idle_close() } {
             let _ = st.terms.close(&t.id);
@@ -1724,6 +1735,9 @@ fn launch(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Result<
         r => r?,
     };
     let sid = r["sid"].as_str().map(String::from).ok_or_else(|| "도우미 세션 id 를 받지 못했어요".to_string())?;
+    if r.get("workspace").is_some() {
+        st.workspaces.label(&sid, &p.agent, &format!("{} 도우미", link.role));
+    }
     // 사람이 이은 연결(단계 0)은 부탁한 세션을 1단계로 보고 그 아래 2단계부터
     attach_helpers(st, &sid, &p.helpers, link.level.max(1).saturating_add(1));
     Ok(sid)

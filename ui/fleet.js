@@ -3409,7 +3409,7 @@ ${parts.join('\n')}
           try { await HF.api('/api/term/close', { id: termId }); HF.toast('터미널을 닫았어요') } catch (e) { HF.toast(e.message) }
         } }, '터미널 닫기') : null,
         termId && !HF.device ? h('button', { class: 'btn quiet sm', type: 'button', 'data-act': 'term-move', title: '앱 터미널을 닫고 같은 세션을 밖의 터미널 앱(기본 터미널·Ghostty)에서 이어 열어요', onclick: () => moveToTerminal(termId) }, '터미널로 옮기기') : null,
-        !d.live && d.kind !== 'auto' ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'resume', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
+        !d.live && d.kind !== 'auto' && !codex && !agy ? h('button', { class: 'btn ghost sm', type: 'button', 'data-act': 'resume', title: 'Claude Code 화면 그대로 앱 터미널에서 이 세션을 이어 열어요', onclick: () => openInTerm(sst.sid) }, '터미널로 이어 열기') : null)
     }
     // 네이티브 앱의 머리줄: 머리줄·도우미 줄만
     if (HEAD) {
@@ -3630,7 +3630,7 @@ ${parts.join('\n')}
       h('p', { class: 'sub' }, ws ? `worktree 에서 바꾼 것 (만들 때 모습과 비교). 원래 폴더: ${HF.tilde(ws.origin)}` : d?.top ? `${HF.tilde(d.top)} · 마지막 커밋과 지금의 차이` : ''),
       h('div', { class: 'dbody' }, body),
       h('div', { class: 'ask-acts dacts' },
-        ws ? wsAct('버리기', 'discard', { title: 'worktree 를 버릴까요?', body: '터미널을 닫고 worktree 를 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요.', ok: '버리기', danger: true }, 'btn quiet danger-text') : null,
+        ws ? wsAct('버리기', 'discard', { title: 'worktree 를 버릴까요?', body: '이 세션을 닫고 worktree 를 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요.', ok: '버리기', danger: true }, 'btn quiet danger-text') : null,
         ws ? wsAct('브랜치로 남기기', 'keep', null) : null,
         ws ? wsAct('원래 폴더에 넣기', 'merge', { title: '바뀐 내용을 원래 폴더에 넣을까요?', body: `${HF.tilde(ws.origin)} 에 그대로 적용해요 (커밋은 하지 않아요). 그사이 원래 폴더에서 같은 곳이 바뀌었으면 아무것도 넣지 않고 알려 줘요.`, ok: '넣기' }) : null,
         h('span', { class: 'grow' }),

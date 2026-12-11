@@ -379,6 +379,37 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         Task { _ = try? await Server.shared.post("/api/preset/delete", ["id": p.id, "detach": true]); await store?.loadPresets() }
     }
 
+    /// worktree 세션 끝내기: 원래 폴더에 넣기(묻고) · 브랜치로 남기기 · 버리기(묻고). 결과는 머리줄 알림 글로
+    func workspaceAct(_ s: Session, _ action: String) {
+        let origin = (s.workspace?.origin ?? "원래 폴더").replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        if action != "keep" {
+            let a = NSAlert()
+            if action == "merge" {
+                a.messageText = "바뀐 내용을 원래 폴더에 넣을까요?"
+                a.informativeText = "\(origin) 에 그대로 적용해요 (커밋은 하지 않아요). 그사이 원래 폴더에서 같은 곳이 바뀌었으면 아무것도 넣지 않고 알려 줘요."
+                a.addButton(withTitle: "넣기")
+            } else {
+                a.messageText = "worktree 를 버릴까요?"
+                a.informativeText = "이 세션을 닫고 worktree 를 지워요. 원래 폴더는 그대로예요. 남기고 싶은 게 있으면 먼저 브랜치로 남겨요."
+                a.addButton(withTitle: "버리기").hasDestructiveAction = true
+            }
+            a.addButton(withTitle: "취소")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
+        let sid = s.sid
+        Task {
+            do {
+                let r = try await Server.shared.post("/api/session/workspace", ["sid": sid, "action": action], timeout: 60, device: s.device)
+                let files = (r["files"] as? [Any])?.count ?? 0
+                headLink(sid).flash(action == "merge" ? (files > 0 ? "원래 폴더에 넣었어요 (\(files)개 파일, 커밋은 안 했어요)" : "넣을 바뀐 것이 없어요")
+                    : action == "keep" ? "브랜치로 남겼어요: \(r["branch"] as? String ?? "")" : "worktree 를 버렸어요")
+                await store?.fast()
+            } catch {
+                headLink(sid).flash(error.localizedDescription)
+            }
+        }
+    }
+
     /// 밖의 터미널(또는 뒤에서) 도는 세션을 앱 터미널로 옮긴다: 묻고 → 그 claude 를 끝내고 같은 세션을 앱 터미널에서 이어 엶 → 그 탭으로
     func moveIn(_ s: Session) {
         let a = NSAlert()
@@ -1500,7 +1531,13 @@ struct SessionHeadBar: View {
             if let g = s?.group { stateChip(s?.waiting_on != nil && g == "work" ? "inner" : g) }
             if let m = s?.model_name, !m.isEmpty { Text(m).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
             if let c = s?.cwd { Text(c.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(.system(size: 11.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).help(c) }
-            if s?.workspace != nil { Text("worktree").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor) }
+            if s?.workspace != nil {
+                Button { if head.acts.contains("diff") { head.act("diff") } } label: {
+                    Text("worktree").font(.system(size: 10.5, weight: .medium)).padding(.horizontal, 6).padding(.vertical, 1).background(Color.accentColor.opacity(0.12), in: Capsule()).foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("저장소 복사본(worktree)에서 일해요\(s?.workspace?.origin.map { " · 원래 폴더 \($0.replacingOccurrences(of: NSHomeDirectory(), with: "~"))" } ?? "") — 눌러서 바뀐 내용을 보고, 더 보기에서 원래 폴더에 넣기·브랜치로 남기기·버리기")
+            }
             Spacer(minLength: 6)
             // 단추: 자리가 있으면 아이콘 + 글자, 좁으면 아이콘만 (어느 쪽이든 올리면 설명)
             ViewThatFits(in: .horizontal) {
@@ -1540,6 +1577,13 @@ struct SessionHeadBar: View {
                 // 다른 Mac 의 세션은 여기서 닫거나 옮기지 않는다 (그 Mac 에서만)
                 let mine = s?.device == nil
                 if mine && head.acts.contains("term-move") { Button("밖의 터미널로 옮기기") { head.act("term-move") } }
+                // worktree 세션: 바뀐 내용을 원래 폴더에 넣기 · 브랜치로 남기기 · 버리기
+                if mine, let s, s.workspace != nil {
+                    Divider()
+                    Button("원래 폴더에 넣기…") { wb.workspaceAct(s, "merge") }
+                    Button("브랜치로 남기기") { wb.workspaceAct(s, "keep") }
+                    Button("worktree 버리기…") { wb.workspaceAct(s, "discard") }
+                }
                 if let c = s?.cwd {
                     Button("Finder 에서 폴더 보기") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: c)]) }
                     Button("폴더 경로 복사") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(c, forType: .string) }
@@ -1579,6 +1623,7 @@ struct SessionHeadBar: View {
         case "work": ("일하는 중", .accentColor)
         case "inner": ("안에서 일하는 중", .accentColor)
         case "wait": ("답을 기다림", .hfOrange)
+        case "closed": ("끝남", .secondary)
         default: ("쉬는 중", .secondary)
         }
         HStack(spacing: 4) {
