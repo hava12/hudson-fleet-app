@@ -2817,7 +2817,7 @@ ${parts.join('\n')}
 
   // ── 세션 프리셋: 에이전트·모델·effort·권한을 미리 정해 두고 새 세션·Job 을 만들 때 골라 쓴다 (고를 때 값을 복사) ──
   const MODE_OPTS = [['', '기본값 (그때그때 물어봄)'], ['auto', 'auto — 위험한 것만 묻고 알아서 진행'], ['acceptEdits', 'acceptEdits — 파일 고치기는 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음'], ['bypassPermissions', 'bypassPermissions — 아무것도 묻지 않음 (위험)']]
-  const AGY_MODE_OPTS = [['', '기본값'], ['accept-edits', 'accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄'], ['auto', 'auto — 파일 고치기·안전한 명령은 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음']]
+  const AGY_MODE_OPTS = [['', '기본값 — 도우미는 auto, 직접 연 터미널은 매번 물어봄'], ['accept-edits', 'accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄'], ['auto', 'auto — 파일 고치기·안전한 명령은 묻지 않음'], ['plan', 'plan — 계획만 세우고 고치지 않음']]
   const modeOpts = (agent) => (agent === 'agy' ? AGY_MODE_OPTS : MODE_OPTS).map(([value, label]) => ({ value, label }))
   const SANDBOX_OPTS = [['', '기본값'], ['read-only', 'read-only — 읽기만'], ['workspace-write', 'workspace-write — 그 폴더 안에서만 쓰기'], ['danger-full-access', 'danger-full-access — 제한 없음 (위험)']]
   const APPROVAL_OPTS = [['', '기본값'], ['on-request', 'on-request — 필요할 때 물어봄'], ['never', 'never — 묻지 않음']]

@@ -30,6 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const ASK_TIMEOUT: i64 = 30 * 60;
 /// 연결에 적을 수 있는 기다리는 시간의 범위 (분)
 const WAIT_MIN_MAX: u32 = 24 * 60;
+/// 정식 통로로 도는 Antigravity 도우미의 권한 모드 (프리셋에서 비워 두었을 때)
+const AGY_HELPER_MODE: &str = "auto";
+
 fn wait_secs(l: &Link) -> i64 {
     l.wait_min
         .filter(|m| *m > 0)
@@ -814,7 +817,12 @@ impl Chan {
                 extra.extend(fleet_core::preset::perm_args("claude", p.mode.as_deref(), &p.tools, &p.deny, None, None)?);
                 st.host.start(fleet_core::host::Start { folder, resume, extra: &extra, text: None })
             }
-            Chan::Agy => st.acp_host.start(super::acp_host::Start { sid, folder, model: p.model.as_deref(), mode: p.mode.as_deref(), resume, env: super::agy_env(st, sid) }),
+            // 권한 모드를 비워 두면 auto: Antigravity 기본(default)은 grep 같은 읽기 명령까지 매번 묻고, 부탁마다 새 대화를 여는
+            // 도우미는 "항상 허락" 도 다음 부탁에 남지 않는다. auto 는 수정·안전한 명령은 묻지 않고 되돌릴 수 없는 일만 묻는다
+            Chan::Agy => {
+                let mode = p.mode.as_deref().filter(|m| !m.is_empty()).unwrap_or(AGY_HELPER_MODE);
+                st.acp_host.start(super::acp_host::Start { sid, folder, model: p.model.as_deref(), mode: Some(mode), resume, env: super::agy_env(st, sid) })
+            }
         }
     }
 

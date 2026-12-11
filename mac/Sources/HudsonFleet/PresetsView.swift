@@ -11,7 +11,7 @@ struct AgentModel: Decodable, Hashable { let id: String; let name: String; let d
 struct AgentInfo: Decodable, Hashable { let id: String; let name: String; let ok: Bool?; let models: [AgentModel]?; let efforts: [String]? }
 
 let presetModeOpts: [(String, String)] = [("", "기본값 (그때그때 물어봄)"), ("auto", "auto — 위험한 것만 묻고 알아서 진행"), ("acceptEdits", "acceptEdits — 파일 고치기는 묻지 않음"), ("plan", "plan — 계획만 세우고 고치지 않음"), ("bypassPermissions", "bypassPermissions — 아무것도 묻지 않음 (위험)")]
-let presetAgyModeOpts: [(String, String)] = [("", "기본값"), ("accept-edits", "accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄"), ("auto", "auto — 파일 고치기·안전한 명령은 묻지 않음"), ("plan", "plan — 계획만 세우고 고치지 않음")]
+let presetAgyModeOpts: [(String, String)] = [("", "기본값 — 도우미는 auto, 직접 연 터미널은 매번 물어봄"), ("accept-edits", "accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄"), ("auto", "auto — 파일 고치기·안전한 명령은 묻지 않음"), ("plan", "plan — 계획만 세우고 고치지 않음")]
 let presetSandboxOpts: [(String, String)] = [("", "기본값"), ("read-only", "read-only — 읽기만"), ("workspace-write", "workspace-write — 그 폴더 안에서만 쓰기"), ("danger-full-access", "danger-full-access — 제한 없음 (위험)")]
 let presetApprovalOpts: [(String, String)] = [("", "기본값"), ("on-request", "on-request — 필요할 때 물어봄"), ("never", "never — 묻지 않음")]
 let presetRunOpts: [(String, String)] = [("", "보이는 세션 — 앱 터미널에 떠서 들여다보고 끼어들 수 있어요"), ("background", "뒤에서 — 화면 없이 부탁마다 새로 돌고 답만 돌려줘요 (Codex·Antigravity 는 읽기만)")]
