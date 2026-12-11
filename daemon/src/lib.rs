@@ -2428,6 +2428,10 @@ async fn session_workspace(State(st): S, Json(b): Json<WorkspaceOp>) -> Response
                     if let Some(t) = st.terms.by_sid(&b.sid).filter(|t| t.alive) {
                         let _ = st.terms.close(&t.id);
                     }
+                    // 정식 통로로 도는 앱 세션(작업 공간 도우미)도 닫는다
+                    if let Some(ch) = helper::chan_of(&st, &b.sid) {
+                        ch.stop(&st, &b.sid);
+                    }
                     st.workspaces.discard(&b.sid);
                     Ok(json!({ "ok": true }))
                 }

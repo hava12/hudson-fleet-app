@@ -882,7 +882,7 @@ pub(crate) fn chan_of(st: &AppState, sid: &str) -> Option<Chan> {
     [Chan::Codex, Chan::Claude, Chan::Agy].into_iter().find(|c| c.hosted(st, sid))
 }
 
-/// 이 연결의 도우미를 정식 통로로 다루나: 앱이 띄우는 도우미 (보이는 세션, worktree 아님, 다른 Mac 아님, 터미널로 연 것 아님).
+/// 이 연결의 도우미를 정식 통로로 다루나: 앱이 띄우는 도우미 (보이는 세션, 다른 Mac 아님, 터미널로 연 것 아님). 작업 공간이면 복사본에서 연다.
 /// 사람이 고른 열린 세션은 그 사람의 터미널이라 키 입력 방식 그대로. 시험으로 HUDSON_FLEET_HELPER_TERMINAL 이면 예전 방식
 fn chan_for(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Option<Chan> {
     let c = match p.agent.as_str() {
@@ -893,7 +893,6 @@ fn chan_for(st: &AppState, link: &Link, p: &fleet_core::preset::Preset) -> Optio
     };
     let ok = !link.sid.as_deref().is_some_and(|s| st.terms.by_sid(s).is_some_and(|t| t.alive))
         && !p.background()
-        && !p.workspace
         && link.peer.is_none()
         && !link.terminal
         && (link.auto || link.launched || link.sid.is_none())
@@ -963,12 +962,27 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
             }
         }
         let Some(sid) = hosted else {
-            let folder = match if link.from.is_some() { super::lend::folder(&st.data_dir) } else { owner_folder(st, &link.owner) } {
+            let origin = match if link.from.is_some() { super::lend::folder(&st.data_dir) } else { owner_folder(st, &link.owner) } {
                 Ok(f) => f,
                 Err(e) => return fail(a, &e),
             };
             // 대화 이어 가기면 예전 대화를 이어서 연다 (부탁마다 새로·새로 시작은 새 대화)
-            let resume = if p.once || a.fresh { None } else { link.thread.clone() };
+            let mut resume = if p.once || a.fresh { None } else { link.thread.clone() };
+            // 작업 공간 도우미: 이어 열면 그 대화를 하던 복사본에서, 아니면 새 복사본을 만들어 그 안에서 (저장소가 아니면 그냥 폴더에서)
+            let prev = link.sid.as_deref().and_then(|s| st.workspaces.get(s)).filter(|w| std::path::Path::new(&w.copy.dir).is_dir());
+            let (folder, copy) = match prev.as_ref().filter(|_| p.workspace && resume.is_some()) {
+                Some(w) => (w.copy.dir.clone(), None),
+                None if p.workspace => match st.workspaces.create(&origin) {
+                    // 대화는 그 대화를 만든 폴더에 묶이니 새 복사본이면 새 대화로
+                    Ok(c) => {
+                        resume = None;
+                        (c.dir.clone(), Some(c))
+                    }
+                    Err(e) if e.contains("git 저장소") => (origin.clone(), None),
+                    Err(e) => return fail(a, &format!("작업 공간을 만들지 못했어요: {e}")),
+                },
+                None => (origin.clone(), None),
+            };
             // 같은 대화를 다시 열면 세션 번호도 그대로 (터미널로 열었다 닫은 뒤·앱을 다시 켠 뒤 보던 탭이 이어지게)
             let sid = match (&resume, link.sid.as_deref()) {
                 (Some(_), Some(s)) if !st.terms.by_sid(s).is_some_and(|t| t.alive) && chan_of(st, s).is_none() => s.to_string(),
@@ -982,8 +996,19 @@ fn step_chan(st: &AppState, mut a: Ask, link: &Link, p: &fleet_core::preset::Pre
             };
             let sid = match opened {
                 Ok(s) => s,
-                Err(e) => return fail(a, &format!("{} 도우미 대화를 열지 못했어요: {e}", ch.name())),
+                Err(e) => {
+                    if let Some(c) = &copy {
+                        st.workspaces.drop_copy(c);
+                    }
+                    return fail(a, &format!("{} 도우미 대화를 열지 못했어요: {e}", ch.name()));
+                }
             };
+            match (copy, &prev) {
+                (Some(c), _) => st.workspaces.attach(&sid, &origin, c),
+                // 이어 연 대화의 세션 번호가 바뀌었으면 복사본 기록도 새 번호로
+                (None, Some(w)) if folder == w.copy.dir && w.sid != sid => st.workspaces.rekey(&w.sid, &sid),
+                _ => {}
+            }
             st.helpers.set_sid(&link.id, &sid);
             st.helpers.set_thread(&link.id, ch.thread(st, &sid));
             // 그 아래 도우미 트리 (사람이 이은 연결은 1단계 아래 2단계부터). 이미 붙어 있으면 그대로

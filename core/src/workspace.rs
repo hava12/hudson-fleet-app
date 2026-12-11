@@ -60,6 +60,19 @@ impl Workspaces {
         lock(&self.list).iter().find(|w| w.sid == sid).cloned()
     }
 
+    /// 같은 복사본을 다른 세션 번호로 (이어 연 대화의 번호가 바뀌었을 때). 복사본은 그대로
+    pub fn rekey(&self, from: &str, to: &str) {
+        let mut l = lock(&self.list);
+        if !l.iter().any(|w| w.sid == from) {
+            return;
+        }
+        l.retain(|w| w.sid != to);
+        for w in l.iter_mut().filter(|w| w.sid == from) {
+            w.sid = to.to_string();
+        }
+        self.save(&l);
+    }
+
     /// 바뀐 내용을 원래 폴더에 넣는다 (커밋은 안 함) → 넣은 파일들
     pub fn merge(&self, sid: &str) -> Result<Vec<String>, String> {
         let w = self.get(sid).ok_or("작업 공간이 아니에요")?;
