@@ -152,6 +152,9 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
             groups = [TabGroupModel(tabs: ["web:live"], active: "web:live")]
             focused = 0
         }
+        // 켤 때 보이는 탭(칸마다 고른 것)만 그린다: 나머지는 처음부터 내려놓은 상태로, 누를 때 그린다
+        // (저장된 탭을 다 그리면 켤 때마다 웹 화면·구독·Codex 읽기가 탭 수만큼 생긴다)
+        unloaded = Set(tabs.map(\.id)).subtracting(groups.compactMap(\.active))
         // 앞에 온 창이 따로 띄운 창이면 단축키가 그 창의 탭을 다루게 (설정 창은 그대로)
         keyWatch = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] n in
             guard let w = n.object as? NSWindow else { return }

@@ -19,7 +19,8 @@ const PID_TTL: Duration = Duration::from_secs(3);
 const INFO_TTL: Duration = Duration::from_secs(10);
 /// 대화 기록 파일이 그대로면 이만큼은 다시 묻지 않는다 (이름만 바꾼 것은 이만큼 늦게 따라간다)
 const INFO_STALE: Duration = Duration::from_secs(1800);
-/// 차례를 한 번에 받는 수 (그림을 만든 대화는 차례 하나가 수십 MB 라 나눠 받고 받는 대로 덜어 낸다)
+/// 차례를 한 번에 받는 수. 그림을 만든 21차례 대화(기록 296MB)로 재 보니 8개씩 나눠 받는 쪽이
+/// 우리 쪽 최고 메모리(70MB 대 102MB)도, Codex(app-server) 쪽(675MB 대 740MB)도 낮았다
 const PAGE: u32 = 8;
 /// 대화 기록 파일이 바뀌었을 때 다시 받는 최근 차례 수 (기억해 둔 차례에 잇는다. 다 끝난 차례는 바뀌지 않는다)
 const RECENT: u32 = 4;

@@ -49,6 +49,15 @@ fn interval(cost: Duration) -> Duration {
     (cost * 100).clamp(Duration::from_millis(500), Duration::from_secs(15))
 }
 
+/// 답이 그대로인 채 부른 횟수에 따라 늘리는 간격: 3초 넘게 그대로면 1초, 6초 넘게 그대로면 2초 (바뀌면 다시 0.5초)
+fn idle_gap(same: u32) -> Duration {
+    match same {
+        0..6 => Duration::from_millis(500),
+        6..12 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
+}
+
 /// 같은 길을 다시 보내기까지: 답 크기를 초당 200KB 로 나눈 만큼 (95KB 대화 → 0.5초, 900KB 보드 → 4.5초)
 fn gap(len: usize) -> Duration {
     Duration::from_millis((len / 200) as u64)
@@ -71,6 +80,8 @@ struct Topic {
     sent: Option<Instant>,
     /// 바뀌었지만 아직 보내지 않음
     dirty: bool,
+    /// 답이 그대로인 채 부른 횟수 (쉬는 길은 덜 자주)
+    same: u32,
     /// 구독하는 화면 수
     subs: usize,
     /// 부르는 중
@@ -116,6 +127,14 @@ impl Hub {
         }
     }
 
+    /// 무언가 바뀌었을 것 (화면이 쓰기를 보냄): 쉬던 길도 곧바로 다시 부른다
+    pub fn kick(&self) {
+        for t in lock(&self.topics).values_mut() {
+            t.same = 0;
+            t.at = None;
+        }
+    }
+
     fn current(&self, path: &str) -> Option<(u64, Arc<String>)> {
         let g = lock(&self.topics);
         let t = g.get(path)?;
@@ -132,7 +151,7 @@ impl Hub {
                 let mut g = lock(&self.topics);
                 g.retain(|_, t| t.subs > 0 || t.busy);
                 for (p, t) in g.iter_mut() {
-                    if !t.busy && t.at.is_none_or(|a| a.elapsed() >= interval(t.cost)) {
+                    if !t.busy && t.at.is_none_or(|a| a.elapsed() >= interval(t.cost).max(idle_gap(t.same))) {
                         t.busy = true;
                         due.push(p.clone());
                     }
@@ -169,8 +188,10 @@ impl Hub {
         let Some(b) = body else { return };
         let h = hash(&b);
         if t.body.is_some() && h == t.hash {
+            t.same = t.same.saturating_add(1);
             return;
         }
+        t.same = 0;
         let b = Arc::new(b);
         t.hash = h;
         t.body = Some(b.clone());
@@ -298,6 +319,10 @@ mod tests {
         assert_eq!(interval(Duration::from_secs(1)), Duration::from_secs(15));
         assert_eq!(gap(100_000), Duration::from_millis(500));
         assert_eq!(gap(900_000), Duration::from_millis(4500));
+        // 답이 그대로면 점점 덜 자주 (바뀌면 0 으로 돌아가 0.5초)
+        assert_eq!(idle_gap(0), Duration::from_millis(500));
+        assert_eq!(idle_gap(6), Duration::from_secs(1));
+        assert_eq!(idle_gap(100), Duration::from_secs(2));
     }
 
     #[test]

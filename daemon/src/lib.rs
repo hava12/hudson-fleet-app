@@ -788,7 +788,13 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
             return err(StatusCode::FORBIDDEN, remote::HOST_ONLY);
         }
     }
-    next.run(req).await
+    let write = req.method() != Method::GET;
+    let res = next.run(req).await;
+    // 쓰기가 끝나면 알림 통로가 쉬던 길도 곧바로 다시 본다 (바뀐 것이 0.5초 안에 화면으로)
+    if write {
+        st.stream.kick();
+    }
+    res
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {

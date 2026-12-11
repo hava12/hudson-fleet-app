@@ -76,15 +76,15 @@ pub struct Live {
     hosted: Mutex<std::collections::HashSet<String>>,
     /// 그중 허락이나 답을 기다리는 세션 id
     asking: Mutex<std::collections::HashSet<String>>,
-    /// 대화 기록 → (읽은 때의 길이, 모델 정보). 기록이 늘지 않았으면 다시 읽지 않는다 (세션 목록이 2초마다 묻는다)
+    /// 대화 기록 → (여기까지 읽음, 모델 정보). 기록이 늘면 새로 붙은 부분만 읽는다 (세션 목록이 자주 묻는다)
     models: Mutex<HashMap<PathBuf, (u64, Option<Value>)>>,
     /// 대화 기록 → 그 세션이 만들거나 고친 파일 (늘어난 만큼만 이어 읽는다)
     files: Mutex<HashMap<PathBuf, FileScan>>,
     /// 대화 기록이 없던 세션 id → 확인한 때. Codex·Antigravity·셸 터미널은 Claude 대화 기록이 없어
     /// 세션 목록을 낼 때마다 ~/.claude/projects 를 다 훑었다: 잠깐 기억해 두고 다시 훑지 않는다
     misses: Mutex<HashMap<String, Instant>>,
-    /// (대화 기록, 줄 수) → (길이, 바뀐 때, 최근 활동). 기록이 그대로면 끝부분을 다시 읽지 않는다
-    acts: Mutex<HashMap<(PathBuf, usize), ActsAt>>,
+    /// 대화 기록 → 이어 읽는 최근 활동 (읽은 자리, 최근 사건). 기록이 늘면 새로 붙은 부분만 읽어 덧붙인다
+    acts: Mutex<HashMap<PathBuf, ActTail>>,
     /// 대화 기록 → 요약 (늘어난 만큼만 이어 읽는다)
     ovs: Mutex<HashMap<PathBuf, Overview>>,
     /// 대화 기록 → (길이, 바뀐 때, 마지막 차례를 시작한 것)
@@ -98,8 +98,16 @@ type OriginAt = (u64, std::time::SystemTime, Option<&'static str>);
 /// `<` 로 시작해도 붙여넣기(<pasted_content>)·! 명령(<bash-input>)·/명령(<command-name>)은 사람이 친 것
 const AUTO_TURN: [&str; 4] = ["<task-notification", "<scheduled-", "<cross-session-message", "<teammate-message"];
 
-/// 기억해 둔 최근 활동: (기록 길이, 바뀐 때, 활동)
-type ActsAt = (u64, std::time::SystemTime, Vec<crate::events::Event>);
+/// 이어 읽는 최근 활동
+struct ActTail {
+    /// 여기까지 읽음 (마지막 줄바꿈 다음)
+    offset: u64,
+    /// 최근 사건 (오래된 것부터, 많아야 ACT_KEEP)
+    events: std::collections::VecDeque<crate::events::Event>,
+}
+
+/// 대화 기록마다 들고 있는 최근 사건 수 (화면은 많아야 300 줄을 묻는다)
+const ACT_KEEP: usize = 300;
 
 /// 대화 기록이 없던 세션을 다시 찾아보기까지
 const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -603,13 +611,21 @@ impl Live {
         let path = self.transcript(sid)?;
         let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let mut g = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, v)) = g.get(&path)
-            && *at == len
-        {
-            return v.clone();
+        match g.get(&path) {
+            Some((at, v)) if *at == len => return v.clone(),
+            // 늘었으면: 새로 붙은 부분에 assistant 줄이 있으면 그것, 없으면 그대로
+            Some((at, v)) if *at < len => {
+                let (at, old) = (*at, v.clone());
+                let (read, found) = model_since(&path, at);
+                let v = found.or(old);
+                g.insert(path, (at + read, v.clone()));
+                return v;
+            }
+            _ => {}
         }
-        let v = model_in(&path);
-        g.insert(path, (len, v.clone()));
+        // 처음 (또는 기록이 줄었으면): 끝 256KB 에서
+        let (end, v) = model_in(&path);
+        g.insert(path, (end, v.clone()));
         v
     }
 
@@ -805,21 +821,39 @@ impl Live {
     /// 세션의 최근 활동: 대화 기록 끝부분에서 사람이 한 말, 에이전트의 말, 쓴 도구, 도구 결과.
     /// 끝에서 400KB 부터 읽고, 그림처럼 큰 줄 때문에 `max` 줄이 안 나오면 더 앞에서부터 (최대 8MB) 다시 읽는다.
     pub fn activity(&self, sid: &str, max: usize) -> Vec<crate::events::Event> {
-        use std::io::{Read, Seek, SeekFrom};
         let Some(path) = self.transcript(sid) else { return Vec::new() };
+        self.activity_at(path, max)
+    }
+
+    /// 대화 기록 파일의 최근 활동 (activity 가 쓴다)
+    fn activity_at(&self, path: PathBuf, max: usize) -> Vec<crate::events::Event> {
+        use std::io::{Read, Seek, SeekFrom};
         let Ok(mut f) = std::fs::File::open(&path) else { return Vec::new() };
-        let meta = f.metadata().ok();
-        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
-        // 기록이 그대로면 지난 결과 (화면이 2초마다 묻는다)
-        let key = (path, max);
-        if let Some((l, m, ev)) = self.acts.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
-            && *l == len
-            && *m == modified
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        // 이어 읽기: 그대로면 들고 있는 것, 늘었으면 새로 붙은 다 쓴 줄만 읽어 덧붙인다 (사건은 줄마다 따로라 이어 붙여도 같다)
         {
-            return ev.clone();
+            let mut g = self.acts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = g.get_mut(&path)
+                && t.offset <= len
+                && max <= ACT_KEEP
+            {
+                if t.offset < len && f.seek(SeekFrom::Start(t.offset)).is_ok() {
+                    let mut buf = Vec::new();
+                    let _ = f.read_to_end(&mut buf);
+                    if let Some(i) = buf.iter().rposition(|b| *b == b'\n') {
+                        t.offset += i as u64 + 1;
+                        t.events.extend(crate::events::from_log(&String::from_utf8_lossy(&buf[..i]), usize::MAX));
+                        let over = t.events.len().saturating_sub(ACT_KEEP);
+                        t.events.drain(..over);
+                    }
+                }
+                return t.events.iter().skip(t.events.len().saturating_sub(max)).cloned().collect();
+            }
         }
+        // 처음 (또는 기록이 줄었으면): 끝부분에서 최근 사건을 모은다
+        let want = max.max(ACT_KEEP);
         let mut out = Vec::new();
+        let mut end = 0u64;
         for size in [400_000u64, 2_000_000, 8_000_000] {
             let from = len.saturating_sub(size);
             let mut buf = Vec::new();
@@ -829,8 +863,10 @@ impl Live {
             let text = String::from_utf8_lossy(&buf);
             // 중간부터 읽었으면 잘린 첫 줄은 버린다
             let text = if from > 0 { text.split_once('\n').map(|(_, r)| r).unwrap_or("") } else { &text };
-            out = crate::events::from_log(text, max);
-            if out.len() >= max || from == 0 {
+            out = crate::events::from_log(text, want);
+            // 다 쓴 줄까지 읽은 자리 (마지막 줄이 아직 쓰는 중이면 다음에)
+            end = if buf.last() == Some(&b'\n') { len } else { from + buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i as u64 + 1) };
+            if out.len() >= want || from == 0 {
                 break;
             }
         }
@@ -838,8 +874,9 @@ impl Live {
         if g.len() > 200 {
             g.clear();
         }
-        g.insert(key, (len, modified, out.clone()));
-        out
+        let keep: std::collections::VecDeque<_> = out.iter().skip(out.len().saturating_sub(ACT_KEEP)).cloned().collect();
+        g.insert(path, ActTail { offset: end, events: keep });
+        out.iter().skip(out.len().saturating_sub(max)).cloned().collect()
     }
 
     /// 살아 있는(목록에 있는) 세션인지
@@ -871,18 +908,37 @@ pub fn session_cwd(sid: &str) -> Option<String> {
 
 /// 그 세션이 마지막으로 쓴 모델과 effort (claude-opus-5-5, xhigh 같은). Job 이 그 세션을 부를 때 같은 모델로 이어 가려고
 pub fn last_model(sid: &str) -> Option<(String, Option<String>)> {
-    let v = model_in(&find_transcript(sid)?)?;
+    let v = model_in(&find_transcript(sid)?).1?;
     Some((v["model"].as_str()?.to_string(), v["effort"].as_str().map(String::from)))
 }
 
 /// 대화 기록 끝 256KB 에서 마지막 assistant 줄의 모델·생각 깊이·컨텍스트
-fn model_in(path: &Path) -> Option<Value> {
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(262_144))).ok()?;
+/// → (여기까지 읽음: 마지막 줄바꿈 다음, 모델 정보)
+fn model_in(path: &Path) -> (u64, Option<Value>) {
+    let Ok(mut f) = std::fs::File::open(path) else { return (0, None) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let from = len.saturating_sub(262_144);
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
+    if f.seek(SeekFrom::Start(from)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return (0, None);
+    }
+    let end = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    (from + end as u64, model_scan(&String::from_utf8_lossy(&buf[..end])))
+}
+
+/// at 부터 새로 붙은 다 쓴 줄에서 → (읽은 바이트, 모델 정보)
+fn model_since(path: &Path, at: u64) -> (u64, Option<Value>) {
+    let Ok(mut f) = std::fs::File::open(path) else { return (0, None) };
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(at)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return (0, None);
+    }
+    let Some(i) = buf.iter().rposition(|b| *b == b'\n') else { return (0, None) };
+    ((i + 1) as u64, model_scan(&String::from_utf8_lossy(&buf[..=i])))
+}
+
+/// 글에서 마지막 assistant 줄의 모델·생각 깊이·컨텍스트
+fn model_scan(text: &str) -> Option<Value> {
     for line in text.lines().rev() {
         if !line.contains("\"type\":\"assistant\"") {
             continue;
@@ -1061,6 +1117,51 @@ fn turn_start(line: &str) -> Option<&'static str> {
         return None;
     }
     Some(if AUTO_TURN.iter().any(|p| t.starts_with(p)) { "auto" } else { "human" })
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn line(i: usize) -> String {
+        format!("{{\"type\":\"assistant\",\"timestamp\":\"t{i}\",\"message\":{{\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":{i}}},\"content\":[{{\"type\":\"text\",\"text\":\"말 {i}\"}}]}}}}\n")
+    }
+
+    #[test]
+    fn reads_only_what_was_appended() {
+        let dir = std::env::temp_dir().join(format!("fleet-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let mut f = std::fs::File::create(&p).unwrap();
+        for i in 0..10 { f.write_all(line(i).as_bytes()).unwrap(); }
+        let live = Live::new();
+        let texts = |v: Vec<crate::events::Event>| v.into_iter().map(|e| e.text).collect::<Vec<_>>();
+        assert_eq!(texts(live.activity_at(p.clone(), 3)), ["말 7", "말 8", "말 9"]);
+        // 덧붙임 + 아직 쓰는 중인 반쪽 줄
+        for i in 10..13 { f.write_all(line(i).as_bytes()).unwrap(); }
+        let half = line(13);
+        f.write_all(&half.as_bytes()[..20]).unwrap();
+        f.flush().unwrap();
+        assert_eq!(texts(live.activity_at(p.clone(), 3)), ["말 10", "말 11", "말 12"]);
+        // 반쪽 줄을 마저 쓰면 다음에 그 줄도
+        f.write_all(&half.as_bytes()[20..]).unwrap();
+        f.flush().unwrap();
+        let inc = texts(live.activity_at(p.clone(), 5));
+        let fresh = texts(Live::new().activity_at(p.clone(), 5));
+        assert_eq!(inc, fresh);
+        assert_eq!(inc, ["말 9", "말 10", "말 11", "말 12", "말 13"]);
+        // 모델: 처음은 끝부분에서, 늘면 새로 붙은 부분에서
+        let (end, v) = model_in(&p);
+        assert_eq!(v.unwrap()["ctx"], 13);
+        f.write_all(line(14).as_bytes()).unwrap();
+        f.flush().unwrap();
+        let (read, v) = model_since(&p, end);
+        assert_eq!(v.unwrap()["ctx"], 14);
+        assert_eq!(end + read, std::fs::metadata(&p).unwrap().len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
