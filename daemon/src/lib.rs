@@ -3470,11 +3470,13 @@ async fn peer_term_ws(
 }
 
 /// → 그 기기 쪽 연결이 실패하거나 끊겨 끝났는지 (화면이 닫아 끝난 것은 false)
-async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) -> bool {
+async fn peer_term_socket(socket: axum::extract::ws::WebSocket, local: u16, key: String, term: String) -> bool {
     use axum::extract::ws::Message as M;
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message as T, client::IntoClientRequest};
     let term: String = term.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let gone = || M::Text(json!({ "t": "gone" }).to_string().into());
+    let (mut screen, mut keys_in) = socket.split();
     let up = async {
         let mut req = format!("ws://127.0.0.1:{local}/api/term/ws?id={term}&k={key}").into_client_request().ok()?;
         // 그 기기 서버는 웹소켓을 같은 출처에서 온 것만 받는다 (Origin = 그 기기 쪽에서 본 주소)
@@ -3482,11 +3484,39 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
         // 죽은 터널은 이어지지도 끊기지도 않고 멈춘다: 15초 안에 안 붙으면 실패로
         tokio::time::timeout(std::time::Duration::from_secs(15), tokio_tungstenite::connect_async(req)).await.ok()?.ok().map(|(s, _)| s)
     };
-    let Some(mut up) = up.await else {
-        let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+    let Some(up) = up.await else {
+        let _ = screen.send(gone()).await;
         return true;
     };
+    let (mut up_tx, mut up_rx) = up.split();
+    // 그 기기로 보내는 것(키 입력·핑)은 한 줄로 모아 따로 보낸다: 출력을 화면으로 넘기는 동안에도 친 글자가 바로 간다
+    let (to_up, mut queue) = tokio::sync::mpsc::unbounded_channel::<T>();
+    let mut writer = tokio::spawn(async move {
+        while let Some(m) = queue.recv().await {
+            if up_tx.send(m).await.is_err() {
+                return;
+            }
+        }
+        let _ = up_tx.close().await;
+    });
+    // 화면의 키 입력·크기를 그 기기로
+    let keys = to_up.clone();
+    let mut input = tokio::spawn(async move {
+        while let Some(Ok(m)) = keys_in.next().await {
+            match m {
+                M::Text(t) => {
+                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64()));
+                    if ok && keys.send(T::Text(t.as_str().to_owned().into())).is_err() {
+                        break;
+                    }
+                }
+                M::Close(_) => break,
+                _ => {}
+            }
+        }
+    });
     let mut broke = false;
+    let mut writer_done = false;
     // 그 기기로 가는 길이 소리 없이 끊기면(네트워크가 바뀜) 읽기가 한참 멈춘다: 10초마다 핑을 보내고
     // 25초 넘게 아무것도(퐁 포함) 오지 않으면 끊긴 것으로 보고 화면에 알린다 (화면이 다시 잇는다)
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -3495,48 +3525,50 @@ async fn peer_term_socket(mut socket: axum::extract::ws::WebSocket, local: u16, 
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if seen.elapsed() > std::time::Duration::from_secs(25) || futures_util::SinkExt::send(&mut up, T::Ping(Default::default())).await.is_err() {
+                if seen.elapsed() > std::time::Duration::from_secs(25) || to_up.send(T::Ping(Default::default())).is_err() {
                     broke = true;
-                    let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+                    let _ = screen.send(gone()).await;
                     break;
                 }
             }
-            m = up.next() => match m {
+            m = up_rx.next() => match m {
                 Some(Ok(T::Binary(b))) => {
                     seen = std::time::Instant::now();
-                    if socket.send(M::Binary(b.to_vec().into())).await.is_err() {
+                    if screen.send(M::Binary(b.to_vec().into())).await.is_err() {
                         break;
                     }
                 }
                 Some(Ok(T::Text(t))) => {
                     seen = std::time::Instant::now();
-                    if socket.send(M::Text(t.as_str().to_owned().into())).await.is_err() {
+                    if screen.send(M::Text(t.as_str().to_owned().into())).await.is_err() {
                         break;
                     }
                 }
                 Some(Ok(T::Close(_))) | Some(Err(_)) | None => {
                     broke = true;
-                    let _ = socket.send(M::Text(json!({ "t": "gone" }).to_string().into())).await;
+                    let _ = screen.send(gone()).await;
                     break;
                 }
                 // 퐁·핑도 살아 있다는 표시
                 Some(Ok(_)) => seen = std::time::Instant::now(),
             },
-            // 화면의 키 입력·크기를 그 기기로
-            m = socket.recv() => match m {
-                Some(Ok(M::Text(t))) => {
-                    let ok = serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| (v["t"] == "i" && v["d"].is_string()) || (v["t"] == "r" && v["c"].is_u64() && v["r"].is_u64()));
-                    if ok && futures_util::SinkExt::send(&mut up, T::Text(t.as_str().to_owned().into())).await.is_err() {
-                        broke = true;
-                        break;
-                    }
-                }
-                Some(Ok(M::Close(_))) | Some(Err(_)) | None => break,
-                _ => {}
-            },
+            // 화면이 닫힘
+            _ = &mut input => break,
+            // 그 기기로 보내지 못함 (길이 끊김)
+            _ = &mut writer => {
+                writer_done = true;
+                broke = true;
+                let _ = screen.send(gone()).await;
+                break;
+            }
         }
     }
-    let _ = up.close(None).await;
+    input.abort();
+    drop(to_up);
+    // 남은 키 입력을 마저 보내고 그 기기 쪽 연결을 닫는다 (오래 걸리면 그만)
+    if !writer_done && tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer).await.is_err() {
+        writer.abort();
+    }
     broke
 }
 
@@ -4048,91 +4080,129 @@ async fn term_ws(State(st): S, axum::extract::Query(q): axum::extract::Query<Ter
     ws.on_upgrade(move |socket| term_socket(st, q.id, socket))
 }
 
-async fn term_socket(st: Arc<AppState>, id: String, mut socket: axum::extract::ws::WebSocket) {
+/// 한 번에 묶어 보내는 출력의 크기 (이미 쌓인 것만 묶는다. 기다려서 모으지는 않는다)
+const TERM_BATCH: usize = 128 * 1024;
+
+async fn term_socket(st: Arc<AppState>, id: String, socket: axum::extract::ws::WebSocket) {
     use axum::extract::ws::Message;
-    use tokio::sync::broadcast::error::RecvError;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
     let exit_msg = |code: Option<i32>| Message::Text(json!({ "t": "exit", "code": code }).to_string().into());
     let size_msg = |c: u16, r: u16| Message::Text(json!({ "t": "size", "c": c, "r": r }).to_string().into());
+    let (mut out, mut inp) = socket.split();
     let Some((buf, mut rx, info)) = st.terms.attach(&id) else {
-        let _ = socket.send(Message::Text(json!({ "t": "gone" }).to_string().into())).await;
+        let _ = out.send(Message::Text(json!({ "t": "gone" }).to_string().into())).await;
         return;
     };
     // 지금 크기 먼저 (대화 보기의 거울이 같은 크기로 그려야 화면 글자를 바르게 읽는다)
-    if socket.send(size_msg(info.cols, info.rows)).await.is_err() {
+    if out.send(size_msg(info.cols, info.rows)).await.is_err() {
         return;
     }
     let replay = |buf: Vec<u8>| [Message::Text(json!({ "t": "replay" }).to_string().into()), Message::Binary(buf.into()), Message::Text(json!({ "t": "live" }).to_string().into())];
     if !buf.is_empty() {
         for m in replay(buf) {
-            if socket.send(m).await.is_err() {
+            if out.send(m).await.is_err() {
                 return;
             }
         }
     }
     if !info.alive {
-        let _ = socket.send(exit_msg(info.code)).await;
+        let _ = out.send(exit_msg(info.code)).await;
     }
-    let mut sized = false;
-    loop {
-        tokio::select! {
-            m = rx.recv() => match m {
-                Ok(TermOut::Data(d)) => {
-                    if socket.send(Message::Binary(d.to_vec().into())).await.is_err() {
-                        break;
+    // 키 입력·크기는 따로 읽는다: 출력을 보내느라(느린 중계 너머 화면) 기다리는 동안에도 친 글자가 바로 PTY 로 간다
+    let (ist, iid) = (st.clone(), id.clone());
+    let mut input = tokio::spawn(async move {
+        let mut sized = false;
+        while let Some(Ok(msg)) = inp.next().await {
+            let t = match msg {
+                Message::Text(t) => t,
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
+            match v["t"].as_str() {
+                Some("i") => {
+                    if let Some(d) = v["d"].as_str() {
+                        let _ = ist.terms.write(&iid, d.as_bytes());
                     }
                 }
+                Some("r") => {
+                    let (c, r) = (v["c"].as_u64().unwrap_or(0) as u16, v["r"].as_u64().unwrap_or(0) as u16);
+                    if c > 0 && r > 0 {
+                        let _ = ist.terms.resize(&iid, c, r);
+                        // 처음 붙은 화면은 크기를 맞춘 뒤 다시 그리게 한다 (지난 출력이 어긋나 보이지 않게)
+                        if !sized {
+                            sized = true;
+                            ist.terms.redraw(&iid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    'conn: loop {
+        let first = tokio::select! {
+            m = rx.recv() => m,
+            // 화면이 닫힘
+            _ = &mut input => break,
+        };
+        // 이미 쌓인 출력도 기다리지 않고 함께: 잘게 오는 출력을 한 덩어리로 보내 중계 너머 화면이 따라오기 쉽게
+        // (화면이 못 따라와 밀리면 화면을 지우고 처음부터 다시 그려야 한다)
+        let mut items = vec![first];
+        let mut bytes = 0usize;
+        while bytes < TERM_BATCH && matches!(items.last(), Some(Ok(_))) {
+            match rx.try_recv() {
+                Ok(x) => {
+                    if let TermOut::Data(d) = &x {
+                        bytes += d.len();
+                    }
+                    items.push(Ok(x));
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Lagged(n)) => items.push(Err(RecvError::Lagged(n))),
+                Err(TryRecvError::Closed) => items.push(Err(RecvError::Closed)),
+            }
+        }
+        let mut data: Vec<u8> = Vec::new();
+        for it in items {
+            if let Ok(TermOut::Data(d)) = &it {
+                data.extend_from_slice(d);
+                continue;
+            }
+            if !data.is_empty() && out.send(Message::Binary(std::mem::take(&mut data).into())).await.is_err() {
+                break 'conn;
+            }
+            match it {
                 Ok(TermOut::Exit(code)) => {
-                    let _ = socket.send(exit_msg(code)).await;
+                    let _ = out.send(exit_msg(code)).await;
                 }
                 Ok(TermOut::Size(c, r)) => {
-                    if socket.send(size_msg(c, r)).await.is_err() {
-                        break;
+                    if out.send(size_msg(c, r)).await.is_err() {
+                        break 'conn;
                     }
                 }
                 // 화면이 너무 늦게 받아 출력이 밀렸다: 화면을 지우고 지난 출력부터 다시
                 Err(RecvError::Lagged(_)) => {
-                    let Some((buf, rx2, _)) = st.terms.attach(&id) else { break };
+                    let Some((buf, rx2, _)) = st.terms.attach(&id) else { break 'conn };
                     rx = rx2;
                     let mut all = b"\x1bc".to_vec();
                     all.extend_from_slice(&buf);
-                    let mut ok = true;
                     for m in replay(all) {
-                        ok = ok && socket.send(m).await.is_ok();
-                    }
-                    if !ok {
-                        break;
+                        if out.send(m).await.is_err() {
+                            break 'conn;
+                        }
                     }
                 }
-                Err(RecvError::Closed) => break,
-            },
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(t))) => {
-                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else { continue };
-                    match v["t"].as_str() {
-                        Some("i") => {
-                            if let Some(d) = v["d"].as_str() {
-                                let _ = st.terms.write(&id, d.as_bytes());
-                            }
-                        }
-                        Some("r") => {
-                            let (c, r) = (v["c"].as_u64().unwrap_or(0) as u16, v["r"].as_u64().unwrap_or(0) as u16);
-                            if c > 0 && r > 0 {
-                                let _ = st.terms.resize(&id, c, r);
-                                // 처음 붙은 화면은 크기를 맞춘 뒤 다시 그리게 한다 (지난 출력이 어긋나 보이지 않게)
-                                if !sized {
-                                    sized = true;
-                                    st.terms.redraw(&id);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                _ => {}
-            },
+                Err(RecvError::Closed) => break 'conn,
+                Ok(TermOut::Data(_)) => {}
+            }
+        }
+        if !data.is_empty() && out.send(Message::Binary(data.into())).await.is_err() {
+            break;
         }
     }
+    input.abort();
 }
 
 #[derive(Deserialize)]

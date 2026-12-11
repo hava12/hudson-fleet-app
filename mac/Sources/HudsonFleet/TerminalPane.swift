@@ -310,6 +310,10 @@ extension TermSurface {
     @Published var retrying = false
     var onFocus: (() -> Void)? { didSet { view.focusHook = onFocus } }
     private var socket: URLSessionWebSocketTask?
+    /// 붙어서 서버가 받고 있는지 (끊김·다시 잇는 중이면 false: 그동안 친 글자는 outbox 에 모은다)
+    private var live = false
+    /// 끊긴 동안 친 글자 (친 때와 함께). 다시 붙으면 보낸다
+    private var outbox: [(String, TimeInterval)] = []
     private var replaying = false
     private var lastSize: (UInt16, UInt16)?
     /// 서버(그 PTY)에 마지막으로 보낸 크기 · 모아 보내기 대기
@@ -402,6 +406,7 @@ extension TermSurface {
         req.setValue(Server.shared.originFor(device), forHTTPHeaderField: "Origin")
         let ws = URLSession.shared.webSocketTask(with: req)
         socket = ws
+        live = false
         replaying = false
         ws.resume()
         receive(ws)
@@ -449,6 +454,8 @@ extension TermSurface {
     }
 
     private func connected() {
+        live = true
+        flushOutbox()
         everLive = true
         tries = 0
         dropAt = nil
@@ -459,6 +466,7 @@ extension TermSurface {
     /// 끊김: 잠깐 뒤 다시 잇는다 (1·2·4·8초, 그 뒤 10초마다). 2분 넘게 못 이으면 그만두고 "다시 잇기" 단추를 보인다
     private func dropped() {
         guard !closed, !exited else { return }
+        live = false
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         let now = ProcessInfo.processInfo.systemUptime
@@ -497,8 +505,25 @@ extension TermSurface {
 
     /// 키 입력. 입력하는 화면이 크기를 갖는다: 다른 화면(다른 Mac 의 같은 세션)이 PTY 크기를 바꿔 놨으면 이 칸 크기로 먼저 돌려놓는다
     private func typedInput(_ s: String) {
+        // 끊긴 동안(다시 잇는 중) 친 글자는 버리지 않고 모았다가 다시 붙으면 보낸다
+        guard live, socket != nil else {
+            outbox.append((s, ProcessInfo.processInfo.systemUptime))
+            if outbox.count > 4000 { outbox.removeFirst(outbox.count - 4000) }
+            return
+        }
         claimSize()
         sendJSON(["t": "i", "d": s])
+    }
+
+    /// 모아 둔 글자를 보낸다. 10초 넘게 지난 것은 버린다 (한참 뒤에 엔터가 들어가 뜻밖의 명령이 실행되지 않게)
+    private func flushOutbox() {
+        guard !outbox.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let text = outbox.filter { now - $0.1 <= 10 }.map { $0.0 }.joined()
+        outbox = []
+        guard !text.isEmpty else { return }
+        claimSize()
+        sendJSON(["t": "i", "d": text])
     }
 
     private func claimSize() {
@@ -519,6 +544,7 @@ extension TermSurface {
         typed = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
+            if ProcessInfo.processInfo.environment["HF_TYPE_OFFLINE"] != nil { self.dropped() }
             self.view.insertText(t, replacementRange: NSRange(location: NSNotFound, length: 0))
             // 엔터는 키 누름으로 (글자 넣기는 붙여넣기로 들어가 줄바꿈이 실행되지 않는다)
             for type in [NSEvent.EventType.keyDown, .keyUp] {
