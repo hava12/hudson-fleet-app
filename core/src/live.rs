@@ -80,7 +80,20 @@ pub struct Live {
     models: Mutex<HashMap<PathBuf, (u64, Option<Value>)>>,
     /// 대화 기록 → 그 세션이 만들거나 고친 파일 (늘어난 만큼만 이어 읽는다)
     files: Mutex<HashMap<PathBuf, FileScan>>,
+    /// 대화 기록이 없던 세션 id → 확인한 때. Codex·Antigravity·셸 터미널은 Claude 대화 기록이 없어
+    /// 세션 목록을 낼 때마다 ~/.claude/projects 를 다 훑었다: 잠깐 기억해 두고 다시 훑지 않는다
+    misses: Mutex<HashMap<String, Instant>>,
+    /// (대화 기록, 줄 수) → (길이, 바뀐 때, 최근 활동). 기록이 그대로면 끝부분을 다시 읽지 않는다
+    acts: Mutex<HashMap<(PathBuf, usize), ActsAt>>,
+    /// 대화 기록 → 요약 (늘어난 만큼만 이어 읽는다)
+    ovs: Mutex<HashMap<PathBuf, Overview>>,
 }
+
+/// 기억해 둔 최근 활동: (기록 길이, 바뀐 때, 활동)
+type ActsAt = (u64, std::time::SystemTime, Vec<crate::events::Event>);
+
+/// 대화 기록이 없던 세션을 다시 찾아보기까지
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// 세션이 만들거나 고친 파일 하나
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -237,7 +250,19 @@ impl Default for Live {
 
 impl Live {
     pub fn new() -> Self {
-        Self { list: Mutex::new((None, Vec::new())), titles: Mutex::default(), apps: Mutex::default(), paths: Mutex::default(), hosted: Mutex::default(), asking: Mutex::default(), models: Mutex::default(), files: Mutex::default() }
+        Self {
+            list: Mutex::new((None, Vec::new())),
+            titles: Mutex::default(),
+            apps: Mutex::default(),
+            paths: Mutex::default(),
+            hosted: Mutex::default(),
+            asking: Mutex::default(),
+            models: Mutex::default(),
+            files: Mutex::default(),
+            misses: Mutex::default(),
+            acts: Mutex::default(),
+            ovs: Mutex::default(),
+        }
     }
 
     /// 이 앱이 띄워 붙잡고 있는 세션(앱 세션)으로 표시하거나 지운다 (host 가 부른다)
@@ -436,9 +461,40 @@ impl Live {
                 return Some(p.clone());
             }
         }
-        let p = find_transcript(sid)?;
+        if self.misses.lock().unwrap_or_else(|e| e.into_inner()).get(sid).is_some_and(|at| at.elapsed() < MISS_TTL) {
+            return None;
+        }
+        let Some(p) = find_transcript(sid) else {
+            let mut g = self.misses.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() > 1000 {
+                g.retain(|_, at| at.elapsed() < MISS_TTL);
+            }
+            g.insert(sid.to_string(), Instant::now());
+            return None;
+        };
+        self.misses.lock().unwrap_or_else(|e| e.into_inner()).remove(sid);
         self.paths.lock().unwrap_or_else(|e| e.into_inner()).insert(sid.to_string(), p.clone());
         Some(p)
+    }
+
+    /// 대화 기록 요약 (제목·내가 한 말·처음·마지막 시각). 늘어난 만큼만 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에)
+    pub fn overview_of(&self, path: &Path) -> Value {
+        let mut g = self.ovs.lock().unwrap_or_else(|e| e.into_inner());
+        let o = g.entry(path.to_path_buf()).or_default();
+        let Ok(mut f) = std::fs::File::open(path) else { return json!({}) };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < o.offset {
+            *o = Overview::default();
+        }
+        if len > o.offset && f.seek(SeekFrom::Start(o.offset)).is_ok() {
+            let mut buf = Vec::new();
+            let _ = f.read_to_end(&mut buf);
+            if let Some(end) = buf.iter().rposition(|b| *b == b'\n') {
+                o.offset += end as u64 + 1;
+                o.feed(&String::from_utf8_lossy(&buf[..end]));
+            }
+        }
+        o.value()
     }
 
     /// 제목: customTitle 이 있으면 그것, 없으면 aiTitle. 파일을 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에).
@@ -682,7 +738,7 @@ impl Live {
     pub fn session_detail(&self, db: &Db, sid: &str) -> Value {
         let raw = self.agent_list().into_iter().find(|s| s["sessionId"] == sid);
         let proc_ = raw.and_then(|s| s["pid"].as_i64()).map(Self::proc_chain).unwrap_or_default();
-        let mut overview = self.transcript(sid).map(|p| overview(&p)).unwrap_or_else(|| json!({}));
+        let mut overview = self.transcript(sid).map(|p| self.overview_of(&p)).unwrap_or_else(|| json!({}));
         if let Some(t) = db.my_title(sid) {
             overview["title"] = json!(t);
         }
@@ -706,8 +762,18 @@ impl Live {
     pub fn activity(&self, sid: &str, max: usize) -> Vec<crate::events::Event> {
         use std::io::{Read, Seek, SeekFrom};
         let Some(path) = self.transcript(sid) else { return Vec::new() };
-        let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(mut f) = std::fs::File::open(&path) else { return Vec::new() };
+        let meta = f.metadata().ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified = meta.and_then(|m| m.modified().ok()).unwrap_or(std::time::UNIX_EPOCH);
+        // 기록이 그대로면 지난 결과 (화면이 2초마다 묻는다)
+        let key = (path, max);
+        if let Some((l, m, ev)) = self.acts.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+            && *l == len
+            && *m == modified
+        {
+            return ev.clone();
+        }
         let mut out = Vec::new();
         for size in [400_000u64, 2_000_000, 8_000_000] {
             let from = len.saturating_sub(size);
@@ -723,6 +789,11 @@ impl Live {
                 break;
             }
         }
+        let mut g = self.acts.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 200 {
+            g.clear();
+        }
+        g.insert(key, (len, modified, out.clone()));
         out
     }
 
@@ -924,30 +995,51 @@ fn old_four(model: &str) -> bool {
     })
 }
 
-/// 대화 기록 요약: 제목, 내가 한 말(300자씩), 처음·마지막 시각
-pub fn overview(path: &Path) -> Value {
-    let Ok(text) = std::fs::read_to_string(path) else { return json!({}) };
-    let (mut custom, mut ai, mut first, mut last) = (String::new(), String::new(), Value::Null, Value::Null);
-    let mut prompts = Vec::new();
-    for line in text.lines() {
-        let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-        if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
-            custom = t.into();
-        }
-        if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
-            ai = t.into();
-        }
-        if let Some(ts) = rec.get("timestamp").filter(|t| t.is_string()) {
-            if first.is_null() {
-                first = ts.clone();
+/// 대화 기록 요약을 읽어 가는 중의 상태 (이어 읽기용)
+#[derive(Default)]
+struct Overview {
+    offset: u64,
+    custom: String,
+    ai: String,
+    first: Value,
+    last: Value,
+    prompts: Vec<Value>,
+}
+
+impl Overview {
+    fn feed(&mut self, text: &str) {
+        for line in text.lines() {
+            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+            if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
+                self.custom = t.into();
             }
-            last = ts.clone();
-        }
-        if let Some(p) = prompt_text(&rec) {
-            prompts.push(json!({ "ts": rec["timestamp"], "text": p.chars().take(300).collect::<String>() }));
+            if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
+                self.ai = t.into();
+            }
+            if let Some(ts) = rec.get("timestamp").filter(|t| t.is_string()) {
+                if self.first.is_null() {
+                    self.first = ts.clone();
+                }
+                self.last = ts.clone();
+            }
+            if let Some(p) = prompt_text(&rec) {
+                self.prompts.push(json!({ "ts": rec["timestamp"], "text": p.chars().take(300).collect::<String>() }));
+            }
         }
     }
-    json!({ "title": if custom.is_empty() { ai } else { custom }, "prompts": prompts, "first": first, "last": last })
+
+    fn value(&self) -> Value {
+        let title = if self.custom.is_empty() { &self.ai } else { &self.custom };
+        json!({ "title": title, "prompts": self.prompts, "first": self.first, "last": self.last })
+    }
+}
+
+/// 대화 기록 요약: 제목, 내가 한 말(300자씩), 처음·마지막 시각 (한 번만 읽을 때. 자주 묻는 곳은 Live::overview_of)
+pub fn overview(path: &Path) -> Value {
+    let Ok(text) = std::fs::read_to_string(path) else { return json!({}) };
+    let mut o = Overview::default();
+    o.feed(&text);
+    o.value()
 }
 
 /// 사람이 친 말 (메타·압축 요약·<로 시작하는 명령 출력은 뺀다)
