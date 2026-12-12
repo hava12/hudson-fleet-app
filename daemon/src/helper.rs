@@ -1273,7 +1273,7 @@ fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
                 match st.remote.peer_post(peer, &format!("/api/helper/lend/file?token={token}&name={}", url_enc(&name)), &bytes) {
                     Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["path"].as_str().map(String::from)) {
                         Some(p) => there.push(p),
-                        None => return fail(a, "다른 Mac 이 받은 파일의 자리를 알려 주지 않았어요"),
+                        None => return fail(a, "다른 Mac 이 받은 파일의 경로를 알려 주지 않았어요"),
                     },
                     Ok((code, _, b)) if (400..500).contains(&code) => return fail(a, &remote_error(&b, code)),
                     _ => return offline(a),
@@ -1406,7 +1406,7 @@ fn check_files(files: &[String]) -> Result<Vec<String>, String> {
         total += m.len();
     }
     if total > FILES_MAX {
-        return Err(format!("붙인 파일이 모두 합쳐 너무 커요 ({}MB 까지)", FILES_MAX >> 20));
+        return Err(format!("붙인 파일을 모두 합치면 너무 커요 ({}MB 까지)", FILES_MAX >> 20));
     }
     Ok(files)
 }

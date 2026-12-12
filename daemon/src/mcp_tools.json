@@ -331,7 +331,7 @@
       "items": {
        "type": "string"
       },
-      "description": "부탁에 붙일 파일 (이 Mac 의 절대 경로). 같은 Mac 의 도우미면 그 경로를 알려 주고, 다른 Mac 의 도우미면 그 Mac 으로 보내 그 Mac 의 경로로 알려 준다. 한 파일 50MB, 모두 100MB, 20개까지"
+      "description": "부탁에 붙일 파일 (이 Mac 의 절대 경로). 같은 Mac 의 도우미면 그 경로를 알려 주고, 다른 Mac 의 도우미면 그 Mac 으로 보내 그 Mac 의 경로를 알려 준다. 한 파일 50MB, 모두 합쳐 100MB, 20개까지"
      },
      "wait_seconds": {
       "type": "integer",

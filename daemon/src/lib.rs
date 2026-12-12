@@ -2233,7 +2233,7 @@ async fn lend_file(State(st): S, axum::extract::Query(q): axum::extract::Query<L
 /// 이 Mac 이 빌려준 부탁에서 도우미가 내보내기 폴더에 둔 파일 (그 목록의 i 번째만)
 async fn helper_file(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperImgQuery>) -> Response {
     let Some(path) = st.helpers.get(q.id).and_then(|a| lend::outbox_files(&a).get(q.i).cloned()) else {
-        return err(StatusCode::NOT_FOUND, "그 파일이 없어요");
+        return err(StatusCode::NOT_FOUND, "찾는 파일이 없어요");
     };
     match blocking(move || std::fs::read(&path)).await {
         Ok(b) => ([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response(),

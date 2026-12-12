@@ -355,7 +355,7 @@ pub(crate) fn helpers_note_text(v: &Value) -> Option<String> {
         })
         .collect();
     // 다른 Mac 의 도우미는 이 Mac 의 파일을 보지 못한다 (그 Mac 의 폴더에서 돈다)
-    let remote = if links.iter().any(|l| !l["peer"].is_null()) { " 다른 Mac 에서 처리하는 도우미는 이 Mac 의 파일을 볼 수 없으니, 읽어야 할 파일은 helper_ask 의 files 로 붙이고(그 Mac 으로 보내짐) 필요한 내용(조건·맥락)은 부탁 글에 담는다. 그 도우미가 돌려준 파일은 이 Mac 에 받아 경로로 알려 준다." } else { "" };
+    let remote = if links.iter().any(|l| !l["peer"].is_null()) { " 다른 Mac 에서 처리하는 도우미는 이 Mac 의 파일을 볼 수 없으니, 읽어야 할 파일은 helper_ask 의 files 로 붙이고(그 Mac 으로 전달됨) 필요한 내용(조건·맥락)은 부탁 글에 담는다. 그 도우미가 돌려준 파일은 이 Mac 에 받아 두고 경로를 알려 준다." } else { "" };
     Some(format!(
         "이 세션에 연결된 도우미가 있다: {}. 그 역할에 맞는 일(예: 그림 그리기는 그림 도우미)은 mcp__hudson-fleet__helper_ask 로 그 도우미에게 맡기고, 돌아온 답·파일 경로로 이어서 일한다. 도우미는 이 대화를 모르니 부탁에 필요한 것을 다 적는다.{remote}",
         list.join("; ")

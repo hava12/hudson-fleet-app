@@ -141,8 +141,8 @@ pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
     // 부탁마다 내보내기 폴더: 도우미가 돌려줄 파일을 두면 부탁한 Mac 이 받아 간다
     tidy(&st.data_dir);
     let outbox = st.data_dir.join("helper-outbox").join(stamp());
-    std::fs::create_dir_all(&outbox).map_err(|e| format!("내보내기 폴더를 만들지 못했어요: {e}"))?;
-    let message = format!("{message}\n\n결과로 돌려줄 파일이 있으면 이 폴더에 저장해 주세요 (부탁한 Mac 으로 보내져요): {}", outbox.display());
+    std::fs::create_dir_all(&outbox).map_err(|e| format!("결과 파일을 저장할 폴더를 만들지 못했어요: {e}"))?;
+    let message = format!("{message}\n\n결과로 돌려줄 파일이 있으면 이 폴더에 저장해 주세요 (부탁한 Mac 으로 전달돼요): {}", outbox.display());
     // 시험: 도우미를 띄우지 않고 바로 답 (HUDSON_FLEET_LEND_ECHO=그림 파일 경로, 비면 그림 없이).
     // 받은 부탁 글(붙인 파일 경로 포함)과 첨부의 첫 줄을 내보내기 폴더에 echo.txt 로 — 부탁을 넣기 전에 써 두어 도우미 기계가 먼저 집지 않게
     let echo = std::env::var("HUDSON_FLEET_LEND_ECHO").ok();
@@ -201,16 +201,16 @@ pub fn save_inbox(st: &AppState, token: &str, name: &str, bytes: &[u8]) -> Resul
     }
     let token: String = token.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(64).collect();
     if token.is_empty() {
-        return Err("받을 자리가 없어요".into());
+        return Err("파일을 받을 폴더 이름이 비어 있어요".into());
     }
     if bytes.len() as u64 > crate::helper::FILE_MAX {
         return Err(format!("파일이 너무 커요 ({}MB 까지)", crate::helper::FILE_MAX >> 20));
     }
     tidy(&st.data_dir);
     let dir = st.data_dir.join("helper-inbox").join(&token);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("받을 폴더를 만들지 못했어요: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("파일을 받을 폴더를 만들지 못했어요: {e}"))?;
     let path = dir.join(crate::helper::file_name_of(name));
-    std::fs::write(&path, bytes).map_err(|e| format!("받은 파일을 두지 못했어요: {e}"))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("받은 파일을 저장하지 못했어요: {e}"))?;
     Ok(json!({ "path": path.to_string_lossy() }))
 }
 
