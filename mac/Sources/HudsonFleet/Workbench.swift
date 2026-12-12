@@ -2102,7 +2102,7 @@ struct StatusBar: View {
 
     func load() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { raw = a }
-        if canvas.agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { canvas.agents = a }
+        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self), a != canvas.agents { canvas.agents = a }
         canvas.library = raw
     }
     /// 고른 프리셋이 바뀌면 그 도우미 트리를 사본으로

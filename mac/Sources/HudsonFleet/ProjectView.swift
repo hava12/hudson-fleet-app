@@ -107,7 +107,7 @@ func fileChip(_ t: String) -> some View {
     }
 
     func load(_ id: Int) async {
-        if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self, device: device) { agents = a }
+        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self, device: device), a != agents { agents = a }
         if let d = try? await Server.shared.raw("/api/para", device: device), changed("para", d), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
             areas = o.list("areas")
             project = o.list("projects").first { $0.int("id") == id }

@@ -190,6 +190,10 @@ pub fn forget_session_env() {
 /// Finder·Dock 에서 연 앱은 PATH 가 짧아 claude·npm 같은 명령을 못 찾는다 (Homebrew 폴더가 빠짐).
 /// 로그인 셸이 쓰는 PATH 와 자주 쓰는 폴더를 앞에 붙인다. 앱이 켜질 때 다른 스레드가 생기기 전에 한 번 부른다.
 pub fn adopt_login_path() {
+    // 시험: 준 PATH 그대로 (가짜 codex 등을 먼저 찾게)
+    if std::env::var_os("HUDSON_FLEET_KEEP_PATH").is_some() {
+        return;
+    }
     let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2014,28 +2018,124 @@ fn which(name: &str) -> Option<String> {
     std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Codex 모델 목록: Codex 에 들어 있는 목록(`codex debug models --bundled`)에서 고르기 칸에 보이는 것만, 차례대로.
-/// [{id, name, desc, efforts, default_effort}]. 한 번 읽어 둔다 (Codex 를 새로 깔면 앱을 다시 켤 때 다시 읽음)
+/// Codex 모델 목록: 고르기 칸에 보이는 것만, 차례대로. [{id, name, desc, efforts, default_effort}].
+/// Codex 가 서버에서 받아 둔 목록(`~/.codex/models_cache.json`)이 이 codex 와 같은 버전이 쓴 것이면 그것을(새 모델이 바로 보임),
+/// 아니면 codex 에 들어 있는 목록(`codex debug models --bundled`)을 쓴다
 fn codex_models() -> Vec<Value> {
-    static CACHE: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let Some(codex) = which("codex") else { return Vec::new() };
-            let Ok(out) = std::process::Command::new(codex).args(["debug", "models", "--bundled"]).output() else { return Vec::new() };
-            let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return Vec::new() };
-            let mut list: Vec<&Value> = v["models"].as_array().map(|a| a.iter().filter(|m| m["visibility"] == "list").collect()).unwrap_or_default();
-            list.sort_by_key(|m| m["priority"].as_i64().unwrap_or(999));
-            list.into_iter()
-                .filter_map(|m| {
-                    let efforts: Vec<&str> = m["supported_reasoning_levels"].as_array()?.iter().filter_map(|e| e["effort"].as_str()).collect();
-                    Some(json!({
-                        "id": m["slug"].as_str()?, "name": m["display_name"].as_str().unwrap_or(m["slug"].as_str()?),
-                        "desc": m["description"], "efforts": efforts, "default_effort": m["default_reasoning_level"],
-                    }))
-                })
-                .collect()
+    codex_catalog().models
+}
+
+/// Codex 의 버전·최신 버전·오래됐나·올리는 명령 (새 세션·프리셋의 모델 칸 안내)
+fn codex_version_info() -> Value {
+    let c = codex_catalog();
+    json!({ "version": c.version, "latest": c.latest, "outdated": c.outdated(), "update": c.update })
+}
+
+#[derive(Clone, Default)]
+struct CodexCatalog {
+    models: Vec<Value>,
+    version: Option<String>,
+    /// 이 Mac 에서 본 가장 새 Codex 버전: Codex 가 알아 둔 최신(version.json) · Codex 가 스스로 올리는 app-server 데몬 · 모델 캐시를 쓴 Codex
+    latest: Option<String>,
+    /// 올리는 명령 (Homebrew·npm 으로 깐 것만)
+    update: Option<String>,
+}
+
+impl CodexCatalog {
+    fn outdated(&self) -> bool {
+        match (self.version.as_deref(), self.latest.as_deref()) {
+            (Some(v), Some(l)) => ver_key(l) > ver_key(v),
+            _ => false,
+        }
+    }
+}
+
+/// "0.177.3" → [0, 177, 3] (비교용, 숫자가 아닌 꼬리는 뗌)
+fn ver_key(v: &str) -> Vec<u64> {
+    v.trim().split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect()
+}
+
+/// codex 실행 파일(링크를 따라간 실제 파일)·Codex 의 모델 캐시·버전 기록·데몬 폴더가 바뀌었는지 볼 열쇠
+fn codex_stamp(home: Option<&std::path::Path>) -> Option<Vec<(String, Option<std::time::SystemTime>)>> {
+    let bin = std::fs::canonicalize(which("codex")?).ok()?;
+    let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let mut k = vec![(bin.to_string_lossy().into_owned(), mtime(&bin))];
+    if let Some(h) = home {
+        for f in ["models_cache.json", "version.json", "packages/app-server-daemon/releases"] {
+            let p = h.join(f);
+            k.push((f.to_string(), mtime(&p)));
+        }
+    }
+    Some(k)
+}
+
+/// 모델 목록·버전을 읽어 두고, 10초에 한 번만 바뀌었는지 본다 (바뀌었으면 다시 읽음: Codex 를 올리면 앱을 다시 켜지 않아도 보임)
+fn codex_catalog() -> CodexCatalog {
+    type Cache = (std::time::Instant, Option<Vec<(String, Option<std::time::SystemTime>)>>, CodexCatalog);
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, _, c)) = g.as_ref()
+        && at.elapsed() < std::time::Duration::from_secs(10)
+    {
+        return c.clone();
+    }
+    let home = fleet_core::codex::codex_home();
+    let stamp = codex_stamp(home.as_deref());
+    if let Some((at, old, c)) = g.as_mut()
+        && *old == stamp
+    {
+        *at = std::time::Instant::now();
+        return c.clone();
+    }
+    let c = read_codex_catalog(stamp.as_ref().map(|k| k[0].0.as_str()), home.as_deref());
+    *g = Some((std::time::Instant::now(), stamp, c.clone()));
+    c
+}
+
+fn read_codex_catalog(bin: Option<&str>, home: Option<&std::path::Path>) -> CodexCatalog {
+    let Some(bin) = bin else { return CodexCatalog::default() };
+    let run = |args: &[&str]| std::process::Command::new(bin).args(args).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    // "codex-cli 0.177.3"
+    let version = run(&["--version"]).and_then(|o| String::from_utf8_lossy(&o).split_whitespace().last().map(String::from)).filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let read = |f: &str| home.and_then(|h| std::fs::read(h.join(f)).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let cache = read("models_cache.json");
+    let cache_ver = cache.as_ref().and_then(|c| c["client_version"].as_str().map(String::from));
+    // 같은 버전이 받아 둔 목록이 있으면 그것, 아니면 codex 에 들어 있는 목록
+    let raw = match (&cache, &version) {
+        (Some(c), Some(v)) if cache_ver.as_deref() == Some(v.as_str()) && c["models"].as_array().is_some_and(|a| !a.is_empty()) => Some(c.clone()),
+        _ => run(&["debug", "models", "--bundled"]).and_then(|o| serde_json::from_slice::<Value>(&o).ok()),
+    };
+    let mut list: Vec<&Value> = raw.as_ref().and_then(|v| v["models"].as_array()).map(|a| a.iter().filter(|m| m["visibility"] == "list").collect()).unwrap_or_default();
+    list.sort_by_key(|m| m["priority"].as_i64().unwrap_or(999));
+    let models = list
+        .into_iter()
+        .filter_map(|m| {
+            let efforts: Vec<&str> = m["supported_reasoning_levels"].as_array()?.iter().filter_map(|e| e["effort"].as_str()).collect();
+            Some(json!({
+                "id": m["slug"].as_str()?, "name": m["display_name"].as_str().unwrap_or(m["slug"].as_str()?),
+                "desc": m["description"], "efforts": efforts, "default_effort": m["default_reasoning_level"],
+            }))
         })
-        .clone()
+        .collect();
+    // 이 Mac 에서 본 가장 새 버전
+    let mut seen: Vec<String> = Vec::new();
+    seen.extend(read("version.json").and_then(|v| v["latest_version"].as_str().map(String::from)));
+    seen.extend(cache_ver);
+    if let Some(h) = home
+        && let Ok(rd) = std::fs::read_dir(h.join("packages/app-server-daemon/releases"))
+    {
+        // "0.177.3-aarch64-apple-darwin"
+        seen.extend(rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.split('-').next()).map(String::from)));
+    }
+    let latest = seen.into_iter().filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit())).max_by_key(|v| ver_key(v));
+    let update = if bin.contains("/Caskroom/") || bin.contains("/Cellar/") {
+        Some("brew upgrade codex".to_string())
+    } else if bin.contains("/node_modules/") {
+        Some("npm install -g @openai/codex@latest".to_string())
+    } else {
+        None
+    };
+    CodexCatalog { models, version, latest, update }
 }
 
 // ── 도우미: 세션에 연결한 다른 에이전트 세션에 부탁하기 (helper.rs) ──
@@ -2312,7 +2412,7 @@ async fn preset_delete(State(st): S, Json(b): Json<PresetDeleteBody>) -> Respons
 async fn agents_list(State(st): S) -> Json<Value> {
     let claude = st.runner.claude_bin().to_string();
     let codex_ok = which("codex").is_some();
-    let codex_models = if codex_ok { blocking(codex_models).await } else { Vec::new() };
+    let (codex_models, codex_info) = if codex_ok { blocking(|| (codex_models(), codex_version_info())).await } else { (Vec::new(), json!({})) };
     let agy = which("agy");
     let agy_models = match agy.clone() {
         Some(p) => blocking(move || fleet_core::agy::models(&p)).await,
@@ -2329,7 +2429,7 @@ async fn agents_list(State(st): S) -> Json<Value> {
         },
         {
             "id": "codex", "name": "Codex", "ok": codex_ok, "path": which("codex"), "install": "brew install codex",
-            "models": codex_models,
+            "models": codex_models, "version": codex_info["version"], "latest": codex_info["latest"], "outdated": codex_info["outdated"], "update": codex_info["update"],
             "efforts": ["low", "medium", "high", "xhigh", "max"],
         },
         {
@@ -2373,6 +2473,18 @@ const TERM_APP: &str = "앱 터미널";
 
 #[cfg(test)]
 mod codex_tests {
+    #[test]
+    fn compares_codex_versions() {
+        assert!(super::ver_key("0.177.3") > super::ver_key("0.175.0"));
+        assert!(super::ver_key("0.177.10") > super::ver_key("0.177.9"));
+        assert!(super::ver_key("1.0.0-beta") > super::ver_key("0.999.0"));
+        let c = super::CodexCatalog { version: Some("0.175.0".into()), latest: Some("0.177.3".into()), ..Default::default() };
+        assert!(c.outdated());
+        let c = super::CodexCatalog { version: Some("0.177.3".into()), latest: Some("0.177.3".into()), ..Default::default() };
+        assert!(!c.outdated());
+        assert!(!super::CodexCatalog::default().outdated());
+    }
+
     #[test]
     fn makes_codex_model_and_effort_args() {
         assert!(super::codex_args(None, None).unwrap().is_empty());

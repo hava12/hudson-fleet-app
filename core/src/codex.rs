@@ -530,7 +530,7 @@ pub fn end_orphans(thread: &str) -> Vec<i32> {
     pids
 }
 
-fn codex_home() -> Option<std::path::PathBuf> {
+pub fn codex_home() -> Option<std::path::PathBuf> {
     std::env::var("CODEX_HOME").map(std::path::PathBuf::from).ok().or_else(|| std::env::var("HOME").ok().map(|h| std::path::Path::new(&h).join(".codex")))
 }
 

@@ -8,7 +8,16 @@ import AppKit
 import SwiftUI
 
 struct AgentModel: Decodable, Hashable { let id: String; let name: String; let desc: String?; let efforts: [String]?; let default_effort: String? }
-struct AgentInfo: Decodable, Hashable { let id: String; let name: String; let ok: Bool?; let models: [AgentModel]?; let efforts: [String]? }
+struct AgentInfo: Decodable, Hashable {
+    let id: String; let name: String; let ok: Bool?; let models: [AgentModel]?; let efforts: [String]?
+    /// Codex: 쓰는 버전 · 이 Mac 에서 본 가장 새 버전 · 오래됐나 · 올리는 명령
+    var version: String? = nil; var latest: String? = nil; var outdated: Bool? = nil; var update: String? = nil
+    /// 오래된 Codex 면 모델 칸 아래 안내
+    var updateNote: String? {
+        guard outdated == true, let v = version, let l = latest else { return nil }
+        return "이 Mac 의 \(name) 가 이전 버전(\(v), 최신 \(l))이라 새 모델이 안 보일 수 있어요. " + (update.map { "터미널에서 \($0) 로 업데이트하면 바로 보여요." } ?? "\(name) 를 업데이트하면 바로 보여요.")
+    }
+}
 
 let presetModeOpts: [(String, String)] = [("", "기본값 (그때그때 물어봄)"), ("auto", "auto — 위험한 것만 묻고 알아서 진행"), ("acceptEdits", "acceptEdits — 파일 고치기는 묻지 않음"), ("plan", "plan — 계획만 세우고 고치지 않음"), ("bypassPermissions", "bypassPermissions — 아무것도 묻지 않음 (위험)")]
 let presetAgyModeOpts: [(String, String)] = [("", "기본값 — 도우미는 auto, 직접 연 터미널은 매번 물어봄"), ("accept-edits", "accept-edits — 파일 고치기는 묻지 않고 명령은 물어봄"), ("auto", "auto — 파일 고치기·안전한 명령은 묻지 않음"), ("plan", "plan — 계획만 세우고 고치지 않음")]
@@ -136,9 +145,10 @@ final class PresetEditRequest: Identifiable {
 
     func refresh() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { list = a; loaded = true }
-        if agents.isEmpty, let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) { agents = a }
+        // 늘 다시 받는다 (Codex 를 올리면 새 모델이 보이게), 같으면 그대로
+        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self), a != agents { agents = a }
         syncCanvas()
-        canvas.agents = agents
+        if canvas.agents != agents { canvas.agents = agents }
     }
     /// 캔버스에 보이는 구성 = 서버의 구성 위에 저장 안 한 초안을 덮고, 새 구성을 끝에
     func syncCanvas() {
@@ -446,6 +456,8 @@ struct PresetsView: View {
                     try? await Task.sleep(nanoseconds: 600_000_000)
                 }
             }
+            // 시험: HF_PRESET_SEL=<구성 id>:<길> 이면 그 노드를 누른 것처럼 (옆 칸 확인용, 맨 위는 "p1:")
+            if let k = ProcessInfo.processInfo.environment["HF_PRESET_SEL"] { m.canvas.sel = k }
             // 시험: HF_PRESET_SAVE=<초> 면 그만큼 뒤에 [저장] 을 누른 것처럼
             if let w = ProcessInfo.processInfo.environment["HF_PRESET_SAVE"].flatMap(Double.init) {
                 try? await Task.sleep(nanoseconds: UInt64(w * 1_000_000_000))
@@ -625,7 +637,7 @@ struct PresetFields: View {
                         }
                         .labelsHidden()
                     }
-                    field("모델") {
+                    field("모델", note: agent?.updateNote) {
                         Picker("", selection: Binding(get: { draft.model }, set: { v in draft.model = v; if !efforts.contains(draft.effort) { draft.effort = "" } })) {
                             Text("기본값").tag("")
                             ForEach(models, id: \.id) { mo in Text(mo.desc.map { "\(mo.name) — \($0.prefix(48))" } ?? mo.name).tag(mo.id) }
