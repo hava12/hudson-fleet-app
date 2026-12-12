@@ -323,7 +323,7 @@ fn helper_call(port: u16, sid: &str, name: &str, a: &Value) -> (String, bool) {
     let wait = a["wait_seconds"].as_u64().unwrap_or(300).clamp(5, 600);
     let r = match name {
         "helper_list" => app_http(port, "GET", &format!("/api/helpers?sid={sid}"), None, 30).map(|v| (helper_list_text(&v), false)),
-        "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"], "fresh": a["fresh"].as_bool().unwrap_or(false) })), 30)
+        "helper_ask" => app_http(port, "POST", "/api/helper/ask", Some(&json!({ "owner": sid, "role": a["role"], "message": a["message"], "fresh": a["fresh"].as_bool().unwrap_or(false), "files": a["files"].as_array().cloned().unwrap_or_default() })), 30)
             .and_then(|v| v["id"].as_u64().ok_or_else(|| "부탁 번호를 받지 못했어요".to_string()))
             .and_then(|id| helper_wait(port, sid, id, wait)),
         "helper_wait" => match a["id"].as_u64() {
@@ -355,7 +355,7 @@ pub(crate) fn helpers_note_text(v: &Value) -> Option<String> {
         })
         .collect();
     // 다른 Mac 의 도우미는 이 Mac 의 파일을 보지 못한다 (그 Mac 의 폴더에서 돈다)
-    let remote = if links.iter().any(|l| !l["peer"].is_null()) { " 다른 Mac 에서 처리하는 도우미는 이 Mac 의 파일을 볼 수 없으니, 필요한 내용(코드·글·조건)은 부탁 글에 직접 담는다." } else { "" };
+    let remote = if links.iter().any(|l| !l["peer"].is_null()) { " 다른 Mac 에서 처리하는 도우미는 이 Mac 의 파일을 볼 수 없으니, 읽어야 할 파일은 helper_ask 의 files 로 붙이고(그 Mac 으로 보내짐) 필요한 내용(조건·맥락)은 부탁 글에 담는다. 그 도우미가 돌려준 파일은 이 Mac 에 받아 경로로 알려 준다." } else { "" };
     Some(format!(
         "이 세션에 연결된 도우미가 있다: {}. 그 역할에 맞는 일(예: 그림 그리기는 그림 도우미)은 mcp__hudson-fleet__helper_ask 로 그 도우미에게 맡기고, 돌아온 답·파일 경로로 이어서 일한다. 도우미는 이 대화를 모르니 부탁에 필요한 것을 다 적는다.{remote}",
         list.join("; ")
@@ -437,6 +437,10 @@ fn helper_wait(port: u16, sid: &str, id: u64, wait: u64) -> Result<(String, bool
             let images: Vec<&str> = a["images"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             if !images.is_empty() {
                 text.push_str(&format!("\n\n도우미가 만든 그림 파일:\n{}", images.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")));
+            }
+            let outputs: Vec<&str> = a["outputs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !outputs.is_empty() {
+                text.push_str(&format!("\n\n도우미가 돌려준 파일 (이 Mac 에 받아 둠):\n{}", outputs.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")));
             }
             (text, false)
         }

@@ -314,7 +314,7 @@
   },
   {
    "name": "helper_ask",
-   "description": "연결된 도우미 세션에 일을 맡기고 끝날 때까지 기다린다 (예: 그림 그리기는 Codex 도우미, 코드 리뷰는 Claude Code 도우미). 앱이 도우미 터미널에 부탁을 입력하고, 끝나면 도우미의 답(과 Codex 가 만든 그림 파일 경로)을 돌려준다. 도우미가 꺼져 있으면 연결에 정한 방식(에이전트·모델·권한)으로 띄운다. 앞 부탁과 상관없는 일이면 fresh 로 새 대화에서 받게 할 수 있다. wait_seconds 안에 끝나지 않으면 부탁 번호와 함께 '아직 일하는 중'을 돌려주니 helper_wait 로 이어서 기다린다.",
+   "description": "연결된 도우미 세션에 일을 맡기고 끝날 때까지 기다린다 (예: 그림 그리기는 Codex 도우미, 코드 리뷰는 Claude Code 도우미). 앱이 도우미 터미널에 부탁을 입력하고, 끝나면 도우미의 답(과 Codex 가 만든 그림 파일 경로)을 돌려준다. 도우미가 꺼져 있으면 연결에 정한 방식(에이전트·모델·권한)으로 띄운다. 앞 부탁과 상관없는 일이면 fresh 로 새 대화에서 받게 할 수 있다. wait_seconds 안에 끝나지 않으면 부탁 번호와 함께 '아직 일하는 중'을 돌려주니 helper_wait 로 이어서 기다린다. 다른 Mac 의 도우미가 돌려준 파일(그 Mac 의 내보내기 폴더에 둔 것)은 이 Mac 에 받아 경로를 알려 준다.",
    "inputSchema": {
     "type": "object",
     "properties": {
@@ -325,6 +325,13 @@
      "role": {
       "type": "string",
       "description": "맡길 도우미의 역할 이름 (helper_list 에 보이는 것). 연결이 하나면 비워도 된다"
+     },
+     "files": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "부탁에 붙일 파일 (이 Mac 의 절대 경로). 같은 Mac 의 도우미면 그 경로를 알려 주고, 다른 Mac 의 도우미면 그 Mac 으로 보내 그 Mac 의 경로로 알려 준다. 한 파일 50MB, 모두 100MB, 20개까지"
      },
      "wait_seconds": {
       "type": "integer",

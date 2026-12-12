@@ -135,6 +135,15 @@ pub struct Ask {
     /// 도우미가 만든 그림 파일 (Codex 가 저장한 자리)
     #[serde(default)]
     pub images: Vec<String>,
+    /// 부탁에 붙인 파일 (이 Mac 의 경로). 같은 Mac 도우미면 부탁 글에 경로를 적고, 다른 Mac 도우미면 그 Mac 으로 보낸다
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// 도우미가 돌려준 파일 (그림 말고): 다른 Mac 도우미가 내보내기 폴더에 둔 것을 이 Mac 에 받아 둔 자리
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    /// 다른 Mac 이 보낸 부탁(이 Mac 이 빌려줌)이면 결과 파일을 둘 내보내기 폴더
+    #[serde(default)]
+    pub outbox: Option<String>,
     pub error: Option<String>,
     /// 뒤에서 도는 하위면 그 실행 번호 (Job 화면 #run-번호)
     pub run: Option<i64>,
@@ -512,7 +521,8 @@ impl Helpers {
     }
 
     /// 부탁을 받는다 → 부탁 번호. role 을 비우면 연결이 하나일 때 그것
-    pub fn ask(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str, fresh: bool) -> Result<u64, String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str, fresh: bool, files: &[String], outbox: Option<String>) -> Result<u64, String> {
         let message = message.trim();
         if message.is_empty() {
             return Err("부탁할 말이 비어 있어요".into());
@@ -528,6 +538,9 @@ impl Helpers {
             None => None,
         }
         .ok_or_else(|| format!("어느 도우미에게 맡길지 role 로 정해 주세요: {}", mine.iter().map(|l| l.role.as_str()).collect::<Vec<_>>().join(", ")))?;
+        // 붙인 파일: 같은 Mac 도우미면 부탁 글에 경로를 적는다 (다른 Mac 이면 보낼 때 그 Mac 의 경로로 적는다)
+        let files = check_files(files)?;
+        let message = if !files.is_empty() && link.peer.is_none() { format!("{message}{}", attach_note(&files)) } else { message.to_string() };
         let mut asks = lock(&self.asks);
         if let Some(target) = link.sid.as_deref()
             && waits_on(&asks, target, owner)
@@ -542,13 +555,16 @@ impl Helpers {
             link: link.id.clone(),
             role: link.role.clone(),
             helper: None,
-            message: message.to_string(),
+            message,
             status: "queued",
             created: now(),
             sent: None,
             done: None,
             answer: None,
             images: Vec::new(),
+            files,
+            outputs: Vec::new(),
+            outbox,
             error: None,
             run: None,
             fresh,
@@ -587,6 +603,9 @@ impl Helpers {
             done: None,
             answer: None,
             images: Vec::new(),
+            files: Vec::new(),
+            outputs: Vec::new(),
+            outbox: None,
             error: None,
             run: None,
             fresh: false,
@@ -1240,9 +1259,31 @@ fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
     }
     a.polled = now();
     let Some(rid) = a.remote else {
+        // 붙인 파일을 먼저 그 Mac 의 부탁 전용 폴더로 보내고, 부탁 글에는 그 Mac 의 경로로 적는다
+        let mut message = a.message.clone();
+        if !a.files.is_empty() {
+            let token = format!("{}-{}", a.id, a.created);
+            let mut there = Vec::new();
+            for f in a.files.clone() {
+                let name = file_name_of(&f);
+                let bytes = match std::fs::read(&f) {
+                    Ok(b) => b,
+                    Err(e) => return fail(a, &format!("붙인 파일을 읽지 못했어요: {f} ({e})")),
+                };
+                match st.remote.peer_post(peer, &format!("/api/helper/lend/file?token={token}&name={}", url_enc(&name)), &bytes) {
+                    Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["path"].as_str().map(String::from)) {
+                        Some(p) => there.push(p),
+                        None => return fail(a, "다른 Mac 이 받은 파일의 자리를 알려 주지 않았어요"),
+                    },
+                    Ok((code, _, b)) if (400..500).contains(&code) => return fail(a, &remote_error(&b, code)),
+                    _ => return offline(a),
+                }
+            }
+            message.push_str(&attach_note(&there));
+        }
         let body = json!({
             "owner": a.owner, "owner_title": a.owner_title, "from": super::remote::computer_name(),
-            "role": link.role, "sid": link.sid, "preset": link.preset, "message": a.message, "fresh": a.fresh, "wait_min": link.wait_min,
+            "role": link.role, "sid": link.sid, "preset": link.preset, "message": message, "fresh": a.fresh, "wait_min": link.wait_min,
         });
         return match st.remote.peer_post(peer, "/api/helper/lend/ask", body.to_string().as_bytes()) {
             Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_u64()) {
@@ -1292,12 +1333,34 @@ fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
                     _ => missed += 1,
                 }
             }
+            // 그림 말고 도우미가 내보내기 폴더에 둔 파일: /api/helper/file 로 받아 이 Mac 에 둔다
+            let nf = v["files"].as_array().map(|x| x.len()).unwrap_or(0);
+            let mut outputs = Vec::new();
+            let mut missed_f = 0;
+            for i in 0..nf {
+                let name = file_name_of(v["files"][i].as_str().unwrap_or("file"));
+                match st.remote.peer_get(peer, &format!("/api/helper/file?id={rid}&i={i}")) {
+                    Ok((200, _, bytes)) => {
+                        let path = dir.join(format!("{}-f{}-{name}", a.id, i + 1));
+                        if std::fs::write(&path, &bytes).is_ok() {
+                            outputs.push(path.to_string_lossy().to_string());
+                        } else {
+                            missed_f += 1;
+                        }
+                    }
+                    _ => missed_f += 1,
+                }
+            }
             let mut answer = v["answer"].as_str().unwrap_or("").to_string();
             if missed > 0 {
                 answer.push_str(&format!("\n\n(다른 Mac 이 만든 그림 {n}개 가운데 {missed}개를 받아 오지 못했어요)"));
             }
+            if missed_f > 0 {
+                answer.push_str(&format!("\n\n(다른 Mac 도우미가 돌려준 파일 {nf}개 가운데 {missed_f}개를 받아 오지 못했어요)"));
+            }
             a.answer = Some(answer);
             a.images = images;
+            a.outputs = outputs;
             a.status = "done";
             a.done = Some(now());
             a
@@ -1315,6 +1378,54 @@ fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
             a
         }
     }
+}
+
+/// 붙이는 파일 한 개·모두의 크기 한도와 개수
+pub(crate) const FILE_MAX: u64 = 50 << 20;
+const FILES_MAX: u64 = 100 << 20;
+const FILES_COUNT: usize = 20;
+
+/// 붙일 파일 확인: 있는 파일인지, 크기 한도 안인지 → 펼친 경로 (~ 는 홈으로)
+fn check_files(files: &[String]) -> Result<Vec<String>, String> {
+    let files: Vec<String> = files.iter().map(|f| f.trim()).filter(|f| !f.is_empty()).map(|f| match f.strip_prefix("~/") {
+        Some(rest) => fleet_core::job::home().join(rest).to_string_lossy().to_string(),
+        None => f.to_string(),
+    }).collect();
+    if files.len() > FILES_COUNT {
+        return Err(format!("파일은 한 부탁에 {FILES_COUNT}개까지 붙일 수 있어요"));
+    }
+    let mut total = 0u64;
+    for f in &files {
+        let m = std::fs::metadata(f).map_err(|_| format!("붙일 파일이 없어요: {f}"))?;
+        if !m.is_file() {
+            return Err(format!("파일만 붙일 수 있어요 (폴더는 안 돼요): {f}"));
+        }
+        if m.len() > FILE_MAX {
+            return Err(format!("파일이 너무 커요 ({}MB 까지): {f}", FILE_MAX >> 20));
+        }
+        total += m.len();
+    }
+    if total > FILES_MAX {
+        return Err(format!("붙인 파일이 모두 합쳐 너무 커요 ({}MB 까지)", FILES_MAX >> 20));
+    }
+    Ok(files)
+}
+
+/// 부탁 글 끝에 붙이는 첨부 파일 안내
+pub(crate) fn attach_note(paths: &[String]) -> String {
+    format!("\n\n첨부 파일 (이 경로에서 읽어 주세요):\n{}", paths.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))
+}
+
+/// 경로의 파일 이름 (경로 구분자·NUL 은 빼고, 비면 file)
+pub(crate) fn file_name_of(p: &str) -> String {
+    let n: String = std::path::Path::new(p).file_name().and_then(|x| x.to_str()).unwrap_or("").chars().filter(|c| !matches!(c, '/' | '\\' | '\0')).take(120).collect();
+    if n.is_empty() || n == "." || n == ".." { "file".into() } else { n }
+}
+
+/// 주소에 넣을 글 (영문·숫자·- _ ~ 말고는 %XX)
+fn url_enc(s: &str) -> String {
+    // . 도 %2E 로 (다른 Mac 으로 보내는 주소에 .. 이 있으면 막히므로)
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn fail(mut a: Ask, why: &str) -> Ask {
@@ -1907,13 +2018,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checks_attached_files() {
+        let dir = std::env::temp_dir().join(format!("fleet-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("메모 1.txt");
+        std::fs::write(&f, "hello").unwrap();
+        let p = f.to_string_lossy().to_string();
+        assert_eq!(check_files(&[p.clone(), " ".into()]).unwrap(), vec![p.clone()]);
+        assert!(check_files(&[dir.join("없음.txt").to_string_lossy().to_string()]).unwrap_err().contains("없어요"));
+        assert!(check_files(&[dir.to_string_lossy().to_string()]).unwrap_err().contains("폴더"));
+        assert!(attach_note(std::slice::from_ref(&p)).contains(&format!("- {p}")));
+        assert_eq!(file_name_of(&p), "메모 1.txt");
+        assert_eq!(file_name_of("/x/.."), "file");
+        assert_eq!(url_enc("메모 1.txt"), "%EB%A9%94%EB%AA%A8%201%2Etxt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn keeps_asks_across_restart() {
         let dir = std::env::temp_dir().join(format!("fleet-helper-persist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         h.link("11111111-2222-3333-4444-555555555555", "그림", Some("aaaaaaaa-2222-3333-4444-555555555555".into()), None, None, None).unwrap();
-        let id = h.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "로고", false).unwrap();
+        let id = h.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "로고", false, &[], None).unwrap();
         // 보낸 뒤 상태로
         let mut a = h.get(id).unwrap();
         a.status = "working";
@@ -1926,7 +2054,7 @@ mod tests {
         let b = h2.get(id).expect("이어 받은 부탁");
         assert_eq!((b.status, b.helper.as_deref(), b.note.as_deref(), b.message.as_str()), ("working", Some("aaaaaaaa-2222-3333-4444-555555555555"), Some("까닭"), "로고"));
         assert!(b.sent.is_some());
-        let id2 = h2.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "둘째", false).unwrap();
+        let id2 = h2.ask("11111111-2222-3333-4444-555555555555", "세션", Some("그림"), "둘째", false, &[], None).unwrap();
         assert!(id2 > id, "번호는 이어서");
         // 모르는 상태는 실패로
         assert_eq!(serde_json::from_str::<Vec<Ask>>(r#"[{"id":1,"owner":"o","owner_title":"t","link":"h1","role":"r","helper":null,"message":"m","status":"weird","created":1,"sent":null,"done":null,"answer":null,"error":null,"run":null}]"#).unwrap()[0].status, "failed");
@@ -1940,7 +2068,7 @@ mod tests {
         let h = Helpers::new(&dir);
         let mk = |id: u64, status: &'static str, age: i64, helper: Option<&str>, sent: Option<i64>| Ask {
             id, owner: "o".into(), owner_title: "t".into(), link: "h1".into(), role: "그림".into(), helper: helper.map(String::from), message: "m".into(),
-            status, created: now() - age, sent, done: None, answer: None, images: vec![], error: None, run: None, fresh: false, remote: None, turn: None, retried: false,
+            status, created: now() - age, sent, done: None, answer: None, images: vec![], files: vec![], outputs: vec![], outbox: None, error: None, run: None, fresh: false, remote: None, turn: None, retried: false,
             note: Some("까닭".into()), cleared: None, screen_sig: 0, still_since: 0, clears: 0, polled: 0, misses: 0, renewed: false, calm: 0, launched: None,
         };
         lock(&h.asks).extend([
@@ -1985,7 +2113,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let h = Helpers::new(&dir);
         let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
-        assert!(h.ask(me, "나", None, "그려 줘", false).unwrap_err().contains("연결된 도우미가 없어요"));
+        assert!(h.ask(me, "나", None, "그려 줘", false, &[], None).unwrap_err().contains("연결된 도우미가 없어요"));
         assert!(h.link(me, "그림", None, None, None, None).is_err());
         assert!(h.link(me, "그림", Some(me.into()), None, None, None).is_err());
         let id = h.link(me, " 그림 그리기 ", Some("11111111-1111-4111-8111-111111111111".into()), Some("p1".into()), None, None).unwrap();
@@ -2001,14 +2129,24 @@ mod tests {
         assert_eq!(spec_of(&[], &l).unwrap().agent, "codex");
         h.unlink(&sid_only).unwrap();
         // 연결이 둘이면 role 을 정해야 하고, 비슷한 이름도 받아 준다
-        assert!(h.ask(me, "나", None, "그려 줘", false).unwrap_err().contains("그림 그리기"));
-        let a = h.ask(me, "나", Some("그림"), "고양이 그려 줘", true).unwrap();
+        assert!(h.ask(me, "나", None, "그려 줘", false, &[], None).unwrap_err().contains("그림 그리기"));
+        let a = h.ask(me, "나", Some("그림"), "고양이 그려 줘", true, &[], None).unwrap();
         assert_eq!(h.get(a).unwrap().role, "그림 그리기");
         assert_eq!(h.get(a).unwrap().status, "queued");
         assert!(h.get(a).unwrap().fresh, "새로 시작");
-        assert!(h.ask(me, "나", Some("그림"), "  ", false).is_err());
+        assert!(h.ask(me, "나", Some("그림"), "  ", false, &[], None).is_err());
+        // 같은 Mac 도우미: 붙인 파일은 옮기지 않고 부탁 글 끝에 경로를 적는다. 없는 파일이면 부탁하지 않는다
+        let f = std::env::temp_dir().join(format!("fleet-attach-local-{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        let fp = f.to_string_lossy().to_string();
+        let b2 = h.ask(me, "나", Some("코드 리뷰"), "이 파일 봐 줘", false, std::slice::from_ref(&fp), None).unwrap();
+        let got = h.get(b2).unwrap();
+        assert!(got.message.starts_with("이 파일 봐 줘") && got.message.contains(&format!("첨부 파일 (이 경로에서 읽어 주세요):\n- {fp}")), "{}", got.message);
+        assert_eq!(got.files, vec![fp.clone()]);
+        assert!(h.ask(me, "나", Some("코드 리뷰"), "x", false, &["/없는/파일.txt".into()], None).unwrap_err().contains("없어요"));
+        let _ = std::fs::remove_file(&f);
         let (mine, got) = h.asks_of(me);
-        assert_eq!((mine.len(), got.len()), (1, 0));
+        assert_eq!((mine.len(), got.len()), (2, 0));
         // 고치기: 역할 이름·세션·프리셋을 바꾸고, 같은 세션의 다른 연결과 이름이 겹치면 안 된다
         assert!(h.edit(&id, me, "코드 리뷰", None, Some("p1".into()), None, None).unwrap_err().contains("이미"));
         assert!(h.edit(&id, me, "그림", None, None, None, None).is_err());
@@ -2062,9 +2200,9 @@ mod tests {
         // A 가 B 를 기다리는 중 (A → B 부탁이 도는 중)
         h.push_test(a, b);
         // B 가 A 에게 부탁하면 서로 기다림
-        assert!(h.ask(b, "B", Some("리뷰"), "봐 줘", false).unwrap_err().contains("기다리는 중"));
+        assert!(h.ask(b, "B", Some("리뷰"), "봐 줘", false, &[], None).unwrap_err().contains("기다리는 중"));
         // C 가 B 에게 부탁하는 것은 괜찮다 (B 는 C 를 기다리지 않음)
-        assert!(h.ask(c, "C", Some("그림"), "그려 줘", false).is_ok());
+        assert!(h.ask(c, "C", Some("그림"), "그려 줘", false, &[], None).is_ok());
         assert!(!waits_on(&lock(&h.asks), b, c));
     }
 

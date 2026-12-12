@@ -138,13 +138,29 @@ pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
     };
     st.helpers.link_lent(&b.owner, &b.role, &from, sid, preset, spec, b.wait_min)?;
     let title = fleet_core::records::cut(&format!("{from} · {}", b.owner_title.trim()), 60);
-    let id = st.helpers.ask(&b.owner, &title, Some(b.role.trim()), message, b.fresh)?;
-    st.helper_wake.notify_one();
-    // 시험: 도우미를 띄우지 않고 바로 답 (HUDSON_FLEET_LEND_ECHO=그림 파일 경로, 비면 그림 없이)
-    if let Ok(img) = std::env::var("HUDSON_FLEET_LEND_ECHO") {
+    // 부탁마다 내보내기 폴더: 도우미가 돌려줄 파일을 두면 부탁한 Mac 이 받아 간다
+    tidy(&st.data_dir);
+    let outbox = st.data_dir.join("helper-outbox").join(stamp());
+    std::fs::create_dir_all(&outbox).map_err(|e| format!("내보내기 폴더를 만들지 못했어요: {e}"))?;
+    let message = format!("{message}\n\n결과로 돌려줄 파일이 있으면 이 폴더에 저장해 주세요 (부탁한 Mac 으로 보내져요): {}", outbox.display());
+    // 시험: 도우미를 띄우지 않고 바로 답 (HUDSON_FLEET_LEND_ECHO=그림 파일 경로, 비면 그림 없이).
+    // 받은 부탁 글(붙인 파일 경로 포함)과 첨부의 첫 줄을 내보내기 폴더에 echo.txt 로 — 부탁을 넣기 전에 써 두어 도우미 기계가 먼저 집지 않게
+    let echo = std::env::var("HUDSON_FLEET_LEND_ECHO").ok();
+    if echo.is_some() {
+        let firsts: Vec<String> = message
+            .lines()
+            .filter_map(|l| l.strip_prefix("- "))
+            .filter(|p| Path::new(p).is_file())
+            .map(|p| format!("{p}: {}", std::fs::read_to_string(p).unwrap_or_default().lines().next().unwrap_or("")))
+            .collect();
+        let _ = std::fs::write(outbox.join("echo.txt"), format!("{message}\n---\n{}", firsts.join("\n")));
+    }
+    let id = st.helpers.ask(&b.owner, &title, Some(b.role.trim()), &message, b.fresh, &[], Some(outbox.to_string_lossy().to_string()))?;
+    if let Some(img) = echo {
         let images = if img.is_empty() { vec![] } else { vec![img] };
         st.helpers.finish_now(id, &format!("받음: {message}"), images);
     }
+    st.helper_wake.notify_one();
     Ok(json!({ "id": id }))
 }
 
@@ -152,7 +168,69 @@ pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
 pub fn status(st: &AppState, id: u64) -> Option<Value> {
     let (a, _) = st.helpers.lent_asks().into_iter().find(|(a, _)| a.id == id)?;
     let names: Vec<String> = a.images.iter().map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or("image.png").to_string()).collect();
-    Some(json!({ "id": a.id, "status": a.status, "answer": a.answer, "error": a.error, "images": names, "sent": a.sent, "done": a.done }))
+    // 끝났으면 내보내기 폴더의 파일 이름 (내려받기는 /api/helper/file)
+    let files: Vec<String> = if a.status == "done" { outbox_files(&a).iter().filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from)).collect() } else { Vec::new() };
+    Some(json!({ "id": a.id, "status": a.status, "answer": a.answer, "error": a.error, "images": names, "files": files, "sent": a.sent, "done": a.done }))
+}
+
+/// 이 Mac 이 빌려준 부탁의 내보내기 폴더에 도우미가 둔 파일 (이름 순, 한 개 50MB·모두 100MB·20개까지, 숨은 파일 빼고)
+pub fn outbox_files(a: &crate::helper::Ask) -> Vec<PathBuf> {
+    let Some(dir) = a.outbox.as_deref() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut all: Vec<(PathBuf, u64)> = rd
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file() && m.len() <= crate::helper::FILE_MAX).map(|m| (e.path(), m.len())))
+        .collect();
+    all.sort();
+    let mut total = 0u64;
+    all.into_iter()
+        .take(20)
+        .take_while(|(_, n)| {
+            total += n;
+            total <= 100 << 20
+        })
+        .map(|(p, _)| p)
+        .collect()
+}
+
+/// 다른 Mac 이 부탁에 붙여 보낸 파일 하나 받기 → {path: 이 Mac 에 둔 자리}. 빌려주기가 켜져 있을 때만
+pub fn save_inbox(st: &AppState, token: &str, name: &str, bytes: &[u8]) -> Result<Value, String> {
+    if !load(&st.data_dir).on {
+        return Err(OFF.into());
+    }
+    let token: String = token.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(64).collect();
+    if token.is_empty() {
+        return Err("받을 자리가 없어요".into());
+    }
+    if bytes.len() as u64 > crate::helper::FILE_MAX {
+        return Err(format!("파일이 너무 커요 ({}MB 까지)", crate::helper::FILE_MAX >> 20));
+    }
+    tidy(&st.data_dir);
+    let dir = st.data_dir.join("helper-inbox").join(&token);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("받을 폴더를 만들지 못했어요: {e}"))?;
+    let path = dir.join(crate::helper::file_name_of(name));
+    std::fs::write(&path, bytes).map_err(|e| format!("받은 파일을 두지 못했어요: {e}"))?;
+    Ok(json!({ "path": path.to_string_lossy() }))
+}
+
+/// 받은 첨부·내보내기 폴더 가운데 사흘 지난 것은 지운다
+fn tidy(data_dir: &Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400);
+    for d in ["helper-inbox", "helper-outbox"] {
+        let Ok(rd) = std::fs::read_dir(data_dir.join(d)) else { continue };
+        for e in rd.flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < old) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// 폴더 이름용 시각 (나노초까지라 겹치지 않음)
+fn stamp() -> String {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}-{:09}", d.as_secs(), d.subsec_nanos())
 }
 
 /// 설정 화면: 켜짐·폴더·받은 부탁 (최근 20개)

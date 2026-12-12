@@ -589,6 +589,8 @@ impl Server {
             .route("/api/helper/request", get(helper_request))
             .route("/api/helper/cancel", post(helper_cancel))
             .route("/api/helper/image", get(helper_image))
+            .route("/api/helper/file", get(helper_file))
+            .route("/api/helper/lend/file", post(lend_file).layer(axum::extract::DefaultBodyLimit::max(60 << 20)))
             .route("/api/helper/lend", get(lend_offer))
             .route("/api/helper/lend/ask", get(lend_status).post(lend_ask))
             .route("/api/helper/lend/cancel", post(lend_cancel))
@@ -2104,6 +2106,9 @@ struct HelperAskBody {
     /// 새로 시작: 앱이 띄운 도우미면 이어 온 대화를 닫고 새로 띄워서 보낸다
     #[serde(default)]
     fresh: bool,
+    /// 붙일 파일 (이 Mac 의 경로)
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 /// 부탁 받기 → {id}. 도우미에게 보내고 답을 모으는 일은 1초마다 도는 helper::tick 이 한다
@@ -2112,7 +2117,7 @@ async fn helper_ask(State(st): S, Json(b): Json<HelperAskBody>) -> Response {
         blocking(move || {
             let title = session_title(&st, &b.owner);
             let title = if title.is_empty() { b.owner.chars().take(8).collect() } else { fleet_core::records::cut(&title, 40) };
-            let r = st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message, b.fresh).map(|id| json!({ "id": id }));
+            let r = st.helpers.ask(&b.owner, &title, b.role.as_deref(), &b.message, b.fresh, &b.files, None).map(|id| json!({ "id": id }));
             st.helper_wake.notify_one();
             r
         })
@@ -2212,6 +2217,28 @@ async fn lend_settings_set(State(st): S, Json(b): Json<lend::LendCfg>) -> Respon
         })
         .await,
     )
+}
+
+#[derive(Deserialize)]
+struct LendFileQuery {
+    token: String,
+    name: String,
+}
+
+/// 다른 Mac 이 부탁에 붙여 보낸 파일 하나 받기 → {path}
+async fn lend_file(State(st): S, axum::extract::Query(q): axum::extract::Query<LendFileQuery>, body: axum::body::Bytes) -> Response {
+    reply(blocking(move || lend::save_inbox(&st, &q.token, &q.name, &body)).await)
+}
+
+/// 이 Mac 이 빌려준 부탁에서 도우미가 내보내기 폴더에 둔 파일 (그 목록의 i 번째만)
+async fn helper_file(State(st): S, axum::extract::Query(q): axum::extract::Query<HelperImgQuery>) -> Response {
+    let Some(path) = st.helpers.get(q.id).and_then(|a| lend::outbox_files(&a).get(q.i).cloned()) else {
+        return err(StatusCode::NOT_FOUND, "그 파일이 없어요");
+    };
+    match blocking(move || std::fs::read(&path)).await {
+        Ok(b) => ([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response(),
+        Err(_) => err(StatusCode::NOT_FOUND, "파일을 읽지 못했어요"),
+    }
 }
 
 /// 도우미가 만든 그림 (그 부탁에 적힌 파일만)

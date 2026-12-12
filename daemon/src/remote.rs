@@ -1938,7 +1938,8 @@ fn http_get(port: u16, path: &str, key: &str) -> Result<(u16, String, Vec<u8>), 
 fn http_req(port: u16, method: &str, path: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, String, Vec<u8>), (bool, String)> {
     let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(3)).map_err(|e| (true, format!("그 기기에 닿지 않아요: {e}")))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(25)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    // 큰 몸(붙인 파일)은 느린 중계로 몇십 초 걸릴 수 있다
+    let _ = s.set_write_timeout(Some(Duration::from_secs(if body.is_some_and(|b| b.len() > 1 << 20) { 120 } else { 5 })));
     let mut head = format!("{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nX-HF-Key: {key}\r\nConnection: close\r\n");
     if let Some(b) = body {
         head.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()));
