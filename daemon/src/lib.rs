@@ -2472,6 +2472,22 @@ fn codex_args(model: Option<&str>, effort: Option<&str>) -> Result<Vec<String>, 
 const TERM_APP: &str = "앱 터미널";
 
 #[cfg(test)]
+mod term_owner_tests {
+    #[test]
+    fn tells_auto_replies_from_keys() {
+        for d in ["\x1b[12;40R", "\x1b[?62;22c", "\x1b[>1;10;0c", "\x1b[0n", "\x1b[?2026;2$y", "\x1b[8;45;153t", "\x1b[?0u", "\x1b[I", "\x1b[O",
+                  "\x1b[<35;10;5M", "\x1b[<0;10;5m", "\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\", "\x1b]10;rgb:ffff/ffff/ffff\x07", "\x1bP>|ghostty 1.3\x1b\\",
+                  "\x1b[I\x1b[12;40R"] {
+            assert!(super::auto_reply(d.as_bytes()), "{d:?}");
+        }
+        assert!(super::auto_reply(b"\x1b[M #!"));
+        for d in ["a", "한", "\r", "\x1b", "\x1b[A", "\x1b[15~", "\x1b[13u", "\x1b[97;5u", "\x1b[Z", "\x1b[I a", "\x1b[200~hi\x1b[201~", "", "\x1b]11;rgb", "\x1b[<0;1"] {
+            assert!(!super::auto_reply(d.as_bytes()), "{d:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod codex_tests {
     #[test]
     fn compares_codex_versions() {
@@ -4282,6 +4298,79 @@ async fn term_ws(State(st): S, axum::extract::Query(q): axum::extract::Query<Ter
 /// 한 번에 묶어 보내는 출력의 크기 (이미 쌓인 것만 묶는다. 기다려서 모으지는 않는다)
 const TERM_BATCH: usize = 128 * 1024;
 
+/// 같은 터미널을 여러 화면(이 Mac 의 탭·다른 Mac)에서 볼 때 크기를 가진 연결: 마지막으로 진짜 키를 친 연결과 그때.
+/// 그 연결이 이만큼 안에 친 적이 있으면 다른 연결의 크기 바꾸기는 받지 않는다 (다른 화면이 크기를 되찾아 가면
+/// 프로그램이 키마다 두 크기로 번갈아 다시 그려 깜빡이고 출렁인다). 다른 연결이 진짜 키를 치면 그쪽이 갖고 그 크기로 바꾼다
+const TERM_OWNER_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+type TermOwners = std::sync::Mutex<HashMap<String, (u64, std::time::Instant)>>;
+static TERM_OWNERS: std::sync::LazyLock<TermOwners> = std::sync::LazyLock::new(Default::default);
+static TERM_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 화면의 터미널이 스스로 보낸 것뿐인가 (사람이 친 키가 아님): 프로그램의 질문에 대한 답(커서 자리 CSI…R, 장치 속성 CSI?…c·CSI>…c,
+/// 상태 CSI…n, 모드 CSI?…$y, 창 CSI…t, 키보드 방식 CSI?…u, 색·글꼴 OSC, DCS·APC 답), 창 초점(CSI I·CSI O), 마우스 보고(CSI<…M/m, CSI M + 3바이트).
+/// 이런 것으로는 크기를 가져가지 않는다 (지켜보기만 하는 화면이 프로그램의 질문에 답하다 크기를 되찾지 않게)
+fn auto_reply(d: &[u8]) -> bool {
+    let mut i = 0;
+    while i < d.len() {
+        if d[i] != 0x1b || i + 1 >= d.len() {
+            return false;
+        }
+        match d[i + 1] {
+            b'[' => {
+                let mut j = i + 2;
+                // X10 마우스: CSI M 다음 세 바이트
+                if d.get(j) == Some(&b'M') {
+                    if j + 3 >= d.len() {
+                        return false;
+                    }
+                    i = j + 4;
+                    continue;
+                }
+                let start = j;
+                while j < d.len() && (0x30..=0x3f).contains(&d[j]) {
+                    j += 1;
+                }
+                let params = &d[start..j];
+                while j < d.len() && (0x20..=0x2f).contains(&d[j]) {
+                    j += 1;
+                }
+                let Some(&fin) = d.get(j) else { return false };
+                let lead = params.first().copied();
+                let ok = match fin {
+                    b'R' | b't' | b'n' => true,
+                    b'c' => matches!(lead, Some(b'?' | b'>' | b'=')),
+                    b'u' | b'y' => lead == Some(b'?'),
+                    b'I' | b'O' => params.is_empty(),
+                    b'M' | b'm' => lead == Some(b'<'),
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+                i = j + 1;
+            }
+            // OSC · DCS · APC: BEL 이나 ESC \ 까지
+            b']' | b'P' | b'_' => {
+                let mut j = i + 2;
+                loop {
+                    match d.get(j) {
+                        None => return false,
+                        Some(0x07) => break,
+                        Some(0x1b) if d.get(j + 1) == Some(&b'\\') => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = j + 1;
+            }
+            _ => return false,
+        }
+    }
+    !d.is_empty()
+}
+
 async fn term_socket(st: Arc<AppState>, id: String, socket: axum::extract::ws::WebSocket) {
     use axum::extract::ws::Message;
     use futures_util::{SinkExt, StreamExt};
@@ -4310,8 +4399,11 @@ async fn term_socket(st: Arc<AppState>, id: String, socket: axum::extract::ws::W
     }
     // 키 입력·크기는 따로 읽는다: 출력을 보내느라(느린 중계 너머 화면) 기다리는 동안에도 친 글자가 바로 PTY 로 간다
     let (ist, iid) = (st.clone(), id.clone());
+    let me = TERM_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut input = tokio::spawn(async move {
         let mut sized = false;
+        // 이 화면이 바라는 크기 (다른 화면이 크기를 갖고 있어 미뤄 둔 것 포함)
+        let mut wanted: Option<(u16, u16)> = None;
         while let Some(Ok(msg)) = inp.next().await {
             let t = match msg {
                 Message::Text(t) => t,
@@ -4322,22 +4414,46 @@ async fn term_socket(st: Arc<AppState>, id: String, socket: axum::extract::ws::W
             match v["t"].as_str() {
                 Some("i") => {
                     if let Some(d) = v["d"].as_str() {
+                        // 진짜 키면 이 화면이 크기를 갖는다 (다른 화면이 갖고 있었으면 이 화면 크기로 바꾼 뒤 보낸다)
+                        if !auto_reply(d.as_bytes()) {
+                            let took = {
+                                let mut g = TERM_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+                                g.insert(iid.clone(), (me, std::time::Instant::now())).map(|p| p.0) != Some(me)
+                            };
+                            if took && let Some((c, r)) = wanted {
+                                let _ = ist.terms.resize(&iid, c, r);
+                            }
+                        }
                         let _ = ist.terms.write(&iid, d.as_bytes());
                     }
                 }
                 Some("r") => {
                     let (c, r) = (v["c"].as_u64().unwrap_or(0) as u16, v["r"].as_u64().unwrap_or(0) as u16);
                     if c > 0 && r > 0 {
-                        let _ = ist.terms.resize(&iid, c, r);
-                        // 처음 붙은 화면은 크기를 맞춘 뒤 다시 그리게 한다 (지난 출력이 어긋나 보이지 않게)
-                        if !sized {
-                            sized = true;
-                            ist.terms.redraw(&iid);
+                        wanted = Some((c, r));
+                        // 다른 화면이 방금까지 치고 있었으면 그 크기를 그대로 둔다 (이 화면이 키를 치면 그때 바꾼다)
+                        let held = TERM_OWNERS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&iid)
+                            .is_some_and(|(o, at)| *o != me && at.elapsed() < TERM_OWNER_HOLD);
+                        if !held {
+                            let _ = ist.terms.resize(&iid, c, r);
+                            // 처음 붙은 화면은 크기를 맞춘 뒤 다시 그리게 한다 (지난 출력이 어긋나 보이지 않게)
+                            if !sized {
+                                sized = true;
+                                ist.terms.redraw(&iid);
+                            }
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        // 크기를 가진 화면이 닫히면 놓는다
+        let mut g = TERM_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.get(&iid).is_some_and(|(o, _)| *o == me) {
+            g.remove(&iid);
         }
     });
     'conn: loop {

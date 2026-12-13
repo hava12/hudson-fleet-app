@@ -563,9 +563,57 @@ extension TermSurface {
             if outbox.count > 4000 { outbox.removeFirst(outbox.count - 4000) }
             return
         }
-        claimSize()
+        // 프로그램의 질문에 터미널이 스스로 한 답·창 초점·마우스 보고로는 크기를 가져가지 않는다
+        // (지켜보기만 하는 화면이 그때마다 크기를 되찾으면 키를 치는 쪽 화면이 키마다 깜빡이며 출렁인다)
+        if !TermLink.autoReply(s) { claimSize() }
         sendJSON(["t": "i", "d": s])
         predictTyped(s)
+    }
+
+    /// 화면의 터미널이 스스로 보낸 것뿐인가 (서버의 auto_reply 와 같은 규칙)
+    nonisolated static func autoReply(_ s: String) -> Bool {
+        let d = Array(s.utf8)
+        var i = 0
+        while i < d.count {
+            guard d[i] == 0x1b, i + 1 < d.count else { return false }
+            switch d[i + 1] {
+            case UInt8(ascii: "["):
+                var j = i + 2
+                if j < d.count, d[j] == UInt8(ascii: "M") {
+                    guard j + 3 < d.count else { return false }
+                    i = j + 4
+                    continue
+                }
+                let start = j
+                while j < d.count, (0x30...0x3f).contains(d[j]) { j += 1 }
+                let params = d[start..<j]
+                while j < d.count, (0x20...0x2f).contains(d[j]) { j += 1 }
+                guard j < d.count else { return false }
+                let fin = d[j], lead = params.first
+                let ok: Bool
+                switch fin {
+                case UInt8(ascii: "R"), UInt8(ascii: "t"), UInt8(ascii: "n"): ok = true
+                case UInt8(ascii: "c"): ok = lead == UInt8(ascii: "?") || lead == UInt8(ascii: ">") || lead == UInt8(ascii: "=")
+                case UInt8(ascii: "u"), UInt8(ascii: "y"): ok = lead == UInt8(ascii: "?")
+                case UInt8(ascii: "I"), UInt8(ascii: "O"): ok = params.isEmpty
+                case UInt8(ascii: "M"), UInt8(ascii: "m"): ok = lead == UInt8(ascii: "<")
+                default: ok = false
+                }
+                guard ok else { return false }
+                i = j + 1
+            case UInt8(ascii: "]"), UInt8(ascii: "P"), UInt8(ascii: "_"):
+                var j = i + 2
+                while true {
+                    guard j < d.count else { return false }
+                    if d[j] == 0x07 { break }
+                    if d[j] == 0x1b, j + 1 < d.count, d[j + 1] == UInt8(ascii: "\\") { j += 1; break }
+                    j += 1
+                }
+                i = j + 1
+            default: return false
+            }
+        }
+        return !d.isEmpty
     }
 
     /// 친 글자를 미리 그린다 (글자만. 엔터·화살표·지우기 같은 것은 미리 그린 것을 지우고 되울림 확인부터 다시)
