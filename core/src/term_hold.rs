@@ -2,7 +2,8 @@
 //!
 //! - 앱 서버가 `<앱> term-hold <spec.json>` 으로 띄운다 (새 세션으로 떼어 내 앱이 꺼져도 남음).
 //!   지기는 가상 터미널(PTY)을 열어 프로그램을 띄우고, 유닉스 소켓(`spec.sock`, 나만 읽고 씀)으로 앱 서버를 받는다.
-//!   지난 출력(끝의 512KB)을 들고 있다가 서버가 붙으면 먼저 보낸다 (앱을 다시 켜도 화면이 그대로).
+//!   지난 출력(끝의 512KB)을 들고 있다가 서버가 붙으면 먼저 보낸다 (앱을 다시 켜도 화면이 그대로). 잘라 낸 출력의 터미널 모드는 따로 읽어 두었다가
+//!   지난 출력 앞에 그 모드를 켜는 신호를 붙인다 (`term_modes`, 인사 v2).
 //! - 지기는 어느 쪽도 기다리며 멈추지 않는다: 터미널과 소켓을 모두 막히지 않게(non-blocking) 다루고, 프로그램이 읽지 않는 입력과
 //!   서버가 받아 가지 않는 출력은 쌓아 두었다가 받을 수 있을 때 넘긴다 (한 줄기에서 막히는 쓰기를 하면 출력을 못 읽어 프로그램까지 멈춘다).
 //! - 주고받는 틀: `[종류 1바이트][길이 4바이트 BE][내용]`.
@@ -211,6 +212,8 @@ pub fn hold(spec: &HoldSpec) -> i32 {
     let me = std::process::id();
     let (mut cols, mut rows) = (ws.ws_col, ws.ws_row);
     let mut ring: Vec<u8> = Vec::new();
+    // 지난 출력(ring) 맨 앞의 터미널 모드
+    let mut ring_base = crate::term_modes::Modes::default();
     let mut clients: Vec<Client> = Vec::new();
     let mut input: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -256,9 +259,10 @@ pub fn hold(spec: &HoldSpec) -> i32 {
                     Ok(k) => {
                         last_data = Instant::now();
                         ring.extend_from_slice(&chunk[..k]);
-                        // 두 배까지 쌓았다가 한 번에 자른다 (조각마다 512KB 를 당기면 큰 출력에서 느려진다)
+                        // 두 배까지 쌓았다가 한 번에 자른다 (조각마다 512KB 를 당기면 큰 출력에서 느려진다). 잘린 출력의 모드는 읽어 둔다
                         if ring.len() > 2 * crate::term::KEEP {
                             let cut = ring.len() - crate::term::KEEP;
+                            ring_base.feed(&ring[..cut]);
                             ring.drain(..cut);
                         }
                         for c in clients.iter_mut() {
@@ -284,9 +288,10 @@ pub fn hold(spec: &HoldSpec) -> i32 {
             while let Ok((stream, _)) = listener.accept() {
                 let _ = stream.set_nonblocking(true);
                 let mut c = Client::new(stream);
-                let hello = json!({ "v": 1, "pid": pid, "holder": me, "cols": cols, "rows": rows }).to_string();
+                // v2: 지난 출력 앞에 그 시작 때의 터미널 모드를 켜는 신호를 붙인다 (서버는 v1 지기의 Codex 면 모드를 스스로 채움)
+                let hello = json!({ "v": 2, "pid": pid, "holder": me, "cols": cols, "rows": rows }).to_string();
                 c.queue(HELLO, hello.as_bytes());
-                c.queue(REPLAY, &ring[ring.len().saturating_sub(crate::term::KEEP)..]);
+                c.queue(REPLAY, &crate::term_modes::replay(&ring_base, &ring, crate::term::KEEP));
                 c.queue(LIVE, &[]);
                 clients.push(c);
             }

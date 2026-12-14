@@ -37,6 +37,7 @@ pub mod schedule;
 pub mod talk;
 pub mod term;
 pub mod term_hold;
+pub mod term_modes;
 pub mod usage;
 
 use serde::Serialize;

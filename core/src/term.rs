@@ -100,6 +100,8 @@ struct Term {
     info: Mutex<TermInfo>,
     /// 지난 출력. 출력을 더하고 보내는 일과 붙는 일이 이 잠금 안에서 일어나 빠지거나 겹치지 않는다
     buf: Mutex<Vec<u8>>,
+    /// 지난 출력(buf) 맨 앞의 터미널 모드 (앞을 잘라 낼 때 잘린 출력을 읽어 둔다). 다시 틀 때 그 모드를 켜는 신호를 앞에 붙인다
+    base: Mutex<crate::term_modes::Modes>,
     tx: broadcast::Sender<Out>,
     /// 터미널 지기의 소켓 (지기가 들 때)
     sock: Option<PathBuf>,
@@ -438,6 +440,7 @@ impl Terms {
                 held,
             }),
             buf: Mutex::default(),
+            base: Mutex::default(),
             tx,
             sock,
             keep: Mutex::new(o.keep.clone()),
@@ -528,11 +531,13 @@ impl Terms {
                     info.alive = true;
                     info.held = true;
                     let (tx, _) = broadcast::channel(1024);
+                    let base = held_base(&hello, &info.agent);
                     let t = Arc::new(Term {
                         io: Mutex::new(Io::Held { sock: writer }),
                         screen: Mutex::new(Screen::new(info.rows, info.cols)),
                         info: Mutex::new(info),
                         buf: Mutex::default(),
+                        base: Mutex::new(base),
                         tx,
                         sock: Some(e.sock.clone()),
                         keep: Mutex::new(e.keep.clone()),
@@ -566,7 +571,9 @@ impl Terms {
         let buf = lock(&t.buf);
         let rx = t.tx.subscribe();
         let info = lock(&t.info).clone();
-        Some((buf[buf.len().saturating_sub(KEEP)..].to_vec(), rx, info))
+        // 끝 512KB 만 주되, 그 시작 때의 터미널 모드(대체 화면·마우스 등)를 켜는 신호를 앞에 (처음 한 번만 켜는 Codex 도 스크롤·붙여넣기가 되게)
+        let out = crate::term_modes::replay(&lock(&t.base), &buf, KEEP);
+        Some((out, rx, info))
     }
 
     /// 키 입력을 그대로 쓴다
@@ -802,6 +809,7 @@ fn push_output(t: &Term, data: &[u8]) {
     // 두 배까지 쌓았다가 한 번에 자른다 (조각마다 512KB 를 당기면 큰 출력에서 느려진다). 붙을 때는 끝 512KB 만 준다
     if buf.len() > 2 * KEEP {
         let cut = buf.len() - KEEP;
+        lock(&t.base).feed(&buf[..cut]);
         buf.drain(..cut);
     }
     let _ = t.tx.send(Out::Data(Arc::new(data.to_vec())));
@@ -878,6 +886,12 @@ fn connect_holder(sock: &Path, wait: Duration, retry: bool) -> Result<(UnixStrea
 /// 끊긴(또는 답이 늦은) 지기에 다시 붙는다. 지기가 죽었으면 None.
 /// 살아 있는데 몇 번 해도 답하지 않으면 멈춘 지기다: 그대로 두면 어디서도 닿지 않는 채로 남으니 그 프로그램과 지기를 끝내고 None
 /// (그 세션은 이어 열 기록대로 다시 열린다. 프로그램에 먼저 보낸다: 지기가 살아 있는 동안은 그 pid 가 그 프로그램이다)
+/// 지기에 붙을 때 지난 출력 맨 앞의 모드: 모드를 따라가는 지기(v2 부터)는 지난 출력 앞에 모드를 붙여 주므로 비워 두고,
+/// 예전 지기가 든 Codex 면 Codex 가 켤 때 늘 정하는 모드로 채운다 (예전 지기는 끝 512KB 만 들고 있어 그 모드가 빠져 있다)
+fn held_base(hello: &serde_json::Value, agent: &str) -> crate::term_modes::Modes {
+    if hello["v"].as_u64().unwrap_or(1) < 2 && agent == "codex" { crate::term_modes::Modes::codex() } else { crate::term_modes::Modes::default() }
+}
+
 fn reattach(sock: &Path, prog_pid: i32, ending: &std::sync::atomic::AtomicBool) -> Option<(UnixStream, serde_json::Value)> {
     for _ in 0..3 {
         if ending.load(std::sync::atomic::Ordering::SeqCst) {
@@ -921,13 +935,15 @@ fn held_loop(t: Arc<Term>, mut sock: UnixStream, map: Map, pending: Pending, fil
                 }
                 let pid = lock(&t.info).pid;
                 match reattach(&path, pid, &ending) {
-                    Some((s, _)) => {
+                    Some((s, hello)) => {
                         let Ok(w) = s.try_clone() else { break None };
                         *lock(&t.io) = Io::Held { sock: w };
                         // 지난 출력을 처음부터 다시 받는다: 붙어 있는 화면은 지우고 다시 그린다
                         {
                             let mut b = lock(&t.buf);
                             b.clear();
+                            let agent = lock(&t.info).agent.clone();
+                            *lock(&t.base) = held_base(&hello, &agent);
                             let (rows, cols) = {
                                 let i = lock(&t.info);
                                 (i.rows, i.cols)
@@ -970,6 +986,15 @@ pub fn clean_text(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seeds_codex_modes_only_for_old_holders() {
+        use crate::term_modes::Modes;
+        assert_eq!(super::held_base(&serde_json::json!({ "v": 1 }), "codex"), Modes::codex());
+        assert_eq!(super::held_base(&serde_json::json!({}), "codex"), Modes::codex());
+        assert_eq!(super::held_base(&serde_json::json!({ "v": 2 }), "codex"), Modes::default());
+        assert_eq!(super::held_base(&serde_json::json!({ "v": 1 }), "claude"), Modes::default());
+    }
+
     use super::clean_text;
 
     #[test]
