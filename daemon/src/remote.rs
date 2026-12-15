@@ -225,8 +225,9 @@ pub struct Remote {
     ssh_dir: PathBuf,
     /// 다른 Mac 으로 가는 터널 (잠들었다 깨면 지키미 스레드가 닫는다)
     tunnels: Arc<Mutex<HashMap<String, Tunnel>>>,
-    /// 워크스페이스 읽기가 한꺼번에 와도 터널을 하나만 열게
-    linking: Mutex<()>,
+    /// 기기마다 하나: 그 기기로 터널을 여는 동안 잡는다 (워크스페이스 읽기가 한꺼번에 와도 터널을 하나만 열게).
+    /// 닿지 않는 기기에 붙어 보는 동안 다른 기기로 가는 요청은 막지 않는다. 안에는 마지막으로 열지 못한 때와 그 까닭
+    linking: Mutex<HashMap<String, Arc<Mutex<Option<(Instant, String)>>>>>,
     last_error: Mutex<HashMap<String, String>>,
     /// 중계 설정 (요청마다 guard 가 도메인을 보므로 메모리에)
     relay: Mutex<Option<RelayConf>>,
@@ -1521,21 +1522,45 @@ impl Remote {
         Ok(json!({ "url": format!("http://127.0.0.1:{local}/?k={secret}&hfr=1"), "local": local }))
     }
 
+    /// 살아 있는 터널이 있으면 그 포트와 보낼 값
+    fn live_tunnel(&self, id: &str) -> Option<(u16, String)> {
+        let mut t = lock(&self.tunnels);
+        let tu = t.get_mut(id)?;
+        matches!(tu.child.try_wait(), Ok(None)).then(|| (tu.local, tu.secret.clone()))
+    }
+
+    /// 그 기기의 터널 열기 잠금 (기기마다 따로)
+    fn link_gate(&self, id: &str) -> Arc<Mutex<Option<(Instant, String)>>> {
+        lock(&self.linking).entry(id.to_string()).or_default().clone()
+    }
+
     /// 워크스페이스: 그 기기로 가는 터널(없으면 연다)과 보낼 값
     pub fn peer_link(&self, id: &str) -> Result<(u16, String), String> {
-        let _one = lock(&self.linking);
-        {
-            let mut t = lock(&self.tunnels);
-            if let Some(tu) = t.get_mut(id)
-                && matches!(tu.child.try_wait(), Ok(None))
-            {
-                return Ok((tu.local, tu.secret.clone()));
-            }
+        // 살아 있는 터널은 잠그지 않고 바로 쓴다 (다른 요청이 이 기기나 다른 기기에 붙어 보는 중이어도 기다리지 않게)
+        if let Some(l) = self.live_tunnel(id) {
+            return Ok(l);
         }
         if self.peers().iter().any(|p| p.id == id && p.via.as_deref() == Some("url")) {
             return Err("휴대폰용 주소로 더한 기기는 여기서 볼 수 없어요 (연결 코드로 더해 주세요)".into());
         }
-        self.connect(id)?;
+        let gate = self.link_gate(id);
+        let asked = Instant::now();
+        let mut failed = lock(&gate);
+        // 기다리는 사이 다른 요청이 터널을 열었으면 그것을 쓴다
+        if let Some(l) = self.live_tunnel(id) {
+            return Ok(l);
+        }
+        // 기다리는 사이 다른 요청이 붙어 보다 실패했으면 다시 해 보지 않고 그 까닭을 (닿지 않는 Mac 에 줄줄이 10~40초씩 붙어 보지 않게)
+        if let Some((at, e)) = failed.as_ref()
+            && *at > asked
+        {
+            return Err(e.clone());
+        }
+        if let Err(e) = self.connect(id) {
+            *failed = Some((Instant::now(), e.clone()));
+            return Err(e);
+        }
+        *failed = None;
         let t = lock(&self.tunnels);
         let tu = t.get(id).ok_or("터널을 열지 못했어요")?;
         Ok((tu.local, tu.secret.clone()))
@@ -2331,6 +2356,38 @@ mod tests {
         assert_eq!(r.view()["awake"], json!({ "on": true, "need": false, "held": false }));
         r.awake_set(false).unwrap();
         assert_eq!(Remote::new(&d.join("a"), 8770).view()["awake"]["on"], false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn one_unreachable_mac_does_not_block_the_others() {
+        let d = tmp("linking");
+        let r = Arc::new(Remote::new(&d.join("a"), 8770));
+        let live = fake_tunnel(true);
+        let port = live.local;
+        lock(&r.tunnels).insert("b".into(), live);
+        // C 에 붙어 보는 중 (C 의 잠금을 쥠): 살아 있는 B 의 터널은 기다리지 않고 바로
+        let c_gate = r.link_gate("c");
+        let mut c_busy = lock(&c_gate);
+        let t0 = Instant::now();
+        assert_eq!(r.peer_link("b").unwrap().0, port);
+        // B 자신의 잠금을 쥐고 있어도 살아 있는 터널은 바로 (잠그기 전에 본다)
+        let b_gate = r.link_gate("b");
+        let b_busy = lock(&b_gate);
+        assert_eq!(r.peer_link("b").unwrap().0, port);
+        drop(b_busy);
+        // 터널이 없는 다른 기기도 C 를 기다리지 않는다 (없는 기기라 바로 실패)
+        assert_eq!(r.peer_link("x").unwrap_err(), "없는 컴퓨터예요");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // C 를 기다리던 요청: 앞 요청이 붙지 못했으면 다시 붙어 보지 않고 그 까닭을 받는다
+        let r2 = r.clone();
+        let waiting = std::thread::spawn(move || r2.peer_link("c"));
+        std::thread::sleep(Duration::from_millis(200));
+        *c_busy = Some((Instant::now(), "15초 안에 닿지 않았어요".into()));
+        drop(c_busy);
+        assert_eq!(waiting.join().unwrap().unwrap_err(), "15초 안에 닿지 않았어요");
+        // 그 뒤에 온 요청은 스스로 다시 붙어 본다 (없는 기기라 그 까닭)
+        assert_eq!(r.peer_link("c").unwrap_err(), "없는 컴퓨터예요");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
