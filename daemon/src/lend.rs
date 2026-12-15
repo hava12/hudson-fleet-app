@@ -102,10 +102,23 @@ pub struct LendAsk {
     pub fresh: bool,
     #[serde(default)]
     pub wait_min: Option<u32>,
+    /// 부탁의 고유 키 (부탁한 Mac 이 정함). 보낸 뒤 답을 받기 전에 끊겨 같은 부탁을 다시 보내면 이 키로 알아본다
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
-/// 부탁 받기 → {id}
+/// 부탁 받기 → {id}. 같은 키로 이미 받은 부탁이면 새로 시작하지 않고 그 번호
 pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
+    let key = b.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = key {
+        if !crate::helper::good_key(k) {
+            return Err("부탁 키 모양이 올바르지 않아요".into());
+        }
+        // 다시 온 같은 부탁: 한도·설정과 상관없이 받아 둔 부탁을 알려 준다 (이미 하고 있는 일이라)
+        if let Some(id) = st.helpers.by_key(k) {
+            return Ok(json!({ "id": id }));
+        }
+    }
     if !load(&st.data_dir).on {
         return Err(OFF.into());
     }
@@ -155,7 +168,7 @@ pub fn ask(st: &AppState, b: LendAsk) -> Result<Value, String> {
             .collect();
         let _ = std::fs::write(outbox.join("echo.txt"), format!("{message}\n---\n{}", firsts.join("\n")));
     }
-    let id = st.helpers.ask(&b.owner, &title, Some(b.role.trim()), &message, b.fresh, &[], Some(outbox.to_string_lossy().to_string()))?;
+    let id = st.helpers.ask_keyed(&b.owner, &title, Some(b.role.trim()), &message, b.fresh, &[], Some(outbox.to_string_lossy().to_string()), key)?;
     if let Some(img) = echo {
         let images = if img.is_empty() { vec![] } else { vec![img] };
         st.helpers.finish_now(id, &format!("받음: {message}"), images);

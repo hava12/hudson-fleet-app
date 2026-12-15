@@ -152,6 +152,9 @@ pub struct Ask {
     pub fresh: bool,
     /// 다른 Mac 의 도우미면 그 Mac 에서의 부탁 번호
     pub remote: Option<u64>,
+    /// 빌려준 쪽: 다른 Mac 이 보낸 부탁의 고유 키 (같은 키가 다시 오면 새로 시작하지 않고 이 부탁을 돌려준다)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// 정식 통로로 보낸 차례 id
     #[serde(default)]
     pub turn: Option<String>,
@@ -526,6 +529,17 @@ impl Helpers {
     /// 부탁을 받는다 → 부탁 번호. role 을 비우면 연결이 하나일 때 그것
     #[allow(clippy::too_many_arguments)]
     pub fn ask(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str, fresh: bool, files: &[String], outbox: Option<String>) -> Result<u64, String> {
+        self.ask_keyed(owner, owner_title, role, message, fresh, files, outbox, None)
+    }
+
+    /// 빌려준 쪽: 그 키로 이미 받은 부탁의 번호
+    pub fn by_key(&self, key: &str) -> Option<u64> {
+        lock(&self.asks).iter().find(|a| a.key.as_deref() == Some(key)).map(|a| a.id)
+    }
+
+    /// 부탁을 받는다 (key: 다른 Mac 이 보낸 부탁의 고유 키. 같은 키로 이미 받았으면 새로 넣지 않고 그 번호) → 부탁 번호
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_keyed(&self, owner: &str, owner_title: &str, role: Option<&str>, message: &str, fresh: bool, files: &[String], outbox: Option<String>, key: Option<&str>) -> Result<u64, String> {
         let message = message.trim();
         if message.is_empty() {
             return Err("부탁할 말이 비어 있어요".into());
@@ -545,6 +559,12 @@ impl Helpers {
         let files = check_files(files)?;
         let message = if !files.is_empty() && link.peer.is_none() { format!("{message}{}", attach_note(&files)) } else { message.to_string() };
         let mut asks = lock(&self.asks);
+        // 같은 부탁이 다시 옴 (보낸 Mac 이 답을 받기 전에 연결이 끊겨 다시 보냄): 같은 일을 두 번 시작하지 않는다
+        if let Some(k) = key
+            && let Some(x) = asks.iter().find(|x| x.key.as_deref() == Some(k))
+        {
+            return Ok(x.id);
+        }
         if let Some(target) = link.sid.as_deref()
             && waits_on(&asks, target, owner)
         {
@@ -572,6 +592,7 @@ impl Helpers {
             run: None,
             fresh,
             remote: None,
+            key: key.map(String::from),
             turn: None,
             retried: false,
             note: None,
@@ -613,6 +634,7 @@ impl Helpers {
             run: None,
             fresh: false,
             remote: None,
+            key: None,
             turn: None,
             retried: false,
             note: None,
@@ -1281,6 +1303,16 @@ fn offline(mut a: Ask) -> Ask {
     a
 }
 
+/// 다른 Mac 에 보내는 부탁의 고유 키: 부탁한 세션(다른 Mac 과 겹치지 않는 id)·부탁 번호·만든 때
+fn remote_key(a: &Ask) -> String {
+    format!("{}-{}-{}", a.owner, a.id, a.created)
+}
+
+/// 부탁 키 모양 (빌려준 쪽이 받을 때 본다): 영문·숫자·- _ 로 128자까지
+pub(crate) fn good_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 128 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 /// 다른 Mac 이 돌려준 오류 글
 fn remote_error(body: &[u8], code: u16) -> String {
     let e = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["error"].as_str().map(String::from));
@@ -1321,9 +1353,11 @@ fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
             }
             message.push_str(&attach_note(&there));
         }
+        // key: 보낸 뒤 답을 받기 전에 끊겨 다시 보내도 그 Mac 이 같은 부탁을 두 번 시작하지 않게 (부탁마다 고정)
         let body = json!({
             "owner": a.owner, "owner_title": a.owner_title, "from": super::remote::computer_name(),
             "role": link.role, "sid": link.sid, "preset": link.preset, "message": message, "fresh": a.fresh, "wait_min": link.wait_min,
+            "key": remote_key(&a),
         });
         return match st.remote.peer_post(peer, "/api/helper/lend/ask", body.to_string().as_bytes()) {
             Ok((200, _, b)) => match serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["id"].as_u64()) {
@@ -2108,7 +2142,7 @@ mod tests {
         let h = Helpers::new(&dir);
         let mk = |id: u64, status: &'static str, age: i64, helper: Option<&str>, sent: Option<i64>| Ask {
             id, owner: "o".into(), owner_title: "t".into(), link: "h1".into(), role: "그림".into(), helper: helper.map(String::from), message: "m".into(),
-            status, created: now() - age, sent, done: None, answer: None, images: vec![], files: vec![], outputs: vec![], outbox: None, error: None, run: None, fresh: false, remote: None, turn: None, retried: false,
+            status, created: now() - age, sent, done: None, answer: None, images: vec![], files: vec![], outputs: vec![], outbox: None, error: None, run: None, fresh: false, remote: None, key: None, turn: None, retried: false,
             note: Some("까닭".into()), cleared: None, screen_sig: 0, still_since: 0, clears: 0, polled: 0, misses: 0, renewed: false, calm: 0, launched: None,
         };
         lock(&h.asks).extend([
@@ -2279,6 +2313,34 @@ mod tests {
             t += remote_gap(misses);
         }
         assert!(n < 40, "{n}");
+    }
+
+    #[test]
+    fn starts_a_resent_remote_ask_only_once() {
+        let dir = std::env::temp_dir().join(format!("fleet-helper-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Helpers::new(&dir);
+        let me = "2f5f59f1-1272-471a-8988-e5a07524cc80";
+        h.link_lent(me, "그림", "다른 Mac", None, Some("p1".into()), None, None).unwrap();
+        // 보내는 쪽 키: 부탁마다 고정, 받는 쪽이 받는 모양
+        let first = h.ask(me, "나", Some("그림"), "고양이", false, &[], None).unwrap();
+        let key = remote_key(&h.get(first).unwrap());
+        assert!(good_key(&key), "{key}");
+        assert_eq!(key, remote_key(&h.get(first).unwrap()));
+        assert!(!good_key("") && !good_key("a b") && !good_key(&"a".repeat(129)));
+        // 받는 쪽: 같은 키가 다시 오면 같은 부탁 (새로 넣지 않음), 다른 키는 새 부탁
+        let a = h.ask_keyed(me, "다른 Mac · 나", Some("그림"), "강아지", false, &[], None, Some(&key)).unwrap();
+        assert_eq!(h.ask_keyed(me, "다른 Mac · 나", Some("그림"), "강아지", false, &[], None, Some(&key)).unwrap(), a);
+        assert_eq!(h.by_key(&key), Some(a));
+        let b = h.ask_keyed(me, "다른 Mac · 나", Some("그림"), "강아지", false, &[], None, Some("other-key")).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(lock(&h.asks).iter().filter(|x| x.message == "강아지").count(), 2);
+        // 앱을 다시 켜도 알아본다
+        let h2 = Helpers::new(&dir);
+        assert_eq!(h2.by_key(&key), Some(a));
+        assert_eq!(h2.ask_keyed(me, "다른 Mac · 나", Some("그림"), "강아지", false, &[], None, Some(&key)).unwrap(), a);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
