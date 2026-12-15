@@ -69,6 +69,8 @@ struct Project: Decodable, Identifiable, Hashable {
     let id: Int; let name: String; let status: String?
     /// 다른 Mac 의 프로젝트면 그 기기 id
     var device: String? = nil
+    /// 보관한(끝낸) 프로젝트: 서버는 보관하면 상태를 done 으로 둔다 (archived 라는 상태는 없다)
+    var archived: Bool { status == "done" }
 }
 /// 연결한 다른 Mac (설정 → 다른 컴퓨터에서 더한 것)
 struct PeerInfo: Decodable, Hashable, Identifiable { let id: String; let name: String; let connected: Bool?; let via: String? }

@@ -28,7 +28,7 @@ struct PaletteView: View {
         for (s, _) in store.liveTree() {
             out.append(PItem(id: "x\(s.sid)", icon: s.agent == "shell" ? "terminal" : "bubble.left.and.text.bubble.right", title: s.label, sub: ["열린 세션", s.model_name, s.cwd.map { $0.replacingOccurrences(of: NSHomeDirectory(), with: "~") }].compactMap { $0 }.joined(separator: " · "), run: { [wb] in wb.openSession(s.sid, title: s.label) }))
         }
-        for p in store.projects where p.status != "archived" { out.append(PItem(id: "p\(p.id)", icon: "folder", title: p.name, sub: "프로젝트", run: { [wb] in wb.openWeb("#para-\(p.id)") })) }
+        for p in store.projects where !p.archived { out.append(PItem(id: "p\(p.id)", icon: "folder", title: p.name, sub: "프로젝트", run: { [wb] in wb.openWeb("#para-\(p.id)") })) }
         let cmds: [(String, String, String, () -> Void)] = [
             ("새 세션…", "명령 · ⌘N", "plus", { [wb] in wb.newSession = true }),
             ("오른쪽으로 나누기", "명령 · ⌘\\", "rectangle.split.2x1", { [wb] in wb.splitActive() }),

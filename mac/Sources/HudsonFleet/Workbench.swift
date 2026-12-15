@@ -1065,10 +1065,10 @@ struct Explorer: View {
                     }
                     section("최근 끝난 세션", count: closed.count, toggle: $wb.showClosed)
                     if wb.showClosed { ForEach(closed) { s in sessionRow(s, depth: 0) } }
-                    let remoteProjects = store.peers.flatMap { (store.remoteProjects[$0.id] ?? []).filter { $0.status != "archived" } }
-                    section("프로젝트", count: store.projects.filter { $0.status != "archived" }.count + remoteProjects.count, toggle: $wb.showProjects)
+                    let remoteProjects = store.peers.flatMap { (store.remoteProjects[$0.id] ?? []).filter { !$0.archived } }
+                    section("프로젝트", count: store.projects.filter { !$0.archived }.count + remoteProjects.count, toggle: $wb.showProjects)
                     if wb.showProjects {
-                        ForEach(store.projects.filter { $0.status != "archived" }) { p in
+                        ForEach(store.projects.filter { !$0.archived }) { p in
                             row(icon: "folder", color: .secondary, title: p.name, meta: nil, on: wb.active == "web:#para-\(p.id)") { wb.openWeb("#para-\(p.id)") }
                                 .contextMenu { Button("오른쪽에 나란히 열기") { wb.openWeb("#para-\(p.id)", side: true) } }
                         }
