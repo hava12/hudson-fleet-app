@@ -218,6 +218,9 @@ impl Default for RelayLive {
     }
 }
 
+/// 그 기기의 터널 열기 잠금. 안에는 마지막으로 열지 못한 때와 그 까닭
+type LinkGate = Arc<Mutex<Option<(Instant, String)>>>;
+
 pub struct Remote {
     data: PathBuf,
     port: u16,
@@ -226,8 +229,8 @@ pub struct Remote {
     /// 다른 Mac 으로 가는 터널 (잠들었다 깨면 지키미 스레드가 닫는다)
     tunnels: Arc<Mutex<HashMap<String, Tunnel>>>,
     /// 기기마다 하나: 그 기기로 터널을 여는 동안 잡는다 (워크스페이스 읽기가 한꺼번에 와도 터널을 하나만 열게).
-    /// 닿지 않는 기기에 붙어 보는 동안 다른 기기로 가는 요청은 막지 않는다. 안에는 마지막으로 열지 못한 때와 그 까닭
-    linking: Mutex<HashMap<String, Arc<Mutex<Option<(Instant, String)>>>>>,
+    /// 닿지 않는 기기에 붙어 보는 동안 다른 기기로 가는 요청은 막지 않는다
+    linking: Mutex<HashMap<String, LinkGate>>,
     last_error: Mutex<HashMap<String, String>>,
     /// 중계 설정 (요청마다 guard 가 도메인을 보므로 메모리에)
     relay: Mutex<Option<RelayConf>>,
@@ -1560,7 +1563,7 @@ impl Remote {
     }
 
     /// 그 기기의 터널 열기 잠금 (기기마다 따로)
-    fn link_gate(&self, id: &str) -> Arc<Mutex<Option<(Instant, String)>>> {
+    fn link_gate(&self, id: &str) -> LinkGate {
         lock(&self.linking).entry(id.to_string()).or_default().clone()
     }
 
