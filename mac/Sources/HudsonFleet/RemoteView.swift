@@ -402,6 +402,8 @@ func wizField(_ label: String, note: String? = nil, _ text: Binding<String>, pla
 }
 
 let pairWarn = "이 코드를 가진 기기는 이 Mac 에 들어올 수 있어요. 메신저로 보냈다면 쓰고 나서 지우고, 필요 없어지면 기기 목록에서 [거두기] 해요."
+/// 연결한 기기(휴대폰·중계·같은 망)는 앱 터미널을 열 수 있어 사실상 이 Mac 을 다 쓸 수 있다
+let trustWarn = "연결한 기기는 이 Mac 에서 터미널을 열어 무엇이든 할 수 있어요. 내 기기만 연결해요."
 
 // MARK: - 다른 Mac 더하기
 
@@ -557,6 +559,7 @@ struct HostSheet: View {
         return WizardFrame(title: "그 기기가 이 Mac 에 어떻게 닿나요?",
                            text: "다른 Mac(노트북)의 hudson-fleet 이나 휴대폰에서 이 Mac 의 세션·터미널·작업을 열게 해요. 연결 코드를 만들어 그 기기에 붙여 넣으면 끝이에요.",
                            error: s.error, close: { m.wizard = nil }, primary: nil) {
+            Text(trustWarn).font(.system(size: 12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 10) {
                 choice("같은 망", "같은 와이파이·회사망 안에서 붙어요. 이 앱이 입구를 열어서 원격 로그인도, 공유기 설정도 필요 없어요.", G["state"] as? String == "on" ? "지금: 켜짐" : "지금: 꺼짐") {
                     run {
@@ -599,6 +602,7 @@ struct HostSheet: View {
                 CodeBox(label: "연결 코드", text: r["text"] as? String ?? "", m: m)
                 Text("같은 망: \(r["lan"] as? String ?? "없음")").font(.system(size: 12, design: .monospaced))
                 Text("같은 와이파이·회사망에서 붙어요. 밖에서도 붙으려면 [기기 연결하기] → 중계 서버로 코드를 만들어요.").font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(trustWarn).font(.system(size: 12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 Text(pairWarn).font(.system(size: 12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } extra: {
                 Button("다른 기기 하나 더") { s.code = nil; s.dname = "" }
@@ -700,6 +704,7 @@ struct HostSheet: View {
                         }
                     }
                 }
+                Text(trustWarn).font(.system(size: 12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 Text(pairWarn).font(.system(size: 12)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             } extra: {
                 Button("다른 기기 하나 더") { s.code = nil; s.dname = "" }
