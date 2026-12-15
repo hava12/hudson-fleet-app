@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REPO: &str = "hava12/hudson-fleet-app";
@@ -62,6 +62,23 @@ struct State {
     /// idle · downloading · verifying · installing · restarting · done · error
     phase: &'static str,
     error: Option<String>,
+}
+
+/// 다시 켜는 중(restarting)이 된 뒤 이만큼 지나고 업데이트 도우미도 끝났는데 이 서버가 살아 있으면 업데이트가 안 된 것으로 본다
+const RESTART_GIVE_UP: Duration = Duration::from_secs(45);
+
+/// 다시 켜기를 못 했다 (업데이트 도우미가 앱을 끄지 못해 그만둠): 도우미가 남긴 까닭(state.json)을 읽어 오류로 바꾼다.
+/// restarting 에 머물면 화면이 "다시 켜는 중" 에서 풀리지 않고 [업데이트] 도 "이미 업데이트하는 중" 으로 막힌다
+fn restart_gave_up(state: &Mutex<State>, file: &Path) {
+    let mut s = lock(state);
+    if s.phase != "restarting" {
+        return;
+    }
+    let why = std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["error"].as_str().map(String::from));
+    // 읽은 까닭은 지금 보이므로 지운다 (남겨 두면 다음에 켤 때 지난 오류가 다시 보인다)
+    let _ = std::fs::remove_file(file);
+    s.phase = "error";
+    s.error = Some(why.unwrap_or_else(|| "앱이 꺼지지 않아 업데이트하지 못했어요. 앱을 끄고 다시 켠 뒤 다시 해 주세요".into()));
 }
 
 /// 앱을 정상 종료로 끄는 것 (Mac 앱이 넣어 준다: app.exit)
@@ -487,7 +504,17 @@ open "$app"
             // 앱이 꺼져도 도우미는 남게 (새 프로세스 묶음)
             c.process_group(0);
         }
-        c.spawn().map_err(|e| format!("업데이트 도우미를 띄우지 못했어요: {e}"))?;
+        let mut helper = c.spawn().map_err(|e| format!("업데이트 도우미를 띄우지 못했어요: {e}"))?;
+        // 도우미가 끝났는데(앱이 31초 안에 꺼지지 않으면 그만두고 까닭을 적는다) 이 서버가 아직 살아 있으면 업데이트는 안 된 것:
+        // restarting 에 머물지 않고 까닭을 오류로 보인다 (다시 해 볼 수 있게). 막 꺼지는 중일 수 있어 restarting 부터 45초는 기다린다
+        let (state, file, t0) = (self.state.clone(), self.dir().join("state.json"), Instant::now());
+        std::thread::spawn(move || {
+            let _ = helper.wait();
+            if let Some(left) = RESTART_GIVE_UP.checked_sub(t0.elapsed()) {
+                std::thread::sleep(left);
+            }
+            restart_gave_up(&state, &file);
+        });
         if let Some(q) = quit {
             std::thread::sleep(Duration::from_millis(400));
             q();
@@ -562,6 +589,36 @@ mod tests {
         assert!(lock(&u.state).check_error.is_none());
         assert!(!u.claim(t2 + RETRY));
         assert!(u.claim(t2 + EVERY));
+    }
+
+    #[test]
+    fn leaves_restarting_when_the_swap_helper_gave_up() {
+        let d = std::env::temp_dir().join(format!("hfupd-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("update")).unwrap();
+        let u = bare(&d);
+        let file = u.dir().join("state.json");
+        // 도우미가 남긴 까닭을 보이고 다시 [업데이트] 할 수 있는 상태로 (다음에 켤 때 지난 오류가 다시 보이지 않게 파일은 지움)
+        u.set("restarting", None);
+        std::fs::write(&file, r#"{"error":"앱이 꺼지지 않아 업데이트하지 못했어요"}"#).unwrap();
+        restart_gave_up(&u.state, &file);
+        {
+            let s = lock(&u.state);
+            assert_eq!((s.phase, s.error.as_deref()), ("error", Some("앱이 꺼지지 않아 업데이트하지 못했어요")));
+        }
+        assert!(!file.exists());
+        // 까닭을 못 남겼어도 오류로
+        u.set("restarting", None);
+        restart_gave_up(&u.state, &file);
+        assert_eq!(lock(&u.state).phase, "error");
+        assert!(lock(&u.state).error.as_deref().is_some_and(|e| e.contains("꺼지지 않아")));
+        // 이미 다른 상태면 그대로
+        u.set("idle", None);
+        std::fs::write(&file, r#"{"error":"x"}"#).unwrap();
+        restart_gave_up(&u.state, &file);
+        assert_eq!(lock(&u.state).phase, "idle");
+        assert!(file.exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
