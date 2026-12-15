@@ -600,26 +600,59 @@ fn my_session() -> Option<String> {
     if let Ok(sid) = std::env::var("HUDSON_FLEET_MCP_SID") {
         return Some(sid);
     }
-    let dir = expand("~/.claude/sessions");
     #[cfg(unix)]
-    let mut pid = i64::from(std::os::unix::process::parent_id());
+    let pid = i64::from(std::os::unix::process::parent_id());
     #[cfg(not(unix))]
-    let mut pid = 0i64;
+    let pid = 0i64;
+    session_file_up(&expand("~/.claude/sessions"), pid).or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty()))
+}
+
+/// pid 부터 부모를 따라 올라가며 세션 파일(<pid>.json)의 sessionId. 파일을 읽지 못하면 그만 (환경 변수로).
+/// 예전에 죽은 claude 가 남긴 파일과 번호만 겹친 것(procStart 가 지금 그 번호의 프로세스와 다름)은 건너뛰고 더 위로
+fn session_file_up(dir: &Path, mut pid: i64) -> Option<String> {
     while pid > 1 {
         let file = dir.join(format!("{pid}.json"));
         if file.is_file() {
-            let sid = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| v["sessionId"].as_str().map(String::from));
-            if sid.is_some() {
-                return sid;
+            let v = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+            if same_process(pid, v["procStart"].as_str()) {
+                return v["sessionId"].as_str().map(String::from);
             }
-            break; // 읽지 못하면 아래 환경 변수로
         }
         pid = parent_of(pid);
     }
-    std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| !s.is_empty())
+    None
+}
+
+/// 세션 파일의 procStart(그 claude 프로세스가 켜진 때, `ps -o lstart` 모양으로 UTC: "Tue Dec  8 01:39:30 2026")가
+/// 지금 그 번호의 프로세스와 같은가. 적혀 있지 않거나 모양을 모르거나(다른 판) ps 가 답하지 않으면 같다고 본다
+fn same_process(pid: i64, proc_start: Option<&str>) -> bool {
+    let Some(want) = proc_start.map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")) else { return true };
+    let f: Vec<&str> = want.split(' ').collect();
+    let shape = f.len() == 5
+        && f[0].len() == 3
+        && f[1].len() == 3
+        && f[2].parse::<u8>().is_ok()
+        && f[3].len() == 8
+        && f[3].bytes().filter(|b| *b == b':').count() == 2
+        && f[4].parse::<u16>().is_ok();
+    if !shape {
+        return true;
+    }
+    // UTC(지금 Claude Code 가 적는 모양)와 이 컴퓨터 시간대 둘 다 견준다
+    let seen: Vec<String> = [true, false].iter().filter_map(|utc| lstart(pid, *utc)).collect();
+    seen.is_empty() || seen.iter().any(|s| *s == want)
+}
+
+/// `ps -o lstart=` (영어 날짜, 빈칸은 하나로)
+fn lstart(pid: i64, utc: bool) -> Option<String> {
+    let mut c = Command::new("ps");
+    c.args(["-o", "lstart=", "-p", &pid.to_string()]).env("LC_ALL", "C");
+    if utc {
+        c.env("TZ", "UTC");
+    }
+    let o = c.output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    (!s.is_empty()).then_some(s)
 }
 
 fn parent_of(pid: i64) -> i64 {
@@ -709,6 +742,33 @@ mod tests {
         ob.reached();
         ob.down_since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(200));
         assert!(ob.hold("task_start", "start", start()).0.contains("켜 달라고"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_a_stale_session_file_whose_process_start_differs() {
+        let me = i64::from(std::process::id());
+        let started = super::lstart(me, true).unwrap();
+        assert!(super::same_process(me, Some(&started)));
+        // ps 처럼 날짜 앞 빈칸이 둘이어도
+        assert!(super::same_process(me, Some(&started.replacen(' ', "  ", 2))));
+        assert!(!super::same_process(me, Some("Mon Jan  1 00:00:00 2001")));
+        // 적혀 있지 않거나 모양을 모르면 그대로 믿는다
+        assert!(super::same_process(me, None));
+        assert!(super::same_process(me, Some("2001-01-01T00:00:00Z")));
+        // 세션 파일 따라 올라가기: 번호만 겹친 예전 파일은 건너뛴다
+        let dir = std::env::temp_dir().join(format!("fleet-mcp-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{me}.json"));
+        let sid = "11111111-2222-3333-4444-555555555555";
+        std::fs::write(&file, serde_json::json!({ "pid": me, "sessionId": sid, "procStart": "Mon Jan  1 00:00:00 2001" }).to_string()).unwrap();
+        assert_eq!(super::session_file_up(&dir, me), None);
+        std::fs::write(&file, serde_json::json!({ "pid": me, "sessionId": sid, "procStart": started }).to_string()).unwrap();
+        assert_eq!(super::session_file_up(&dir, me).as_deref(), Some(sid));
+        // procStart 가 없는 예전 판의 파일은 그대로
+        std::fs::write(&file, serde_json::json!({ "pid": me, "sessionId": sid }).to_string()).unwrap();
+        assert_eq!(super::session_file_up(&dir, me).as_deref(), Some(sid));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
