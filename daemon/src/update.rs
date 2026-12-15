@@ -1,6 +1,6 @@
 //! 앱 업데이트 (설정 → 업데이트).
 //!
-//! GitHub 의 최신 릴리스(`api.github.com/repos/<저장소>/releases/latest`)를 6시간마다(그리고 [다시 확인] 때) 보고,
+//! GitHub 의 최신 릴리스(`api.github.com/repos/<저장소>/releases/latest`)를 6시간마다(실패하면 5분 뒤, 그리고 [다시 확인] 때) 보고,
 //! 지금보다 새 버전이면 [업데이트] 로:
 //! 1. zip(`hudson-fleet-<버전>-mac-arm64.zip`)과 `SHA256SUMS` 를 받는다 (curl)
 //! 2. zip 의 SHA-256 이 SHA256SUMS 의 값과 같은지, 풀어 낸 앱의 서명이 온전한지(`codesign --verify --deep --strict`),
@@ -19,12 +19,14 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const REPO: &str = "hava12/hudson-fleet-app";
-/// 저절로 확인하는 간격
-const EVERY: Duration = Duration::from_secs(6 * 3600);
+/// 저절로 확인하는 간격 (초, 벽시계: 잠든 시간도 친다)
+const EVERY: u64 = 6 * 3600;
+/// 확인이 실패하면 이만큼 뒤에 다시 (초). 망이 붙기 전에 켜졌다고 6시간을 기다리지 않게
+const RETRY: u64 = 5 * 60;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -49,7 +51,10 @@ struct Release {
 }
 
 struct State {
-    checked: Option<Instant>,
+    /// 다음에 저절로 확인할 때 (unix 초, 0 이면 바로)
+    next_at: u64,
+    /// 저절로 하는 확인이 도는 중 (화면이 물을 때마다 curl 을 겹쳐 띄우지 않게)
+    checking: bool,
     /// 마지막으로 확인한 때 (unix 초)
     checked_at: Option<u64>,
     latest: Option<Release>,
@@ -193,7 +198,7 @@ impl Updater {
     pub fn new(data: &Path) -> Arc<Self> {
         let u = Arc::new(Self {
             data: data.to_path_buf(),
-            state: Arc::new(Mutex::new(State { checked: None, checked_at: None, latest: None, check_error: None, phase: "idle", error: None })),
+            state: Arc::new(Mutex::new(State { next_at: 0, checking: false, checked_at: None, latest: None, check_error: None, phase: "idle", error: None })),
             quit: Mutex::new(None),
         });
         // 지난 업데이트가 남긴 까닭 (도우미가 앱을 끄지 못했을 때 등)
@@ -207,14 +212,16 @@ impl Updater {
             }
             let _ = std::fs::remove_file(u.dir().join("state.json"));
         }
-        // 켜지고 조금 뒤, 그리고 6시간마다 저절로 확인 (시험 서버는 끄기)
+        // 켜지고 조금 뒤, 그리고 6시간마다 저절로 확인 (실패했으면 5분 뒤 다시). 1분마다 때가 됐는지 본다 (시험 서버는 끄기)
         if env("HUDSON_FLEET_UPDATE_NO_AUTO").is_none() {
             let me = u.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(20));
                 loop {
-                    let _ = me.check();
-                    std::thread::sleep(EVERY);
+                    if me.claim(now_secs()) {
+                        let _ = me.check();
+                    }
+                    std::thread::sleep(Duration::from_secs(60));
                 }
             });
         }
@@ -251,9 +258,25 @@ impl Updater {
                 version,
             })
         });
+        self.record(r, now_secs())
+    }
+
+    /// 저절로 확인할 때가 됐으면 확인하는 중으로 적고 true. 확인하는 중이거나 아직 때가 아니면 false
+    fn claim(&self, now: u64) -> bool {
         let mut s = lock(&self.state);
-        s.checked = Some(Instant::now());
-        s.checked_at = Some(now_secs());
+        if s.checking || now < s.next_at {
+            return false;
+        }
+        s.checking = true;
+        true
+    }
+
+    /// 확인 결과를 적고 다음에 저절로 확인할 때를 정한다 (된 뒤 6시간, 실패하면 5분)
+    fn record(&self, r: Result<Release, String>, now: u64) -> Result<(), String> {
+        let mut s = lock(&self.state);
+        s.checking = false;
+        s.checked_at = Some(now);
+        s.next_at = now + if r.is_ok() { EVERY } else { RETRY };
         match r {
             Ok(rel) => {
                 s.latest = Some(rel);
@@ -267,10 +290,9 @@ impl Updater {
         }
     }
 
-    /// 화면용 상태. 오래됐으면 뒤에서 다시 확인한다
+    /// 화면용 상태. 확인할 때가 됐으면 뒤에서 다시 확인한다 (이미 확인하는 중이면 겹쳐 띄우지 않음)
     pub fn view(self: &Arc<Self>) -> Value {
-        let stale = lock(&self.state).checked.is_none_or(|t| t.elapsed() > EVERY);
-        if stale && env("HUDSON_FLEET_UPDATE_NO_AUTO").is_none() {
+        if env("HUDSON_FLEET_UPDATE_NO_AUTO").is_none() && self.claim(now_secs()) {
             let me = self.clone();
             std::thread::spawn(move || {
                 let _ = me.check();
@@ -511,6 +533,35 @@ mod tests {
         }
         assert_eq!(found.as_deref(), Some(original.as_path()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 저절로 확인하는 스레드 없이 (시험이 GitHub 에 묻지 않게)
+    fn bare(data: &Path) -> Updater {
+        Updater {
+            data: data.to_path_buf(),
+            state: Arc::new(Mutex::new(State { next_at: 0, checking: false, checked_at: None, latest: None, check_error: None, phase: "idle", error: None })),
+            quit: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn retries_a_failed_check_soon_and_never_overlaps() {
+        let u = bare(Path::new("/nonexistent"));
+        let t = 1_000_000;
+        assert!(u.claim(t), "처음은 바로");
+        assert!(!u.claim(t + 1), "확인하는 중이면 겹쳐 띄우지 않음");
+        // 실패: 6시간이 아니라 5분 뒤 다시
+        assert!(u.record(Err("망 없음".into()), t + 20).is_err());
+        assert_eq!(lock(&u.state).check_error.as_deref(), Some("망 없음"));
+        assert!(!u.claim(t + 20 + 60));
+        assert!(u.claim(t + 20 + RETRY));
+        assert!(!u.claim(t + 20 + RETRY), "다시 확인하는 중");
+        // 성공: 6시간 뒤
+        let t2 = t + 20 + RETRY + 5;
+        assert!(u.record(Ok(Release { version: "9.9.9".into(), ..Default::default() }), t2).is_ok());
+        assert!(lock(&u.state).check_error.is_none());
+        assert!(!u.claim(t2 + RETRY));
+        assert!(u.claim(t2 + EVERY));
     }
 
     #[test]
