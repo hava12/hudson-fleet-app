@@ -124,6 +124,9 @@ final class Store: ObservableObject {
     private var peerOK: [String: Double] = [:]
     @Published var presets: [Preset] = []
     @Published var serverOn = false
+    /// 세션 목록을 한 번이라도 받았나 · 다른 Mac 들을 한 바퀴 다 물어봤나 (그 뒤에도 없는 세션 탭은 "끝났거나 기록이 없음")
+    @Published private(set) var sessionsLoaded = false
+    @Published private(set) var remoteChecked = false
     private var loop: Task<Void, Never>?
     /// 다른 Mac 읽기는 따로 돈다 (중계가 느려도 이 Mac 의 목록·기다리는 일이 늦어지지 않게)
     private var remoteLoop: Task<Void, Never>?
@@ -181,6 +184,7 @@ final class Store: ObservableObject {
                 if full { await self.loadPeers() }
                 await self.loadRemote(full: full)
                 if full { await self.loadRemoteProjects() }
+                if !self.remoteChecked { self.remoteChecked = true }
                 n += 1
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
             }
@@ -191,6 +195,7 @@ final class Store: ObservableObject {
         let s = Server.shared
         if let list = try? await s.get("/api/sessions", as: [Session].self) {
             if list != sessions { sessions = list }
+            if !sessionsLoaded { sessionsLoaded = true }
             serverOn = true
             missed = 0
         } else {
@@ -240,6 +245,8 @@ final class Store: ObservableObject {
 
     func session(_ sid: String) -> Session? { sessions.first { $0.sid == sid } ?? remote.values.lazy.compactMap { $0.first { $0.sid == sid } }.first }
     func peerName(_ id: String?) -> String { id.flatMap { i in peers.first { $0.id == i }?.name } ?? "다른 Mac" }
+    /// 그 Mac 에 닿나 (45초 넘게 안 닿으면 그 Mac 의 세션 목록을 뺀다)
+    func peerReachable(_ id: String) -> Bool { remote[id] != nil }
 
     func loadRemoteProjects() async {
         for p in peers where peerOK[p.id] != nil {

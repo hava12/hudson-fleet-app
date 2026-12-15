@@ -28,6 +28,8 @@ struct WTab: Identifiable, Codable, Hashable {
     var id: String
     var kind: TabKind
     var title: String
+    /// 다른 Mac 의 세션 탭이면 그 기기 id (그 Mac 이 닿지 않아 세션 목록에서 빠져도 "닿지 않아요" 로 보이게 적어 둔다)
+    var device: String? = nil
 }
 
 /// 웹 주소 → 탭 열쇠 (웹 작업대와 같은 규칙: Tasks·현황·Projects·설정은 하나, 프로젝트·실행·Job·워크플로우는 하나씩)
@@ -293,7 +295,10 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
 
     /// 탭을 연다: 이미 있으면 그 칸에서 고르고, 없으면 초점 칸의 고른 탭 바로 뒤에. split 이면 오른쪽 새 칸에
     private func put(_ t: WTab, side toSide: Bool = false) {
-        if let i = tabs.firstIndex(where: { $0.id == t.id }) { tabs[i].title = t.title } else { tabs.append(t) }
+        if let i = tabs.firstIndex(where: { $0.id == t.id }) {
+            tabs[i].title = t.title
+            if t.device != nil { tabs[i].device = t.device }
+        } else { tabs.append(t) }
         if toSide {
             split(t.id, from: group(of: t.id) ?? focused)
         } else if win(of: t.id) != nil {
@@ -388,7 +393,14 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     func openSession(_ sid: String, title: String? = nil, side: Bool = false) {
         store?.markSeen([sid])
         let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
-        put(WTab(id: "session:\(sid)", kind: .session(sid), title: name), side: side)
+        put(WTab(id: "session:\(sid)", kind: .session(sid), title: name, device: store?.session(sid)?.device), side: side)
+    }
+
+    /// 세션 탭이 어느 Mac 의 것인지 적어 둔다 (예전에 연 탭은 기기를 모른다: 목록에서 찾으면 그때)
+    func noteDevice(_ sid: String) {
+        guard let d = store?.session(sid)?.device, let i = tabs.firstIndex(where: { $0.id == "session:\(sid)" }), tabs[i].device != d else { return }
+        tabs[i].device = d
+        save()
     }
 
     /// 앱 터미널로 옮기는 중인 세션들 (그동안 탭에는 "이어 여는 중")
@@ -1480,7 +1492,7 @@ struct TabGroup: View {
                 // 앱 터미널이 아닌 세션(밖의 터미널·끝난 세션): 앱 세션과 같은 머리줄 + 같은 Ghostty 터미널에 대화와 입력 줄
                 SessionConv(tab: t, sid: sid, visible: t.id == selected, focus: t.id == selected && isFocused)
             } else {
-                Text("세션을 찾는 중…").foregroundStyle(.secondary)
+                MissingSession(tab: t)
             }
         case .web(let h0) where splitDevice(h0).1 != nil && !isTasksHash(h0):
             // 다른 Mac 의 화면 ("#…@<기기>"): 프로젝트 화면은 네이티브로, 나머지는 그 Mac 의 웹 화면을 칸 안에
@@ -1551,6 +1563,45 @@ struct TabGroup: View {
     }
 }
 
+/// 세션 목록에 없는 세션 탭: 목록을 받기 전(또는 탭을 그린 지 4초 안)이면 찾는 중. 그 뒤에도 없으면
+/// 다른 Mac 의 세션이고 그 Mac 이 닿지 않으면 그렇다고, 아니면 끝났거나 기록이 없는 세션이라고 (어느 쪽이든 탭 닫기 단추)
+struct MissingSession: View {
+    @EnvironmentObject var wb: WB
+    @EnvironmentObject var store: Store
+    let tab: WTab
+    @StateObject private var waited = MissingWait()
+
+    var body: some View {
+        let settled = waited.done && store.sessionsLoaded && store.remoteChecked
+        VStack(spacing: 10) {
+            if settled, let dev = tab.device, !store.peerReachable(dev) {
+                Text("\(store.peerName(dev)) 에 닿지 않아요").font(.system(size: 14, weight: .semibold))
+                Text("그 Mac 이 켜져 있고 연결돼 있는지 봐 주세요. 다시 닿으면 이 탭이 그대로 열려요.").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button("다시 시도") { Task { await store.loadRemote(full: true) } }
+                    Button("탭 닫기") { wb.close(tab.id) }
+                }
+            } else if settled {
+                Text("끝났거나 기록이 없는 세션이에요").font(.system(size: 14, weight: .semibold))
+                Text("터미널을 끝냈거나(exit) 대화 기록이 남지 않은 세션, 또는 오래돼 세션 목록에서 빠진 세션이에요.").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                Button("탭 닫기") { wb.close(tab.id) }
+            } else {
+                ProgressView().controlSize(.small)
+                Text("세션을 찾는 중…").foregroundStyle(.secondary)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            waited.done = true
+        }
+    }
+}
+/// 탭을 그린 뒤 잠깐 기다렸나 (막 연 세션이 목록에 늦게 올라와도 "끝난 세션" 으로 번쩍이지 않게)
+final class MissingWait: ObservableObject { @Published var done = false }
+
 struct SessionConv: View {
     @EnvironmentObject var wb: WB
     @EnvironmentObject var store: Store
@@ -1570,6 +1621,7 @@ struct SessionConv: View {
             }
         }
         .task(id: hint) { conv.hint = hint }
+        .onAppear { wb.noteDevice(sid) }
     }
 }
 
@@ -1587,6 +1639,7 @@ struct SessionTerminal: View {
                 TermBanner(link: link) { wb.reconnect(sid) }
             }
         }
+        .onAppear { wb.noteDevice(sid) }
     }
 }
 
