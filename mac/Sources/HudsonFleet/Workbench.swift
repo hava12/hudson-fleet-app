@@ -141,6 +141,13 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     @Published var showLive = true
     @Published var showProjects = true
     @Published var answering: String?
+    /// 보기 답하기가 실패한 까닭 (세션 → 서버가 준 글): 누른 카드 안에 잠깐 보인다
+    @Published var answerError: [String: String] = [:]
+    func answerFailed(_ sid: String, _ text: String?) {
+        answerError[sid] = text
+        guard let text else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in if self?.answerError[sid] == text { self?.answerError[sid] = nil } }
+    }
     // 칸 크기 (끌어서 바꾸고 기억)
     @Published var explorerWidth: CGFloat = 260
     @Published var panelHeight: CGFloat = 200
@@ -1916,25 +1923,27 @@ struct BottomPanel: View {
             } else if let m = w.menu, let opts = m.options, !opts.isEmpty {
                 FlowButtons(options: opts.map(\.label), busy: wb.answering == w.sid) { i in answer(w, m, i) }
             }
+            // 답하지 못했으면 그 까닭 (그새 질문이 바뀜 등)
+            AnswerError(text: wb.answerError[w.sid])
         })
         .help("눌러서 세션 열기")
     }
 
     /// 질문 묶음을 한 번에 답한다
     func answerAll(_ w: WaitSession, _ m: WaitMenu, _ answers: [String: String]) {
-        wb.answering = w.sid
-        Task {
-            do { _ = try await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": 0, "answers": answers], device: w.device) } catch { wb.headLink(w.sid).flash(error.localizedDescription) }
-            wb.answering = nil
-            await store.fast()
-            if w.device != nil { await store.loadRemote(full: false) }
-        }
+        send(w, ["sid": w.sid, "sig": m.sig, "pick": 0, "answers": answers])
     }
 
     func answer(_ w: WaitSession, _ m: WaitMenu, _ i: Int) {
+        send(w, ["sid": w.sid, "sig": m.sig, "pick": i + 1])
+    }
+
+    /// 답을 보낸다. 실패하면 서버가 준 까닭을 그 카드 안에 보인다
+    private func send(_ w: WaitSession, _ body: [String: Any]) {
         wb.answering = w.sid
+        wb.answerFailed(w.sid, nil)
         Task {
-            _ = try? await Server.shared.post("/api/session/answer", ["sid": w.sid, "sig": m.sig, "pick": i + 1], device: w.device)
+            do { _ = try await Server.shared.post("/api/session/answer", body, device: w.device) } catch { wb.answerFailed(w.sid, error.localizedDescription) }
             wb.answering = nil
             await store.fast()
             if w.device != nil { await store.loadRemote(full: false) }
@@ -2059,6 +2068,16 @@ struct QuestionsForm: View {
                 .controlSize(.small).keyboardShortcut(.defaultAction).disabled(busy || !ready)
                 .help(ready ? "고른 답을 한 번에 보내요" : "모든 질문에 답해 주세요")
             }
+        }
+    }
+}
+
+/// 보기 답하기가 실패한 까닭 (기다리는 일 카드·현황 카드 안에, 없으면 아무것도 없음)
+struct AnswerError: View {
+    let text: String?
+    var body: some View {
+        if let text {
+            Text(text).font(.system(size: 12)).foregroundStyle(Color(red: 0.9, green: 0.3, blue: 0.25)).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

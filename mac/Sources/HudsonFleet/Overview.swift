@@ -116,6 +116,8 @@ private let deadStatus: Set<String> = ["stopped", "completed", "done", "failed"]
     @Published var review = 0
     @Published var fail = 0
     @Published var answering: String?
+    /// 보기 답하기가 실패한 까닭 (세션 → 서버가 준 글): 그 카드 안에 잠깐 보인다
+    @Published var answerError: [String: String] = [:]
     /// 작업 번호 → 맡긴 일
     @Published var assigned: [Int: Assignment] = [:]
     @Published var usageBusy = false
@@ -162,21 +164,26 @@ private let deadStatus: Set<String> = ["stopped", "completed", "done", "failed"]
 
     /// 질문 묶음을 한 번에 답한다
     func answerAll(_ sid: String, _ m: WaitMenu, _ answers: [String: String]) {
+        send(sid, ["sid": sid, "sig": m.sig, "pick": 0, "answers": answers])
+    }
+
+    func answer(_ sid: String, _ m: WaitMenu, _ i: Int) {
+        send(sid, ["sid": sid, "sig": m.sig, "pick": i + 1])
+    }
+
+    /// 답을 보낸다. 실패하면 서버가 준 까닭(그새 질문이 바뀜 등)을 그 카드 안에 12초 보인다
+    private func send(_ sid: String, _ body: [String: Any]) {
         answering = sid
+        answerError[sid] = nil
         Task {
-            _ = try? await Server.shared.post("/api/session/answer", ["sid": sid, "sig": m.sig, "pick": 0, "answers": answers])
+            do { _ = try await Server.shared.post("/api/session/answer", body) } catch { failed(sid, error.localizedDescription) }
             answering = nil
             await refresh()
         }
     }
-
-    func answer(_ sid: String, _ m: WaitMenu, _ i: Int) {
-        answering = sid
-        Task {
-            _ = try? await Server.shared.post("/api/session/answer", ["sid": sid, "sig": m.sig, "pick": i + 1])
-            answering = nil
-            await refresh()
-        }
+    private func failed(_ sid: String, _ t: String) {
+        answerError[sid] = t
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in if self?.answerError[sid] == t { self?.answerError[sid] = nil } }
     }
 
     func tilde(_ p: String?) -> String {
@@ -413,12 +420,14 @@ struct OverviewView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if let q = menu.question, !q.isEmpty { Text(q).font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(2) }
                     QuestionsForm(questions: qs, busy: m.answering == sid) { ans in m.answerAll(sid, menu, ans) }
+                    AnswerError(text: m.answerError[sid])
                 }
                 .padding(.horizontal, 16).padding(.bottom, 14)
             } else if let menu = n.menu, let opts = menu.options, !opts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     if let q = menu.question, !q.isEmpty { Text(q).font(.system(size: 12.5)).foregroundStyle(Color.uiInk).lineLimit(4) }
                     FlowButtons(options: opts.map(\.label), busy: m.answering == sid) { i in m.answer(sid, menu, i) }
+                    AnswerError(text: m.answerError[sid])
                 }
                 .padding(.horizontal, 16).padding(.bottom, 14)
             }
