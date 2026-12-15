@@ -187,73 +187,75 @@ pub struct FileScan {
 impl FileScan {
     /// 늘어난 줄만 읽어 파일 도구(Write·Edit·MultiEdit·NotebookEdit)와 그 결과를 짝짓는다. 실패한 것은 뺀다
     fn read(&mut self, path: &Path) {
-        let Ok(mut f) = std::fs::File::open(path) else { return };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = std::fs::metadata(path) else { return };
+        let len = meta.len();
         if len < self.offset {
             *self = FileScan::default();
         }
-        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+        if len == self.offset {
             return;
         }
-        let mut buf = Vec::new();
-        let _ = f.read_to_end(&mut buf);
-        // 다 쓰인 줄까지만 (마지막 줄은 아직 쓰는 중일 수 있다)
-        let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return };
-        self.offset += end as u64 + 1;
-        for line in String::from_utf8_lossy(&buf[..end]).lines() {
-            // 시각만 빠르게 (모든 줄을 풀지 않는다)
-            if let Some(i) = line.find("\"timestamp\":\"") {
-                let t = &line[i + 13..];
-                if let Some(j) = t.find('"') {
-                    let t = t[..j].to_string();
-                    if self.first.is_none() {
-                        self.first = Some(t.clone());
-                    }
-                    self.last = Some(t);
+        // 다 쓰인 줄까지만 한 줄씩 (마지막 줄은 아직 쓰는 중일 수 있다)
+        let from = self.offset;
+        self.offset = read_lines(path, from, false, |line| {
+            self.line(line);
+            true
+        });
+    }
+
+    fn line(&mut self, line: &str) {
+        // 시각만 빠르게 (모든 줄을 풀지 않는다)
+        if let Some(i) = line.find("\"timestamp\":\"") {
+            let t = &line[i + 13..];
+            if let Some(j) = t.find('"') {
+                let t = t[..j].to_string();
+                if self.first.is_none() {
+                    self.first = Some(t.clone());
                 }
+                self.last = Some(t);
             }
-            if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-            let at = rec["timestamp"].as_str().unwrap_or("").to_string();
-            for item in rec["message"]["content"].as_array().into_iter().flatten() {
-                match item["type"].as_str() {
-                    Some("tool_use") => {
-                        let name = item["name"].as_str().unwrap_or("");
-                        if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
-                            continue;
-                        }
-                        let input = &item["input"];
-                        let Some(p) = input["file_path"].as_str().or(input["notebook_path"].as_str()).filter(|p| !p.is_empty()) else { continue };
-                        if let Some(id) = item["id"].as_str() {
-                            self.pending.insert(id.to_string(), (p.to_string(), name == "Write", at.clone()));
-                        }
+        }
+        if !line.contains("\"tool_use\"") && !line.contains("\"tool_result\"") {
+            return;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { return };
+        let at = rec["timestamp"].as_str().unwrap_or("").to_string();
+        for item in rec["message"]["content"].as_array().into_iter().flatten() {
+            match item["type"].as_str() {
+                Some("tool_use") => {
+                    let name = item["name"].as_str().unwrap_or("");
+                    if !matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+                        continue;
                     }
-                    Some("tool_result") => {
-                        let Some((p, write, at)) = item["tool_use_id"].as_str().and_then(|id| self.pending.remove(id)) else { continue };
-                        if item["is_error"] == true {
-                            continue;
-                        }
-                        let text = match &item["content"] {
-                            Value::String(s) => s.clone(),
-                            Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join(" "),
-                            _ => String::new(),
-                        };
-                        // Write 는 결과 글로 새 파일인지 덮어썼는지 안다 ("File created successfully" · "has been updated")
-                        let kind = if write && !text.contains("updated") { "new" } else { "edit" };
-                        match self.touches.iter_mut().find(|t| t.path == p) {
-                            Some(t) => {
-                                t.at = at;
-                                if t.kind != "new" {
-                                    t.kind = kind;
-                                }
+                    let input = &item["input"];
+                    let Some(p) = input["file_path"].as_str().or(input["notebook_path"].as_str()).filter(|p| !p.is_empty()) else { continue };
+                    if let Some(id) = item["id"].as_str() {
+                        self.pending.insert(id.to_string(), (p.to_string(), name == "Write", at.clone()));
+                    }
+                }
+                Some("tool_result") => {
+                    let Some((p, write, at)) = item["tool_use_id"].as_str().and_then(|id| self.pending.remove(id)) else { continue };
+                    if item["is_error"] == true {
+                        continue;
+                    }
+                    let text = match &item["content"] {
+                        Value::String(s) => s.clone(),
+                        Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join(" "),
+                        _ => String::new(),
+                    };
+                    // Write 는 결과 글로 새 파일인지 덮어썼는지 안다 ("File created successfully" · "has been updated")
+                    let kind = if write && !text.contains("updated") { "new" } else { "edit" };
+                    match self.touches.iter_mut().find(|t| t.path == p) {
+                        Some(t) => {
+                            t.at = at;
+                            if t.kind != "new" {
+                                t.kind = kind;
                             }
-                            None => self.touches.push(Touch { path: p, kind, at, src: "tool" }),
                         }
+                        None => self.touches.push(Touch { path: p, kind, at, src: "tool" }),
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
@@ -425,45 +427,13 @@ impl Live {
                 break;
             }
             let Some(sid) = p.file_stem().and_then(|s| s.to_str()).filter(|s| crate::records::valid_sid(s)).map(String::from) else { continue };
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
-            // 영문만 소문자로 (한글 등은 그대로라 바이트 자리가 같다): 맞은 자리의 줄을 원래 글에서 읽는다
-            let low = text.to_ascii_lowercase();
-            let ascii_needle = needle.is_ascii();
-            let mut hits: Vec<Value> = Vec::new();
-            let mut from = 0;
-            let mut last_line = usize::MAX;
-            while let Some(i) = if ascii_needle { low[from..].find(&needle) } else { text[from..].find(q) }.map(|i| i + from) {
-                let start = text[..i].rfind('\n').map(|x| x + 1).unwrap_or(0);
-                let end = text[i..].find('\n').map(|x| x + i).unwrap_or(text.len());
-                from = end.max(i + 1);
-                if start == last_line {
-                    continue;
-                }
-                last_line = start;
-                let Ok(v) = serde_json::from_str::<Value>(&text[start..end]) else { continue };
-                let role = match v["type"].as_str() {
-                    Some("user") => "user",
-                    Some("assistant") => "assistant",
-                    _ => continue,
-                };
-                if v["isMeta"] == true || v["isSidechain"] == true {
-                    continue;
-                }
-                let body = match &v["message"]["content"] {
-                    Value::String(s) => s.clone(),
-                    Value::Array(parts) => parts.iter().filter(|x| x["type"] == "text").filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
-                    _ => continue,
-                };
-                // 앱이 붙인 안내·명령 꼬리표(<command-name> 등)는 빼고 사람의 글만
-                if body.trim_start().starts_with('<') {
-                    continue;
-                }
-                let Some(pos) = body.to_lowercase().find(&needle) else { continue };
-                hits.push(json!({ "sid": sid, "at": v["timestamp"], "role": role, "snippet": snippet(&body, pos, needle.len()) }));
+            // 한 줄씩 읽는다 (수백 MB 기록을 통째로 올리지 않고, 그림 원본처럼 큰 글 값은 비운 채로). 시간 제한은 파일 안에서도 본다
+            let (hits, late) = search_file(&p, &sid, q, &needle, t0 + budget);
+            out.extend(hits);
+            if late {
+                complete = false;
+                break;
             }
-            // 세션마다 마지막(가장 최근) 3개
-            let n = hits.len();
-            out.extend(hits.into_iter().skip(n.saturating_sub(3)).rev());
         }
         out.truncate(limit);
         (out, complete)
@@ -530,22 +500,21 @@ impl Live {
         v
     }
 
-    /// 대화 기록 요약 (제목·내가 한 말·처음·마지막 시각). 늘어난 만큼만 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에)
+    /// 대화 기록 요약 (제목·내가 한 말·처음·마지막 시각). 늘어난 만큼만 한 줄씩 이어 읽는다 (다 쓰지 않은 마지막 줄은 다음에)
     pub fn overview_of(&self, path: &Path) -> Value {
         let mut g = self.ovs.lock().unwrap_or_else(|e| e.into_inner());
         let o = g.entry(path.to_path_buf()).or_default();
-        let Ok(mut f) = std::fs::File::open(path) else { return json!({}) };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let Ok(meta) = std::fs::metadata(path) else { return json!({}) };
+        let len = meta.len();
         if len < o.offset {
             *o = Overview::default();
         }
-        if len > o.offset && f.seek(SeekFrom::Start(o.offset)).is_ok() {
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            if let Some(end) = buf.iter().rposition(|b| *b == b'\n') {
-                o.offset += end as u64 + 1;
-                o.feed(&String::from_utf8_lossy(&buf[..end]));
-            }
+        if len > o.offset {
+            let from = o.offset;
+            o.offset = read_lines(path, from, false, |line| {
+                o.feed(line);
+                true
+            });
         }
         o.value()
     }
@@ -555,30 +524,26 @@ impl Live {
         let Some(path) = self.transcript(sid) else { return String::new() };
         let mut g = self.titles.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.entry(path.clone()).or_insert((0, String::new(), String::new()));
-        let Ok(mut f) = std::fs::File::open(&path) else { return String::new() };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < entry.0 {
+        let Ok(meta) = std::fs::metadata(&path) else { return String::new() };
+        if meta.len() < entry.0 {
             *entry = (0, String::new(), String::new());
         }
-        if f.seek(SeekFrom::Start(entry.0)).is_ok() {
-            let mut buf = Vec::new();
-            let _ = f.read_to_end(&mut buf);
-            let mut pos = 0usize;
-            while let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') {
-                let line = &buf[pos..pos + nl];
-                if line.windows(6).any(|w| w == b"Title\"") {
-                    if let Ok(rec) = serde_json::from_slice::<Value>(line) {
-                        if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
-                            entry.1 = t.to_string();
-                        }
-                        if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
-                            entry.2 = t.to_string();
-                        }
+        if meta.len() > entry.0 {
+            // 한 줄씩 (수백 MB 기록을 통째로 올리지 않는다)
+            let (from, custom, ai) = (entry.0, &mut entry.1, &mut entry.2);
+            entry.0 = read_lines(&path, from, false, |line| {
+                if line.contains("Title\"")
+                    && let Ok(rec) = serde_json::from_str::<Value>(line)
+                {
+                    if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
+                        *custom = t.to_string();
+                    }
+                    if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
+                        *ai = t.to_string();
                     }
                 }
-                pos += nl + 1;
-            }
-            entry.0 += pos as u64;
+                true
+            });
         }
         if entry.1.is_empty() { entry.2.clone() } else { entry.1.clone() }
     }
@@ -885,6 +850,194 @@ impl Live {
     }
 }
 
+/// 대화 기록 하나에서 찾기 (⌘K): 내 말과 답의 글에서, 마지막(가장 최근) 3개를 최근 것부터 → (찾은 것, 시간이 다 돼 중간에 멈췄는지).
+/// q 는 다듬은 찾는 말, needle 은 그 소문자. 영문은 대소문자 없이, 그 밖의 글은 그대로 줄에서 찾은 뒤 글 본문에서 다시 본다
+fn search_file(p: &Path, sid: &str, q: &str, needle: &str, deadline: Instant) -> (Vec<Value>, bool) {
+    let ascii_needle = needle.is_ascii();
+    let mut hits: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+    let mut n = 0usize;
+    let mut late = false;
+    read_lines(p, 0, true, |line| {
+        n += 1;
+        if n % 256 == 0 && Instant::now() > deadline {
+            late = true;
+            return false;
+        }
+        let found = if ascii_needle {
+            line.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        } else {
+            line.contains(q)
+        };
+        if !found {
+            return true;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return true };
+        let role = match v["type"].as_str() {
+            Some("user") => "user",
+            Some("assistant") => "assistant",
+            _ => return true,
+        };
+        if v["isMeta"] == true || v["isSidechain"] == true {
+            return true;
+        }
+        let body = match &v["message"]["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts.iter().filter(|x| x["type"] == "text").filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
+            _ => return true,
+        };
+        // 앱이 붙인 안내·명령 꼬리표(<command-name> 등)는 빼고 사람의 글만
+        if body.trim_start().starts_with('<') {
+            return true;
+        }
+        let Some(pos) = body.to_lowercase().find(needle) else { return true };
+        hits.push_back(json!({ "sid": sid, "at": v["timestamp"], "role": role, "snippet": snippet(&body, pos, needle.len()) }));
+        if hits.len() > 3 {
+            hits.pop_front();
+        }
+        true
+    });
+    (hits.into_iter().rev().collect(), late)
+}
+
+/// 1MB 를 넘는 줄은 그 안에서 이보다 긴 글 값(그림 원본 base64 등)을 읽으면서 "" 로 비운다 (Codex 쪽 LineFilter 와 같은 생각)
+const BIG_STRING: usize = 1 << 20;
+/// 글 값을 비우고도 이보다 긴 줄은 통째로 건너뛴다
+const BIG_LINE: usize = 16 << 20;
+
+/// 줄 하나의 큰 글 값을 비우며 모은다 (줄바꿈이 없는 조각을 차례로 받는다). 따옴표 안의 \ 이스케이프를 따라가 글의 끝을 찾는다
+#[derive(Default)]
+struct BigStrings {
+    out: Vec<u8>,
+    in_str: bool,
+    esc: bool,
+    /// 지금 글 값이 시작한 자리 (out 안)
+    start: usize,
+    /// 지금 글 값을 비우는 중
+    skip: bool,
+    /// BIG_LINE 을 넘어 이 줄은 버린다
+    over: bool,
+}
+
+impl BigStrings {
+    fn feed(&mut self, mut s: &[u8]) {
+        while !s.is_empty() && !self.over {
+            if !self.in_str {
+                let i = s.iter().position(|&b| b == b'"').unwrap_or(s.len());
+                self.out.extend_from_slice(&s[..i]);
+                if i < s.len() {
+                    self.in_str = true;
+                    self.start = self.out.len();
+                    self.out.push(b'"');
+                }
+                s = &s[(i + 1).min(s.len())..];
+            } else if self.esc {
+                self.esc = false;
+                if !self.skip {
+                    self.out.push(s[0]);
+                }
+                s = &s[1..];
+            } else {
+                let i = s.iter().position(|&b| b == b'"' || b == b'\\').unwrap_or(s.len());
+                if !self.skip {
+                    self.out.extend_from_slice(&s[..i]);
+                    if self.out.len() - self.start > BIG_STRING {
+                        self.out.truncate(self.start + 1);
+                        self.skip = true;
+                    }
+                }
+                match s.get(i) {
+                    Some(b'"') => {
+                        self.in_str = false;
+                        self.skip = false;
+                        self.out.push(b'"');
+                    }
+                    Some(_) => {
+                        self.esc = true;
+                        if !self.skip {
+                            self.out.push(b'\\');
+                        }
+                    }
+                    None => {}
+                }
+                s = &s[(i + 1).min(s.len())..];
+            }
+            if self.out.len() > BIG_LINE {
+                self.over = true;
+                self.out = Vec::new();
+            }
+        }
+    }
+}
+
+/// 대화 기록(JSONL)을 from 부터 한 줄씩 읽는다 (파일을 통째로 메모리에 올리지 않는다). 1MB 를 넘는 줄은 그 안의 1MB 넘는 글 값을 비우고,
+/// 그래도 16MB 를 넘으면 건너뛴다 (그보다 작은 줄은 그대로). f 가 false 를 돌려주면 그 줄에서 멈춘다.
+/// tail 이면 줄바꿈으로 끝나지 않은 마지막 줄도 (다 쓴 파일을 한 번 읽을 때), 아니면 다음에 (아직 쓰는 중일 수 있어 이어 읽을 때).
+/// → 읽은 줄의 끝 자리
+fn read_lines(path: &Path, from: u64, tail: bool, mut f: impl FnMut(&str) -> bool) -> u64 {
+    use std::io::BufRead;
+    let Ok(mut file) = std::fs::File::open(path) else { return from };
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return from;
+    }
+    let mut r = std::io::BufReader::with_capacity(256 << 10, file);
+    let mut pos = from;
+    // 지금 줄: 작으면 그대로(line), 1MB 를 넘으면 큰 글 값을 비우며(big)
+    let mut line: Vec<u8> = Vec::new();
+    let mut big: Option<BigStrings> = None;
+    let mut taken = 0u64;
+    let add = |line: &mut Vec<u8>, big: &mut Option<BigStrings>, s: &[u8]| match big {
+        Some(b) => b.feed(s),
+        None => {
+            line.extend_from_slice(s);
+            if line.len() > BIG_STRING {
+                let mut b = BigStrings::default();
+                b.feed(line);
+                *line = Vec::new();
+                *big = Some(b);
+            }
+        }
+    };
+    let mut emit = |line: &mut Vec<u8>, big: &mut Option<BigStrings>| -> bool {
+        let bytes: Option<&[u8]> = match big {
+            Some(b) if b.over => None,
+            Some(b) => Some(&b.out),
+            None => Some(line),
+        };
+        let go = bytes.is_none_or(|b| {
+            let b = b.strip_suffix(b"\r").unwrap_or(b);
+            f(&String::from_utf8_lossy(b))
+        });
+        line.clear();
+        *big = None;
+        go
+    };
+    loop {
+        let buf = match r.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => break,
+        };
+        let n = buf.len();
+        let mut rest = buf;
+        while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+            add(&mut line, &mut big, &rest[..i]);
+            pos += taken + i as u64 + 1;
+            taken = 0;
+            if !emit(&mut line, &mut big) {
+                return pos;
+            }
+            rest = &rest[i + 1..];
+        }
+        add(&mut line, &mut big, rest);
+        taken += rest.len() as u64;
+        r.consume(n);
+    }
+    if tail && taken > 0 {
+        pos += taken;
+        emit(&mut line, &mut big);
+    }
+    pos
+}
+
 /// 대화 기록 파일 (~/.claude/projects/*/<sid>.jsonl) 을 찾는다 (Live 없이 쓰는 곳: 실행기)
 pub fn find_transcript(sid: &str) -> Option<PathBuf> {
     if !crate::records::valid_sid(sid) {
@@ -1079,7 +1232,9 @@ fn archive(live: &Live, db: &Db, n: &Value, status: &str) {
     let sid = n["sessionId"].as_str().unwrap_or("");
     match live.transcript(sid) {
         Some(p) => {
-            let ov = overview(&p);
+            // 화면이 이어 읽던 요약이 있으면 늘어난 만큼만 읽는다 (수백 MB 기록을 닫을 때마다 다시 읽지 않게). 닫은 세션의 것은 더 들고 있지 않는다
+            let ov = live.overview_of(&p);
+            live.ovs.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
             db.close_session(n, ov["title"].as_str(), ov["first"].as_str(), ov["last"].as_str(), &reason);
         }
         None => db.close_session(n, None, None, None, &reason),
@@ -1192,24 +1347,23 @@ struct Overview {
 }
 
 impl Overview {
-    fn feed(&mut self, text: &str) {
-        for line in text.lines() {
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-            if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
-                self.custom = t.into();
+    /// 줄 하나
+    fn feed(&mut self, line: &str) {
+        let Ok(rec) = serde_json::from_str::<Value>(line) else { return };
+        if let Some(t) = rec["customTitle"].as_str().filter(|t| !t.is_empty()) {
+            self.custom = t.into();
+        }
+        if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
+            self.ai = t.into();
+        }
+        if let Some(ts) = rec.get("timestamp").filter(|t| t.is_string()) {
+            if self.first.is_null() {
+                self.first = ts.clone();
             }
-            if let Some(t) = rec["aiTitle"].as_str().filter(|t| !t.is_empty()) {
-                self.ai = t.into();
-            }
-            if let Some(ts) = rec.get("timestamp").filter(|t| t.is_string()) {
-                if self.first.is_null() {
-                    self.first = ts.clone();
-                }
-                self.last = ts.clone();
-            }
-            if let Some(p) = prompt_text(&rec) {
-                self.prompts.push(json!({ "ts": rec["timestamp"], "text": p.chars().take(300).collect::<String>() }));
-            }
+            self.last = ts.clone();
+        }
+        if let Some(p) = prompt_text(&rec) {
+            self.prompts.push(json!({ "ts": rec["timestamp"], "text": p.chars().take(300).collect::<String>() }));
         }
     }
 
@@ -1219,11 +1373,16 @@ impl Overview {
     }
 }
 
-/// 대화 기록 요약: 제목, 내가 한 말(300자씩), 처음·마지막 시각 (한 번만 읽을 때. 자주 묻는 곳은 Live::overview_of)
+/// 대화 기록 요약: 제목, 내가 한 말(300자씩), 처음·마지막 시각 (한 번만 읽을 때, 한 줄씩. 자주 묻는 곳은 Live::overview_of)
 pub fn overview(path: &Path) -> Value {
-    let Ok(text) = std::fs::read_to_string(path) else { return json!({}) };
+    if !path.is_file() {
+        return json!({});
+    }
     let mut o = Overview::default();
-    o.feed(&text);
+    read_lines(path, 0, true, |line| {
+        o.feed(line);
+        true
+    });
     o.value()
 }
 
@@ -1252,6 +1411,134 @@ mod search_tests {
         assert!(s.starts_with('…') && s.ends_with('…'), "{s}");
         assert!(s.contains("배포 순서를 정하자"), "{s}");
         assert_eq!(super::snippet("Deploy the APP now", 11, 3), "Deploy the APP now");
+    }
+
+    use super::*;
+
+    /// 시험용 대화 기록 줄
+    fn rec(v: Value) -> String {
+        format!("{v}\n")
+    }
+
+    #[test]
+    fn finds_in_a_transcript_line_by_line_skipping_huge_values() {
+        let dir = std::env::temp_dir().join(format!("fleet-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.jsonl");
+        let img = "ok".repeat(1 << 20); // 2MB 그림 원본 (찾는 말이 들어 있어도 맞지 않아야 함)
+        let mut text = String::new();
+        text += &rec(json!({ "type": "user", "timestamp": "t1", "message": { "content": "배포 순서를 정하자" } }));
+        text += &rec(json!({ "type": "user", "timestamp": "t2", "message": { "content": [{ "type": "image", "source": { "data": img } }, { "type": "text", "text": "이 화면 봐 줘" }] } }));
+        text += &rec(json!({ "type": "assistant", "timestamp": "t3", "message": { "content": [{ "type": "text", "text": "OK, 배포는 내일" }] } }));
+        text += &rec(json!({ "type": "user", "isMeta": true, "timestamp": "t4", "message": { "content": "ok 메타" } }));
+        text += &rec(json!({ "type": "user", "timestamp": "t5", "message": { "content": "<command-name>ok</command-name>" } }));
+        for i in 0..4 {
+            text += &rec(json!({ "type": "user", "timestamp": format!("u{i}"), "message": { "content": format!("Ok 다시 {i}") } }));
+        }
+        // 끝까지 쓰이지 않은 줄도 (다 쓴 파일처럼 읽는다)
+        text += r#"{"type":"assistant","timestamp":"t9","message":{"content":"마지막 ok"}}"#;
+        std::fs::write(&p, &text).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        let (hits, late) = search_file(&p, "sid", "ok", "ok", far);
+        assert!(!late);
+        let at: Vec<&str> = hits.iter().filter_map(|h| h["at"].as_str()).collect();
+        assert_eq!(at, ["t9", "u3", "u2"], "마지막 3개, 최근 것부터 (그림 원본·메타·명령 꼬리표는 빼고)");
+        let (hits, _) = search_file(&p, "sid", "배포", "배포", far);
+        let at: Vec<&str> = hits.iter().filter_map(|h| h["at"].as_str()).collect();
+        assert_eq!(at, ["t3", "t1"]);
+        assert_eq!(hits[1]["snippet"], "배포 순서를 정하자");
+        // 시간이 다 되면 파일 중간에서도 멈춘다
+        let many: String = (0..600).map(|i| rec(json!({ "type": "user", "message": { "content": format!("말 {i}") } }))).collect();
+        std::fs::write(&p, many).unwrap();
+        let (_, late) = search_file(&p, "sid", "말", "말", Instant::now());
+        assert!(late);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_lines_without_loading_the_whole_file() {
+        let dir = std::env::temp_dir().join(format!("fleet-lines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.jsonl");
+        let small = [r#"{"a":"가\"나\\","b":1}"#, r#"{"c":"crlf"}"#];
+        let big = json!({ "type": "user", "message": { "content": [{ "type": "image", "source": { "data": "Q".repeat(3 << 20) } }, { "type": "text", "text": "따옴표 \" 와 \\ 도" }] }, "timestamp": "t" }).to_string();
+        // 900KB 글 값이 20개: 비워도 16MB 를 넘는 줄은 건너뛴다
+        let huge = json!({ "parts": (0..20).map(|_| "W".repeat(900_000)).collect::<Vec<_>>() }).to_string();
+        let text = format!("{}\n{}\r\n{big}\n{huge}\n{{\"after\":true}}\n{{\"half\":", small[0], small[1]);
+        std::fs::write(&p, &text).unwrap();
+        let mut got: Vec<String> = Vec::new();
+        let end = read_lines(&p, 0, false, |l| {
+            got.push(l.to_string());
+            true
+        });
+        assert_eq!(end as usize, text.rfind('\n').unwrap() + 1, "다 쓴 줄 끝까지");
+        assert_eq!(got.len(), 4, "16MB 넘는 줄은 건너뛰고, 다 쓰지 않은 줄은 다음에");
+        assert_eq!(got[0], small[0], "작은 줄은 그대로");
+        assert_eq!(got[1], small[1], "줄 끝의 \\r 은 뺀다");
+        let v: Value = serde_json::from_str(&got[2]).unwrap();
+        assert_eq!(v["message"]["content"][0]["source"]["data"], "", "1MB 넘는 글 값은 비운다");
+        assert_eq!(v["message"]["content"][1]["text"], "따옴표 \" 와 \\ 도");
+        assert_eq!(v["timestamp"], "t");
+        assert_eq!(got[3], r#"{"after":true}"#);
+        // 이어 읽기와 다 쓴 파일로 읽기
+        let mut rest = Vec::new();
+        assert_eq!(read_lines(&p, end, false, |l| { rest.push(l.to_string()); true }), end);
+        assert!(rest.is_empty());
+        assert_eq!(read_lines(&p, end, true, |l| { rest.push(l.to_string()); true }) as usize, text.len());
+        assert_eq!(rest, [r#"{"half":"#]);
+        // 큰 글 값 비우기는 조각을 어떻게 나눠 받아도 같다 (이스케이프·따옴표가 조각 경계에 걸려도)
+        let line = big.as_bytes();
+        let whole = {
+            let mut b = BigStrings::default();
+            b.feed(line);
+            b.out
+        };
+        for size in [1usize, 3, 7777, 300_001] {
+            let mut b = BigStrings::default();
+            for c in line.chunks(size) {
+                b.feed(c);
+            }
+            assert_eq!(b.out, whole, "조각 {size}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_files_and_overview_read_big_transcripts_incrementally() {
+        let dir = std::env::temp_dir().join(format!("fleet-bigtx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sid = "abcdef01-2222-3333-4444-555555555555";
+        let p = dir.join(format!("{sid}.jsonl"));
+        let mut text = String::new();
+        text += &rec(json!({ "type": "user", "timestamp": "2026-12-01T01:00:00Z", "message": { "content": "그림 그려 줘" } }));
+        text += &rec(json!({ "type": "user", "timestamp": "2026-12-01T01:01:00Z", "message": { "content": [{ "type": "image", "source": { "data": "A".repeat(3 << 20) } }] } }));
+        text += &rec(json!({ "type": "assistant", "timestamp": "2026-12-01T01:02:00Z", "message": { "content": [{ "type": "tool_use", "id": "w1", "name": "Write", "input": { "file_path": "/x/big.txt", "content": "B".repeat(3 << 20) } }] } }));
+        text += &rec(json!({ "type": "user", "timestamp": "2026-12-01T01:03:00Z", "message": { "content": [{ "type": "tool_result", "tool_use_id": "w1", "content": "File created successfully at: /x/big.txt" }] } }));
+        text += &rec(json!({ "type": "ai-title", "aiTitle": "그림 그리기" }));
+        std::fs::write(&p, &text).unwrap();
+        let live = Live::new();
+        live.paths.lock().unwrap().insert(sid.to_string(), p.clone());
+        assert_eq!(live.title_of(sid), "그림 그리기");
+        let files = live.files_of(sid);
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].path.as_str(), files[0].kind, files[0].at.as_str()), ("/x/big.txt", "new", "2026-12-01T01:02:00Z"));
+        let o = live.overview_of(&p);
+        assert_eq!(o["prompts"].as_array().unwrap().len(), 1);
+        assert_eq!((o["first"].as_str(), o["last"].as_str()), (Some("2026-12-01T01:00:00Z"), Some("2026-12-01T01:03:00Z")));
+        assert_eq!(overview(&p), o, "한 번 읽기와 이어 읽기가 같다");
+        // 늘어난 만큼만 이어 읽는다
+        let mut more = String::new();
+        more += &rec(json!({ "type": "custom-title", "customTitle": "내 제목" }));
+        more += &rec(json!({ "type": "user", "timestamp": "2026-12-01T02:00:00Z", "message": { "content": "하나 더" } }));
+        std::fs::OpenOptions::new().append(true).open(&p).and_then(|mut f| f.write_all(more.as_bytes())).unwrap();
+        assert_eq!(live.title_of(sid), "내 제목");
+        let o = live.overview_of(&p);
+        assert_eq!((o["title"].as_str(), o["prompts"].as_array().unwrap().len(), o["last"].as_str()), (Some("내 제목"), 2, Some("2026-12-01T02:00:00Z")));
+        assert_eq!(live.window_of(sid).map(|(a, b)| b - a), Some(3600));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
