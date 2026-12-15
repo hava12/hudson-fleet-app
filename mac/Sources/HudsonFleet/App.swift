@@ -16,6 +16,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationWillTerminate(_ notification: Notification) { Server.shared.stopOwned() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Dock 아이콘을 누름: 작업대 창이 닫혀 있으면 다시 연다 (설정 창·따로 띄운 탭 창만 남아 있어도)
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard let wb = WB.current, !wb.mainOpen else { return true }
+        wb.showMain()
+        return false
+    }
 }
 
 @main
@@ -25,7 +31,8 @@ struct HudsonFleetApp: App {
     @StateObject private var wb = WB()
 
     var body: some Scene {
-        WindowGroup("hudson-fleet") {
+        // 작업대 창은 하나뿐 (닫았다가 메뉴·Dock 으로 다시 열면 같은 창이 다시 뜬다)
+        Window("hudson-fleet", id: "main") {
             Root()
                 .environmentObject(store)
                 .environmentObject(wb)
@@ -36,9 +43,14 @@ struct HudsonFleetApp: App {
         .commands {
             // 설정은 따로 뜨는 창 (⌘,)
             CommandGroup(replacing: .appSettings) { SettingsMenuButton() }
+            // 작업대 창이 닫혀 있거나 뒤에 있어도: 작업대 창을 앞으로 꺼낸 뒤
             CommandGroup(replacing: .newItem) {
-                Button("새 세션…") { wb.newSession = true }.keyboardShortcut("n")
-                Button("명령 팔레트…") { wb.palette.toggle() }.keyboardShortcut("p", modifiers: [.command, .shift])
+                BenchMenuButton(wb: wb, title: "새 세션…", key: "n") { wb.newSession = true }
+                BenchMenuButton(wb: wb, title: "명령 팔레트…", key: "p", mods: [.command, .shift]) { wb.palette.toggle() }
+            }
+            CommandGroup(before: .windowList) {
+                BenchMenuButton(wb: wb, title: "작업대 창 열기", key: "0", mods: [.command, .option]) {}
+                Divider()
             }
             // 작업대에 하는 일은 작업대 창(또는 따로 띄운 탭 창)이 앞일 때만 (설정 창에서 누르면 뒤의 작업대가 바뀌지 않게)
             CommandGroup(after: .sidebar) {
@@ -113,6 +125,8 @@ struct Root: View {
         .background(WindowReader { [weak wb] w in wb?.mainWindow = w })
         .onAppear {
             wb.store = store
+            WB.current = wb
+            wb.openMainWindow = { [openWindow] in openWindow(id: "main") }
             // 설정은 따로 뜨는 창: 탭으로 열던 #settings 도 창으로 (예전에 열어 둔 설정 탭은 닫는다)
             wb.openSettings = { [openWindow] pane in
                 if let p = pane { SetNav.shared.pane = p }
@@ -122,8 +136,11 @@ struct Root: View {
             wb.openTabWindow = { [openWindow] id in openWindow(id: "tabwin", value: id) }
             store.visibleSessions = { [weak wb] in wb?.visibleSessionIds ?? [] }
             // 알림을 누르면 그 화면으로 (세션 알림은 그 세션 탭)
-            Notifier.shared.open = { [weak wb] t in wb?.open(t) }
+            Notifier.shared.open = { [weak wb] t in wb?.showMain(); wb?.open(t) }
             wb.applyTheme()
+            // 작업대 창을 닫았다가 다시 열어도 한 번만 (단축키 가로채기가 겹치면 ⌘W 한 번에 탭이 둘 닫힌다)
+            guard !wb.started else { return }
+            wb.started = true
             installKeys(wb)
             store.connect()
             testHooks()
@@ -297,6 +314,23 @@ struct Root: View {
                 NSApp.terminate(nil)
             }
         }
+    }
+}
+
+/// 메뉴 단추: 작업대 창을 앞으로 꺼내고(닫혀 있으면 다시 열고) 할 일을 한다 (설정 창이 앞이어도)
+struct BenchMenuButton: View {
+    @Environment(\.openWindow) private var openWindow
+    let wb: WB
+    let title: String
+    let key: KeyEquivalent
+    var mods: EventModifiers = .command
+    let run: () -> Void
+    var body: some View {
+        Button(title) {
+            wb.showMain { openWindow(id: "main") }
+            run()
+        }
+        .keyboardShortcut(key, modifiers: mods)
     }
 }
 

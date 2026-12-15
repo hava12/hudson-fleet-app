@@ -98,6 +98,20 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     var winNumbers: [String: Int] = [:]
     /// 작업대 창 (Root 가 알려 준다)
     weak var mainWindow: NSWindow?
+    /// 닫힌 작업대 창을 다시 여는 길 (창마다 채운다: SwiftUI 의 openWindow)
+    var openMainWindow: (() -> Void)?
+    /// Dock 아이콘 누름(AppDelegate)이 찾는 작업대
+    static weak var current: WB?
+    /// 켤 때 한 번 하는 일(단축키·서버 잇기)을 했나 (작업대 창을 다시 열면 Root 가 다시 뜬다)
+    var started = false
+    /// 작업대 창이 열려 있나 (내려 둔 것도)
+    var mainOpen: Bool { mainWindow.map { $0.isVisible || $0.isMiniaturized } ?? false }
+    /// 작업대 창을 앞으로. 닫혀 있으면 다시 연다 (설정 창이나 따로 띄운 탭 창만 남았을 때)
+    func showMain(open: (() -> Void)? = nil) {
+        guard let w = mainWindow, mainOpen else { (open ?? openMainWindow)?(); return }
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+    }
     /// 작업대 단축키(탭 닫기·n번째 탭·탐색…)를 받을 창인가: 작업대 창이나 따로 띄운 탭 창.
     /// 설정 창 같은 다른 창이 앞이면 키를 그 창과 메뉴에 넘긴다 (뒤의 작업대 탭이 닫히지 않게)
     func ownsKeys(_ w: NSWindow?) -> Bool {

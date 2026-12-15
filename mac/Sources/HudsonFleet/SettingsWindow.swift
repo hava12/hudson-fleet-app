@@ -86,6 +86,7 @@ struct SettingsWindow: View {
     @EnvironmentObject var wb: WB
     @ObservedObject var nav = SetNav.shared
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.openWindow) private var openWindow
     @FocusState private var searchFocus: Bool
 
     var body: some View {
@@ -106,6 +107,8 @@ struct SettingsWindow: View {
         .frame(minWidth: 820, minHeight: 540)
         .background(Color.uiGround)
         .onAppear {
+            // 작업대 창이 닫혀 있으면 여기서 다시 연다 ("다른 컴퓨터 설정 열기" 등)
+            wb.openMainWindow = { [openWindow] in openWindow(id: "main") }
             // 시험(HF_PREFS) 때는 사람이 쓰는 앱 뒤로
             if ProcessInfo.processInfo.environment["HF_PREFS"] != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.windows.first { $0.title == "설정" }?.orderBack(nil) }

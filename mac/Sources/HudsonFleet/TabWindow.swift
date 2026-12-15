@@ -8,6 +8,7 @@ struct TabWindowView: View {
     @EnvironmentObject var wb: WB
     let winId: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let alive = wb.windows.contains { $0.id == winId }
@@ -19,7 +20,11 @@ struct TabWindowView: View {
         .background(WindowReader { w in wb.attachWindow(winId, w) })
         // 탭이 다 빠지면(작업대로 끌어 갔거나 닫음) 창도 닫는다. 앱을 다시 켜 macOS 가 창을 되살려도 탭이 없으면 바로 닫는다
         .onChange(of: wb.windows.map(\.id)) { _, ids in if !ids.contains(winId) { dismiss() } }
-        .onAppear { if !alive { dismiss() } }
+        .onAppear {
+            if !alive { dismiss() }
+            // 작업대 창을 닫고 이 창만 남아도 메뉴·Dock 으로 작업대를 다시 열게
+            wb.openMainWindow = { [openWindow] in openWindow(id: "main") }
+        }
         .onDisappear { wb.dock(winId) }
     }
 }
