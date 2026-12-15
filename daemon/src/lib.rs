@@ -4821,6 +4821,10 @@ fn import_outbox(st: &AppState) {
                     None => continue, // 임시 번호의 작업을 못 넣었으면 그 뒤 고치기도 건너뛴다
                 }
             }
+            // 붙는 프로젝트도 임시 번호(꺼진 동안 project_save 로 만든 것)면 진짜 번호로. 그 프로젝트를 못 넣었으면 프로젝트 없이 넣는다
+            if let Some(p) = payload["project"].as_i64().filter(|p| *p < 0) {
+                payload["project"] = map.get(&p).map_or(Value::Null, |real| json!(real));
+            }
             match st.db.agent_task(&payload) {
                 Ok(r) => {
                     done += 1;

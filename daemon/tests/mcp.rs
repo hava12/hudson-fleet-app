@@ -184,16 +184,18 @@ fn holds_records_while_the_app_is_off_and_sends_them_later() {
     let mut mcp = Mcp::start(port, &dir);
 
     // 처음 한 번만 "앱을 켜 달라고 알려 달라"
-    let (t, e) = mcp.tool("task_start", json!({ "text": "꺼진 동안 시작한 일", "tag": "테스트" }));
+    let (t, e) = mcp.tool("project_save", json!({ "name": "꺼진 동안 만든 프로젝트", "done_when": "끝" }));
     assert!(!e && t.starts_with("{\"id\": -1}") && t.contains("앱을 켜 달라고"), "{t}");
-    let (t, e) = mcp.tool("task_update", json!({ "id": -1, "status": "done", "note": "꺼진 동안 끝냄" }));
+    let (t, e) = mcp.tool("task_start", json!({ "text": "꺼진 동안 시작한 일", "tag": "테스트", "project": -1 }));
+    assert!(!e && t.starts_with("{\"id\": -2}") && !t.contains("켜 달라고"), "{t}");
+    let (t, e) = mcp.tool("task_update", json!({ "id": -2, "status": "done", "note": "꺼진 동안 끝냄" }));
     assert!(!e && t.contains("들고 있다가") && !t.contains("켜 달라고"), "{t}");
     let (t, e) = mcp.tool("task_list", json!({}));
     assert!(e && t.contains("읽지 못했어요") && !t.contains("켜 달라고"), "{t}");
     let outbox = dir.join("outbox").join(format!("mcp-{}.jsonl", mcp.child.id()));
-    assert_eq!(std::fs::read_to_string(&outbox).unwrap().lines().count(), 2, "끝나도 앱이 넣게 파일에도");
+    assert_eq!(std::fs::read_to_string(&outbox).unwrap().lines().count(), 3, "끝나도 앱이 넣게 파일에도");
 
-    // 앱을 켜면 다음 부르기 때 들고 있던 것을 먼저 보낸다 (임시 번호 -1 은 진짜 번호로)
+    // 앱을 켜면 다음 부르기 때 들고 있던 것을 먼저 보낸다 (임시 번호 -1·-2 는 진짜 번호로, 작업이 붙은 프로젝트도)
     let _server = serve(port, &dir);
     let (t, e) = mcp.tool("task_list", json!({}));
     assert!(!e, "{t}");
@@ -202,9 +204,10 @@ fn holds_records_while_the_app_is_off_and_sends_them_later() {
     assert_eq!(tasks[0]["text"], "꺼진 동안 시작한 일");
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[0]["note"], "꺼진 동안 끝냄");
+    assert_eq!(tasks[0]["project"], 1);
     assert!(!outbox.exists(), "다 보냈으면 보낼 함을 지운다");
     // 그 뒤로 임시 번호로 고쳐도 진짜 작업이 고쳐진다
-    let (t, e) = mcp.tool("task_update", json!({ "id": -1, "status": "todo" }));
+    let (t, e) = mcp.tool("task_update", json!({ "id": -2, "status": "todo" }));
     assert!(!e, "{t}");
     drop(mcp);
     let _ = std::fs::remove_dir_all(&dir);
@@ -215,9 +218,11 @@ fn the_app_imports_what_an_ended_session_left_behind() {
     let dir = fresh_dir("import");
     // 이미 끝난 MCP(없는 pid)가 남긴 보낼 함
     std::fs::create_dir_all(dir.join("outbox")).unwrap();
+    // 꺼진 동안 만든 프로젝트(임시 -1)에 붙인 작업(임시 -2)도 진짜 번호로 넣는다
     let lines = [
-        json!({ "payload": { "op": "start", "sid": SID, "text": "끝난 세션이 남긴 일", "tag": "테스트" }, "temp": -1 }),
-        json!({ "payload": { "op": "update", "sid": SID, "id": -1, "status": "done", "note": "남긴 채 끝남" }, "temp": null }),
+        json!({ "payload": { "op": "project_save", "sid": SID, "id": null, "name": "꺼진 동안 만든 프로젝트", "done_when": "끝" }, "temp": -1 }),
+        json!({ "payload": { "op": "start", "sid": SID, "text": "끝난 세션이 남긴 일", "tag": "테스트", "project": -1 }, "temp": -2 }),
+        json!({ "payload": { "op": "update", "sid": SID, "id": -2, "status": "done", "note": "남긴 채 끝남", "project": -1 }, "temp": null }),
     ];
     std::fs::write(dir.join("outbox/mcp-999999.jsonl"), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
     let port = free_port();
@@ -235,6 +240,7 @@ fn the_app_imports_what_an_ended_session_left_behind() {
     }
     assert_eq!(found[0]["text"], "끝난 세션이 남긴 일");
     assert_eq!(found[0]["status"], "done");
+    assert_eq!(found[0]["project"], 1, "임시 프로젝트 번호가 진짜 번호로");
     assert!(!dir.join("outbox/mcp-999999.jsonl").exists());
     // 비밀 값 없이 부르면 거절
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

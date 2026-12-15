@@ -4,7 +4,8 @@
 //!   다만 도구 이름은 플러그인 없이 MCP 서버 `hudson-fleet` 으로 등록하므로 `mcp__hudson-fleet__*` 다 ([MCP 연결], mcp_link.rs).
 //! - 작업 기록은 DB 를 직접 열지 않고 앱 서버(/api/agent-task)로 보낸다. 앱 비밀 값(기록 폴더의 secret)을 X-HF-Key 머리글로 붙인다.
 //!   앱이 꺼져 있으면 그 세션에서 처음 한 번 "앱을 켜 달라고 알려 달라" 고 돌려주고, 쓰는 기록은 들고 있다가(기록 폴더 outbox/mcp-<pid>.jsonl)
-//!   앱이 켜지면 차례로 보낸다. task_start 는 임시 번호(음수)를 주고, 보낼 때 진짜 번호로 바꿔 둔다. 이 MCP 가 먼저 끝나면 앱이 켜질 때 넣는다.
+//!   앱이 켜지면 차례로 보낸다. task_start·project_save·resource_save 는 임시 번호(음수)를 주고, 보낼 때 그 번호를 쓰는 칸(id·project)을
+//!   진짜 번호로 바꿔 둔다. 이 MCP 가 먼저 끝나면 앱이 켜질 때 넣는다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
 //! - 앱이 띄운 Codex·Antigravity 도 이 도구를 다 쓴다 (작업 기록·프로젝트·도우미). 세션 id 는 앱이 붙인 앱 터미널 세션 번호(HUDSON_FLEET_MCP_SID):
@@ -180,24 +181,25 @@ impl Outbox {
         }
     }
 
-    /// 임시 번호를 진짜 번호로 (이미 보냈으면)
-    fn real(&self, payload: &mut Value) {
-        if let Some(real) = payload["id"].as_i64().filter(|i| *i < 0).and_then(|t| self.map.get(&t)) {
-            payload["id"] = json!(real);
-        }
-    }
-
     /// 들고 있던 것을 차례로 보낸다. 다 보냈으면 true, 앱이 아직 꺼져 있으면 false
     fn flush(&mut self, port: u16) -> bool {
         while let Some(item) = self.items.first().cloned() {
             let mut payload = item["payload"].clone();
-            self.real(&mut payload);
+            remap(&self.map, &mut payload);
+            // 임시 번호의 프로젝트를 넣지 못했으면(앱이 거절) 작업은 프로젝트 없이라도 넣는다
+            if payload["project"].as_i64().is_some_and(|p| p < 0) {
+                payload["project"] = Value::Null;
+            }
             match app_try(port, "POST", "/api/agent-task", Some(&payload), 30) {
                 Ok(r) => {
                     if let (Some(t), Some(id)) = (item["temp"].as_i64(), r["id"].as_i64()) {
                         self.map.insert(t, id);
                     }
                     self.items.remove(0);
+                    // 남은 것의 임시 번호도 바로 바꿔 둔다: 보내다 앱이 다시 꺼진 채 이 MCP 가 먼저 끝나면 앱이 파일에서 넣는데, 앱은 이 번호를 모른다
+                    for it in &mut self.items {
+                        remap(&self.map, &mut it["payload"]);
+                    }
                 }
                 Err(Fail::Down) => {
                     self.save();
@@ -242,6 +244,16 @@ impl Outbox {
     }
 }
 
+/// 임시 번호(음수)를 앱이 준 진짜 번호로 (이미 보낸 것만): 작업·프로젝트 번호(id)와,
+/// task_start·task_update·resource_save 가 붙는 프로젝트(project: 앱이 꺼진 동안 project_save 로 만든 것)
+fn remap(map: &HashMap<i64, i64>, payload: &mut Value) {
+    for k in ["id", "project"] {
+        if let Some(real) = payload[k].as_i64().filter(|i| *i < 0).and_then(|t| map.get(&t)) {
+            payload[k] = json!(real);
+        }
+    }
+}
+
 /// 도구 하나를 부른다: (돌려줄 글, 오류인지)
 fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
     let name = p.get("name").and_then(Value::as_str).unwrap_or("");
@@ -271,7 +283,7 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
     }
     // 들고 있던 것이 있으면 먼저 보낸다 (차례를 지키려고, 다 못 보냈으면 이것도 들고 있는다)
     let sent_all = outbox.items.is_empty() || outbox.flush(port);
-    outbox.real(&mut payload);
+    remap(&outbox.map, &mut payload);
     let answer = if sent_all { app_try(port, "POST", "/api/agent-task", Some(&payload), 30) } else { Err(Fail::Down) };
     match answer {
         Err(Fail::Down) => outbox.hold(name, op, payload),
@@ -569,6 +581,50 @@ mod tests {
         body.extend_from_slice(&word[4..]);
         body.extend_from_slice(b"\r\n0\r\n\r\n");
         assert_eq!(String::from_utf8(super::dechunk(&body)).unwrap(), "그림");
+    }
+
+    /// 한 번만 답하는 가짜 앱: 요청을 받으면 먼저 귀를 닫고(다음 연결은 꺼진 앱처럼 거절) 답한다
+    fn answer_once(body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            drop(l);
+            let mut buf = [0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        port
+    }
+
+    #[test]
+    fn rewrites_held_temp_numbers_as_soon_as_the_app_gives_real_ones() {
+        let dir = std::env::temp_dir().join(format!("fleet-mcp-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 시험 기록 폴더 (앱 비밀 값을 여기서 찾는다)
+        let _ = super::DATA.set(dir.clone());
+        let mut ob = super::Outbox::new(&dir);
+        let sid = "11111111-2222-3333-4444-555555555555";
+        // 꺼진 동안: 프로젝트를 만들고(-1), 거기에 작업을 시작하고(-2), 그 작업을 끝냄
+        ob.hold("project_save", "project_save", serde_json::json!({ "op": "project_save", "sid": sid, "id": null, "name": "새 프로젝트", "done_when": "x" }));
+        ob.hold("task_start", "start", serde_json::json!({ "op": "start", "sid": sid, "text": "일", "tag": "개발", "project": -1 }));
+        ob.hold("task_update", "update", serde_json::json!({ "op": "update", "sid": sid, "id": -2, "status": "done", "project": -1 }));
+        // 앱이 프로젝트 하나만 받고(7번) 다시 꺼진다
+        let port = answer_once(r#"{"id": 7}"#);
+        assert!(!ob.flush(port));
+        assert_eq!(ob.items.len(), 2);
+        // 남은 것은 파일에도 진짜 프로젝트 번호로 (이 MCP 가 먼저 끝나 앱이 파일에서 넣어도 맞게)
+        let saved: Vec<serde_json::Value> =
+            std::fs::read_to_string(&ob.file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(saved[0]["payload"]["project"], 7);
+        assert_eq!(saved[1]["payload"]["project"], 7);
+        assert_eq!(saved[1]["payload"]["id"], -2, "작업은 아직 못 넣었으니 임시 번호 그대로");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
