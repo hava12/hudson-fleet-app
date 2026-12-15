@@ -480,10 +480,10 @@ impl Server {
         // 5초마다 세션 확인: 알림, 상태 기록, 끝난 세션 닫기, /clear·/resume 이어짐
         let watch_state = state.clone();
         // 지난번 앱 터미널에서 돌던 세션을 같은 세션으로 다시 연다 (설치·재시작 뒤에도 이어지게)
-        {
+        let restored = {
             let st = watch_state.clone();
-            tokio::task::spawn_blocking(move || restore_terms(&st));
-        }
+            tokio::task::spawn_blocking(move || restore_terms(&st))
+        };
         tokio::spawn(async move {
             loop {
                 let st = watch_state.clone();
@@ -501,6 +501,9 @@ impl Server {
         // 정식 통로 도우미만 있으면 그 통로가 끝남·허락을 알릴 때 바로(그 밖에는 5초마다 한 번 살핌), 새 부탁이 오면 바로
         let help_state = state.clone();
         tokio::spawn(async move {
+            // 터미널 지기에 다시 붙기·다시 열기(restore_terms)를 마친 뒤에 시작한다 (길어야 60초). 아직 다시 붙지 않은 도우미 터미널을
+            // 꺼진 것으로 보면 보낸 부탁을 "도우미 세션이 끝났어요" 로 끝내거나, 도우미를 하나 더 띄우거나, [터미널로 열기] 를 풀어 버린다
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), restored).await;
             loop {
                 let st = help_state.clone();
                 let wake = st.helper_wake.clone();
