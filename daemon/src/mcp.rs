@@ -3,8 +3,8 @@
 //! - 도구 이름·설명·규칙 문구는 기존 hudson-fleet(0.5.73)에서 뽑은 `mcp_tools.json` 을 바탕으로, 남은 일 형식(brief, 규칙 11)을 더했다.
 //!   다만 도구 이름은 플러그인 없이 MCP 서버 `hudson-fleet` 으로 등록하므로 `mcp__hudson-fleet__*` 다 ([MCP 연결], mcp_link.rs).
 //! - 작업 기록은 DB 를 직접 열지 않고 앱 서버(/api/agent-task)로 보낸다. 앱 비밀 값(기록 폴더의 secret)을 X-HF-Key 머리글로 붙인다.
-//!   앱이 꺼져 있으면 그 세션에서 처음 한 번 "앱을 켜 달라고 알려 달라" 고 돌려주고, 쓰는 기록은 들고 있다가(기록 폴더 outbox/mcp-<pid>.jsonl)
-//!   앱이 켜지면 차례로 보낸다. task_start·project_save·resource_save 는 임시 번호(음수)를 주고, 보낼 때 그 번호를 쓰는 칸(id·project)을
+//!   앱에 닿지 않으면 다시 켜지는 중(업데이트 등)일 수 있어 20초까지 다시 해 본다. 그래도 안 되면 쓰는 기록은 들고 있다가(기록 폴더 outbox/mcp-<pid>.jsonl)
+//!   3초마다 다시 보내 본다 (다음 도구 부르기를 기다리지 않는다). 2분 넘게 닿지 않을 때만 한 번 "앱을 켜 달라고 알려 달라" 고 돌려준다. task_start·project_save·resource_save 는 임시 번호(음수)를 주고, 보낼 때 그 번호를 쓰는 칸(id·project)을
 //!   진짜 번호로 바꿔 둔다. 이 MCP 가 먼저 끝나면 앱이 켜질 때 넣는다.
 //! - 세션 id 는 부를 때마다 찾는다 (/clear 로 바뀔 수 있음): 부모 프로세스를 따라 올라가며 ~/.claude/sessions/<pid>.json,
 //!   없으면 CLAUDE_CODE_SESSION_ID (claude --teleport 로 옮겨 온 세션은 파일이 없다).
@@ -75,7 +75,20 @@ pub fn run(cfg: &Config) -> ExitCode {
     }
     let (instructions, tools) = with_helpers_note(instructions, tools, note.as_deref());
     let _ = DATA.set(cfg.data_dir.clone());
-    let mut outbox = Outbox::new(&cfg.data_dir);
+    let outbox = std::sync::Arc::new(std::sync::Mutex::new(Outbox::new(&cfg.data_dir)));
+    // 들고 있는 기록은 3초마다 다시 보내 본다 (세션이 쉬는 동안에도 앱이 켜지면 바로 대시보드에 보이게)
+    {
+        let (outbox, port) = (outbox.clone(), cfg.port);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(FLUSH_EVERY);
+                let mut ob = outbox.lock().unwrap_or_else(|e| e.into_inner());
+                if !ob.items.is_empty() && ob.flush(port) {
+                    ob.reached();
+                }
+            }
+        });
+    }
     let stdin = std::io::stdin();
     // 답은 여러 스레드가 쓴다 (도우미를 기다리는 동안에도 다른 도구 부르기가 막히지 않게)
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
@@ -122,7 +135,7 @@ pub fn run(cfg: &Config) -> ExitCode {
             })),
             "tools/list" => ok(&id, json!({ "tools": tools })),
             "tools/call" => {
-                let (text, is_error) = call(&mut outbox, cfg.port, &params);
+                let (text, is_error) = call(&outbox, cfg.port, &params);
                 ok(&id, json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
             }
             "ping" => ok(&id, json!({})),
@@ -149,7 +162,19 @@ fn helper_entry(port: u16, p: &Value) -> (String, bool) {
     helper_call(port, &sid, name, &args)
 }
 
-/// 앱이 꺼져 있을 때 들고 있는 작업 기록 (이 MCP 가 끝날 때까지 메모리에, 끝나도 앱이 넣게 파일에도)
+/// 앱에 닿지 않을 때 이만큼(초) 다시 해 본 뒤에 들고 있는다 (앱이 업데이트로 잠깐 다시 켜지는 동안). 시험에서는 HUDSON_FLEET_MCP_RETRY_SECS
+const RETRY_SECS: u64 = 20;
+/// 들고 있는 기록을 다시 보내 보는 간격
+const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// 이만큼 넘게 앱에 닿지 않으면 그때 한 번 사용자에게 앱을 켜 달라고 알리게 한다
+const ASK_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn retry_window() -> std::time::Duration {
+    let secs = std::env::var("HUDSON_FLEET_MCP_RETRY_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(RETRY_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// 앱에 닿지 않을 때 들고 있는 작업 기록 (이 MCP 가 끝날 때까지 메모리에, 끝나도 앱이 넣게 파일에도)
 struct Outbox {
     file: PathBuf,
     /// 보낼 것들, 차례대로: {payload, temp}
@@ -157,13 +182,37 @@ struct Outbox {
     /// 임시 번호(음수) → 앱이 준 진짜 번호
     map: HashMap<i64, i64>,
     next: i64,
-    /// 이 세션에서 "앱을 켜 달라고 알려 달라" 를 이미 돌려줬나 (한 번만)
+    /// 다시 해 봐도 앱에 닿지 않기 시작한 때 (닿으면 None). 이때는 다시 해 보지 않고 바로 들고 있는다
+    down_since: Option<std::time::Instant>,
+    /// 이번에 닿지 않는 동안 "앱을 켜 달라고 알려 달라" 를 이미 돌려줬나 (한 번만)
     told: bool,
 }
 
 impl Outbox {
     fn new(data: &Path) -> Self {
-        Self { file: data.join("outbox").join(format!("mcp-{}.jsonl", std::process::id())), items: Vec::new(), map: HashMap::new(), next: -1, told: false }
+        Self {
+            file: data.join("outbox").join(format!("mcp-{}.jsonl", std::process::id())),
+            items: Vec::new(),
+            map: HashMap::new(),
+            next: -1,
+            down_since: None,
+            told: false,
+        }
+    }
+
+    /// 앱이 답했다 (다음에 닿지 않으면 다시 해 보고, 오래가면 다시 알린다)
+    fn reached(&mut self) {
+        self.down_since = None;
+        self.told = false;
+    }
+
+    /// 들고 있던 것을 먼저 보내고(차례를 지키려고) 이것을 보낸다. 들고 있던 것을 다 못 보냈으면 이것도 못 보낸 것으로
+    fn send(&mut self, port: u16, payload: &mut Value) -> Result<Value, Fail> {
+        if !self.items.is_empty() && !self.flush(port) {
+            return Err(Fail::Down);
+        }
+        remap(&self.map, payload);
+        app_try(port, "POST", "/api/agent-task", Some(payload), 30)
     }
 
     fn save(&self) {
@@ -216,17 +265,19 @@ impl Outbox {
         true
     }
 
-    /// 앱이 꺼져 있을 때: 쓰는 기록은 들고 있고, 읽는 것은 못 한다고 돌려준다. 처음 한 번은 앱을 켜 달라고 사용자에게 알리게 한다
+    /// 앱에 닿지 않을 때: 쓰는 기록은 들고 있고(저절로 보낸다), 읽는 것은 못 한다고 돌려준다.
+    /// 잠깐(업데이트로 다시 켜지는 동안 등)이면 들고 있다고만 하고, ASK_AFTER 넘게 닿지 않으면 그때 한 번 앱을 켜 달라고 사용자에게 알리게 한다
     fn hold(&mut self, name: &str, op: &str, payload: Value) -> (String, bool) {
-        let ask = if self.told {
-            ""
+        let long = self.down_since.is_some_and(|t| t.elapsed() >= ASK_AFTER);
+        let ask = if long && !self.told {
+            self.told = true;
+            "\n\nhudson-fleet 앱이 2분 넘게 꺼져 있어요. 사용자에게 hudson-fleet 앱을 켜 달라고 한 번만 알려 주세요 (작업 기록은 들고 있다가 앱이 켜지면 저절로 넣어요)."
         } else {
-            "\n\nhudson-fleet 앱이 꺼져 있어요. 사용자에게 hudson-fleet 앱을 켜 달라고 한 번만 알려 주세요 (작업 기록은 들고 있다가 앱이 켜지면 넣어요)."
+            ""
         };
-        self.told = true;
         let writes = matches!(op, "start" | "update" | "project_archive" | "project_folder" | "project_save" | "resource_save");
         if !writes {
-            return (format!("hudson-fleet 앱이 꺼져 있어 {name} 을(를) 읽지 못했어요.{ask}"), true);
+            return (format!("hudson-fleet 앱에 잠시 닿지 않아 {name} 을(를) 읽지 못했어요. 조금 뒤 다시 불러 보세요.{ask}"), true);
         }
         let temp = (op == "start" || op == "resource_save" || (op == "project_save" && payload["id"].is_null())).then(|| {
             let t = self.next;
@@ -235,10 +286,11 @@ impl Outbox {
         });
         self.items.push(json!({ "payload": payload, "temp": temp }));
         self.save();
+        const LATER: &str = "앱이 다시 켜지면 저절로 넣으니 그대로 이어서 일하면 돼요.";
         let text = match temp {
-            Some(t) if op == "start" => format!("{{\"id\": {t}}}\n\n앱이 꺼져 있어 임시 번호 {t} 로 받아 두었어요. 이 번호로 task_update 하면 앱이 켜질 때 함께 넣어요."),
-            Some(t) => format!("{{\"id\": {t}}}\n\n앱이 꺼져 있어 들고 있다가 앱이 켜지면 넣어요."),
-            None => "앱이 꺼져 있어 들고 있다가 앱이 켜지면 넣어요.".to_string(),
+            Some(t) if op == "start" => format!("{{\"id\": {t}}}\n\n앱에 잠시 닿지 않아 임시 번호 {t} 로 받아 두었어요. 이 번호로 task_update 하면 돼요. {LATER}"),
+            Some(t) => format!("{{\"id\": {t}}}\n\n앱에 잠시 닿지 않아 기록을 들고 있어요. {LATER}"),
+            None => format!("앱에 잠시 닿지 않아 기록을 들고 있어요. {LATER}"),
         };
         (format!("{text}{ask}"), false)
     }
@@ -255,7 +307,7 @@ fn remap(map: &HashMap<i64, i64>, payload: &mut Value) {
 }
 
 /// 도구 하나를 부른다: (돌려줄 글, 오류인지)
-fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
+fn call(outbox: &std::sync::Mutex<Outbox>, port: u16, p: &Value) -> (String, bool) {
     let name = p.get("name").and_then(Value::as_str).unwrap_or("");
     if name.starts_with("helper_") {
         return helper_entry(port, p);
@@ -281,10 +333,21 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
     for k in keys {
         payload[*k] = args.get(*k).cloned().unwrap_or(Value::Null);
     }
-    // 들고 있던 것이 있으면 먼저 보낸다 (차례를 지키려고, 다 못 보냈으면 이것도 들고 있는다)
-    let sent_all = outbox.items.is_empty() || outbox.flush(port);
-    remap(&outbox.map, &mut payload);
-    let answer = if sent_all { app_try(port, "POST", "/api/agent-task", Some(&payload), 30) } else { Err(Fail::Down) };
+    let mut outbox = outbox.lock().unwrap_or_else(|e| e.into_inner());
+    let mut answer = outbox.send(port, &mut payload);
+    // 앱에 닿지 않으면 다시 켜지는 중일 수 있어 잠시 다시 해 본다 (이미 닿지 않는 중이면 기다리지 않고 바로 들고 있는다)
+    if matches!(answer, Err(Fail::Down)) && outbox.down_since.is_none() {
+        let end = std::time::Instant::now() + retry_window();
+        while matches!(answer, Err(Fail::Down)) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            answer = outbox.send(port, &mut payload);
+        }
+    }
+    if matches!(answer, Err(Fail::Down)) {
+        outbox.down_since.get_or_insert_with(std::time::Instant::now);
+    } else {
+        outbox.reached();
+    }
     match answer {
         Err(Fail::Down) => outbox.hold(name, op, payload),
         Err(Fail::Said(e)) => (e, true),
@@ -624,6 +687,28 @@ mod tests {
         assert_eq!(saved[0]["payload"]["project"], 7);
         assert_eq!(saved[1]["payload"]["project"], 7);
         assert_eq!(saved[1]["payload"]["id"], -2, "작업은 아직 못 넣었으니 임시 번호 그대로");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asks_for_the_app_only_after_a_long_outage_and_only_once() {
+        let dir = std::env::temp_dir().join(format!("fleet-mcp-ask-{}", std::process::id()));
+        let mut ob = super::Outbox::new(&dir);
+        let start = || serde_json::json!({ "op": "start", "sid": "11111111-2222-3333-4444-555555555555", "text": "일", "tag": "개발" });
+        // 잠깐이면 들고 있다고만
+        ob.down_since = Some(std::time::Instant::now());
+        let (t, e) = ob.hold("task_start", "start", start());
+        assert!(!e && t.starts_with("{\"id\": -1}") && t.contains("저절로") && !t.contains("켜 달라고"), "{t}");
+        // 2분 넘게 닿지 않으면 한 번만 알리게
+        ob.down_since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(200));
+        let (t, _) = ob.hold("task_list", "list", serde_json::json!({}));
+        assert!(t.contains("읽지 못했어요") && t.contains("켜 달라고"), "{t}");
+        let (t, _) = ob.hold("task_start", "start", start());
+        assert!(!t.contains("켜 달라고"), "{t}");
+        // 앱에 닿았다가 다시 오래 꺼지면 다시 알린다
+        ob.reached();
+        ob.down_since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(200));
+        assert!(ob.hold("task_start", "start", start()).0.contains("켜 달라고"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -60,11 +60,17 @@ struct Mcp {
 
 impl Mcp {
     fn start(port: u16, dir: &Path) -> Self {
+        Self::start_with_retry(port, dir, 1)
+    }
+
+    /// retry: 앱에 닿지 않을 때 다시 해 보는 시간(초)
+    fn start_with_retry(port: u16, dir: &Path, retry: u64) -> Self {
         let mut child = Command::new(BIN)
             .arg("mcp")
             .env("HUDSON_FLEET_APP_PORT", port.to_string())
             .env("HUDSON_FLEET_APP_DATA", dir)
             .env("HUDSON_FLEET_MCP_SID", SID)
+            .env("HUDSON_FLEET_MCP_RETRY_SECS", retry.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -183,20 +189,30 @@ fn holds_records_while_the_app_is_off_and_sends_them_later() {
     let port = free_port(); // 아직 아무도 듣지 않는 포트 = 앱이 꺼져 있음
     let mut mcp = Mcp::start(port, &dir);
 
-    // 처음 한 번만 "앱을 켜 달라고 알려 달라"
+    // 잠깐 닿지 않는 것이면 들고 있다가 저절로 넣는다고만 한다 (사용자에게 앱을 켜 달라고 하지 않는다)
+    let t0 = std::time::Instant::now();
     let (t, e) = mcp.tool("project_save", json!({ "name": "꺼진 동안 만든 프로젝트", "done_when": "끝" }));
-    assert!(!e && t.starts_with("{\"id\": -1}") && t.contains("앱을 켜 달라고"), "{t}");
+    assert!(!e && t.starts_with("{\"id\": -1}") && t.contains("저절로") && !t.contains("켜 달라고"), "{t}");
+    assert!(t0.elapsed() >= std::time::Duration::from_secs(1), "들고 있기 전에 잠시 다시 해 본다");
+    // 이미 닿지 않는 중이면 다시 기다리지 않는다
+    let t0 = std::time::Instant::now();
     let (t, e) = mcp.tool("task_start", json!({ "text": "꺼진 동안 시작한 일", "tag": "테스트", "project": -1 }));
-    assert!(!e && t.starts_with("{\"id\": -2}") && !t.contains("켜 달라고"), "{t}");
+    assert!(!e && t.starts_with("{\"id\": -2}") && t.contains("임시 번호 -2") && !t.contains("켜 달라고"), "{t}");
+    assert!(t0.elapsed() < std::time::Duration::from_millis(900), "{:?}", t0.elapsed());
     let (t, e) = mcp.tool("task_update", json!({ "id": -2, "status": "done", "note": "꺼진 동안 끝냄" }));
-    assert!(!e && t.contains("들고 있다가") && !t.contains("켜 달라고"), "{t}");
+    assert!(!e && t.contains("들고 있어요") && !t.contains("켜 달라고"), "{t}");
     let (t, e) = mcp.tool("task_list", json!({}));
     assert!(e && t.contains("읽지 못했어요") && !t.contains("켜 달라고"), "{t}");
     let outbox = dir.join("outbox").join(format!("mcp-{}.jsonl", mcp.child.id()));
     assert_eq!(std::fs::read_to_string(&outbox).unwrap().lines().count(), 3, "끝나도 앱이 넣게 파일에도");
 
-    // 앱을 켜면 다음 부르기 때 들고 있던 것을 먼저 보낸다 (임시 번호 -1·-2 는 진짜 번호로, 작업이 붙은 프로젝트도)
+    // 앱을 켜면 도구를 부르지 않아도 몇 초 안에 들고 있던 것을 보낸다 (임시 번호 -1·-2 는 진짜 번호로, 작업이 붙은 프로젝트도)
     let _server = serve(port, &dir);
+    let t0 = std::time::Instant::now();
+    while outbox.exists() && t0.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!outbox.exists(), "다 보냈으면 보낼 함을 지운다");
     let (t, e) = mcp.tool("task_list", json!({}));
     assert!(!e, "{t}");
     let list: Value = serde_json::from_str(&t).unwrap();
@@ -205,10 +221,29 @@ fn holds_records_while_the_app_is_off_and_sends_them_later() {
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[0]["note"], "꺼진 동안 끝냄");
     assert_eq!(tasks[0]["project"], 1);
-    assert!(!outbox.exists(), "다 보냈으면 보낼 함을 지운다");
     // 그 뒤로 임시 번호로 고쳐도 진짜 작업이 고쳐진다
     let (t, e) = mcp.tool("task_update", json!({ "id": -2, "status": "todo" }));
     assert!(!e, "{t}");
+    drop(mcp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn waits_for_an_app_that_is_restarting() {
+    let dir = fresh_dir("restart");
+    let port = free_port();
+    let mut mcp = Mcp::start_with_retry(port, &dir, 15);
+    // 앱이 업데이트로 다시 켜지는 중: 1.5초 뒤에 켜진다
+    let (d, p) = (dir.clone(), port);
+    let up = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        serve(p, &d)
+    });
+    // 그 사이에 부른 기록은 기다렸다가 바로 넣는다 (임시 번호가 아니라 진짜 번호)
+    let (t, e) = mcp.tool("task_start", json!({ "text": "다시 켜지는 동안 시작한 일", "tag": "테스트" }));
+    let _server = up.join().unwrap();
+    assert!(!e && t.starts_with("{\"id\": 1"), "{t}");
+    assert!(!dir.join("outbox").join(format!("mcp-{}.jsonl", mcp.child.id())).exists());
     drop(mcp);
     let _ = std::fs::remove_dir_all(&dir);
 }
