@@ -377,6 +377,7 @@ impl Db {
             "ALTER TABLE flow_steps ADD COLUMN choices TEXT",
             "ALTER TABLE flow_steps ADD COLUMN choice TEXT",
             "ALTER TABLE runs ADD COLUMN denied TEXT",
+            "ALTER TABLE pushes ADD COLUMN repo TEXT",
         ] {
             let _ = c.execute(sql, []);
         }

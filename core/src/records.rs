@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name 
   start TEXT, end TEXT, hidden_at TEXT, folder TEXT);
 CREATE TABLE IF NOT EXISTS resources (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, summary TEXT, body TEXT,
   project_id INT, area_id INT, sid TEXT, created_at TEXT);
-CREATE TABLE IF NOT EXISTS pushes (id TEXT PRIMARY KEY, ts TEXT, sid TEXT, cwd TEXT, remote TEXT, ref TEXT, old TEXT, new TEXT, commits TEXT);
+CREATE TABLE IF NOT EXISTS pushes (id TEXT PRIMARY KEY, ts TEXT, sid TEXT, cwd TEXT, remote TEXT, ref TEXT, old TEXT, new TEXT, commits TEXT,
+  repo TEXT);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INT, sid TEXT, status TEXT, note TEXT, at TEXT);
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events (task_id);

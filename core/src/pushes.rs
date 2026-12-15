@@ -7,6 +7,8 @@
 //!   그래서 `-q` 로 조용히 올려도 잡히고, 실패한 push 는 reflog 에 없어 남지 않는다.
 //! - 커밋은 그 저장소의 `git log old..new` (많아야 100개). GitHub 로그인은 쓰지 않는다.
 //! - reflog 이 남는 기간(기본 90일)보다 오래된 대화 기록은 읽지 않고 건너뛴다.
+//! - git worktree(Claude Code 의 --worktree·EnterWorktree, 앱의 작업 공간 복사본)에서 한 push 는 cwd 가 그 worktree 라
+//!   주 저장소 폴더(repo, `--git-common-dir` 의 위)도 함께 남기고, 프로젝트는 그 값으로도 찾는다.
 use crate::{
     db::Db,
     records::{iso_utc, parse_iso, rows_json},
@@ -73,6 +75,7 @@ impl Scanner {
             self.loaded = true;
             drop(c);
             fill_files(db);
+            fill_repo(db);
         }
         let mut found: Vec<(Cmd, i64)> = Vec::new();
         let mut moved: Vec<(PathBuf, u64)> = Vec::new();
@@ -339,6 +342,36 @@ fn fill_files(db: &Db) {
     let _ = db.conn().execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('push_files_v1', '1')", []);
 }
 
+/// 예전 기록(주 저장소 칸이 빈 것)에 주 저장소를 채운다 — 한 번만 (settings 의 push_repo_v1).
+/// 폴더가 남아 있으면 git 으로, 지운 Claude Code worktree(<저장소>/.claude/worktrees/<이름>)면 경로로
+fn fill_repo(db: &Db) {
+    let done: bool = db.conn().query_row("SELECT 1 FROM settings WHERE name = 'push_repo_v1'", [], |_| Ok(true)).unwrap_or(false);
+    if done {
+        return;
+    }
+    let cwds: Vec<String> = {
+        let c = db.conn();
+        let Ok(mut q) = c.prepare("SELECT DISTINCT cwd FROM pushes WHERE repo IS NULL AND cwd IS NOT NULL") else { return };
+        q.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()).unwrap_or_default()
+    };
+    for cwd in cwds {
+        let main = match repo_of(&cwd) {
+            Some((_, main)) => Some(main),
+            None => cwd.split_once("/.claude/worktrees/").map(|(r, _)| r.to_string()),
+        };
+        if let Some(main) = main {
+            let _ = db.conn().execute("UPDATE pushes SET repo = ?1 WHERE cwd = ?2 AND repo IS NULL", params![main, cwd]);
+        }
+    }
+    let _ = db.conn().execute("INSERT OR REPLACE INTO settings (name, value) VALUES ('push_repo_v1', '1')", []);
+}
+
+/// git 공통 폴더(`--git-common-dir`) → 주 저장소 폴더: 보통 <주 저장소>/.git 의 위. 그 모양이 아니면(bare 저장소 등) None
+fn main_of(common: &Path) -> Option<String> {
+    let common = fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+    (common.file_name() == Some(OsStr::new(".git"))).then(|| common.parent().map(|p| p.to_string_lossy().into_owned())).flatten()
+}
+
 /// push 명령 하나 → 그 저장소 reflog 에서 그 사이(명령 ~ 결과)에 "update by push" 된 원격 브랜치를 남긴다 → 남긴 줄 수
 fn record(db: &Db, c: &Cmd, until: i64) -> usize {
     let dir = push_dir(&c.cmd, &c.cwd);
@@ -346,6 +379,8 @@ fn record(db: &Db, c: &Cmd, until: i64) -> usize {
     let top_p = Path::new(&top);
     let Some(common) = git(top_p, &["rev-parse", "--git-common-dir"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else { return 0 };
     let common = if Path::new(&common).is_absolute() { PathBuf::from(common) } else { top_p.join(common) };
+    // worktree 면 cwd(top)는 그 worktree, repo 는 주 저장소 (프로젝트의 코드 폴더는 보통 주 저장소)
+    let repo = main_of(&common).unwrap_or_else(|| top.clone());
     // 명령을 낸 뒤부터 결과가 온 때까지 (시계 차이 1~2초만 봐준다)
     let (from, to) = (c.at - 1, until.max(c.at) + 2);
     let list = git(top_p, &["for-each-ref", "--format=%(refname)%1f%(objectname)", "refs/remotes"]).unwrap_or_default();
@@ -391,8 +426,8 @@ fn record(db: &Db, c: &Cmd, until: i64) -> usize {
             n += db
                 .conn()
                 .execute(
-                    "INSERT OR IGNORE INTO pushes (id, ts, sid, cwd, remote, ref, old, new, commits) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![id, iso_utc(*t), c.sid, top, url, branch, old, sha, Value::Array(commits).to_string()],
+                    "INSERT OR IGNORE INTO pushes (id, ts, sid, cwd, remote, ref, old, new, commits, repo) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![id, iso_utc(*t), c.sid, top, url, branch, old, sha, Value::Array(commits).to_string(), repo],
                 )
                 .unwrap_or(0);
         }
@@ -400,9 +435,16 @@ fn record(db: &Db, c: &Cmd, until: i64) -> usize {
     n
 }
 
-/// 폴더 → 그 폴더가 든 git 저장소의 맨 위 (2분 동안 기억)
+/// 폴더 → 그 폴더가 든 git 저장소의 맨 위
+#[cfg(test)]
 fn toplevel(folder: &str) -> Option<String> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::time::Instant, Option<String>)>>> = std::sync::OnceLock::new();
+    repo_of(folder).map(|(top, _)| top)
+}
+
+/// 폴더 → (그 폴더가 든 git 저장소의 맨 위, 주 저장소 폴더). worktree 면 맨 위는 그 worktree, 아니면 둘이 같다 (2분 동안 기억)
+fn repo_of(folder: &str) -> Option<(String, String)> {
+    type Cache = std::sync::Mutex<HashMap<String, (std::time::Instant, Option<(String, String)>)>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some((at, v)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(folder)
         && at.elapsed() < std::time::Duration::from_secs(120)
@@ -411,10 +453,15 @@ fn toplevel(folder: &str) -> Option<String> {
     }
     let v = Path::new(folder)
         .is_dir()
-        .then(|| git(Path::new(folder), &["rev-parse", "--show-toplevel"]))
+        .then(|| git(Path::new(folder), &["rev-parse", "--show-toplevel", "--git-common-dir"]))
         .flatten()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .and_then(|out| {
+            let mut l = out.lines().map(str::trim);
+            let top = l.next().filter(|s| !s.is_empty())?.to_string();
+            let common = l.next().filter(|s| !s.is_empty()).map(|c| if Path::new(c).is_absolute() { PathBuf::from(c) } else { Path::new(folder).join(c) });
+            let main = common.and_then(|c| main_of(&c)).unwrap_or_else(|| top.clone());
+            Some((top, main))
+        });
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.to_string(), (std::time::Instant::now(), v.clone()));
     v
 }
@@ -426,24 +473,27 @@ fn rel_in(repo: &str, folder: &str) -> String {
     f.strip_prefix(&format!("{r}/")).map(String::from).unwrap_or_default()
 }
 
-/// 프로젝트가 보는 범위: 저장소(맨 위), 그 안의 하위 폴더, 같은 저장소를 쓰는 다른 프로젝트들 [(id, 이름, 하위 폴더)]
+/// 프로젝트가 보는 범위: 저장소(맨 위), 주 저장소(worktree 면 그 원래 저장소, 아니면 맨 위와 같음), 그 안의 하위 폴더,
+/// 같은 저장소를 쓰는 다른 프로젝트들 [(id, 이름, 하위 폴더)]
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     pub repo: Option<String>,
+    pub main: Option<String>,
     pub rel: String,
     pub shared: Vec<(i64, String, String)>,
 }
 
 pub fn scope(db: &Db, project: i64, folder: Option<&str>) -> Scope {
     let Some(f) = folder.filter(|f| !f.is_empty()) else { return Scope::default() };
-    let Some(repo) = toplevel(f) else { return Scope::default() };
+    let Some((repo, main)) = repo_of(f) else { return Scope::default() };
+    // 같은 저장소: 주 저장소가 같은 것 (한쪽이 worktree 여도)
     let shared = db
         .all_project_folders()
         .into_iter()
         .filter(|(id, _, _)| *id != project)
-        .filter_map(|(id, name, pf)| (toplevel(&pf).as_deref() == Some(repo.as_str())).then(|| (id, name, rel_in(&repo, &pf))))
+        .filter_map(|(id, name, pf)| repo_of(&pf).filter(|(_, m)| *m == main).map(|(top, _)| (id, name, rel_in(&top, &pf))))
         .collect();
-    Scope { rel: rel_in(&repo, f), repo: Some(repo), shared }
+    Scope { rel: rel_in(&repo, f), repo: Some(repo), main: Some(main), shared }
 }
 
 impl Scope {
@@ -490,10 +540,14 @@ pub fn for_scope(db: &Db, project: i64, sc: &Scope, folder: Option<&str>, limit:
                 p.cwd, p.remote, p.ref, p.old, p.new, p.commits";
     let wide = (limit * 3) as i64;
     let mut rows = match (&sc.repo, folder.filter(|f| !f.is_empty())) {
+        // 그 저장소에서 한 push 와, 같은 주 저장소의 worktree 에서 한 push (예전 기록은 repo 가 비어 cwd 로만)
         (Some(repo), _) => rows_json(
             &c,
-            &format!("SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid) WHERE p.cwd = ?1 ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"),
-            params![repo, wide],
+            &format!(
+                "SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid) WHERE p.cwd = ?1 OR p.repo = ?2
+                 ORDER BY p.ts DESC, p.rowid DESC LIMIT ?3"
+            ),
+            params![repo, sc.main.as_deref().unwrap_or(repo), wide],
         ),
         (None, Some(f)) => {
             let f = f.trim_end_matches('/');
@@ -501,7 +555,8 @@ pub fn for_scope(db: &Db, project: i64, sc: &Scope, folder: Option<&str>, limit:
                 &c,
                 &format!(
                     "SELECT {cols} FROM pushes p LEFT JOIN sessions s USING (sid)
-                     WHERE p.cwd = ?1 OR substr(p.cwd, 1, length(?1) + 1) = ?1 || '/' ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"
+                     WHERE p.cwd = ?1 OR substr(p.cwd, 1, length(?1) + 1) = ?1 || '/' OR p.repo = ?1 OR substr(p.repo, 1, length(?1) + 1) = ?1 || '/'
+                     ORDER BY p.ts DESC, p.rowid DESC LIMIT ?2"
                 ),
                 params![f, wide],
             )
@@ -785,6 +840,64 @@ mod tests {
         let subjects: Vec<&str> = g["rows"].as_array().unwrap().iter().filter_map(|r| r["subject"].as_str()).collect();
         assert_eq!(subjects, vec!["앱 고침", "처음"]);
         assert_eq!(g["rows"][0]["outs"], json!([0]), "건너뛴 커밋 너머 부모로 바로 잇는다");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// git worktree 에서 한 push: cwd 는 그 worktree, repo 는 주 저장소라 주 저장소를 코드 폴더로 둔 프로젝트에서 보인다
+    #[test]
+    fn finds_pushes_made_from_a_worktree() {
+        let root = std::env::temp_dir().join(format!("fleet-pushes-wt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (bare, work, proj) = (root.join("remote.git"), root.join("work"), root.join("projects/-wt"));
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        sh(&root, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        sh(&work, &["init", "-q", "-b", "main"]);
+        sh(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        commit(&work, "a.txt");
+        sh(&work, &["push", "-q", "origin", "main"]);
+        let wt = work.join(".claude/worktrees/x");
+        sh(&work, &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()]);
+        commit(&wt, "w.txt");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let t0 = now();
+        sh(&wt, &["push", "-q", "origin", "wt"]);
+        let (work_s, wt_s) = (work.canonicalize().unwrap().to_string_lossy().into_owned(), wt.canonicalize().unwrap().to_string_lossy().into_owned());
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let text = [
+            json!({ "type": "assistant", "sessionId": sid, "cwd": wt_s, "timestamp": iso_utc(t0),
+                "message": { "content": [{ "type": "tool_use", "id": "toolu_W", "name": "Bash", "input": { "command": "git push -q origin wt" } }] } }),
+            json!({ "type": "user", "sessionId": sid, "cwd": wt_s, "timestamp": iso_utc(t0 + 1),
+                "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_W", "content": "" }] } }),
+        ]
+        .iter()
+        .map(|v| format!("{v}\n"))
+        .collect::<String>();
+        fs::write(proj.join(format!("{sid}.jsonl")), text).unwrap();
+        let db = Db::open(&root.join("fleet.db")).unwrap();
+        // 예전 기록: 주 저장소 칸이 빈 것 (남아 있는 worktree · 지운 Claude Code worktree)
+        for (id, cwd) in [("old-wt", wt_s.clone()), ("old-gone", "/gone/app/.claude/worktrees/y".to_string()), ("old-main", work_s.clone())] {
+            db.conn()
+                .execute("INSERT INTO pushes (id, ts, sid, cwd, remote, ref, old, new, commits) VALUES (?1, '2026-01-01T00:00:00+00:00', 's', ?2, '', 'x', 'a', 'b', '[]')", params![id, cwd])
+                .unwrap();
+        }
+        assert_eq!(Scanner::new(root.join("projects")).tick(&db), 1);
+        let row = rows_json(&db.conn(), "SELECT cwd, repo, ref FROM pushes WHERE sid = ?1", params![sid]).pop().unwrap();
+        assert_eq!(row, json!({ "cwd": wt_s, "repo": work_s, "ref": "wt" }));
+        let repo = |id: &str| rows_json(&db.conn(), "SELECT repo FROM pushes WHERE id = ?1", params![id]).pop().unwrap()["repo"].clone();
+        assert_eq!(repo("old-wt"), json!(work_s), "남아 있는 worktree 는 git 으로");
+        assert_eq!(repo("old-gone"), json!("/gone/app"), "지운 Claude Code worktree 는 경로로");
+        assert_eq!(repo("old-main"), json!(work_s));
+        // 코드 폴더가 주 저장소인 프로젝트에서 보인다 (worktree 를 코드 폴더로 둔 프로젝트에서도)
+        db.save_project(&json!({ "name": "앱", "done_when": "끝", "folder": work_s })).unwrap();
+        let refs = |folder: &str| for_project(&db, 1, Some(folder), 10).iter().filter(|r| r["sid"] == sid).map(|r| r["ref"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(refs(&work_s), ["wt"]);
+        assert_eq!(refs(&wt_s), ["wt"]);
+        // 주 저장소 프로젝트와 worktree 프로젝트는 같은 저장소를 쓰는 프로젝트다
+        db.save_project(&json!({ "name": "앱 복사본", "done_when": "끝", "folder": wt_s })).unwrap();
+        let sc = scope(&db, 1, Some(&work_s));
+        assert_eq!((sc.repo.as_deref(), sc.main.as_deref(), sc.shared.len()), (Some(work_s.as_str()), Some(work_s.as_str()), 1));
+        assert_eq!(scope(&db, 2, Some(&wt_s)).main.as_deref(), Some(work_s.as_str()));
         let _ = fs::remove_dir_all(&root);
     }
 
