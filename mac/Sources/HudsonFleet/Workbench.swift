@@ -2167,7 +2167,7 @@ struct StatusBar: View {
                 let warn = Color(red: 1, green: 0.7, blue: 0.4)
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundStyle(warn)
-                    Text(issue).foregroundStyle(warn).lineLimit(1).truncationMode(.tail).frame(maxWidth: 420, alignment: .leading)
+                    Text(issue).foregroundStyle(warn).lineLimit(1).truncationMode(.tail)
                     Button("다시 시도") { Task { await store.revive(); await store.fast() } }.buttonStyle(.plain).foregroundStyle(Color.white)
                         .help("서버를 찾거나 다시 띄워요")
                     if FileManager.default.fileExists(atPath: Server.shared.logFile.path) {
