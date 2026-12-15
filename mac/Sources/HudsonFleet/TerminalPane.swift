@@ -167,7 +167,29 @@ struct MouseModes {
     }
 }
 
-@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate, TerminalSurfaceHoverLinkDelegate, TerminalSurfaceGridResizeDelegate {
+@MainActor final class TermLinks: TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceMouseShapeDelegate, TerminalSurfaceHoverLinkDelegate, TerminalSurfaceGridResizeDelegate,
+    TerminalSurfaceClipboardConfirmationDelegate {
+    /// 붙여넣기 확인: Ghostty 는 붙여넣기 보호 모드(2004)를 켜지 않은 프로그램에 줄바꿈이 든 글을 붙여 넣으면 묻는데,
+    /// 이 대리가 없으면 라이브러리가 묻지 않고 거절해 여러 줄 붙여넣기가 소리 없이 막혔다.
+    /// allowPaste 면 묻지 않고 받는다 (앱이 직접 그리는 대화 입력 줄 — 엔터로 실행되지 않는다). 아니면 Ghostty 처럼 묻는다.
+    /// 프로그램이 클립보드를 읽으려는 것(OSC 52) 등은 지금처럼 막는다
+    var allowPaste = false
+    func terminalDidRequestClipboardConfirmation(_ request: TerminalClipboardConfirmationRequest) {
+        guard request.kind == .paste else { request.respond(allow: false); return }
+        if allowPaste { request.respond(allow: true); return }
+        // 붙여넣기 처리 중에 창을 띄우지 않게 다음 차례에 묻는다
+        Task { @MainActor in
+            let lines = request.contents.split(separator: "\n", omittingEmptySubsequences: false)
+            var peek = lines.prefix(4).joined(separator: "\n")
+            if peek.count > 300 { peek = String(peek.prefix(300)) + "…" } else if lines.count > 4 { peek += "\n…" }
+            let a = NSAlert()
+            a.messageText = "여러 줄을 붙여 넣을까요?"
+            a.informativeText = "지금 터미널의 프로그램은 붙여넣기를 따로 받지 않아, 줄마다 엔터를 친 것처럼 바로 실행될 수 있어요 (\(lines.count)줄).\n\n\(peek)"
+            a.addButton(withTitle: "붙여 넣기")
+            a.addButton(withTitle: "취소")
+            request.respond(allow: a.runModal() == .alertFirstButtonReturn)
+        }
+    }
     /// 칸 크기가 바뀜 (화소: 칸 너비). 미리 그리기가 글자 폭을 맞추는 데 쓴다
     var onCell: ((UInt32) -> Void)?
     func terminalDidResize(_ size: TerminalGridMetrics) {

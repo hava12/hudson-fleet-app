@@ -19,6 +19,8 @@ import SwiftUI
     var hint = "" { didSet { if hint != oldValue { redrawAll() } } }
     private var screen = ""
     private var input = ""
+    /// 붙여넣기 표시(ESC[200~ … ESC[201~) 안인가: Ghostty 는 표시와 글을 따로 보내 여러 조각으로 온다
+    private var pasting = false
     private(set) var cols = 0
     private var light: Bool
 
@@ -35,6 +37,8 @@ import SwiftUI
         view = TermView(frame: .zero)
         view.controller = controller
         view.delegate = links
+        // 여러 줄 붙여넣기는 입력 줄에 그대로 받는다 (엔터로 실행되지 않으니 묻지 않는다)
+        links.allowPaste = true
         view.configuration = TerminalSurfaceOptions(backend: .inMemory(session))
         view.autoresizingMask = [.width, .height]
         inRef = { [weak self] d in self?.typed(String(decoding: d, as: UTF8.self)) }
@@ -71,7 +75,8 @@ import SwiftUI
         guard cols > 0 else { return }
         let body = screen.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
         let rule = "\u{1b}[2m" + String(repeating: "─", count: max(cols - 1, 10)) + "\u{1b}[22m"
-        var s = "\u{1b}[?25l\u{1b}[0m\u{1b}[H\u{1b}[2J\u{1b}[3J"
+        // ?2004h: 붙여넣기 보호 모드를 켜 둔다 (Ghostty 가 붙여 넣은 글을 표시로 감싸 보내고, 줄바꿈을 엔터로 바꾸지 않는다)
+        var s = "\u{1b}[?2004h\u{1b}[?25l\u{1b}[0m\u{1b}[H\u{1b}[2J\u{1b}[3J"
         s += body
         if !body.isEmpty { s += "\r\n\r\n" }
         s += rule + "\r\n" + inputLine() + "\r\n" + rule + "\r\n" + "\u{1b}[2m  \(hint)\u{1b}[22m"
@@ -100,13 +105,23 @@ import SwiftUI
         }
     }
 
-    /// 키 입력 (Ghostty 가 보낸 바이트): 글자는 입력 줄에, 엔터는 보내기, 지우기·Ctrl-U·Ctrl-C, 나머지 특수 키는 버린다
+    /// Ghostty 가 보낸 바이트: 붙여넣기 표시 안의 글은 줄바꿈까지 그대로 입력 줄에, 밖은 키 입력으로
     private func typed(_ raw: String) {
-        var s = raw
-        // 붙여넣기 표시를 걷어 낸다 (줄바꿈은 그대로 글로)
-        let pasted = s.contains("\u{1b}[200~")
-        s = s.replacingOccurrences(of: "\u{1b}[200~", with: "").replacingOccurrences(of: "\u{1b}[201~", with: "")
-        if pasted { input += s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n"); redrawInput(); return }
+        var s = Substring(raw)
+        while !s.isEmpty {
+            let mark = pasting ? "\u{1b}[201~" : "\u{1b}[200~"
+            let r = s.range(of: mark)
+            let part = r.map { s[..<$0.lowerBound] } ?? s
+            if pasting { input += part.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") } else { keys(String(part)) }
+            guard let r else { break }
+            pasting.toggle()
+            s = s[r.upperBound...]
+        }
+        redrawInput()
+    }
+
+    /// 키 입력: 글자는 입력 줄에, 엔터는 보내기, 지우기·Ctrl-U·Ctrl-C, 나머지 특수 키는 버린다
+    private func keys(_ s: String) {
         var i = s.startIndex
         while i < s.endIndex {
             let c = s[i]
@@ -138,7 +153,6 @@ import SwiftUI
             }
             i = s.index(after: i)
         }
-        redrawInput()
     }
 
     /// 터미널 글자·색을 바꾼 뒤 (l: 터미널 바탕이 밝은지 — 웹이 만드는 글의 색을 그 바탕에 맞춘다)
