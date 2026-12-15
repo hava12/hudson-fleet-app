@@ -3,7 +3,7 @@
 //! - 세션마다 뜨는 기록 도구(MCP)가 `agent_task` 로 작업을 적고, 앱 화면은 같은 표를 읽고 고친다.
 //! - 규칙·오류 문구·길이 제한은 기존 hudson-fleet(0.5.73)과 같다. 길이는 바이트가 아니라 글자 수로 센다.
 //! - 기존과 다르게 고친 것: 지운 번호를 다시 쓰지 않음(AUTOINCREMENT), 프로젝트를 만들면 그 번호를 돌려줌,
-//!   보관할 때 남은 일(todo·stopped) 중 todo 만 반려로 정리하는 것은 기존 그대로.
+//!   보관할 때 남은 일(todo·stopped)을 모두 반려로 정리함 (기존은 todo 만 정리해 끝난 프로젝트의 중단 줄이 Tasks 판에 계속 남았다).
 
 use crate::{db::Db, job::expand};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
@@ -595,7 +595,7 @@ impl Db {
         .pop()
     }
 
-    /// 프로젝트를 끝남(보관)으로, 남은 일(todo)은 반려로
+    /// 프로젝트를 끝남(보관)으로, 남은 일(todo·stopped)은 반려로
     pub fn archive_project(&self, id: i64, raw: &Value) -> Result<(), String> {
         let c = self.conn();
         let status: Option<String> =
@@ -1253,10 +1253,10 @@ impl Db {
     }
 }
 
-/// 프로젝트가 끝나면 그 프로젝트의 남은 일(todo)을 반려로
+/// 프로젝트가 끝나면 그 프로젝트의 남은 일(todo·stopped)을 반려로
 fn close_todos(c: &Connection, project: i64) {
     let _ = c.execute(
-        "UPDATE session_tasks SET status = 'rejected', note = '프로젝트 끝남', updated_at = ?1 WHERE project_id = ?2 AND status = 'todo'",
+        "UPDATE session_tasks SET status = 'rejected', note = '프로젝트 끝남', updated_at = ?1 WHERE project_id = ?2 AND status IN ('todo', 'stopped')",
         params![now_iso(), project],
     );
 }
@@ -1391,7 +1391,17 @@ mod tests {
         assert!(h["spec_file"].as_str().unwrap().ends_with("페이퍼 좀비 런-기획명세서.html"));
         // 보관
         let q = db.agent_project(&json!({ "name": "새 일", "done_when": "끝" })).unwrap();
+        // 보관하면 남은 일(todo·stopped)은 모두 반려로, 끝낸 일은 그대로
+        let left = db.add_task(SID, "남은 일", "agent", None, None, Some(q)).unwrap();
+        let stopped = db.add_task(SID, "멈춘 일", "agent", None, None, Some(q)).unwrap();
+        let fin = db.add_task(SID, "끝낸 일", "agent", None, None, Some(q)).unwrap();
+        db.set_task(stopped, "agent", Some("stopped"), None, None, None, Some("결정 필요"), None, None, None, false);
+        db.set_task(fin, "agent", Some("done"), None, None, None, Some("됐음"), None, None, None, false);
         db.archive_project(q, &json!(q)).unwrap();
+        let after = |id: i64| rows_json(&db.conn(), "SELECT status, note FROM session_tasks WHERE id = ?1", params![id]).pop().unwrap();
+        assert_eq!(after(left), json!({ "status": "rejected", "note": "프로젝트 끝남" }));
+        assert_eq!(after(stopped), json!({ "status": "rejected", "note": "프로젝트 끝남" }));
+        assert_eq!(after(fin), json!({ "status": "done", "note": "됐음" }));
         assert_eq!(db.archive_project(q, &json!(q)).unwrap_err(), "이미 보관한 프로젝트입니다");
         // 폴더 규칙
         assert!(db.set_folder(q, Some(&json!("relative/path"))).unwrap_err().starts_with("코드 폴더는 절대 경로"));
