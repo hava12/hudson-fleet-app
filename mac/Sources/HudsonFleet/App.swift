@@ -40,28 +40,29 @@ struct HudsonFleetApp: App {
                 Button("새 세션…") { wb.newSession = true }.keyboardShortcut("n")
                 Button("명령 팔레트…") { wb.palette.toggle() }.keyboardShortcut("p", modifiers: [.command, .shift])
             }
+            // 작업대에 하는 일은 작업대 창(또는 따로 띄운 탭 창)이 앞일 때만 (설정 창에서 누르면 뒤의 작업대가 바뀌지 않게)
             CommandGroup(after: .sidebar) {
-                Button("탐색 보이기/숨기기") { wb.showExplorer.toggle(); wb.save() }.keyboardShortcut("b")
-                Button("아래 패널 접기/펴기") { wb.showPanel.toggle(); wb.save() }.keyboardShortcut("`", modifiers: .control)
+                Button("탐색 보이기/숨기기") { onBench { wb.showExplorer.toggle(); wb.save() } }.keyboardShortcut("b")
+                Button("아래 패널 접기/펴기") { onBench { wb.showPanel.toggle(); wb.save() } }.keyboardShortcut("`", modifiers: .control)
                 Picker("테마", selection: Binding(get: { wb.theme }, set: { wb.setTheme($0) })) {
                     ForEach(WB.themes, id: \.0) { t in Text(t.1).tag(t.0) }
                 }
             }
             CommandMenu("탭") {
-                Button("다음 탭") { wb.step(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
-                Button("이전 탭") { wb.step(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+                Button("다음 탭") { onBench { wb.step(1) } }.keyboardShortcut("]", modifiers: [.command, .shift])
+                Button("이전 탭") { onBench { wb.step(-1) } }.keyboardShortcut("[", modifiers: [.command, .shift])
                 Divider()
-                Button("오른쪽으로 나누기") { wb.splitActive() }.keyboardShortcut("\\", modifiers: .command)
-                Button("아래로 나누기") { wb.splitActive(down: true) }.keyboardShortcut("\\", modifiers: [.command, .shift])
-                Button("다음 칸으로 초점") { wb.focusGroup(1) }.keyboardShortcut(.rightArrow, modifiers: [.command, .control])
-                Button("이전 칸으로 초점") { wb.focusGroup(-1) }.keyboardShortcut(.leftArrow, modifiers: [.command, .control])
-                Button("칸 하나로 합치기") { wb.joinAll() }
+                Button("오른쪽으로 나누기") { onBench { wb.splitActive() } }.keyboardShortcut("\\", modifiers: .command)
+                Button("아래로 나누기") { onBench { wb.splitActive(down: true) } }.keyboardShortcut("\\", modifiers: [.command, .shift])
+                Button("다음 칸으로 초점") { onBench { wb.focusGroup(1) } }.keyboardShortcut(.rightArrow, modifiers: [.command, .control])
+                Button("이전 칸으로 초점") { onBench { wb.focusGroup(-1) } }.keyboardShortcut(.leftArrow, modifiers: [.command, .control])
+                Button("칸 하나로 합치기") { onBench { wb.joinAll() } }
                 Divider()
-                ForEach(1..<9) { n in Button("\(n)번째 탭") { wb.goTab(n) }.keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command) }
-                Button("마지막 탭") { wb.goTab(9) }.keyboardShortcut("9", modifiers: .command)
+                ForEach(1..<9) { n in Button("\(n)번째 탭") { onBench { wb.goTab(n) } }.keyboardShortcut(KeyEquivalent(Character("\(n)")), modifiers: .command) }
+                Button("마지막 탭") { onBench { wb.goTab(9) } }.keyboardShortcut("9", modifiers: .command)
                 Divider()
-                // 설정 창이 앞이면 그 창을 닫는다 (작업대의 탭을 닫지 않게)
-                Button("탭 닫기") { if NSApp.keyWindow?.title == "설정" { NSApp.keyWindow?.performClose(nil) } else { wb.closeActive() } }.keyboardShortcut("w")
+                // 작업대가 아닌 창(설정 등)이 앞이면 그 창을 닫는다 (작업대의 탭을 닫지 않게)
+                Button("탭 닫기") { if wb.ownsKeys(NSApp.keyWindow) { wb.closeActive() } else { NSApp.keyWindow?.performClose(nil) } }.keyboardShortcut("w")
                 Button("창 닫기") { NSApp.keyWindow?.performClose(nil) }.keyboardShortcut("w", modifiers: [.command, .shift])
             }
         }
@@ -82,6 +83,9 @@ struct HudsonFleetApp: App {
         .defaultSize(width: 1000, height: 700)
         .windowResizability(.contentMinSize)
     }
+
+    /// 작업대 창(또는 따로 띄운 탭 창)이 앞일 때만 한다
+    @MainActor private func onBench(_ run: () -> Void) { if wb.ownsKeys(NSApp.keyWindow) { run() } }
 }
 
 struct Root: View {
@@ -105,6 +109,8 @@ struct Root: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        // 작업대 창을 알려 둔다 (단축키를 받을 창인지 가리는 데)
+        .background(WindowReader { [weak wb] w in wb?.mainWindow = w })
         .onAppear {
             wb.store = store
             // 설정은 따로 뜨는 창: 탭으로 열던 #settings 도 창으로 (예전에 열어 둔 설정 탭은 닫는다)
@@ -300,6 +306,8 @@ struct Root: View {
     NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
         // 새 세션 창 같은 시트가 떠 있으면 그 창이 키를 받는다
         if let w = NSApp.keyWindow, w.isSheet || w.attachedSheet != nil { return e }
+        // 설정 창 등 작업대가 아닌 창이 앞이면 그 창·메뉴가 받는다 (⌘W 로 뒤의 작업대 탭이 닫히지 않게)
+        guard wb.ownsKeys(NSApp.keyWindow ?? e.window) else { return e }
         let m = e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         let k = e.keyCode
         if m == .command {

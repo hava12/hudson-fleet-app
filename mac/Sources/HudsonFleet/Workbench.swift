@@ -96,6 +96,14 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     var openTabWindow: ((String) -> Void)?
     var winAt: [String: NSPoint] = [:]
     var winNumbers: [String: Int] = [:]
+    /// 작업대 창 (Root 가 알려 준다)
+    weak var mainWindow: NSWindow?
+    /// 작업대 단축키(탭 닫기·n번째 탭·탐색…)를 받을 창인가: 작업대 창이나 따로 띄운 탭 창.
+    /// 설정 창 같은 다른 창이 앞이면 키를 그 창과 메뉴에 넘긴다 (뒤의 작업대 탭이 닫히지 않게)
+    func ownsKeys(_ w: NSWindow?) -> Bool {
+        guard let w else { return false }
+        return w === mainWindow || winNumbers.values.contains(w.windowNumber)
+    }
     private var dragWatch: Timer?
     private var dragging: String?
     private var keyWatch: NSObjectProtocol?
@@ -156,12 +164,12 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         // 켤 때 보이는 탭(칸마다 고른 것)만 그린다: 나머지는 처음부터 내려놓은 상태로, 누를 때 그린다
         // (저장된 탭을 다 그리면 켤 때마다 웹 화면·구독·Codex 읽기가 탭 수만큼 생긴다)
         unloaded = Set(tabs.map(\.id)).subtracting(groups.compactMap(\.active))
-        // 앞에 온 창이 따로 띄운 창이면 단축키가 그 창의 탭을 다루게 (설정 창은 그대로)
+        // 앞에 온 창이 따로 띄운 창이면 단축키가 그 창의 탭을 다루게 (설정 창 등 다른 창은 그대로)
         keyWatch = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] n in
             guard let w = n.object as? NSWindow else { return }
-            let num = w.windowNumber, title = w.title
+            let num = w.windowNumber
             MainActor.assumeIsolated {
-                guard let self, title != "설정" else { return }
+                guard let self, num == self.mainWindow?.windowNumber || self.winNumbers.values.contains(num) else { return }
                 let id = self.winNumbers.first { $0.value == num }?.key
                 if self.focusedWin != id { self.focusedWin = id }
             }
