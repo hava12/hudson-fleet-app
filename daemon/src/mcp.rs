@@ -255,7 +255,7 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
     let (op, keys): (&str, &[&str]) = match name {
         "task_start" => ("start", &["text", "tag", "details", "project", "brief"]),
         "task_update" => ("update", &["id", "status", "note", "details", "project", "flow", "brief"]),
-        "task_list" => ("list", &[]),
+        "task_list" => ("list", &["id", "all"]),
         "project_list" => ("projects", &[]),
         "project_archive" => ("project_archive", &["id"]),
         "resource_save" => ("resource_save", &["title", "summary", "body", "project", "area"]),
@@ -286,6 +286,9 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
                             let mut o = json!({ "ok": true });
                             if let Some(open) = open {
                                 o["open"] = json!(open);
+                                if let Some(more) = r.get("open_more") {
+                                    o["open_more"] = more.clone();
+                                }
                                 o["open_hint"] = r["open_hint"].clone();
                             }
                             if let Some(h) = hint {
@@ -295,7 +298,8 @@ fn call(outbox: &mut Outbox, port: u16, p: &Value) -> (String, bool) {
                         }
                     }
                 }
-                "task_list" => py_json(&r["tasks"]),
+                // 한 줄(id)이면 그 줄, 아니면 목록과 안내 (예전 앱은 {tasks} 만 준다)
+                "task_list" => py_json(r.get("task").unwrap_or(&r)),
                 "resource_search" => py_json(&r["resources"]),
                 "project_archive" => "보관했습니다".into(),
                 "project_folder" => "적었습니다".into(),

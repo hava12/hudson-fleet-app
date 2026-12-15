@@ -44,6 +44,15 @@ const SHOWN: &str = "(project_id IS NULL OR project_id NOT IN (SELECT id FROM pr
 
 const OPEN_HINT: &str = "이 프로젝트의 남은 일이다(규칙 10). 이번 일과 같은 일이면 이 일을 끝낼 때 같이 done 으로, 이미 끝났으면 done, 방향이 바뀌었으면 rejected 로 근거를 note 에 적어 닫는다. 날짜를 기다리는 판단은 todo 로 둔다";
 
+/// task_start·task_update 답의 open(프로젝트의 남은 일)에 붙이는 줄 수 (최근 것부터). 나머지는 수만 알린다
+const OPEN_MAX: usize = 20;
+/// 프로젝트 없이 task_start 했을 때 답에 붙이는 프로젝트 수 (id·이름만)
+const PROJECTS_MAX: usize = 30;
+/// task_list 기본: 끝낸 일(done·rejected)은 최근 이만큼만
+const LIST_DONE: i64 = 15;
+/// task_list 기본: 남은 일(todo·stopped)도 많아야 이만큼 (최근 것부터)
+const LIST_OPEN: i64 = 100;
+
 const BAD_OP: &str = "op 확인 (start·update·list·projects·project_save·project_archive·resource_save·resource_search·project_history·project_folder)";
 
 // ── 시각 ──
@@ -369,9 +378,16 @@ impl Db {
                 let mut out = Map::new();
                 out.insert("id".into(), json!(tid));
                 if pj.is_none() {
-                    let projects = self.agent_view()["projects"].clone();
-                    if projects.as_array().is_some_and(|a| !a.is_empty()) {
-                        out.insert("projects".into(), projects);
+                    // id·이름만, 최근 것부터 PROJECTS_MAX 개 (완료 조건·영역은 project_list 로)
+                    let mut projects =
+                        rows_json(&self.conn(), "SELECT id, name FROM projects WHERE status != 'done' ORDER BY start DESC, id DESC", []);
+                    if !projects.is_empty() {
+                        let more = projects.len().saturating_sub(PROJECTS_MAX);
+                        projects.truncate(PROJECTS_MAX);
+                        out.insert("projects".into(), Value::Array(projects));
+                        if more > 0 {
+                            out.insert("projects_more".into(), json!(more));
+                        }
                         out.insert(
                             "hint".into(),
                             json!(format!(
@@ -431,7 +447,7 @@ impl Db {
                 }
                 Ok(Value::Object(out))
             }
-            "list" => Ok(json!({ "tasks": self.saved_tasks(sid) })),
+            "list" => self.agent_list(sid, b),
             "projects" => Ok(self.agent_view()),
             "project_archive" => {
                 let id = as_int(b.get("id")).unwrap_or(-1);
@@ -561,16 +577,101 @@ impl Db {
         )
     }
 
+    /// 답에 붙이는 프로젝트의 남은 일: 최근 것부터 OPEN_MAX 개, 나머지는 수(open_more)만
     fn open_hint(&self, project: Option<i64>, tid: i64) -> Map<String, Value> {
         let mut m = Map::new();
         if let Some(p) = project {
-            let rows = self.open_tasks(p, tid);
+            let mut rows = self.open_tasks(p, tid);
             if !rows.is_empty() {
+                rows.reverse();
+                let more = rows.len().saturating_sub(OPEN_MAX);
+                rows.truncate(OPEN_MAX);
                 m.insert("open".into(), Value::Array(rows));
-                m.insert("open_hint".into(), json!(OPEN_HINT));
+                if more > 0 {
+                    m.insert("open_more".into(), json!(more));
+                    m.insert("open_hint".into(), json!(format!("{OPEN_HINT}. 더 오래된 남은 일 {more}개는 project_history 로 본다")));
+                } else {
+                    m.insert("open_hint".into(), json!(OPEN_HINT));
+                }
             }
         }
         m
+    }
+
+    /// 기록 도구 task_list. id 를 주면 그 작업 하나를 모두(설명·흐름도는 JSON 으로 풀어서, 다른 세션 것도) → {task}.
+    /// 아니면 이 세션의 줄을 가볍게(id·상태·종류·내용·프로젝트·고친 때·비고) 최근 것부터 → {tasks, more?, hint?}:
+    /// 남은 일(todo·stopped)은 다, 끝낸 일(done·rejected)은 최근에 고친 LIST_DONE 개. all 이면 모든 줄
+    fn agent_list(&self, sid: &str, b: &Value) -> Result<Value, String> {
+        if let Some(raw) = b.get("id").filter(|v| !v.is_null()) {
+            let missing = || format!("없는 작업 id 입니다: {}", shown(raw));
+            let id = as_int(Some(raw)).ok_or_else(missing)?;
+            let mut t = rows_json(
+                &self.conn(),
+                "SELECT t.id, t.sid, t.status, t.tag, t.text, t.project_id AS project, p.name AS project_name, t.note, t.details, t.flow,
+                        t.brief, t.created_at, t.updated_at
+                 FROM session_tasks t LEFT JOIN projects p ON p.id = t.project_id WHERE t.id = ?1",
+                params![id],
+            )
+            .pop()
+            .ok_or_else(missing)?;
+            decode(&mut t, &["details", "flow"]);
+            if let Some(o) = t.as_object_mut() {
+                // 이 세션 것이면 세션 id 는 뺀다 (다른 세션 것이면 어느 세션인지 남긴다)
+                if o.get("sid").and_then(Value::as_str) == Some(sid) {
+                    o.remove("sid");
+                }
+                o.retain(|_, v| !v.is_null());
+            }
+            return Ok(json!({ "task": t }));
+        }
+        let cols = "id, status, tag, text, project_id AS project, strftime('%m-%d %H:%M', updated_at, 'localtime') AS updated, note,
+                    (brief IS NOT NULL AND brief != '') AS brief";
+        let c = self.conn();
+        let mut rows = if truthy(b.get("all")) {
+            rows_json(&c, &format!("SELECT {cols} FROM session_tasks WHERE sid = ?1 ORDER BY id DESC"), params![sid])
+        } else {
+            let mut r = rows_json(
+                &c,
+                &format!("SELECT {cols} FROM session_tasks WHERE sid = ?1 AND status IN ('todo', 'stopped') ORDER BY id DESC LIMIT ?2"),
+                params![sid, LIST_OPEN],
+            );
+            r.extend(rows_json(
+                &c,
+                &format!(
+                    "SELECT {cols} FROM session_tasks WHERE sid = ?1 AND status NOT IN ('todo', 'stopped')
+                     ORDER BY updated_at DESC, id DESC LIMIT ?2"
+                ),
+                params![sid, LIST_DONE],
+            ));
+            r.sort_by_key(|t| std::cmp::Reverse(t["id"].as_i64()));
+            r
+        };
+        let total: i64 = c.query_row("SELECT count(*) FROM session_tasks WHERE sid = ?1", params![sid], |r| r.get(0)).unwrap_or(0);
+        drop(c);
+        for t in &mut rows {
+            if let Some(o) = t.as_object_mut() {
+                if let Some(n) = o.get("note").and_then(Value::as_str).filter(|n| n.chars().count() > 100) {
+                    let short = format!("{}…", cut(n, 100));
+                    o.insert("note".into(), json!(short));
+                }
+                // 남은 일 형식(brief)이 있는 줄만 brief: true (내용은 id 로 읽는다)
+                let has_brief = o.get("brief").and_then(Value::as_i64) == Some(1);
+                o.remove("brief");
+                if has_brief {
+                    o.insert("brief".into(), json!(true));
+                }
+                o.retain(|_, v| !v.is_null());
+            }
+        }
+        let more = total - rows.len() as i64;
+        let mut out = json!({ "tasks": rows });
+        if more > 0 {
+            out["more"] = json!(more);
+            out["hint"] = json!(format!(
+                "끝낸 일(done·rejected)은 최근 {LIST_DONE}개만 보인다. 나머지 {more}개까지 보려면 task_list(all=true), 한 줄의 설명·흐름도·남은 일 형식은 task_list(id=번호)"
+            ));
+        }
+        Ok(out)
     }
 
     /// 세션의 작업 전부 (숨긴 프로젝트도). details·flow 는 JSON 글 그대로.
@@ -1356,14 +1457,25 @@ mod tests {
         let fixed = op(&db, json!({ "op": "update", "id": 2, "project": 1 })).unwrap();
         assert_eq!(fixed["open"][0]["id"], 3);
         op(&db, json!({ "op": "update", "id": 3, "project": 0 })).unwrap();
+        // 목록은 가볍게: 설명·흐름도·남은 일 형식은 싣지 않고, 최근 것부터
         let list = op(&db, json!({ "op": "list" })).unwrap();
+        let ids: Vec<i64> = list["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, [4, 3, 2, 1]);
         let find = |id: i64| list["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
         let t4 = find(4);
         assert_eq!(t4["note"], "끝냄");
-        assert_eq!(t4["details"], "[\"계획\"]");
-        assert!(t4["flow"].as_str().unwrap().contains("\"trigger\":\"누름\""));
-        assert!(find(3)["project_id"].is_null());
-        assert_eq!(find(2)["project_id"], 1);
+        assert!(t4.get("details").is_none() && t4.get("flow").is_none() && t4.get("brief").is_none(), "{t4}");
+        assert!(find(3).get("project").is_none());
+        assert_eq!(find(2)["project"], 1);
+        assert!(list.get("more").is_none());
+        // id 를 주면 그 줄 하나를 모두: 설명·흐름도는 JSON 으로 풀어서
+        let one = op(&db, json!({ "op": "list", "id": 4 })).unwrap();
+        let t = &one["task"];
+        assert_eq!(t["details"], json!(["계획"]));
+        assert_eq!(t["flow"]["trigger"], "누름");
+        assert_eq!((t["project"].as_i64(), t["project_name"].as_str()), (Some(1), Some("옥상고")));
+        assert!(t.get("sid").is_none(), "이 세션 것이면 세션 id 는 뺀다");
+        assert!(op(&db, json!({ "op": "list", "id": 999 })).unwrap_err().contains("없는 작업 id 입니다: 999"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1418,6 +1530,72 @@ mod tests {
         // 지우면 작업은 프로젝트 없음으로 남는다
         db.save_project(&json!({ "id": 1, "delete": true })).unwrap();
         assert!(db.saved_tasks(SID)[0]["project_id"].is_null());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_list_and_open_lists_stay_small() {
+        let (db, path) = db("small");
+        let other = "bbbbbbbb-2222-3333-4444-555555555555";
+        // 끝낸 일 20개, 남은 일 2개, 남은 일 형식을 적고 멈춘 일 1개
+        for i in 0..20 {
+            let id = op(&db, json!({ "op": "start", "text": format!("끝낸 일 {i}") })).unwrap()["id"].as_i64().unwrap();
+            op(&db, json!({ "op": "update", "id": id, "status": if i % 2 == 0 { "done" } else { "rejected" }, "note": "가".repeat(150),
+                            "details": ["한 일"], "flow": { "trigger": "x", "steps": [{ "title": "a", "detail": "b" }] } }))
+            .unwrap();
+        }
+        let todo = op(&db, json!({ "op": "start", "text": "남은 일" })).unwrap()["id"].as_i64().unwrap();
+        let stop = op(&db, json!({ "op": "start", "text": "멈춘 일", "brief": "## 왜\n이유" })).unwrap()["id"].as_i64().unwrap();
+        op(&db, json!({ "op": "update", "id": stop, "status": "stopped", "note": "결정 필요" })).unwrap();
+        let first = op(&db, json!({ "op": "start", "text": "맨 처음 남은 일" })).unwrap()["id"].as_i64().unwrap();
+        db.conn().execute("UPDATE session_tasks SET id = 0 WHERE id = ?1", params![first]).unwrap();
+        let list = op(&db, json!({ "op": "list" })).unwrap();
+        let rows = list["tasks"].as_array().unwrap();
+        // 남은 일 3개 + 최근 끝낸 일 15개, 최근 것(번호 큰 것)부터
+        assert_eq!(rows.len(), 3 + 15);
+        assert_eq!(rows[0]["id"], stop);
+        assert_eq!(rows[1]["id"], todo);
+        assert_eq!(rows.last().unwrap()["id"], 0, "남은 일은 오래돼도 다 온다");
+        assert!(rows.windows(2).all(|w| w[0]["id"].as_i64() > w[1]["id"].as_i64()));
+        assert_eq!(list["more"], 5);
+        assert!(list["hint"].as_str().unwrap().contains("task_list(all=true)"));
+        assert_eq!(rows[0]["brief"], true);
+        assert!(rows[1].get("brief").is_none());
+        assert_eq!(rows[2]["note"].as_str().unwrap().chars().count(), 101, "긴 비고는 100자 + …");
+        assert!(rows.iter().all(|r| r.get("details").is_none() && r.get("flow").is_none()));
+        assert!(rows[0]["updated"].as_str().unwrap().len() == 11, "{}", rows[0]["updated"]);
+        // 다 보기
+        let all = op(&db, json!({ "op": "list", "all": true })).unwrap();
+        assert_eq!(all["tasks"].as_array().unwrap().len(), 23);
+        assert!(all.get("more").is_none());
+        // 다른 세션의 줄도 id 로 읽는다 (그 세션 id 가 함께 온다)
+        let theirs = db.add_task(other, "다른 세션 일", "agent", None, None, None).unwrap();
+        let t = op(&db, json!({ "op": "list", "id": theirs })).unwrap();
+        assert_eq!((t["task"]["text"].as_str(), t["task"]["sid"].as_str()), (Some("다른 세션 일"), Some(other)));
+        assert!(t["task"].get("flow").is_none(), "없는 칸은 뺀다");
+
+        // 프로젝트의 남은 일(open)은 최근 20개만, 나머지는 수만
+        let p = op(&db, json!({ "op": "project_save", "name": "큰 프로젝트", "done_when": "x" })).unwrap()["id"].as_i64().unwrap();
+        let mut made = Vec::new();
+        for i in 0..25 {
+            made.push(db.add_task(other, &format!("남은 일 {i}"), "agent", None, None, Some(p)).unwrap());
+        }
+        let r = op(&db, json!({ "op": "start", "text": "새 일", "project": p })).unwrap();
+        let open = r["open"].as_array().unwrap();
+        assert_eq!(open.len(), 20);
+        assert_eq!(open[0]["id"], *made.last().unwrap(), "최근 것부터");
+        assert_eq!(r["open_more"], 5);
+        assert!(r["open_hint"].as_str().unwrap().contains("5개는 project_history"));
+
+        // 프로젝트 없이 시작하면 프로젝트는 id·이름만, 30개까지
+        for i in 0..34 {
+            op(&db, json!({ "op": "project_save", "name": format!("프로젝트 {i}"), "done_when": "x" })).unwrap();
+        }
+        let r = op(&db, json!({ "op": "start", "text": "어디 일인지 모름" })).unwrap();
+        let ps = r["projects"].as_array().unwrap();
+        assert_eq!(ps.len(), 30);
+        assert_eq!(r["projects_more"], 5);
+        assert_eq!(ps[0].as_object().unwrap().keys().collect::<Vec<_>>(), ["id", "name"]);
         let _ = std::fs::remove_file(&path);
     }
 

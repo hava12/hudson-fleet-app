@@ -128,6 +128,7 @@ fn speaks_mcp_and_records_tasks() {
         json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "nope" } }).to_string(),
         json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" }).to_string(),
         json!({ "jsonrpc": "2.0", "id": 9, "method": "resources/list" }).to_string(),
+        json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "task_list", "arguments": { "id": 1 } } }).to_string(),
     ];
     {
         let mut stdin = child.stdin.take().unwrap();
@@ -141,9 +142,9 @@ fn speaks_mcp_and_records_tasks() {
         .collect();
     child.wait().unwrap();
 
-    // 알림·깨진 줄·묶음에는 답하지 않는다: 답은 id 1~9 의 9개
+    // 알림·깨진 줄·묶음에는 답하지 않는다: 답은 id 1~10 의 10개
     let ids: Vec<i64> = replies.iter().map(|r| r["id"].as_i64().unwrap()).collect();
-    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     let init = &replies[0]["result"];
     assert_eq!(init["serverInfo"]["name"], "hudson-fleet");
     assert_eq!(init["protocolVersion"], "2025-06-18");
@@ -160,7 +161,8 @@ fn speaks_mcp_and_records_tasks() {
     let err = |i: usize| replies[i]["result"]["isError"].as_bool().unwrap();
     assert_eq!((text(2), err(2)), ("{\"id\": 1}".to_string(), false));
     assert_eq!((text(3), err(3)), ("기록했습니다".to_string(), false));
-    let tasks: Value = serde_json::from_str(&text(4)).unwrap();
+    let list: Value = serde_json::from_str(&text(4)).unwrap();
+    let tasks = &list["tasks"];
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[0]["tag"], "테스트");
     assert_eq!(tasks[0]["note"], "됨");
@@ -168,6 +170,10 @@ fn speaks_mcp_and_records_tasks() {
     assert_eq!((text(6), err(6)), ("없는 도구: nope".to_string(), true));
     assert_eq!(replies[7]["result"], json!({}));
     assert_eq!(replies[8]["error"]["code"], -32601);
+    // id 를 주면 그 줄 하나 (목록이 아니라)
+    let one: Value = serde_json::from_str(&text(9)).unwrap();
+    assert_eq!((one["id"].as_i64(), one["text"].as_str(), one["note"].as_str()), (Some(1), Some("기록 도구를 시험한다"), Some("됨")));
+    assert!(one.get("tasks").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -191,7 +197,8 @@ fn holds_records_while_the_app_is_off_and_sends_them_later() {
     let _server = serve(port, &dir);
     let (t, e) = mcp.tool("task_list", json!({}));
     assert!(!e, "{t}");
-    let tasks: Value = serde_json::from_str(&t).unwrap();
+    let list: Value = serde_json::from_str(&t).unwrap();
+    let tasks = &list["tasks"];
     assert_eq!(tasks[0]["text"], "꺼진 동안 시작한 일");
     assert_eq!(tasks[0]["status"], "done");
     assert_eq!(tasks[0]["note"], "꺼진 동안 끝냄");
@@ -219,9 +226,9 @@ fn the_app_imports_what_an_ended_session_left_behind() {
     let mut found = Value::Null;
     for _ in 0..30 {
         let (t, _) = mcp.tool("task_list", json!({}));
-        let tasks: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
-        if tasks.as_array().is_some_and(|a| !a.is_empty()) {
-            found = tasks;
+        let list: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+        if list["tasks"].as_array().is_some_and(|a| !a.is_empty()) {
+            found = list["tasks"].clone();
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
