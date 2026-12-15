@@ -20,9 +20,9 @@ use super::{AppState, TermStartBody, busy_on_screen, codex_host, codex_thread, m
 use fleet_core::term::TermInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 부탁 하나를 길어야 이만큼 기다린다 (초). 연결에 wait_min 을 적으면 그 값(분)을 쓴다.
@@ -204,6 +204,8 @@ pub struct Helpers {
     active_at: Mutex<HashMap<String, i64>>,
     /// 처음 정리한 때 (앱이 켜진 직후에는 터미널이 다시 열리는 중이라 닫지 않는다)
     born: i64,
+    /// 다른 Mac 에 묻는 중인 부탁 (부탁마다 따로 도는 스레드에서: 닿지 않는 Mac 이 다른 부탁을 붙잡지 않게)
+    remote_busy: Mutex<HashSet<u64>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -259,6 +261,7 @@ impl Helpers {
             seq: AtomicU64::new(next),
             active_at: Mutex::default(),
             born: now(),
+            remote_busy: Mutex::default(),
         }
     }
 
@@ -722,10 +725,18 @@ fn waits_on(asks: &[Ask], from: &str, who: &str) -> bool {
 /// 1초마다: 도는 부탁을 한 걸음씩
 /// 부탁마다 한 걸음 → 다음 걸음까지 기다릴 ms. 정식 통로 도우미는 통로가 알려 줄 때 깨므로(helper_wake) 5초에 한 번만 살피고,
 /// 화면·기록을 봐야 하는 도우미(터미널·다른 Mac·뒤에서)가 있으면 1초, 막 대화를 연 부탁이 있으면 바로 (50ms)
-pub fn tick(st: &AppState) -> u64 {
+pub fn tick(st: &Arc<AppState>) -> u64 {
     let active: Vec<Ask> = lock(&st.helpers.asks).iter().filter(|a| a.active()).cloned().collect();
+    let remote: HashSet<String> = st.helpers.links().into_iter().filter(|l| l.peer.is_some()).map(|l| l.id).collect();
     let mut pace = 5000;
     for a in active {
+        // 다른 Mac 의 도우미: 그 Mac 에 묻는 일은 따로 도는 스레드에서 (닿지 않는 Mac 에 붙어 보는 10~40초 동안 다른 부탁을 붙잡지 않게).
+        // 그 스레드가 아직 들고 있는 부탁은 (그 사이 연결이 바뀌었어도) 여기서 건드리지 않는다
+        if remote.contains(&a.link) || lock(&st.helpers.remote_busy).contains(&a.id) {
+            remote_step(st, a.id);
+            pace = pace.min(1000);
+            continue;
+        }
         let a = step(st, a);
         let chan = a.helper.as_deref().and_then(|s| chan_of(st, s)).is_some();
         if !a.active() {
@@ -744,6 +755,35 @@ pub fn tick(st: &AppState) -> u64 {
         st.helpers.put(a);
     }
     pace
+}
+
+/// 다른 Mac 의 도우미 부탁 한 걸음을 따로 도는 스레드에서. 그 부탁을 이미 묻는 중이거나 다시 물을 때가 아니면 넘긴다
+fn remote_step(st: &Arc<AppState>, id: u64) {
+    if !lock(&st.helpers.remote_busy).insert(id) {
+        return;
+    }
+    // 목록을 읽은 뒤 묻던 스레드가 적은 것까지 보게 지금 값으로 (받은 부탁 번호를 놓쳐 같은 부탁을 다시 보내지 않게)
+    let Some(a) = st.helpers.get(id).filter(|a| a.active() && now() - a.polled >= remote_gap(a.misses)) else {
+        lock(&st.helpers.remote_busy).remove(&id);
+        return;
+    };
+    let st = st.clone();
+    std::thread::spawn(move || {
+        let mut a = step(&st, a);
+        // 다시 물을 간격은 이번 물음이 끝난 때부터 잰다 (닿지 않는 Mac 에 붙어 보느라 오래 걸렸어도 쉬었다 묻게)
+        a.polled = now();
+        let done = !a.active();
+        st.helpers.put(a);
+        lock(&st.helpers.remote_busy).remove(&id);
+        if done {
+            st.ask_done.notify_waiters();
+        }
+    });
+}
+
+/// 다른 Mac 에 다시 물을 간격 (초): 닿으면 2초, 이어서 닿지 않으면 2·4·8·16·32초로 늘려 60초까지
+fn remote_gap(misses: u32) -> i64 {
+    (2i64 << misses.saturating_sub(1).min(5)).min(60)
 }
 
 /// 정식 통로: 앱이 띄우는 도우미를 화면·키 입력 없이 그 에이전트의 프로그램용 통로로 돌린다
@@ -1232,7 +1272,7 @@ fn remote_status(s: &str) -> &'static str {
     }
 }
 
-/// 다른 Mac 에 닿지 않음: 두 번 이어서 안 닿으면 "offline" 으로 보이고, 기다리는 시간 안에서 계속 다시 묻는다
+/// 다른 Mac 에 닿지 않음: 두 번 이어서 안 닿으면 "offline" 으로 보이고, 기다리는 시간 안에서 간격을 늘려 가며(remote_gap) 다시 묻는다
 fn offline(mut a: Ask) -> Ask {
     a.misses += 1;
     if a.misses >= 2 {
@@ -1251,10 +1291,10 @@ fn remote_error(body: &[u8], code: u16) -> String {
     }
 }
 
-/// 다른 Mac 의 도우미: 그 Mac 의 앱에 부탁을 넣고(/api/helper/lend/ask), 2초마다 진행·답을 물어 온다.
+/// 다른 Mac 의 도우미: 그 Mac 의 앱에 부탁을 넣고(/api/helper/lend/ask), 2초마다(닿지 않으면 늘려 가며) 진행·답을 물어 온다.
 /// 그 Mac 이 도우미를 띄우고·보내고·답을 모은다. 끝나면 그림은 받아 이 Mac 의 기록 폴더(helper-files)에 두고 그 경로로 돌려준다
 fn step_remote(st: &AppState, mut a: Ask, link: &Link, peer: &str) -> Ask {
-    if now() - a.polled < 2 {
+    if now() - a.polled < remote_gap(a.misses) {
         return a;
     }
     a.polled = now();
@@ -2223,6 +2263,22 @@ mod tests {
         assert!(claude_input_empty("─────\n❯ Try \"refactor <filepath>\"\n─────\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"), "권한 모드 + 예시 글");
         assert!(!claude_input_empty("❯ 쓰다 만 글\n  ⏵⏵ accept edits on (shift+tab to cycle)\n"));
         assert!(!claude_input_empty("Booting...\n"));
+    }
+
+    #[test]
+    fn backs_off_while_the_other_mac_is_unreachable() {
+        // 닿으면 2초마다, 이어서 닿지 않으면 늘려 가며 60초까지 (30분 내내 2초마다 붙어 보지 않게)
+        let gaps: Vec<i64> = (0..9).map(remote_gap).collect();
+        assert_eq!(gaps, vec![2, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(remote_gap(u32::MAX), 60);
+        // 30분 동안 닿지 않으면 붙어 보는 횟수 (예전에는 2초마다 → 900번)
+        let (mut t, mut n, mut misses) = (0, 0, 0);
+        while t < 30 * 60 {
+            n += 1;
+            misses += 1;
+            t += remote_gap(misses);
+        }
+        assert!(n < 40, "{n}");
     }
 
     #[test]
