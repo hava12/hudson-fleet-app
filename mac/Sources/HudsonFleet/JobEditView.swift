@@ -3,8 +3,17 @@
 import AppKit
 import SwiftUI
 
-@MainActor final class JobEditModel: ObservableObject {
+@MainActor final class JobEditModel: ObservableObject, TabEditor {
     var device: String?
+    /// 이 탭에서 처음 연 뒤 읽었나 (화면이 다시 만들어져도 다시 읽어 고친 내용을 덮지 않게)
+    var started = false
+    /// 읽었을 때(또는 저장했을 때)의 칸 값 — 지금 값과 다르면 저장하지 않은 고친 내용
+    private var baseline: String?
+    var unsaved: Bool { loaded && baseline != nil && snapshot() != baseline }
+    var unsavedName: String { "\"\(name.isEmpty ? "새 Job" : name)\"" }
+    private func snapshot() -> String {
+        [name, prompt, session, folder, model, effort, check, tools, deny, timeout, retry, artifacts, schedule].joined(separator: "\u{1}")
+    }
     @Published var loaded = false
     @Published var loadError: String?
     @Published var saveError: String?
@@ -75,6 +84,7 @@ import SwiftUI
         } else {
             autoFolder = folder.isEmpty ? (session.isEmpty ? (suggest.first ?? "") : "") : nil
         }
+        baseline = snapshot()
         loaded = true
     }
 
@@ -142,6 +152,7 @@ import SwiftUI
         do {
             let r = try await Server.shared.post("/api/job/save", body, device: device)
             saveError = nil
+            baseline = snapshot()
             return r["id"] as? String ?? id ?? ""
         } catch {
             saveError = error.localizedDescription
@@ -159,7 +170,8 @@ struct JobEditView: View {
     var device: String? = nil
     /// 이 화면이 들어 있는 탭 (저장·취소하면 닫는다)
     let tabId: String
-    @StateObject private var m = JobEditModel()
+    /// 고치던 내용 (WB 가 탭 id 로 들고 있어 칸 나누기·새 창으로 화면이 다시 만들어져도 남는다)
+    @ObservedObject var m: JobEditModel
 
     var body: some View {
         ScrollView {
@@ -180,6 +192,9 @@ struct JobEditView: View {
         }
         .background(Color.uiGround)
         .task(id: id ?? "") {
+            // 처음 한 번만 읽는다 (닫을 때 저장하지 않은 고친 내용이 있으면 WB 가 묻는다)
+            guard !m.started else { return }
+            m.started = true
             m.device = device
             await m.load(id)
             // 시험: HF_JOBEDIT_SET="name=…;check=…" 로 칸을 채우고, HF_JOBEDIT_SAVE=<파일> 이면 저장해 새 id 를 그 파일에 적는다
@@ -283,9 +298,10 @@ struct JobEditView: View {
         wb.close(tabId)
     }
 
+    /// 목록으로 (고친 채면 묻고, 닫지 않기로 하면 그대로)
     func back() {
+        guard wb.close(tabId) else { return }
         wb.openWeb(tagDevice("#jobs", device))
-        wb.close(tabId)
     }
 
     /// 이 Mac 의 폴더를 고른다 (다른 Mac 을 볼 때는 경로를 적는다)

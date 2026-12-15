@@ -16,6 +16,13 @@ func livePref(_ k: String) -> Any? {
 
 // ── 탭 ──
 
+/// 탭 안 편집 화면의 모델 (WB 가 탭 id 로 들고 있다): 저장하지 않은 고친 내용이 있으면 탭을 닫거나 앱을 끌 때 묻는다
+@MainActor protocol TabEditor: AnyObject {
+    var unsaved: Bool { get }
+    /// 묻는 창에 쓸 이름 (예: "새 워크플로우")
+    var unsavedName: String { get }
+}
+
 enum TabKind: Codable, Hashable { case session(String), web(String) }
 struct WTab: Identifiable, Codable, Hashable {
     var id: String
@@ -483,15 +490,36 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         if let r = hash.range(of: "[0-9a-f-]{36}$", options: .regularExpression), hash.hasPrefix("#session") { openSession(String(hash[r])) } else { openWeb(hash) }
     }
 
-    /// 탭을 닫기 전에 물을 것 (그래프 편집기처럼 저장하지 않은 고친 내용이 있는 탭). false 면 닫지 않는다
-    var closeGuards: [String: () -> Bool] = [:]
-    /// 닫기 확인을 건 쪽 (탭을 다른 칸으로 옮기면 새 화면이 먼저 걸고 옛 화면이 나중에 사라질 수 있어, 건 쪽만 풀게)
-    var closeGuardOwner: [String: ObjectIdentifier] = [:]
+    /// 탭 안 편집 화면(그래프 편집기·Job 편집·프리셋)의 모델: 화면이 다시 만들어져도(오래 안 봐 내려놓음·칸 나누기·새 창으로)
+    /// 고치던 내용이 남게 탭 id 로 들고 있다가 탭을 닫을 때 놓는다
+    private var editors: [String: AnyObject] = [:]
+    func editor<M: AnyObject>(_ tabId: String, _ make: () -> M) -> M {
+        if let m = editors[tabId] as? M { return m }
+        let m = make()
+        editors[tabId] = m
+        return m
+    }
+    /// 그 탭에 저장하지 않은 고친 내용이 있나
+    func unsaved(_ id: String) -> Bool { (editors[id] as? TabEditor)?.unsaved ?? false }
+    /// 저장하지 않은 편집 탭들의 이름 (앱을 끌 때 묻는다)
+    var unsavedNames: [String] { tabs.compactMap { t in (editors[t.id] as? TabEditor).flatMap { $0.unsaved ? $0.unsavedName : nil } } }
 
-    func close(_ id: String) {
-        guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
-        if let g = closeGuards[id], !g() { return }
-        closeGuards[id] = nil; closeGuardOwner[id] = nil
+    /// 저장하지 않은 고친 내용을 버릴지 묻는다 (quitting: 앱을 끌 때)
+    static func askDiscard(_ names: [String], quitting: Bool = false) -> Bool {
+        let a = NSAlert()
+        a.messageText = quitting ? "저장하지 않고 끌까요?" : "저장하지 않고 닫을까요?"
+        a.informativeText = "\(names.joined(separator: ", ")) 의 고친 내용이 저장되지 않았어요. \(quitting ? "앱을 끄면" : "닫으면") 버려요."
+        a.addButton(withTitle: quitting ? "버리고 끄기" : "버리고 닫기").hasDestructiveAction = true
+        a.addButton(withTitle: "취소")
+        return a.runModal() == .alertFirstButtonReturn
+    }
+
+    /// 탭 닫기 (저장하지 않은 고친 내용이 있으면 묻는다) → 닫았나
+    @discardableResult
+    func close(_ id: String) -> Bool {
+        guard let i = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        if let e = editors[id] as? TabEditor, e.unsaved, !Self.askDiscard([e.unsavedName]) { return false }
+        editors[id] = nil
         let t = tabs.remove(at: i)
         if case .session(let sid) = t.kind { terms[sid]?.close(); terms[sid] = nil; heads[sid] = nil }
         webs[t.id] = nil
@@ -517,6 +545,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         }
         tidy()
         save()
+        return true
     }
 
     func closeActive() { if let a = active { close(a) } }
@@ -727,6 +756,8 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         let now = Date()
         for (id, since) in hiddenSince where now.timeIntervalSince(since) >= unloadAfter && !unloaded.contains(id) {
             guard tabs.contains(where: { $0.id == id }) else { hiddenSince[id] = nil; continue }
+            // 저장하지 않은 고친 내용이 있는 탭은 내려놓지 않는다
+            if unsaved(id) { continue }
             // 먼저 탭 화면을 빈칸으로 바꾸고, 화면이 정리된 뒤(1초) 웹 화면을 놓는다
             // (바로 놓으면 사라지기 직전에 한 번 더 그려지는 화면이 머리줄을 새로 만들어 붙잡는다)
             unloaded.insert(id)
@@ -1455,8 +1486,8 @@ struct TabGroup: View {
             else if let n = num("#assign-") { AssignView(id: n, device: dev) }
             else if h.hasPrefix("#wf-") { FlowInfoView(id: rest("#wf-"), device: dev) }
             else if h.hasPrefix("#job-") { JobView(id: rest("#job-"), device: dev) }
-            else if h == "#jobedit" || h.hasPrefix("#jobedit-") { JobEditView(id: h == "#jobedit" ? nil : rest("#jobedit-"), device: dev, tabId: t.id) }
-            else if h == "#flowedit" || h.hasPrefix("#flowedit-") { FlowEditView(fid: h == "#flowedit" ? nil : rest("#flowedit-"), device: dev, tabId: t.id) }
+            else if h == "#jobedit" || h.hasPrefix("#jobedit-") { JobEditView(id: h == "#jobedit" ? nil : rest("#jobedit-"), device: dev, tabId: t.id, m: wb.editor(t.id) { JobEditModel() }) }
+            else if h == "#flowedit" || h.hasPrefix("#flowedit-") { FlowEditView(fid: h == "#flowedit" ? nil : rest("#flowedit-"), device: dev, tabId: t.id, m: wb.editor(t.id) { FlowEditModel() }) }
             else { WebPane(link: wb.webLink(t, hash: h, device: dev)) }
         case .web(let h):
             // 현황은 네이티브 화면 (맡긴 일 #assign-N 은 자기 탭의 네이티브 화면). 비교용 HF_WEB_LIVE=1 이면 웹
@@ -1486,13 +1517,13 @@ struct TabGroup: View {
                 JobView(id: String(h.dropFirst(5)).removingPercentEncoding ?? String(h.dropFirst(5)))
             } else if h == "#flowedit" || h.hasPrefix("#flowedit-"), ProcessInfo.processInfo.environment["HF_WEB_FLOWEDIT"] == nil {
                 // 그래프 편집기도 네이티브 (비교용 HF_WEB_FLOWEDIT=1 이면 웹)
-                FlowEditView(fid: h == "#flowedit" ? nil : String(h.dropFirst(10)).removingPercentEncoding ?? String(h.dropFirst(10)), tabId: t.id)
+                FlowEditView(fid: h == "#flowedit" ? nil : String(h.dropFirst(10)).removingPercentEncoding ?? String(h.dropFirst(10)), tabId: t.id, m: wb.editor(t.id) { FlowEditModel() })
             } else if h == "#jobedit" || h.hasPrefix("#jobedit-"), ProcessInfo.processInfo.environment["HF_WEB_JOBEDIT"] == nil {
                 // Job 편집도 네이티브 (비교용 HF_WEB_JOBEDIT=1 이면 웹)
-                JobEditView(id: h == "#jobedit" ? nil : String(h.dropFirst(9)).removingPercentEncoding ?? String(h.dropFirst(9)), tabId: t.id)
+                JobEditView(id: h == "#jobedit" ? nil : String(h.dropFirst(9)).removingPercentEncoding ?? String(h.dropFirst(9)), tabId: t.id, m: wb.editor(t.id) { JobEditModel() })
             } else if h.hasPrefix("#presets"), ProcessInfo.processInfo.environment["HF_WEB_PRESETS"] == nil {
                 // 프리셋도 네이티브 (주소의 동작 #presets-new·sub·edit·run 도)
-                PresetsView(hash: h, tabId: t.id)
+                PresetsView(hash: h, m: wb.editor(t.id) { PresetsModel() })
             } else if h == "#extensions", ProcessInfo.processInfo.environment["HF_WEB_EXT"] == nil {
                 ExtensionsView()
             } else if h == "#github", ProcessInfo.processInfo.environment["HF_WEB_GH"] == nil {

@@ -130,6 +130,8 @@ final class Store: ObservableObject {
     /// 서버가 몇 번 이어서 안 보였나 (붙어 있던 서버가 꺼지면 이 앱이 서버를 다시 띄운다)
     private var missed = 0
     private var reviving = false
+    /// 업데이트로 앱을 끄려 했나 (저장하지 않은 편집 탭 때문에 끄지 않기로 했으면 2초마다 다시 묻지 않게)
+    private var quitAsked = false
 
     func connect() {
         error = nil
@@ -217,9 +219,14 @@ final class Store: ObservableObject {
         }
         // 알림: 서버의 알림을 앱 이름으로 띄운다 (시험 때는 알림 권한을 묻지 않게 빼 둔다)
         if ProcessInfo.processInfo.environment["HF_PREFS"] == nil || ProcessInfo.processInfo.environment["HF_NOTES"] != nil { await Notifier.shared.poll() }
-        // 업데이트: 이 앱이 띄운 서버가 새 앱을 받아 놓고 restarting 이 되면 이 앱이 꺼진다 (도우미가 바꿔 끼우고 다시 켬)
-        if s.owns, let u = try? await s.get("/api/update", as: UpdateState.self, timeout: 5), u.phase == "restarting" {
-            NSApp.terminate(nil)
+        // 업데이트: 이 앱이 띄운 서버가 새 앱을 받아 놓고 restarting 이 되면 이 앱이 꺼진다 (도우미가 바꿔 끼우고 다시 켬).
+        // 저장하지 않은 편집 탭이 있어 끄지 않기로 했으면 그 업데이트 동안 다시 묻지 않는다
+        if s.owns, let u = try? await s.get("/api/update", as: UpdateState.self, timeout: 5) {
+            if u.phase == "restarting" {
+                if !quitAsked { quitAsked = true; NSApp.terminate(nil) }
+            } else {
+                quitAsked = false
+            }
         }
     }
 

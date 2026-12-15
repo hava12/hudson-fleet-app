@@ -39,8 +39,12 @@ struct FJob: Identifiable, Equatable { let id: String; let name: String; let fol
 
 enum FSel: Equatable { case node(String), edge(String, String) }
 
-@MainActor final class FlowEditModel: ObservableObject {
+@MainActor final class FlowEditModel: ObservableObject, TabEditor {
     var device: String?
+    /// 이 탭에서 처음 연 뒤 읽었나 (화면이 다시 만들어져도 다시 읽어 고친 내용을 덮지 않게)
+    var started = false
+    var unsaved: Bool { dirty }
+    var unsavedName: String { "\"\(name.isEmpty ? "새 워크플로우" : name)\"" }
     @Published var id: String?
     @Published var name = ""
     @Published var schedule = ""
@@ -289,7 +293,8 @@ struct FlowEditView: View {
     let fid: String?
     var device: String? = nil
     let tabId: String
-    @StateObject private var m = FlowEditModel()
+    /// 고치던 내용 (WB 가 탭 id 로 들고 있어 칸 나누기·새 창으로 화면이 다시 만들어져도 남는다)
+    @ObservedObject var m: FlowEditModel
 
     var body: some View {
         VStack(spacing: 0) {
@@ -313,20 +318,11 @@ struct FlowEditView: View {
         .overlay(alignment: .bottom) { if let t = m.toast { Text(t).font(.system(size: 12.5)).padding(.horizontal, 14).padding(.vertical, 8).background(.regularMaterial, in: Capsule()).padding(.bottom, 18) } }
         .asker(m.asker)
         .task(id: fid ?? "") {
+            // 처음 한 번만 읽는다 (탭을 닫을 때 저장하지 않은 고친 내용이 있으면 WB 가 묻는다)
+            guard !m.started else { return }
+            m.started = true
             m.device = device
             await m.load(fid)
-            // 탭을 닫을 때 저장하지 않은 고친 내용이 있으면 묻는다
-            wb.closeGuardOwner[tabId] = ObjectIdentifier(m)
-            wb.closeGuards[tabId] = { [weak m] in
-                guard let m, m.dirty else { return true }
-                fedLog("close guard: 저장 안 한 채 닫기 물음")
-                let a = NSAlert()
-                a.messageText = "저장하지 않고 닫을까요?"
-                a.informativeText = "\"\(m.name.isEmpty ? "새 워크플로우" : m.name)\" 의 고친 내용이 저장되지 않았어요. 닫으면 버려요."
-                a.addButton(withTitle: "버리고 닫기")
-                a.addButton(withTitle: "취소")
-                return a.runModal() == .alertFirstButtonReturn
-            }
             // 시험: HF_FLOWEDIT_ADD="job1,approve,job2" 면 차례로 넣어 이어 두고, HF_FLOWEDIT_SAVE=<파일> 이면 저장해 id 를 적는다
             let env = ProcessInfo.processInfo.environment
             if let add = env["HF_FLOWEDIT_ADD"] {
@@ -350,9 +346,6 @@ struct FlowEditView: View {
                 fedLog("close: 탭 닫기 (dirty=\(m.dirty))")
                 wb.close(tabId)
             }
-        }
-        .onDisappear {
-            if wb.closeGuardOwner[tabId] == ObjectIdentifier(m) { wb.closeGuards[tabId] = nil; wb.closeGuardOwner[tabId] = nil }
         }
     }
 

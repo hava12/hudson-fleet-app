@@ -118,7 +118,9 @@ final class PresetEditRequest: Identifiable {
     }
 }
 
-@MainActor final class PresetsModel: ObservableObject {
+@MainActor final class PresetsModel: ObservableObject, TabEditor {
+    var unsaved: Bool { !drafts.isEmpty }
+    var unsavedName: String { draftNames.joined(separator: ", ") }
     @Published var list: [[String: Any]] = []
     @Published var agents: [AgentInfo] = []
     @Published var loaded = false
@@ -385,8 +387,8 @@ struct PresetsView: View {
     @EnvironmentObject var wb: WB
     @EnvironmentObject var store: Store
     let hash: String
-    var tabId: String = ""
-    @StateObject private var m = PresetsModel()
+    /// 저장 안 한 초안 (WB 가 탭 id 로 들고 있어 칸 나누기·새 창으로 화면이 다시 만들어져도 남는다)
+    @ObservedObject var m: PresetsModel
     @StateObject private var acted = ActedHash()
 
     var body: some View {
@@ -435,19 +437,7 @@ struct PresetsView: View {
                 if model?.drafts[id] != nil { model?.canvas.say("저장하지 않은 변경은 빼고, 저장된 설정으로 띄워요") }
                 wb.newSession(preset: id)
             }
-            // 탭을 닫을 때 저장하지 않은 변경이 있으면 묻는다
-            if !tabId.isEmpty {
-                wb.closeGuardOwner[tabId] = ObjectIdentifier(model)
-                wb.closeGuards[tabId] = { [weak model] in
-                    guard let model, !model.drafts.isEmpty else { return true }
-                    let a = NSAlert()
-                    a.messageText = "저장하지 않고 닫을까요?"
-                    a.informativeText = "\(model.draftNames.joined(separator: ", ")) 의 고친 내용이 저장되지 않았어요. 닫으면 버려요."
-                    a.addButton(withTitle: "버리고 닫기")
-                    a.addButton(withTitle: "취소")
-                    return a.runModal() == .alertFirstButtonReturn
-                }
-            }
+            // (탭을 닫을 때 저장하지 않은 변경이 있으면 WB 가 묻는다)
             // 시험: HF_PRESET_DROP="끌어 온 것>놓은 노드;…" (PresetCompose.swift 맨 위 설명) — 끌어 놓기와 같은 처리를 차례로
             if let steps = ProcessInfo.processInfo.environment["HF_PRESET_DROP"] {
                 for st in steps.split(separator: ";") {
@@ -469,9 +459,6 @@ struct PresetsView: View {
             }
         }
         .onChange(of: hash) { _, h in act(h) }
-        .onDisappear {
-            if wb.closeGuardOwner[tabId] == ObjectIdentifier(m) { wb.closeGuards[tabId] = nil; wb.closeGuardOwner[tabId] = nil }
-        }
         // 여기서 바꾸면 탐색의 프리셋 나무도 바로 따라오게
         .onReceive(m.$list.dropFirst()) { _ in Task { await store.loadPresets() } }
     }

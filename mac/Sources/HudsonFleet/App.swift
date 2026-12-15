@@ -14,6 +14,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
+    /// 앱을 끌 때: 저장하지 않은 편집 탭이 있으면 묻는다
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let names = WB.current?.unsavedNames, !names.isEmpty else { return .terminateNow }
+        return WB.askDiscard(names, quitting: true) ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ notification: Notification) { Server.shared.stopOwned() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     /// Dock 아이콘을 누름: 작업대 창이 닫혀 있으면 다시 연다 (설정 창·따로 띄운 탭 창만 남아 있어도)
