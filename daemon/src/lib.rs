@@ -4541,14 +4541,21 @@ async fn term_socket(st: Arc<AppState>, id: String, socket: axum::extract::ws::W
                 }
                 // 화면이 너무 늦게 받아 출력이 밀렸다: 화면을 지우고 지난 출력부터 다시
                 Err(RecvError::Lagged(_)) => {
-                    let Some((buf, rx2, _)) = st.terms.attach(&id) else { break 'conn };
+                    let Some((buf, rx2, info)) = st.terms.attach(&id) else { break 'conn };
                     rx = rx2;
+                    // 밀린 사이에 빠진 크기·끝남 알림도 처음 붙을 때처럼: 지금 크기 먼저, 프로그램이 끝났으면 끝남도
+                    if out.send(size_msg(info.cols, info.rows)).await.is_err() {
+                        break 'conn;
+                    }
                     let mut all = b"\x1bc".to_vec();
                     all.extend_from_slice(&buf);
                     for m in replay(all) {
                         if out.send(m).await.is_err() {
                             break 'conn;
                         }
+                    }
+                    if !info.alive {
+                        let _ = out.send(exit_msg(info.code)).await;
                     }
                 }
                 Err(RecvError::Closed) => break 'conn,
