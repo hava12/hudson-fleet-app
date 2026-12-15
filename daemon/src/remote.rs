@@ -526,6 +526,28 @@ fn pub_of(path: &Path) -> Option<String> {
     std::fs::read_to_string(path.with_extension("pub")).ok().and_then(|l| parse_key(&l)).map(|(k, b)| format!("{k} {b}"))
 }
 
+/// authorized_keys 를 바이트로 읽는다. 없으면 빈 것, 그 밖의 읽기 실패는 오류
+/// (빈 것으로 보고 덮어쓰면 사람이 등록해 둔 다른 SSH 키가 모두 지워진다)
+fn read_auth(path: &Path) -> Result<Vec<u8>, String> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("~/.ssh/authorized_keys 를 읽지 못해 손대지 않았어요: {e}")),
+    }
+}
+
+/// 줄들 (줄바꿈은 빼고 나머지는 바이트 그대로: UTF-8 이 아닌 줄·CRLF 도 그대로 남긴다. 끝의 줄바꿈 하나는 빈 줄로 치지 않음)
+fn auth_lines(b: &[u8]) -> Vec<&[u8]> {
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    if b.is_empty() { Vec::new() } else { b.split(|c| *c == b'\n').collect() }
+}
+
+/// 이 앱이 더한 그 키의 줄인지
+fn our_line(l: &[u8], b64: &str) -> bool {
+    let has = |n: &[u8]| n.is_empty() || l.windows(n.len()).any(|w| w == n);
+    has(MARK.as_bytes()) && has(b64.as_bytes())
+}
+
 impl Remote {
     pub fn new(data: &Path, port: u16) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
@@ -651,8 +673,10 @@ impl Remote {
 
     /// 직접 SSH 로 연결한 기기들 [{name, kind, key, tail}] (이 앱이 더한 줄만)
     pub fn allowed(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.auth_path()).unwrap_or_default();
-        text.lines()
+        let raw = read_auth(&self.auth_path()).unwrap_or_default();
+        auth_lines(&raw)
+            .into_iter()
+            .map(String::from_utf8_lossy)
             .filter(|l| l.contains(MARK))
             .filter_map(|l| {
                 let name = l.rsplit(MARK).next()?.trim().to_string();
@@ -676,25 +700,31 @@ impl Remote {
         std::fs::create_dir_all(&self.ssh_dir).map_err(|e| format!("~/.ssh 를 만들지 못했어요: {e}"))?;
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.ssh_dir, std::fs::Permissions::from_mode(0o700));
-        let old = std::fs::read_to_string(self.auth_path()).unwrap_or_default();
-        // 같은 키의 이 앱 줄은 빼고 새 줄을 더한다 (사람이 직접 적은 다른 줄은 그대로)
-        let mut lines: Vec<&str> = old.lines().filter(|l| !(l.contains(MARK) && l.contains(&b64))).collect();
-        lines.push(&line);
-        let text = format!("{}\n", lines.join("\n"));
-        let tmp = self.auth_path().with_extension("hf.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        std::fs::rename(&tmp, self.auth_path()).map_err(|e| e.to_string())
+        let old = read_auth(&self.auth_path())?;
+        // 같은 키의 이 앱 줄은 빼고 새 줄을 더한다 (사람이 직접 적은 다른 줄은 바이트 그대로)
+        let mut lines: Vec<&[u8]> = auth_lines(&old).into_iter().filter(|l| !our_line(l, &b64)).collect();
+        lines.push(line.as_bytes());
+        self.write_auth(&lines)
     }
 
     /// 허락을 거둔다 (이 앱이 더한 그 키의 줄만)
     pub fn disallow(&self, b64: &str) -> Result<(), String> {
-        let old = std::fs::read_to_string(self.auth_path()).unwrap_or_default();
-        let kept: Vec<&str> = old.lines().filter(|l| !(l.contains(MARK) && l.contains(b64))).collect();
-        if kept.len() == old.lines().count() {
+        let old = read_auth(&self.auth_path())?;
+        let all = auth_lines(&old);
+        let kept: Vec<&[u8]> = all.iter().copied().filter(|l| !our_line(l, b64)).collect();
+        if kept.len() == all.len() {
             return Ok(());
         }
-        let text = if kept.is_empty() { String::new() } else { format!("{}\n", kept.join("\n")) };
+        self.write_auth(&kept)
+    }
+
+    /// authorized_keys 를 줄들로 바꿔 끼운다 (줄마다 줄바꿈, 나만 읽기)
+    fn write_auth(&self, lines: &[&[u8]]) -> Result<(), String> {
+        let mut text = Vec::new();
+        for l in lines {
+            text.extend_from_slice(l);
+            text.push(b'\n');
+        }
         let tmp = self.auth_path().with_extension("hf.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         use std::os::unix::fs::PermissionsExt;
@@ -2181,6 +2211,41 @@ mod tests {
         assert!(r.allowed().is_empty());
         assert!(std::fs::read_to_string(r.auth_path()).unwrap().contains("me@laptop"));
         assert_eq!(mode(&r.auth_path()), 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn never_wipes_authorized_keys_it_cannot_read() {
+        let d = tmp("authkeys");
+        let mut r = Remote::new(&d.join("data"), 8770);
+        r.ssh_dir = d.join("ssh");
+        std::fs::create_dir_all(&r.ssh_dir).unwrap();
+        // 사람이 적은 줄: CP949 로 저장된 이름(UTF-8 아님), CRLF 줄, 빈 줄, 끝 줄바꿈 없음
+        let mine: &[u8] = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHUMANxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx \xb1\xe8\xb5\xbf\xbf\xb1@pc\r\n\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx other";
+        std::fs::write(r.auth_path(), mine).unwrap();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAPPxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx hudson-fleet-app@book";
+        r.allow(key, "book").unwrap();
+        let after = std::fs::read(r.auth_path()).unwrap();
+        assert!(after.starts_with(mine), "사람이 적은 줄은 바이트 그대로");
+        assert!(after[mine.len()..].starts_with(b"\ncommand=\"cat '") && after.ends_with(b"hudson-fleet-app:book\n"));
+        assert_eq!(r.allowed().len(), 1, "UTF-8 아닌 줄이 있어도 연결한 기기 목록은 보인다");
+        // 거두면 원래 바이트로 (끝 줄바꿈만 더해짐)
+        r.disallow(r.allowed()[0]["key"].as_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(r.auth_path()).unwrap(), [mine, b"\n"].concat());
+        // 읽을 수 없는 파일(권한 없음): 덮어쓰지 않고 멈춘다
+        std::fs::set_permissions(r.auth_path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(r.auth_path()).is_err() {
+            assert!(r.allow(key, "book").unwrap_err().contains("읽지 못해"));
+            assert!(r.disallow("AAAAC3NzaC1lZDI1NTE5AAAAIHUMAN").unwrap_err().contains("읽지 못해"));
+            std::fs::set_permissions(r.auth_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(r.auth_path()).unwrap(), [mine, b"\n"].concat(), "그대로");
+        }
+        std::fs::set_permissions(r.auth_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        // 파일이 없으면 새로 만든다
+        std::fs::remove_file(r.auth_path()).unwrap();
+        r.allow(key, "book").unwrap();
+        assert_eq!(r.allowed().len(), 1);
+        assert_eq!(auth_lines(&std::fs::read(r.auth_path()).unwrap()).len(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 
