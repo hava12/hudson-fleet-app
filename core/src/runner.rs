@@ -51,6 +51,9 @@ pub const SESSION_VARS: &[&str] = &[
     "CLAUDE_PROJECT_DIR",
 ];
 
+/// 이 앱의 작업 기록 도구(MCP 서버 hudson-fleet). Job·워크플로우 실행에서는 막는다
+pub const RECORD_TOOLS: &str = "mcp__hudson-fleet";
+
 /// 확인 명령에 주는 시간
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
@@ -385,9 +388,13 @@ impl Runner {
         // 결과물 경로에는 쓸 수 있게 허락한다 (Edit 규칙은 Write 에도 적용되고, 경로는 Job 폴더 기준)
         let mut allowed = job.tools.clone();
         allowed.extend(job.artifacts.iter().map(|p| format!("Edit({p})")));
-        if !job.deny.is_empty() {
-            cmd.arg("--disallowedTools").args(&job.deny);
+        // 작업 기록 도구는 늘 막는다 (맡기기·구조도와 같게): 열어 두면 실행마다 막힌 도구 경고가 뜨거나,
+        // 허락돼 있으면 일회용 Job 세션에 작업 줄이 생기고 시간 초과로 끝난 실행의 줄은 남은 일로 영영 남는다
+        let mut deny = job.deny.clone();
+        if !deny.iter().any(|d| d == RECORD_TOOLS) {
+            deny.push(RECORD_TOOLS.to_string());
         }
+        cmd.arg("--disallowedTools").args(&deny);
         if !allowed.is_empty() {
             // 여러 값을 받는 옵션이라 맨 뒤에 둔다
             cmd.arg("--allowedTools").args(&allowed);
@@ -626,6 +633,10 @@ pub fn denial_items(list: &Value, folder: &str) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for d in list.as_array().into_iter().flatten() {
         let tool = d["tool_name"].as_str().unwrap_or("").to_string();
+        // 작업 기록 도구는 앱이 일부러 막으므로 허용 도구로 권하지 않는다 (넣어도 막힘)
+        if tool.starts_with(&format!("{RECORD_TOOLS}__")) {
+            continue;
+        }
         let input = &d["tool_input"];
         let s = |k: &str| input[k].as_str().map(String::from);
         let (target, rule) = match tool.as_str() {
@@ -754,7 +765,8 @@ mod tests {
         ]);
         let items = denial_items(&list, "/work/app");
         let rules: Vec<&str> = items.iter().map(|x| x["rule"].as_str().unwrap()).collect();
-        assert_eq!(rules, ["Edit(~/Downloads/**)", "Edit(src/**)", "Edit(**)", "Read(//etc/**)", "Bash(npm:*)", "WebFetch(domain:example.com)", "mcp__hudson-fleet__task_start"], "같은 것은 한 번만");
+        // 작업 기록 도구(mcp__hudson-fleet__*)는 앱이 막으므로 권하지 않는다
+        assert_eq!(rules, ["Edit(~/Downloads/**)", "Edit(src/**)", "Edit(**)", "Read(//etc/**)", "Bash(npm:*)", "WebFetch(domain:example.com)"], "같은 것은 한 번만");
         assert_eq!(items[0]["target"], format!("{home}/Downloads/명언.txt"));
         assert!(denial_items(&json!([]), "/x").is_empty() && denial_items(&Value::Null, "/x").is_empty());
     }
@@ -846,7 +858,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"만들었�
         assert_eq!(db.get(id).unwrap().status, "success");
         // 결과물 경로에 쓸 수 있게 허락하고, 지시문에 저장할 경로를 알린다
         let call = std::fs::read_to_string(work.join("call.log")).unwrap();
-        assert!(call.contains("--disallowedTools Bash(git push:*) --allowedTools Read Edit(out/*.html)"), "{call}");
+        // 작업 기록 도구는 Job 에 적지 않아도 막는다
+        assert!(call.contains("--disallowedTools Bash(git push:*) mcp__hudson-fleet --allowedTools Read Edit(out/*.html)"), "{call}");
         assert!(call.contains("[결과물]") && call.contains("- out/*.html"), "{call}");
         // 이번에 만든 파일만 모으고, 예전 파일은 모으지 않는다
         let arts = db.artifacts_for_run(id);
