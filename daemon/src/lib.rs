@@ -1554,6 +1554,45 @@ fn screen_group(st: &AppState, t: &TermInfo, base: &'static str) -> &'static str
     }
 }
 
+/// 앱 터미널 Codex 의 화면 설정 (이 실행에만 넘긴다). ~/.codex/config.toml 에 같은 설정을 적어 두었으면 그 값을 따른다.
+/// - 켤 때 새 버전 안내 끄기: 안내 창이 떠 있는 동안 친 글자가 들어가면 brew 로 Codex 가 올라간다.
+///   새 버전은 앱이 따로 알린다 (Codex 목록의 update)
+/// - 휠 한 칸에 3줄: Codex 기본은 1줄이라 긴 답을 거슬러 올라가기 힘들다
+fn codex_tui_args() -> Vec<String> {
+    let cfg = fleet_core::codex::codex_home().and_then(|h| std::fs::read_to_string(h.join("config.toml")).ok()).unwrap_or_default();
+    codex_tui_args_for(&cfg)
+}
+
+fn codex_tui_args_for(cfg: &str) -> Vec<String> {
+    // `이름 = 값` 또는 `tui.이름 = 값` 줄이 있으면 사용자가 정한 것
+    let set = |name: &str| {
+        cfg.lines().any(|l| {
+            l.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(k, _)| k.trim().trim_matches('"').rsplit('.').next() == Some(name))
+        })
+    };
+    [("check_for_update_on_startup", "check_for_update_on_startup=false"), ("mouse_scroll_speed", "tui.mouse_scroll_speed=3")]
+        .into_iter()
+        .filter(|(name, _)| !set(name))
+        .flat_map(|(_, v)| ["-c".to_string(), v.to_string()])
+        .collect()
+}
+
+#[cfg(test)]
+mod codex_tui_tests {
+    #[test]
+    fn adds_both_when_unset() {
+        assert_eq!(super::codex_tui_args_for("model = \"x\"\n[tui]\nscreen_reader_detection_done = true\n"), ["-c", "check_for_update_on_startup=false", "-c", "tui.mouse_scroll_speed=3"]);
+    }
+
+    #[test]
+    fn keeps_user_values() {
+        assert_eq!(super::codex_tui_args_for("[tui]\nmouse_scroll_speed = 5\n"), ["-c", "check_for_update_on_startup=false"]);
+        assert_eq!(super::codex_tui_args_for("check_for_update_on_startup = true\ntui.mouse_scroll_speed = 2\n"), Vec::<String>::new());
+        // 주석은 사용자가 정한 것이 아님
+        assert_eq!(super::codex_tui_args_for("# mouse_scroll_speed = 9\n").len(), 4);
+    }
+}
+
 /// 앱 터미널의 Codex 에 도우미 도구(작업 기록 도구의 helper_*)를 붙이는 Codex 실행 인자.
 /// 설정 파일을 바꾸지 않고 `-c mcp_servers.hudson-fleet.*` 로 이 실행에만 넘기고, 이 세션 id·앱 포트·기록 폴더를 환경 변수로 준다
 /// (Codex 는 MCP 서버에 환경 변수를 다 넘기지 않으므로 env 로 정해 준다). 도구가 오래 기다리므로 시간 제한을 늘린다
@@ -1934,6 +1973,7 @@ fn restore_terms(st: &AppState) {
             };
             args.extend(k.extra.iter().cloned());
             args.extend(codex_mcp_args(st, &k.sid));
+            args.extend(codex_tui_args());
             let r = st.terms.start(TermStart { folder: &k.folder, program: &codex, args: &args, title: "Codex", sid: Some(&k.sid), cols: 100, rows: 30, keep: Some(k.clone()), agent: "codex" });
             match r {
                 Ok(id) => {
@@ -3166,6 +3206,7 @@ fn codex_host_terminal(st: &AppState, b: &HostTermBody) -> Result<Value, String>
             let mut args = vec!["resume".to_string(), o.thread.clone()];
             args.extend(extra.iter().cloned());
             args.extend(codex_mcp_args(st, &b.sid));
+            args.extend(codex_tui_args());
             let id = st.terms.start(TermStart {
                 folder: &o.folder,
                 program: &codex,
@@ -3407,6 +3448,7 @@ fn open_codex(st: &AppState, b: &TermStartBody) -> Result<Value, String> {
     args.extend(extra.iter().cloned());
     // 도우미 도구(helper_*): 이 Codex 만 쓰도록 실행할 때 넘긴다 (~/.codex/config.toml 은 건드리지 않음)
     args.extend(codex_mcp_args(st, &sid));
+    args.extend(codex_tui_args());
     if let Some(t) = b.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         args.push(if t.starts_with('-') { format!(" {t}") } else { t.to_string() });
     }
