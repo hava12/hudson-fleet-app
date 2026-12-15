@@ -13,6 +13,8 @@ final class Server: @unchecked Sendable {
     private var secretValue = ""
     var secret: String { secretLock.withLock { secretValue } }
     private var child: Process?
+    /// 켤 때 이미 떠 있던 서버가 이 앱이 띄웠을 실행 파일이면 (pid, 실행 파일): 앱이 비정상 종료돼 남은 서버라 이 앱이 띄운 것으로 친다
+    private var adopted: (pid: pid_t, bin: String)?
     var base: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var origin: String { "http://127.0.0.1:\(port)" }
 
@@ -46,7 +48,13 @@ final class Server: @unchecked Sendable {
 
     /// 서버를 찾거나 띄운다 → 실패하면 까닭
     func ensure() async -> String? {
-        if await alive() { readSecret(); return secret.isEmpty ? "앱 비밀 값을 읽지 못했어요 (\(dataDir.path)/secret)" : nil }
+        if await alive() {
+            readSecret()
+            let a = leftover()
+            secretLock.withLock { adopted = a }
+            return secret.isEmpty ? "앱 비밀 값을 읽지 못했어요 (\(dataDir.path)/secret)" : nil
+        }
+        secretLock.withLock { adopted = nil }
         guard let bin = serverBinary() else { return "서버 실행 파일을 찾지 못했어요" }
         let p = Process()
         p.executableURL = bin
@@ -65,12 +73,44 @@ final class Server: @unchecked Sendable {
         return "서버가 켜지지 않았어요 (기록: \(log.path))"
     }
 
-    /// 이 앱이 띄운 서버에 붙어 있나 (업데이트 때 이 앱이 스스로 꺼져야 하는지)
-    var owns: Bool { child?.isRunning ?? false }
+    /// 이 앱이 띄운 서버에 붙어 있나 (업데이트 때 이 앱이 스스로 꺼져야 하는지).
+    /// 남아 있던 이 앱의 서버에 붙었으면 그것도 (아니면 업데이트가 앱이 꺼지기를 기다리다 늘 실패했다)
+    var owns: Bool { (child?.isRunning ?? false) || adoptedAlive != nil }
 
     /// 앱을 끝낼 때: 이 앱이 띄운 서버만 끈다 (앱 터미널은 터미널 지기가 들고 있어 그대로 남는다)
     func stopOwned() {
         if let c = child, c.isRunning { c.terminate() }
+        else if let p = adoptedAlive { kill(p, SIGTERM) }
+    }
+
+    /// 붙어 있는 남은 서버가 아직 그 실행 파일로 살아 있으면 그 pid (pid 가 다른 프로그램에 다시 쓰였으면 nil)
+    private var adoptedAlive: pid_t? {
+        guard let a = secretLock.withLock({ adopted }), Self.exePath(a.pid) == a.bin else { return nil }
+        return a.pid
+    }
+
+    /// 이 포트에서 듣는 서버가 이 앱이 띄웠을 실행 파일(앱 묶음의 bin/hudson-fleet)이면 그 pid 와 실행 파일
+    private func leftover() -> (pid: pid_t, bin: String)? {
+        guard let bin = serverBinary()?.resolvingSymlinksInPath().path else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let pids = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+        return pids.first { Self.exePath($0) == bin }.map { ($0, bin) }
+    }
+
+    /// 그 프로세스의 실행 파일 경로
+    private static func exePath(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        let path = buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+        return URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     }
 
     private func serverBinary() -> URL? {
