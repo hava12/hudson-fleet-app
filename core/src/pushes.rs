@@ -438,7 +438,7 @@ pub fn scope(db: &Db, project: i64, folder: Option<&str>) -> Scope {
     let Some(f) = folder.filter(|f| !f.is_empty()) else { return Scope::default() };
     let Some(repo) = toplevel(f) else { return Scope::default() };
     let shared = db
-        .project_folders()
+        .all_project_folders()
         .into_iter()
         .filter(|(id, _, _)| *id != project)
         .filter_map(|(id, name, pf)| (toplevel(&pf).as_deref() == Some(repo.as_str())).then(|| (id, name, rel_in(&repo, &pf))))

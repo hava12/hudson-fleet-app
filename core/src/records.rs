@@ -461,11 +461,20 @@ impl Db {
             .ok()
     }
 
-    /// 끝나지 않은 프로젝트의 코드 폴더 (id, 이름, 폴더)
+    /// 끝나지 않은 프로젝트의 코드 폴더 (id, 이름, 폴더). 보관한(끝남) 프로젝트는 status 'done' 이다
     pub fn project_folders(&self) -> Vec<(i64, String, String)> {
+        self.folders_where("status IS NOT 'done'")
+    }
+
+    /// 보관한 것까지 모든 프로젝트의 코드 폴더 (같은 저장소를 쓰는 프로젝트를 가릴 때: 보관한 프로젝트가 올린 push 도 그 프로젝트 것으로 남게)
+    pub fn all_project_folders(&self) -> Vec<(i64, String, String)> {
+        self.folders_where("1")
+    }
+
+    fn folders_where(&self, cond: &str) -> Vec<(i64, String, String)> {
         let rows: Vec<(i64, String, Option<String>)> = {
             let c = self.conn();
-            let Ok(mut q) = c.prepare("SELECT id, name, folder FROM projects WHERE status != 'archived' ORDER BY id") else { return Vec::new() };
+            let Ok(mut q) = c.prepare(&format!("SELECT id, name, folder FROM projects WHERE {cond} ORDER BY id")) else { return Vec::new() };
             q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()).unwrap_or_default()
         };
         rows.into_iter().filter_map(|(id, name, f)| self.code_folder(id, f.as_deref()).map(|folder| (id, name, folder))).collect()
@@ -1409,6 +1418,19 @@ mod tests {
         // 지우면 작업은 프로젝트 없음으로 남는다
         db.save_project(&json!({ "id": 1, "delete": true })).unwrap();
         assert!(db.saved_tasks(SID)[0]["project_id"].is_null());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unfinished_project_folders_leave_out_archived() {
+        let (db, path) = db("folders");
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let open = db.agent_project(&json!({ "name": "하는 중", "done_when": "x", "folder": dir })).unwrap();
+        let gone = db.agent_project(&json!({ "name": "보관할 것", "done_when": "x", "folder": dir })).unwrap();
+        db.archive_project(gone, &json!(gone)).unwrap();
+        let ids = |v: Vec<(i64, String, String)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(ids(db.project_folders()), [open], "보관(done)한 프로젝트는 빠진다");
+        assert_eq!(ids(db.all_project_folders()), [open, gone]);
         let _ = std::fs::remove_file(&path);
     }
 
