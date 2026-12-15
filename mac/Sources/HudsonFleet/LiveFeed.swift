@@ -49,6 +49,13 @@ final class LiveFeed: @unchecked Sendable {
         return c.got[path]
     }
 
+    /// 앱 비밀 값이 바뀜: 끊겨 기다리던 통로는 기다리지 않고 다음 물음 때 새 값으로 다시 잇는다
+    func retryNow() {
+        lock.lock()
+        for c in conns.values where c.task == nil { c.nextTry = .distantPast; c.retry = 0 }
+        lock.unlock()
+    }
+
     /// 쓰기(POST) 뒤: 받아 둔 답을 비워 바로 다음 물음은 서버에서 새로 (구독은 그대로, 곧 새 답이 온다)
     func dirty(_ device: String?) {
         lock.lock()

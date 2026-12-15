@@ -42,10 +42,17 @@ import WebKit
 
     /// 다른 Mac 의 화면이면 그 기기 id
     let device: String?
+    /// 처음 연 주소의 갈래 (머리줄 · 본문 · 대화 글) — 비밀 값이 바뀌어 다시 열 때 같은 주소로
+    private let head: Bool
+    private let body: Bool
+    private let feed: Bool
 
     init(hash: String, theme: String, head: Bool = false, body: Bool = false, feed: Bool = false, device: String? = nil) {
         self.startHash = hash
         self.device = device
+        self.head = head
+        self.body = body
+        self.feed = feed
         let cfg = WKWebViewConfiguration()
         let uc = WKUserContentController()
         // 앱의 테마를 웹 화면의 테마 설정으로 (첫 그림 전에)
@@ -109,6 +116,13 @@ import WebKit
     }
 
     func reload() { view.reload() }
+
+    /// 서버가 다시 켜져 앱 비밀 값이 바뀌면: 새 값을 담은 주소로 다시 연다 (보던 화면 주소 #… 는 그대로).
+    /// 화면은 처음 주소의 k 를 기억해 요청마다 붙이므로, 다시 열지 않으면 옛 값으로 계속 거절당한다
+    func rekey() {
+        let hash = view.url?.fragment.map { "#" + $0 } ?? startHash
+        view.load(URLRequest(url: Server.shared.webURL(hash, head: head, body: body, feed: feed, device: device)))
+    }
 
     /// 안 보이는 탭: 웹 화면의 2초 새로 고침을 멈춘다 (안 보이는 탭도 창 안에 투명하게 남아 있어 웹은 스스로 알 수 없다).
     /// 다시 보이면 바로 한 번 읽는다

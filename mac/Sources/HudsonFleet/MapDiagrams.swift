@@ -922,6 +922,9 @@ struct ErdDetail: View {
     private var views: [String: WKWebView] = [:]
     private var ready: CheckedContinuation<Void, Never>?
 
+    /// 앱 비밀 값이 바뀌면 옛 값을 담은 화면을 버린다 (다음 저장 때 새로 연다)
+    func forget() { views.removeAll() }
+
     func export(_ pid: Int, force: Bool = false, device: String? = nil) async throws -> String {
         let v = try await webView(device)
         let r = try await v.callAsyncJavaScript("return await window.hfExportMap(pid, force)", arguments: ["pid": pid, "force": force], contentWorld: .page)

@@ -5,9 +5,13 @@ import Foundation
 
 final class Server: @unchecked Sendable {
     static let shared = Server()
+    /// 앱 비밀 값이 바뀌었다 (서버가 다시 켜지면 새 값을 만든다): 열린 웹 화면·터미널이 새 값으로 다시 잇는다
+    static let secretChanged = Notification.Name("hf.secretChanged")
     let port: Int
     let dataDir: URL
-    private(set) var secret = ""
+    private let secretLock = NSLock()
+    private var secretValue = ""
+    var secret: String { secretLock.withLock { secretValue } }
     private var child: Process?
     var base: URL { URL(string: "http://127.0.0.1:\(port)")! }
     var origin: String { "http://127.0.0.1:\(port)" }
@@ -19,9 +23,18 @@ final class Server: @unchecked Sendable {
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hudson-fleet-app")
     }
 
+    /// secret 파일을 다시 읽는다. 읽던 값이 있었는데 바뀌었으면 secretChanged 를 알린다
     func readSecret() {
-        secret = (try? String(contentsOf: dataDir.appendingPathComponent("secret"), encoding: .utf8))?
+        let v = (try? String(contentsOf: dataDir.appendingPathComponent("secret"), encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let old = secretLock.withLock { () -> String in
+            let o = secretValue
+            secretValue = v
+            return o
+        }
+        if !old.isEmpty, !v.isEmpty, old != v {
+            DispatchQueue.main.async { NotificationCenter.default.post(name: Server.secretChanged, object: nil) }
+        }
     }
 
     func alive() async -> Bool {
@@ -107,24 +120,36 @@ final class Server: @unchecked Sendable {
         return req
     }
 
+    /// 보내고 받는다. 비밀 값이 맞지 않다(401)고 하면 secret 파일을 다시 읽어, 값이 바뀌었으면 한 번 더 보낸다
+    /// (서버가 다른 곳에서 다시 켜지면 새 값을 만드는데, 상태 묻기는 값 없이도 되어 앱이 알아채지 못했다)
+    private func send(_ make: () -> URLRequest) async throws -> (Data, URLResponse) {
+        let req = make()
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard (resp as? HTTPURLResponse)?.statusCode == 401 else { return (data, resp) }
+        readSecret()
+        let again = make()
+        guard again.value(forHTTPHeaderField: "X-HF-Key") != req.value(forHTTPHeaderField: "X-HF-Key") else { return (data, resp) }
+        return try await URLSession.shared.data(for: again)
+    }
+
     func get<T: Decodable>(_ path: String, as: T.Type, timeout: TimeInterval = 20, device: String? = nil) async throws -> T {
         // 알림 통로로 받아 둔 답이 있으면 그것 (LiveFeed)
         if let d = LiveFeed.shared.get(path, device: device), let v = try? JSONDecoder().decode(T.self, from: d) { return v }
-        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
+        let (data, resp) = try await send { request(path, timeout: timeout, device: device) }
         try check(resp, data)
         return try JSONDecoder().decode(T.self, from: data)
     }
 
     func raw(_ path: String, timeout: TimeInterval = 20, device: String? = nil) async throws -> Data {
         if let d = LiveFeed.shared.get(path, device: device) { return d }
-        let (data, resp) = try await URLSession.shared.data(for: request(path, timeout: timeout, device: device))
+        let (data, resp) = try await send { request(path, timeout: timeout, device: device) }
         try check(resp, data)
         return data
     }
 
     @discardableResult
     func post(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60, device: String? = nil) async throws -> [String: Any] {
-        let (data, resp) = try await URLSession.shared.data(for: request(path, method: "POST", body: body, timeout: timeout, device: device))
+        let (data, resp) = try await send { request(path, method: "POST", body: body, timeout: timeout, device: device) }
         // 쓴 뒤 바로 묻는 것은 서버에서 새로 (받아 둔 답은 바뀌기 전 것일 수 있다)
         LiveFeed.shared.dirty(device)
         try check(resp, data)

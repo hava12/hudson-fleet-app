@@ -99,6 +99,7 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
     private var dragWatch: Timer?
     private var dragging: String?
     private var keyWatch: NSObjectProtocol?
+    private var secretWatch: NSObjectProtocol?
     @Published var showExplorer = true
     @Published var showPanel = true
     @Published var newSession = false
@@ -165,6 +166,18 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
                 if self.focusedWin != id { self.focusedWin = id }
             }
         }
+        // 서버가 다시 켜져 앱 비밀 값이 바뀌면: 열린 웹 화면은 새 값으로 다시 열고, 터미널은 바로 다시 잇는다
+        secretWatch = NotificationCenter.default.addObserver(forName: Server.secretChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rekey() }
+        }
+    }
+
+    private func rekey() {
+        for w in webs.values { w.rekey() }
+        for w in heads.values { w.rekey() }
+        MapExporter.shared.forget()
+        LiveFeed.shared.retryNow()
+        NotificationCenter.default.post(name: NetKick.name, object: nil)
     }
 
     func save() {
