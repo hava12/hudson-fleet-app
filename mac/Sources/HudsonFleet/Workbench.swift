@@ -2157,9 +2157,25 @@ struct StatusBar: View {
     var body: some View {
         HStack(spacing: 14) {
             HStack(spacing: 5) {
-                Circle().fill(store.serverOn ? Color.green : Color.gray).frame(width: 7, height: 7)
+                Circle().fill(store.serverOn ? (store.serverIssue == nil ? Color.green : Color.orange) : Color.gray).frame(width: 7, height: 7)
                 Text(store.serverOn ? "서버 켜짐" : "서버 꺼짐")
                 if !store.version.isEmpty { Text("v\(store.version)").font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(white: 0.65)) }
+            }
+            .help(store.serverIssue ?? "")
+            // 서버를 다시 띄우지 못했거나 비밀 값이 맞지 않으면: 까닭 · 다시 시도 · 기록 열기
+            if let issue = store.serverIssue {
+                let warn = Color(red: 1, green: 0.7, blue: 0.4)
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5)).foregroundStyle(warn)
+                    Text(issue).foregroundStyle(warn).lineLimit(1).truncationMode(.tail).frame(maxWidth: 420, alignment: .leading)
+                    Button("다시 시도") { Task { await store.revive(); await store.fast() } }.buttonStyle(.plain).foregroundStyle(Color.white)
+                        .help("서버를 찾거나 다시 띄워요")
+                    if FileManager.default.fileExists(atPath: Server.shared.logFile.path) {
+                        Button("기록 열기") { NSWorkspace.shared.open(Server.shared.logFile) }.buttonStyle(.plain).foregroundStyle(Color.white)
+                            .help(Server.shared.logFile.path)
+                    }
+                }
+                .help(issue)
             }
             // 남은 주간 사용량 (에이전트마다 "이번 주" 한도에서 남은 %, 20% 아래면 주황·5% 아래면 빨강). 올리면 5시간 한도·초기화 때까지
             let left = weekLeft

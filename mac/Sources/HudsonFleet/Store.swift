@@ -124,6 +124,8 @@ final class Store: ObservableObject {
     private var peerOK: [String: Double] = [:]
     @Published var presets: [Preset] = []
     @Published var serverOn = false
+    /// 서버 문제의 까닭 (다시 띄우지 못함 · 비밀 값을 받지 않음): 상태 줄에 다시 시도·기록 열기와 함께 보인다
+    @Published var serverIssue: String?
     /// 세션 목록을 한 번이라도 받았나 · 다른 Mac 들을 한 바퀴 다 물어봤나 (그 뒤에도 없는 세션 탭은 "끝났거나 기록이 없음")
     @Published private(set) var sessionsLoaded = false
     @Published private(set) var remoteChecked = false
@@ -193,20 +195,23 @@ final class Store: ObservableObject {
 
     func fast() async {
         let s = Server.shared
-        if let list = try? await s.get("/api/sessions", as: [Session].self) {
+        do {
+            let list = try await s.get("/api/sessions", as: [Session].self)
             if list != sessions { sessions = list }
             if !sessionsLoaded { sessionsLoaded = true }
             serverOn = true
             missed = 0
-        } else {
+            if serverIssue != nil { serverIssue = nil }
+        } catch {
             serverOn = await s.alive()
             missed = serverOn ? 0 : missed + 1
-            // 붙어 있던 서버(다른 앱이 띄운 것 등)가 꺼졌으면: 이 앱 안의 서버를 띄운다
-            if missed >= 3 && !reviving {
-                reviving = true
-                if await s.ensure() == nil { missed = 0; serverOn = true }
-                reviving = false
+            // 켜져 있는데 secret 파일을 다시 읽어도 비밀 값을 받지 않는다: 다른 기록 폴더로 켠 서버일 수 있다
+            let e = error as NSError
+            if serverOn, e.domain == "hudson-fleet", e.code == 401 {
+                serverIssue = "서버가 앱 비밀 값을 받지 않아요. 다른 기록 폴더로 켠 서버일 수 있어요 (이 앱: \(s.dataDir.path))"
             }
+            // 붙어 있던 서버(다른 앱이 띄운 것 등)가 꺼졌으면: 이 앱 안의 서버를 띄운다
+            if missed >= 3 { await revive() }
         }
         if NSApp.isActive { markSeen(visibleSessions()) }
         if let data = try? await s.raw("/api/waiting"), let w = try? JSONDecoder().decode(Waiting.self, from: data) {
@@ -233,6 +238,16 @@ final class Store: ObservableObject {
                 quitAsked = false
             }
         }
+    }
+
+    /// 서버를 찾거나 다시 띄운다 (붙어 있던 서버가 꺼졌을 때 · 상태 줄의 [다시 시도]). 실패하면 까닭을 상태 줄에
+    func revive() async {
+        guard !reviving else { return }
+        reviving = true
+        let e = await Server.shared.ensure()
+        reviving = false
+        serverIssue = e
+        if e == nil { missed = 0; serverOn = true }
     }
 
     func slow() async {

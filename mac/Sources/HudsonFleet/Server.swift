@@ -46,6 +46,9 @@ final class Server: @unchecked Sendable {
         return (resp as? HTTPURLResponse)?.statusCode == 200
     }
 
+    /// 이 앱이 띄운 서버의 기록 파일
+    var logFile: URL { dataDir.appendingPathComponent("logs/native-server.log") }
+
     /// 서버를 찾거나 띄운다 → 실패하면 까닭
     func ensure() async -> String? {
         if await alive() {
@@ -60,7 +63,7 @@ final class Server: @unchecked Sendable {
         p.executableURL = bin
         p.arguments = ["serve", "--port", "\(port)", "--data-dir", dataDir.path]
         p.environment = ProcessInfo.processInfo.environment
-        let log = dataDir.appendingPathComponent("logs/native-server.log")
+        let log = logFile
         try? FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: log.path, contents: nil)
         if let h = try? FileHandle(forWritingTo: log) { p.standardOutput = h; p.standardError = h }
