@@ -2117,17 +2117,44 @@ fn relay_visit_error(err: &str) -> Option<String> {
 }
 
 /// 중계 종단 간 암호화로 붙을 때(노트북 → 중계 서버 → 그 Mac 입구) 오류 → 쉬운 말.
-/// 안쪽(그 Mac 입구, user@127.0.0.1)의 오류를 먼저 보고, 나머지는 바깥(중계 서버)의 것으로
+/// 바깥 겹(ProxyCommand 의 ssh)이 중계 서버에 못 닿으면 안쪽 ssh 는 "kex_exchange_identification" 만 보므로
+/// 바깥 오류를 먼저 가린다. 그다음 안쪽(그 Mac 입구, user@127.0.0.1), 나머지는 바깥(중계 서버)의 것으로
 fn relay_e2e_error(err: &str) -> Option<String> {
     let e = err.to_lowercase();
+    // 바깥 겹이 중계 서버에 닿지 못함 (안쪽은 ProxyCommand 로 붙어 "connect to host" 를 쓰지 않는다)
+    if let Some(i) = e.find("ssh: connect to host") {
+        let port: String = e[i..].split(" port ").nth(1).unwrap_or("").chars().take_while(|c| c.is_ascii_digit()).collect();
+        let port = if port.is_empty() { "22".to_string() } else { port };
+        if e.contains("timed out") {
+            return Some(format!(
+                "중계 서버가 답하지 않아요. 이 기기가 붙은 망이 SSH({port}번)를 막고 있을 수 있어요. 다른 망(휴대폰 핫스팟 등)으로 해 보거나, 그 Mac 과 같은 망이면 같은 망 연결 코드를 써 주세요"
+            ));
+        }
+        if e.contains("connection refused") {
+            return Some("중계 서버가 연결을 거절했어요 (중계 서버의 SSH 가 꺼졌거나 연결 코드의 주소·포트가 달라요)".into());
+        }
+        return Some("중계 서버에 닿지 않아요. 이 기기가 인터넷에 붙어 있는지 확인해 주세요".into());
+    }
+    if e.contains("could not resolve hostname") || e.contains("network is unreachable") {
+        return Some("중계 서버에 닿지 않아요. 이 기기가 인터넷에 붙어 있는지 확인해 주세요".into());
+    }
     if e.contains("stdio forwarding failed") || e.contains("open failed") || e.contains("connect failed") {
         return Some("그 Mac 이 중계 서버에 붙어 있지 않아요 (그 Mac 앱의 설정 → 다른 컴퓨터에서 중계 연결을 확인해 주세요)".into());
     }
-    if e.contains("host key verification failed") || e.contains("remote host identification has changed") || e.contains("host key for hf-gate-") {
+    let host_key = e.contains("host key verification failed") || e.contains("remote host identification has changed");
+    // 안쪽은 HostKeyAlias(hf-gate-…) 로 확인하므로 그 이름이 보인다. 없으면 바깥(중계 서버)의 열쇠
+    if e.contains("hf-gate-") && (host_key || e.contains("host key for hf-gate-")) {
         return Some("그 Mac 의 열쇠가 연결 코드와 달라요. 중간에서 가로채려는 것일 수 있어 붙지 않았어요".into());
+    }
+    if host_key {
+        return Some("중계 서버의 열쇠가 처음 붙었을 때와 달라요. 중계 서버를 새로 만들었다면 그 Mac 에서 연결 코드를 새로 만들어 붙여 넣어 주세요 (아니면 중간에서 가로채려는 것일 수 있어 붙지 않았어요)".into());
     }
     if e.contains("@127.0.0.1: permission denied") {
         return Some("그 Mac 이 이 기기의 연결을 받지 않았어요. 거둬졌을 수 있어요. 그 Mac 에서 연결 코드를 새로 만들어 붙여 넣어 주세요".into());
+    }
+    // 바깥 겹(중계 서버)이 방문 키를 받지 않음
+    if e.contains("permission denied") {
+        return relay_visit_error(err);
     }
     // 중계 포트 끝이 SSH 가 아님: 그 Mac 이 예전 버전(중계 포트가 앱으로 바로 감)이거나 그 Mac 의 입구 sshd 가 떠 있지 않음
     if e.contains("banner") || e.contains("protocol version") || e.contains("invalid ssh identification") || e.contains("kex_exchange_identification") || e.contains("connection closed by unknown port") {
@@ -2139,6 +2166,30 @@ fn relay_e2e_error(err: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_e2e_error_blames_the_right_leg() {
+        let kex = "kex_exchange_identification: Connection closed by remote host\r\nConnection closed by UNKNOWN port 65535";
+        // 이 기기의 망이 22번을 막음 (2026-12-16 맥미니): 바깥 겹이 시간 초과 → "예전 버전" 이 아니라 망 안내
+        let m = relay_e2e_error(&format!("ssh: connect to host 203.0.113.5 port 22: Operation timed out\r\n{kex}")).unwrap();
+        assert!(m.contains("SSH(22번)") && m.contains("핫스팟"), "{m}");
+        let m = relay_e2e_error(&format!("ssh: connect to host 203.0.113.5 port 2200: Connection timed out\r\n{kex}")).unwrap();
+        assert!(m.contains("SSH(2200번)"), "{m}");
+        assert!(relay_e2e_error(&format!("ssh: connect to host 203.0.113.5 port 22: Connection refused\r\n{kex}")).unwrap().contains("거절"));
+        assert!(relay_e2e_error(&format!("ssh: Could not resolve hostname relay.example.com: nodename nor servname provided\r\n{kex}")).unwrap().contains("인터넷"));
+        assert!(relay_e2e_error(&format!("ssh: connect to host 203.0.113.5 port 22: Network is unreachable\r\n{kex}")).unwrap().contains("인터넷"));
+        // 중계 서버가 방문 키를 받지 않음
+        assert!(relay_e2e_error(&format!("ubuntu@203.0.113.5: Permission denied (publickey).\r\n{kex}")).unwrap().contains("중계 서버가 이 연결 코드의 키"));
+        // 열쇠가 다름: 안쪽(그 Mac 입구) / 바깥(중계 서버)
+        let inner = "Host key for hf-gate-p1 has changed and you have requested strict checking.\r\nHost key verification failed.";
+        assert!(relay_e2e_error(inner).unwrap().starts_with("그 Mac 의 열쇠"));
+        let outer = format!("@@@@\r\nWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\r\nHost key verification failed.\r\n{kex}");
+        assert!(relay_e2e_error(&outer).unwrap().starts_with("중계 서버의 열쇠"));
+        // 안쪽이 거절 · 그 Mac 이 중계에 없음 · 중계 끝이 SSH 가 아님 (예전 그대로)
+        assert!(relay_e2e_error("dongyeop@127.0.0.1: Permission denied (publickey).").unwrap().contains("거둬졌을"));
+        assert!(relay_e2e_error("channel 0: open failed: connect failed: Connection refused\r\nstdio forwarding failed").unwrap().contains("중계 서버에 붙어 있지 않아요"));
+        assert!(relay_e2e_error(kex).unwrap().contains("예전 버전"));
+    }
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
