@@ -1,4 +1,4 @@
-// 시작하기: 처음 켠 사람이 한 바퀴(Claude Code·Codex → 작업 기록 도구 → 첫 세션 → 알림)를 돌 수 있게 현황 맨 위에 띄우는 체크리스트.
+// 시작하기: 처음 켠 사람이 한 바퀴(Claude Code·Codex·Antigravity → 작업 기록 도구 → 첫 세션 → 알림)를 돌 수 있게 현황 맨 위에 띄우는 체크리스트.
 // 앞의 두 줄은 앱이 확인하고, 나머지는 눌러서 해요. 다 하면 "다 됐어요" 로 바뀌고 [닫기] 로 접어요. 도움말 메뉴 [시작하기 안내] 로 다시 열어요.
 // 이미 다 된 사람(쓰던 사람)에게는 저절로 뜨지 않아요.
 import AppKit
@@ -99,10 +99,10 @@ struct OnboardCard: View {
         let found = m.found
         if found.isEmpty {
             let model = m
-            return Step(id: "agent", title: "Claude Code·Codex 설치", detail: "이 Mac 에서 찾지 못했어요. 설치한 뒤 [다시 확인] 을 눌러 주세요", done: false,
+            return Step(id: "agent", title: "에이전트 설치", detail: "Claude Code·Codex·Antigravity 중 하나도 찾지 못했어요. 설치한 뒤 [다시 확인] 을 눌러 주세요", done: false,
                         action: ("다시 확인", { Task { await model.check() } }))
         }
-        return Step(id: "agent", title: "Claude Code·Codex 설치", detail: found.joined(separator: " · ") + " 를 찾았어요", done: true)
+        return Step(id: "agent", title: "에이전트 설치", detail: found.joined(separator: " · ") + " 를 찾았어요", done: true)
     }
 
     var recordStep: Step {
@@ -118,15 +118,15 @@ struct OnboardCard: View {
         case "none":
             return Step(id: "record", title: title, detail: "Claude Code 세션이 한 일을 여기에 남기려면 이 앱을 Claude Code 에 등록해야 해요", done: false, action: ("연결", connect))
         default:
-            if m.found.isEmpty { return Step(id: "record", title: title, detail: "Claude Code 나 Codex 를 설치하면 이어서 할 수 있어요", done: false) }
-            return Step(id: "record", title: title, detail: "Codex 세션은 이 앱에서 열면 작업 기록 도구가 저절로 붙어요", done: true)
+            if m.found.isEmpty { return Step(id: "record", title: title, detail: "Claude Code·Codex·Antigravity 중 하나를 설치하면 이어서 할 수 있어요", done: false) }
+            return Step(id: "record", title: title, detail: "Codex·Antigravity 세션은 이 앱에서 열면 작업 기록 도구가 자동으로 연결돼요", done: true)
         }
     }
 
     var sessionStep: Step {
         if store.sessions.isEmpty {
             let w = wb
-            return Step(id: "session", title: "첫 세션 열기", detail: "폴더를 골라 Claude Code·Codex 를 띄워요. 프리셋 없이 바로 열 수 있어요", done: false,
+            return Step(id: "session", title: "첫 세션 열기", detail: "폴더를 골라 Claude Code·Codex·Antigravity 를 띄워요. 프리셋 없이 바로 열 수 있어요", done: false,
                         action: ("새 세션…", { w.newSession = true }))
         }
         return Step(id: "session", title: "첫 세션 열기", detail: "세션을 열었어요. 일하는 중이거나 나를 기다리는 세션이 이 현황에 보여요", done: true)
@@ -172,7 +172,7 @@ struct OnboardCard: View {
                 Spacer(minLength: 0)
                 Button("닫기") { onboard = "closed" }.controlSize(.small).help("닫아도 도움말 메뉴의 [시작하기 안내] 로 다시 열 수 있어요")
             }
-            Text(n == total ? "다 됐어요. 이제 세션이 일하면 이 현황에 보이고, 작업 기록은 Tasks 에 쌓여요." : "hudson-fleet 에서는 Claude Code·Codex 세션을 한곳에서 지켜보고 답할 수 있고, 세션이 한 일은 작업 기록으로 남아요.")
+            Text(n == total ? "다 됐어요. 이제 세션이 일하면 이 현황에 보이고, 작업 기록은 Tasks 에 쌓여요." : "hudson-fleet 에서는 Claude Code·Codex·Antigravity 세션을 한곳에서 지켜보며 바로 답할 수 있고, 세션에서 한 일은 작업 기록으로 남아요.")
                 .font(.system(size: 12.5)).foregroundStyle(Color.uiInk2).padding(.top, 4).padding(.bottom, 8)
             ForEach(Array(s.enumerated()), id: \.element.id) { i, st in
                 if i > 0 { Divider().overlay(Color.uiLine2) }

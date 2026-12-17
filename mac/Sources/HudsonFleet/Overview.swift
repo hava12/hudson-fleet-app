@@ -356,7 +356,7 @@ struct OverviewView: View {
         if sessions.isEmpty {
             HStack(spacing: 10) {
                 Text("열린 세션이 없어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3)
-                Button("새 세션…") { wb.newSession = true }.controlSize(.small).help("폴더를 골라 Claude Code·Codex·터미널을 열어요 (⌘N)")
+                Button("새 세션…") { wb.newSession = true }.controlSize(.small).help("폴더를 골라 Claude Code·Codex·Antigravity·터미널을 열어요 (⌘N)")
             }
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {

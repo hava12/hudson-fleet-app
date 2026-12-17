@@ -2230,7 +2230,7 @@ struct StatusBar: View {
 
 // ── 새 세션 ──
 
-/// 프리셋 없이 늘 고를 수 있는 에이전트 (새 세션 창의 고른 값 → 에이전트 id · 이름). 처음 켠 사람도 바로 Claude Code·Codex 를 연다
+/// 프리셋 없이 늘 고를 수 있는 에이전트 (새 세션 창의 고른 값 → 에이전트 id · 이름). 처음 켠 사람도 바로 Claude Code·Codex·Antigravity 를 연다
 let builtinAgents: [(tag: String, agent: String, name: String)] = [("__claude__", "claude", "Claude Code"), ("__codex__", "codex", "Codex"), ("__agy__", "agy", "Antigravity")]
 func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAgents.first { $0.tag == tag }.map { ($0.agent, $0.name) } }
 
@@ -2247,6 +2247,8 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
     @Published var note: String?
     /// 프리셋 없이 고른 에이전트도 도우미를 붙일 수 있게 (처음엔 접어 두어 창을 단순하게)
     @Published var showHelpers = false
+    /// 이 Mac 의 에이전트 (서버에서 받아 오면 창이 목록·없음 표시를 다시 그리게 이 모델이 들고 있는다: 캔버스 모델의 값은 창이 지켜보지 않는다)
+    @Published var agents: [AgentInfo] = []
     /// 도우미 캔버스 (창 안에서만 고침: 맨 위는 "이 세션")
     let canvas = TreeCanvasModel()
 
@@ -2262,7 +2264,10 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
 
     func load() async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { raw = a }
-        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self), a != canvas.agents { canvas.agents = a }
+        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) {
+            if a != agents { agents = a }
+            if a != canvas.agents { canvas.agents = a }
+        }
         canvas.library = raw
     }
     /// 고른 프리셋이 바뀌면 그 도우미 트리를 사본으로
@@ -2276,7 +2281,7 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
     /// 고른 에이전트가 이 Mac 에 없으면 그 정보 (목록을 아직 못 읽었으면 nil)
     func missing(_ tag: String) -> AgentInfo? {
         guard let b = builtinAgent(tag) else { return nil }
-        return canvas.agents.first { $0.id == b.agent && $0.ok == false }
+        return agents.first { $0.id == b.agent && $0.ok == false }
     }
     /// 캔버스의 나무 = 이 세션(고른 에이전트·프리셋의 설정) + 지금 도우미 트리
     func sync() {
@@ -2304,8 +2309,8 @@ struct NewSessionSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("새 세션").font(.title2.bold())
             Picker("세션 종류", selection: $presetId) {
-                // Antigravity 는 이 Mac 에 있을 때만 (없는 사람에게 늘 보이면 헷갈려서)
-                ForEach(builtinAgents.filter { $0.agent != "agy" || m.canvas.agents.contains { $0.id == "agy" && $0.ok == true } || presetId == $0.tag }, id: \.tag) { b in
+                // 셋 다 늘 보인다. 이 Mac 에 없으면 "(이 Mac 에 없음)" 과 설치 명령
+                ForEach(builtinAgents, id: \.tag) { b in
                     Text(m.missing(b.tag) == nil ? b.name : "\(b.name) (이 Mac 에 없음)").tag(b.tag)
                 }
                 Text("터미널 (zsh)").tag("__shell__")
