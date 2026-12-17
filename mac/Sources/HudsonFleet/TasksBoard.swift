@@ -107,6 +107,17 @@ func toggleCheck(_ text: String, _ n: Int) -> String {
         return i == n ? String(l[a]) + (l[b] == " " ? "x" : " ") + String(l[c]) : l
     }.joined(separator: "\n")
 }
+/// 남은 일 형식에서 한 제목 아래의 글 (없거나 비었으면 nil)
+func briefSection(_ b: String?, _ name: String) -> String? {
+    guard let b else { return nil }
+    var out: [String] = [], on = false
+    for l in b.components(separatedBy: "\n") {
+        if l.hasPrefix("## ") { if on { break }; on = l.dropFirst(3).trimmingCharacters(in: .whitespaces) == name; continue }
+        if on { out.append(l) }
+    }
+    let t = out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.isEmpty ? nil : t
+}
 let briefTemplate = "## 왜\n\n\n## 할 일\n1. \n\n## 완료 조건\n- [ ] \n\n## 지금 상태\n시작 안 함\n\n## 참고\n"
 
 func dayText(_ iso: String?) -> String {
@@ -126,7 +137,9 @@ func dayText(_ iso: String?) -> String {
     /// 이 Mac 의 작업 + 다른 Mac 의 작업 (Mac 순서대로)
     @Published var tasks: [BoardTask]?
     /// 고른 카드 열쇠 ("12" · "12@<기기>")
-    @Published var sel: String?
+    @Published var sel: String? { didSet { if sel != oldValue { aiView = false } } }
+    /// 고른 카드를 AI용(이어받기 글 전체)으로 보나. 카드를 바꾸면 사람용으로
+    @Published var aiView = false
     @Published var q = (pref("hf.boardQ") as? String) ?? "" { didSet { prefs.set(q, forKey: "hf.boardQ") } }
     /// nil 모든 프로젝트 · "0" 프로젝트 없음 · "<번호>" 이 Mac 의 프로젝트 · "<번호>@<기기>" 다른 Mac 의 프로젝트
     @Published var project: String? = pref("hf.boardProjectKey") as? String {
@@ -453,6 +466,8 @@ struct TasksView: View {
     /// #task-12 → "12" · #task-12@<기기> → "12@<기기>" · #tasks → 고르지 않음
     func pick(_ h: String) {
         if let r = h.range(of: "^#task-\\d+(@.+)?$", options: .regularExpression) { m.sel = String(h[r].dropFirst(6)) } else if h == "#tasks" { m.sel = nil }
+        // 시험: HF_TASK_AI 면 고른 카드를 AI용 보기로
+        if m.sel != nil, ProcessInfo.processInfo.environment["HF_TASK_AI"] != nil { m.aiView = true }
     }
     func select(_ key: String?) {
         m.sel = key
@@ -638,32 +653,17 @@ struct TasksView: View {
                         if let c = boardCols.first(where: { $0.k == t.col }) { pill(c.name, dot: c.dot, bg: c.bg, ink: c.ink) }
                         if let g = t.tag, !g.isEmpty { chip(g) }
                         if t.status != "todo" { chip(taskStatusName[t.status] ?? t.status) }
+                        if let p = t.progress { progressChip(p) }
                     }
                     actions(t)
-                    if t.req_id != nil && (t.status == "todo" || t.status == "stopped") {
-                        Text("\(t.req_live ? "요청한 세션" : "요청했던 세션") ").font(.system(size: 12.5, weight: .semibold))
-                            + Text("\(t.req_title ?? (t.req_sid.map { String($0.prefix(8)) } ?? "새 세션"))\(t.req_live ? " (도는 중)" : " (끝남)")").font(.system(size: 12.5))
+                    // 사람용: 결과·할 일·지금 상태·흐름도만 · AI용: 세션에 요청하거나 맡길 때 보내는 이어받기 글 전체
+                    Picker("", selection: $m.aiView) {
+                        Text("사람용").tag(false)
+                        Text("AI용").tag(true)
                     }
-                    briefBox(t)
-                    meta(t, names: names)
-                    if t.asg_state == "review" {
-                        labeled("맡긴 일 결과", t.asg_result ?? "결과 한 줄을 받지 못했어요. [바뀐 내용 보기]에서 확인하세요.")
-                        if !t.asg_asks.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("답이 필요해요").font(.system(size: 12.5, weight: .bold)).foregroundStyle(Color.waitInk)
-                                ForEach(Array(t.asg_asks.enumerated()), id: \.offset) { i, q in Text("\(i + 1). \(q)").font(.system(size: 12.5)) }
-                                Text("[답하기] 에서 답하면 같은 대화로 이어서 해요.").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
-                            }
-                        }
-                    }
-                    if let n = t.note, !n.isEmpty, t.status != "todo" {
-                        labeled(["done": "결과", "stopped": "멈춘 이유", "rejected": "반려 이유"][t.status] ?? "비고", n)
-                    }
-                    let d = t.detailList
-                    if !d.isEmpty && (t.brief == nil || t.status == "done") {
-                        block(t.status == "done" ? "한 일" : "할 일") { ForEach(Array(d.enumerated()), id: \.offset) { _, x in Text("• \(x)").font(.system(size: 12.5)).foregroundStyle(Color.uiInk) } }
-                    }
-                    if let f = t.flowObj { block("흐름도") { flowView(f) } }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .help("사람용: 결과·할 일·지금 상태만 간단히 보여 줘요. AI용: 세션에 작업을 요청하거나 맡길 때 함께 보내는 자세한 내용(왜·할 일·완료 조건·지금 상태·참고)이에요")
+                    if m.aiView { aiPart(t) } else { humanPart(t, names: names) }
                 }
                 .padding(18)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -677,6 +677,68 @@ struct TasksView: View {
             }
             .padding(18).background(Color.uiPanel)
         }
+    }
+
+    /// 사람용: 사람이 알아야 할 것만 (결과·답할 것·할 일·지금 상태·흐름도·프로젝트와 때)
+    @ViewBuilder func humanPart(_ t: BoardTask, names: [String: String]) -> some View {
+        if t.req_id != nil && (t.status == "todo" || t.status == "stopped") {
+            Text("\(t.req_live ? "요청한 세션" : "요청했던 세션") ").font(.system(size: 12.5, weight: .semibold))
+                + Text("\(t.req_title ?? (t.req_sid.map { String($0.prefix(8)) } ?? "새 세션"))\(t.req_live ? " (도는 중)" : " (끝남)")").font(.system(size: 12.5))
+        }
+        if t.asg_state == "review" {
+            labeled("맡긴 일 결과", t.asg_result ?? "결과 한 줄을 받지 못했어요. [바뀐 내용 보기]에서 확인하세요.")
+            if !t.asg_asks.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("답이 필요해요").font(.system(size: 12.5, weight: .bold)).foregroundStyle(Color.waitInk)
+                    ForEach(Array(t.asg_asks.enumerated()), id: \.offset) { i, q in Text("\(i + 1). \(q)").font(.system(size: 12.5)) }
+                    Text("[답하기] 에서 답하면 같은 대화로 이어서 해요.").font(.system(size: 11.5)).foregroundStyle(Color.uiInk3)
+                }
+            }
+        }
+        if let n = t.note, !n.isEmpty, t.status != "todo" {
+            labeled(["done": "결과", "stopped": "멈춘 이유", "rejected": "반려 이유"][t.status] ?? "비고", n)
+        }
+        let d = t.detailList
+        if !d.isEmpty {
+            block(t.status == "done" ? "한 일" : "할 일") { ForEach(Array(d.enumerated()), id: \.offset) { _, x in Text("• \(x)").font(.system(size: 12.5)).foregroundStyle(Color.uiInk) } }
+        }
+        // 끝나지 않은 일: 이어받기 글의 "지금 상태" (어디까지 했나 · 사람이 정할 것)
+        let now = t.status == "done" || t.status == "rejected" ? nil : briefSection(t.brief, "지금 상태")
+        if let now { block("지금 상태") { plainLines(now) } }
+        if let f = t.flowObj { block("흐름도") { flowView(f) } }
+        if d.isEmpty && now == nil && t.flowObj == nil && (t.note ?? "").isEmpty && t.brief != nil {
+            Text("요약이 없어요. [AI용]에서 자세한 내용을 볼 수 있어요.").font(.system(size: 12)).foregroundStyle(Color.uiInk3)
+        }
+        meta(t, names: names)
+    }
+
+    /// AI용: 세션에 요청하거나 맡길 때 보내는 이어받기 글 전체 (고치기·완료 조건 체크)
+    @ViewBuilder func aiPart(_ t: BoardTask) -> some View {
+        Text("세션에 작업을 요청하거나 맡길 때 함께 보내는 내용이에요. 다른 세션이 이 글만 읽고 이어서 진행할 수 있게 적어 둬요.")
+            .font(.system(size: 12)).foregroundStyle(Color.uiInk3).fixedSize(horizontal: false, vertical: true)
+        briefBox(t)
+        VStack(alignment: .leading, spacing: 6) {
+            metaRow("작업 번호", "#\(t.id)")
+            if let s = t.sid { metaRow("세션 ID", s) }
+            metaRow("작성자", t.source == "human" ? "사람" : "에이전트")
+        }
+    }
+
+    /// 마크다운 몇 줄을 그대로 (꾸밈만)
+    func plainLines(_ s: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(s.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.enumerated()), id: \.offset) { _, l in
+                Text((try? AttributedString(markdown: l, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(l))
+                    .font(.system(size: 12.5)).foregroundStyle(Color.uiInk).textSelection(.enabled)
+            }
+        }
+    }
+
+    func progressChip(_ p: (Int, Int)) -> some View {
+        Text("완료 조건 \(p.0)/\(p.1)").font(.system(size: 11.5, weight: .semibold))
+            .padding(.horizontal, 7).padding(.vertical, 1)
+            .background(p.0 == p.1 ? Color.dyn(0xE9F7EE, 0x16A34A, 1, 0.16) : Color.uiChip, in: Capsule())
+            .foregroundStyle(p.0 == p.1 ? Color.dyn(0x15803D, 0x86EFAC) : Color.uiInk2)
     }
 
     @ViewBuilder func actions(_ t: BoardTask) -> some View {
@@ -714,13 +776,8 @@ struct TasksView: View {
         if let b = t.brief, !b.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Text("자세한 내용").font(.system(size: 13.5, weight: .bold))
-                    if let p = t.progress {
-                        Text("완료 조건 \(p.0)/\(p.1)").font(.system(size: 11.5, weight: .semibold))
-                            .padding(.horizontal, 7).padding(.vertical, 1)
-                            .background(p.0 == p.1 ? Color.dyn(0xE9F7EE, 0x16A34A, 1, 0.16) : Color.uiChip, in: Capsule())
-                            .foregroundStyle(p.0 == p.1 ? Color.dyn(0x15803D, 0x86EFAC) : Color.uiInk2)
-                    }
+                    Text("전달 내용").font(.system(size: 13.5, weight: .bold))
+                    if let p = t.progress { progressChip(p) }
                     Spacer()
                     Button("고치기") { Task { await m.editBrief(t) } }.controlSize(.small)
                 }
@@ -753,7 +810,6 @@ struct TasksView: View {
             metaRow("세션", "\(t.sessName)\(t.live ? " (열려 있음)" : "")")
             metaRow("만든 때", dayText(t.created_at))
             metaRow("바뀐 때", dayText(t.updated_at))
-            metaRow("기록한 쪽", t.source == "human" ? "사람" : "에이전트")
         }
     }
 
