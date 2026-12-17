@@ -27,6 +27,13 @@ let onboardKey = "hf.onboard"
     /// 찾은 에이전트 이름
     var found: [String] { (claude ? ["Claude Code"] : []) + agents.filter { $0.id != "claude" && $0.ok == true }.map(\.name) }
 
+    /// 닫아 두었거나 다 해서 안 보이는 시작하기 안내를 다시 열고 현황으로 (도움말 메뉴·명령 팔레트)
+    static func reopen(_ wb: WB) {
+        prefs.set("open", forKey: onboardKey)
+        wb.openWeb("#live")
+        Task { await shared.check() }
+    }
+
     /// 현황이 뜰 때: 닫아 두지 않았으면 서버가 답할 때까지 읽는다
     func watch() async {
         while mcp == nil, !Task.isCancelled, (prefs.string(forKey: onboardKey) ?? "") != "closed" {
@@ -209,9 +216,7 @@ struct OnboardMenuButton: View {
     var body: some View {
         Button("시작하기 안내") {
             wb.showMain { openWindow(id: "main") }
-            prefs.set("open", forKey: onboardKey)
-            wb.openWeb("#live")
-            Task { await OnboardModel.shared.check() }
+            OnboardModel.reopen(wb)
         }
     }
 }

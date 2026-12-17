@@ -31,6 +31,7 @@ struct PaletteView: View {
         for p in store.projects where !p.archived { out.append(PItem(id: "p\(p.id)", icon: "folder", title: p.name, sub: "프로젝트", run: { [wb] in wb.openWeb("#para-\(p.id)") })) }
         let cmds: [(String, String, String, () -> Void)] = [
             ("새 세션…", "명령 · ⌘N", "plus", { [wb] in wb.newSession = true }),
+            ("시작하기 안내", "명령 · 처음 쓰는 사람을 위한 안내 (도움말 메뉴에도 있어요)", "list.bullet.clipboard", { [wb] in OnboardModel.reopen(wb) }),
             ("오른쪽으로 나누기", "명령 · ⌘\\", "rectangle.split.2x1", { [wb] in wb.splitActive() }),
             ("칸 하나로 합치기", "명령", "rectangle", { [wb] in wb.joinAll() }),
             ("다음 칸으로 초점", "명령 · ⌃⌘→", "arrow.right.square", { [wb] in wb.focusGroup(1) }),
