@@ -390,10 +390,11 @@ struct TabGroupModel: Codable, Hashable, Identifiable {
         save()
     }
 
-    func openSession(_ sid: String, title: String? = nil, side: Bool = false) {
+    /// device: 그 세션이 도는 Mac (방금 다른 Mac 에 띄워 아직 목록에 없는 세션도 그 Mac 의 탭으로)
+    func openSession(_ sid: String, title: String? = nil, side: Bool = false, device: String? = nil) {
         store?.markSeen([sid])
         let name = title ?? store?.session(sid)?.label ?? String(sid.prefix(8))
-        put(WTab(id: "session:\(sid)", kind: .session(sid), title: name, device: store?.session(sid)?.device), side: side)
+        put(WTab(id: "session:\(sid)", kind: .session(sid), title: name, device: device ?? store?.session(sid)?.device), side: side)
     }
 
     /// 세션 탭이 어느 Mac 의 것인지 적어 둔다 (예전에 연 탭은 기기를 모른다: 목록에서 찾으면 그때)
@@ -2233,6 +2234,12 @@ struct StatusBar: View {
 /// 프리셋 없이 늘 고를 수 있는 에이전트 (새 세션 창의 고른 값 → 에이전트 id · 이름). 처음 켠 사람도 바로 Claude Code·Codex·Antigravity 를 연다
 let builtinAgents: [(tag: String, agent: String, name: String)] = [("__claude__", "claude", "Claude Code"), ("__codex__", "codex", "Codex"), ("__agy__", "agy", "Antigravity")]
 func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAgents.first { $0.tag == tag }.map { ($0.agent, $0.name) } }
+/// 다른 Mac 의 폴더를 ~ 로 줄여 보인다 (/Users/<이름>/dev/x → ~/dev/x: 그 Mac 의 서버가 자기 홈으로 다시 편다)
+func tildePath(_ p: String) -> String {
+    let parts = p.split(separator: "/", omittingEmptySubsequences: false)
+    guard parts.count >= 3, parts[0].isEmpty, parts[1] == "Users", !parts[2].isEmpty else { return p }
+    return (["~"] + parts.dropFirst(3)).joined(separator: "/")
+}
 
 @MainActor final class SheetModel: ObservableObject {
     @Published var text = ""
@@ -2247,8 +2254,13 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
     @Published var note: String?
     /// 프리셋 없이 고른 에이전트도 도우미를 붙일 수 있게 (처음엔 접어 두어 창을 단순하게)
     @Published var showHelpers = false
-    /// 이 Mac 의 에이전트 (서버에서 받아 오면 창이 목록·없음 표시를 다시 그리게 이 모델이 들고 있는다: 캔버스 모델의 값은 창이 지켜보지 않는다)
+    /// 고른 Mac 의 에이전트 (서버에서 받아 오면 창이 목록·없음 표시를 다시 그리게 이 모델이 들고 있는다: 캔버스 모델의 값은 창이 지켜보지 않는다)
     @Published var agents: [AgentInfo] = []
+    /// 다른 Mac 에 띄울 때: 그 Mac 에서 최근에 세션을 연 폴더 · 고른 폴더 (이 Mac 의 폴더 칸과 따로)
+    @Published var folders: [String] = []
+    @Published var remoteFolder = ""
+    /// 몇 번째 읽기인가 (Mac 을 빨리 바꾸면 늦게 온 앞 Mac 의 답은 버린다)
+    private var gen = 0
     /// 도우미 캔버스 (창 안에서만 고침: 맨 위는 "이 세션")
     let canvas = TreeCanvasModel()
 
@@ -2262,13 +2274,31 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
         }
     }
 
-    func load() async {
+    /// 프리셋은 이 Mac 의 것 (설정을 그대로 실어 보내니 다른 Mac 에 띄울 때도 쓴다) · 에이전트·폴더는 고른 Mac 의 것
+    func load(device: String? = nil) async {
         if let d = try? await Server.shared.raw("/api/presets"), let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] { raw = a }
-        if let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self) {
+        canvas.library = raw
+        await loadDevice(device)
+    }
+    /// 고른 Mac 의 에이전트(설치됐나)와, 다른 Mac 이면 그 Mac 의 최근 폴더
+    func loadDevice(_ device: String?) async {
+        gen += 1
+        let my = gen
+        // 앞서 고른 Mac 의 것이 남아 "없음" 을 잘못 보이지 않게
+        if !agents.isEmpty { agents = []; canvas.agents = [] }
+        let a = try? await Server.shared.get("/api/agents", as: [AgentInfo].self, timeout: 15, device: device)
+        guard my == gen else { return }
+        if let a {
             if a != agents { agents = a }
             if a != canvas.agents { canvas.agents = a }
         }
-        canvas.library = raw
+        guard let device else { folders = []; return }
+        var list: [String] = []
+        if let d = try? await Server.shared.raw("/api/folders", timeout: 15, device: device), let a = try? JSONSerialization.jsonObject(with: d) as? [String] { list = a.map(tildePath) }
+        guard my == gen else { return }
+        folders = list
+        let saved = prefs.string(forKey: "hf.folder.\(device)") ?? ""
+        remoteFolder = saved.isEmpty ? list.first ?? "" : saved
     }
     /// 고른 프리셋이 바뀌면 그 도우미 트리를 사본으로
     func pick(_ id: String) {
@@ -2278,10 +2308,10 @@ func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAge
         canvas.sel = nil
         sync()
     }
-    /// 고른 에이전트가 이 Mac 에 없으면 그 정보 (목록을 아직 못 읽었으면 nil)
+    /// 고른 에이전트(또는 프리셋의 에이전트)가 고른 Mac 에 없으면 그 정보 (목록을 아직 못 읽었으면 nil)
     func missing(_ tag: String) -> AgentInfo? {
-        guard let b = builtinAgent(tag) else { return nil }
-        return agents.first { $0.id == b.agent && $0.ok == false }
+        guard let agent = builtinAgent(tag)?.agent ?? raw.first(where: { $0["id"] as? String == tag }).map({ $0["agent"] as? String ?? "claude" }) else { return nil }
+        return agents.first { $0.id == agent && $0.ok == false }
     }
     /// 캔버스의 나무 = 이 세션(고른 에이전트·프리셋의 설정) + 지금 도우미 트리
     func sync() {
@@ -2300,18 +2330,38 @@ struct NewSessionSheet: View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("hf.preset") private var presetId = ""
     @AppStorage("hf.folder") private var folder = ""
+    /// 세션을 띄울 Mac: "" 이면 이 Mac, 아니면 연결한 다른 Mac 의 id (마지막에 고른 것을 기억)
+    @AppStorage("hf.newDevice", store: prefs) private var device = ""
     @StateObject private var m = SheetModel()
+
+    /// 고른 다른 Mac (그 Mac 을 연결 목록에서 뺐으면 이 Mac)
+    var dev: String? { store.peers.contains { $0.id == device } ? device : nil }
+    var whereName: String { dev.map { store.peerName($0) } ?? "이 Mac" }
+    /// 고른 Mac 에 닿나 (이 Mac 이면 늘)
+    var reachable: Bool { dev.map { store.peerReachable($0) } ?? true }
+    var chosenFolder: String { (dev == nil ? folder : m.remoteFolder).trimmingCharacters(in: .whitespaces) }
 
     /// 도우미 칸을 펼쳐 넓은 창으로 보이나
     var wide: Bool { presetId != "__shell__" && (builtinAgent(presetId) == nil || m.showHelpers) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("새 세션").font(.title2.bold())
+            Text(dev == nil ? "새 세션" : "새 세션 · \(whereName)").font(.title2.bold())
+            // 다른 Mac 을 연결해 두었으면: 어느 Mac 에서 띄울지
+            if !store.peers.isEmpty {
+                Picker("Mac", selection: $device) {
+                    Text("이 Mac").tag("")
+                    ForEach(store.peers) { p in Text(store.peerReachable(p.id) ? p.name : "\(p.name) (연결 안 됨)").tag(p.id) }
+                }
+                if dev != nil {
+                    Text(reachable ? "세션은 \(whereName) 에서 실행돼요. 폴더·에이전트·도우미도 그 Mac 에 있는 것을 써요." : "\(whereName) 에 연결할 수 없어요. 그 Mac 이 켜져 있고 네트워크에 연결돼 있는지 확인해 주세요.")
+                        .font(.system(size: 11.5)).foregroundStyle(reachable ? Color.secondary : Color.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Picker("세션 종류", selection: $presetId) {
-                // 셋 다 늘 보인다. 이 Mac 에 없으면 "(이 Mac 에 없음)" 과 설치 명령
+                // 셋 다 늘 보인다. 고른 Mac 에 없으면 "(이 Mac 에 없음)" 과 설치 명령
                 ForEach(builtinAgents, id: \.tag) { b in
-                    Text(m.missing(b.tag) == nil ? b.name : "\(b.name) (이 Mac 에 없음)").tag(b.tag)
+                    Text(m.missing(b.tag) == nil ? b.name : "\(b.name) (\(whereName) 에 없음)").tag(b.tag)
                 }
                 Text("터미널 (zsh)").tag("__shell__")
                 if !store.presets.isEmpty {
@@ -2322,15 +2372,26 @@ struct NewSessionSheet: View {
                 }
             }
             if let a = m.missing(presetId) {
-                Text("이 Mac 에 \(a.name) 가 없어요. " + (a.install.map { "터미널에서 \($0) 로 설치한 뒤 이 창을 다시 열어 주세요." } ?? "설치한 뒤 이 창을 다시 열어 주세요."))
+                Text("\(whereName) 에 \(a.name) 가 없어요. " + (a.install.map { "\(dev == nil ? "" : "그 Mac 의 ")터미널에서 \($0) 로 설치한 뒤 이 창을 다시 열어 주세요." } ?? "설치한 뒤 이 창을 다시 열어 주세요."))
                     .font(.callout).foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                TextField("폴더", text: $folder, prompt: Text("~/dev/my-project"))
-                Button("고르기…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK, let u = panel.url { folder = u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+                if dev == nil {
+                    TextField("폴더", text: $folder, prompt: Text("~/dev/my-project"))
+                    Button("고르기…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false
+                        if panel.runModal() == .OK, let u = panel.url { folder = u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+                    }
+                } else {
+                    // 다른 Mac 의 폴더: 이 Mac 의 폴더 고르기 창으로는 못 고르니, 그 Mac 에서 최근에 세션을 연 폴더나 직접 적기
+                    TextField("폴더", text: $m.remoteFolder, prompt: Text("\(whereName) 의 폴더 경로 (예: ~/dev/my-project)"))
+                    Menu("최근 폴더") {
+                        ForEach(m.folders, id: \.self) { f in Button(f) { m.remoteFolder = f } }
+                    }
+                    .fixedSize()
+                    .disabled(m.folders.isEmpty)
+                    .help(m.folders.isEmpty ? "\(whereName) 에서 최근에 세션을 연 폴더가 없어요. 폴더 경로를 직접 적어 주세요" : "\(whereName) 에서 최근에 세션을 연 폴더")
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
@@ -2356,15 +2417,27 @@ struct NewSessionSheet: View {
                 Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("모델·권한·도우미를 미리 정해 둔 프리셋을 만들고 고쳐요")
                 Spacer()
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty || m.missing(presetId) != nil)
+                Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || chosenFolder.isEmpty || m.missing(presetId) != nil || !reachable)
             }
         }
         .padding(22)
         .frame(width: wide ? 900 : 560)
         // 고른 값이 없거나 지워진 프리셋이면 Claude Code 로 (예전처럼 첫 프리셋·터미널로 두지 않는다)
-        .onAppear { if !(presetId == "__shell__" || builtinAgent(presetId) != nil || store.presets.contains { $0.id == presetId }) { presetId = "__claude__" } }
-        .task { await m.load(); m.pick(presetId) }
+        .onAppear {
+            if !(presetId == "__shell__" || builtinAgent(presetId) != nil || store.presets.contains { $0.id == presetId }) { presetId = "__claude__" }
+            // 기억해 둔 Mac 을 연결 목록에서 뺐으면 이 Mac 으로
+            if dev == nil, !device.isEmpty { device = "" }
+        }
+        .task {
+            await m.load(device: dev); m.pick(presetId)
+            // 시험: HF_NEWSESSION_START=<초> 면 그만큼 뒤에 [시작] 을 누른 것처럼
+            if let w = ProcessInfo.processInfo.environment["HF_NEWSESSION_START"].flatMap(Double.init) {
+                try? await Task.sleep(nanoseconds: UInt64(w * 1_000_000_000))
+                start()
+            }
+        }
         .onChange(of: presetId) { _, v in m.pick(v) }
+        .onChange(of: device) { _, _ in Task { await m.loadDevice(dev) } }
     }
 
     /// 도우미 구성: 고른 프리셋의 트리 사본을 캔버스에서 이 세션만 고친다 (점을 끌어 잇기·칩 끌어 놓기·옆 칸에서 고치기)
@@ -2406,7 +2479,8 @@ struct NewSessionSheet: View {
 
     func start() {
         m.busy = true; m.error = nil
-        var body: [String: Any] = ["folder": folder]
+        let dev = self.dev
+        var body: [String: Any] = ["folder": chosenFolder]
         var title = "터미널"
         if presetId == "__shell__" { body["agent"] = "shell" } else if let b = builtinAgent(presetId) {
             // 프리셋 없이: 그 에이전트의 기본 설정으로 (모델·권한은 그 CLI 의 기본값)
@@ -2427,9 +2501,15 @@ struct NewSessionSheet: View {
         if m.workspace { body["workspace"] = true }
         Task {
             do {
-                let r = try await Server.shared.post("/api/term/start", body)
-                await store.fast()
-                if let sid = r["sid"] as? String { wb.openSession(sid, title: title) }
+                // 다른 Mac 이면 이 앱 서버가 그 Mac 으로 넘긴다 (/api/peer/<id>/term/start): 세션·도우미가 그 Mac 에서 뜬다
+                let r = try await Server.shared.post("/api/term/start", body, device: dev)
+                if let dev {
+                    prefs.set(m.remoteFolder, forKey: "hf.folder.\(dev)")
+                    await store.loadRemote(full: false)
+                } else {
+                    await store.fast()
+                }
+                if let sid = r["sid"] as? String { wb.openSession(sid, title: dev == nil ? title : "\(title) · \(whereName)", device: dev) }
                 dismiss()
             } catch { m.error = error.localizedDescription }
             m.busy = false

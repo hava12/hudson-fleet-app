@@ -4614,12 +4614,15 @@ async fn git_info(axum::extract::Query(q): axum::extract::Query<PathQuery>) -> J
     .await)
 }
 
+/// 최근 폴더 (새 세션 창에서 다른 Mac 의 폴더를 고를 때 · Job 폴더): 열린 세션 → 앱 터미널 → 지난 세션 순.
+/// worktree 로 연 세션의 임시 폴더(기록 폴더의 workspaces)는 빼고 원래 폴더만
 async fn folders(State(st): S) -> Json<Value> {
     Json(
         blocking(move || {
+            let ws = st.data_dir.join("workspaces");
             let mut out: Vec<String> = Vec::new();
             let mut add = |f: Option<&str>| {
-                if let Some(f) = f.filter(|f| !f.is_empty() && std::path::Path::new(f).is_dir())
+                if let Some(f) = f.filter(|f| !f.is_empty() && std::path::Path::new(f).is_dir() && !std::path::Path::new(f).starts_with(&ws))
                     && !out.iter().any(|x| x == f)
                 {
                     out.push(f.to_string());
@@ -4627,6 +4630,9 @@ async fn folders(State(st): S) -> Json<Value> {
             };
             for h in st.host.list() {
                 add(Some(&h.folder));
+            }
+            for t in st.terms.list() {
+                add(Some(&t.folder));
             }
             for a in live_agents(&st.live) {
                 add(a["cwd"].as_str());
