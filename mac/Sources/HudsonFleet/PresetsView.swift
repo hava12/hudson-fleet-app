@@ -12,6 +12,8 @@ struct AgentInfo: Decodable, Hashable {
     let id: String; let name: String; let ok: Bool?; let models: [AgentModel]?; let efforts: [String]?
     /// Codex: 쓰는 버전 · 이 Mac 에서 본 가장 새 버전 · 오래됐나 · 올리는 명령
     var version: String? = nil; var latest: String? = nil; var outdated: Bool? = nil; var update: String? = nil
+    /// 없을 때 설치하는 명령 (예: brew install codex)
+    var install: String? = nil
     /// 오래된 Codex 면 모델 칸 아래 안내
     var updateNote: String? {
         guard outdated == true, let v = version, let l = latest else { return nil }

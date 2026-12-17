@@ -65,6 +65,7 @@ struct HudsonFleetApp: App {
                     ForEach(WB.themes, id: \.0) { t in Text(t.1).tag(t.0) }
                 }
             }
+            CommandGroup(replacing: .help) { OnboardMenuButton(wb: wb) }
             CommandMenu("탭") {
                 Button("다음 탭") { onBench { wb.step(1) } }.keyboardShortcut("]", modifiers: [.command, .shift])
                 Button("이전 탭") { onBench { wb.step(-1) } }.keyboardShortcut("[", modifiers: [.command, .shift])

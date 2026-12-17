@@ -225,6 +225,7 @@ struct OverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 band(sessions: sessions, count: count)
+                OnboardCard()
                 tiles(sessions: sessions, count: count)
                 usage
                 cards(sessions)
@@ -235,6 +236,7 @@ struct OverviewView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color.uiGround)
+        .task { await OnboardModel.shared.watch() }
         .task {
             while !Task.isCancelled {
                 await m.refresh()
@@ -352,7 +354,10 @@ struct OverviewView: View {
     // 세션 카드
     @ViewBuilder func cards(_ sessions: [LiveNode]) -> some View {
         if sessions.isEmpty {
-            Text("지금 열려 있는 Claude Code 세션이 없어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3)
+            HStack(spacing: 10) {
+                Text("열린 세션이 없어요.").font(.system(size: 13)).foregroundStyle(Color.uiInk3)
+                Button("새 세션…") { wb.newSession = true }.controlSize(.small).help("폴더를 골라 Claude Code·Codex·터미널을 열어요 (⌘N)")
+            }
         } else {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 12, alignment: .top)], alignment: .leading, spacing: 12) {
                 ForEach(sessions, id: \.sessionId) { n in card(n) }

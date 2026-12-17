@@ -2230,6 +2230,10 @@ struct StatusBar: View {
 
 // ── 새 세션 ──
 
+/// 프리셋 없이 늘 고를 수 있는 에이전트 (새 세션 창의 고른 값 → 에이전트 id · 이름). 처음 켠 사람도 바로 Claude Code·Codex 를 연다
+let builtinAgents: [(tag: String, agent: String, name: String)] = [("__claude__", "claude", "Claude Code"), ("__codex__", "codex", "Codex"), ("__agy__", "agy", "Antigravity")]
+func builtinAgent(_ tag: String?) -> (agent: String, name: String)? { builtinAgents.first { $0.tag == tag }.map { ($0.agent, $0.name) } }
+
 @MainActor final class SheetModel: ObservableObject {
     @Published var text = ""
     @Published var workspace = false
@@ -2241,12 +2245,14 @@ struct StatusBar: View {
     @Published var tree: [[String: Any]] = []
     var treeFor: String?
     @Published var note: String?
+    /// 프리셋 없이 고른 에이전트도 도우미를 붙일 수 있게 (처음엔 접어 두어 창을 단순하게)
+    @Published var showHelpers = false
     /// 도우미 캔버스 (창 안에서만 고침: 맨 위는 "이 세션")
     let canvas = TreeCanvasModel()
 
     init() {
         canvas.rootEditable = false
-        canvas.rootNote = "이 세션은 고른 프리셋의 설정으로 띄워요. 노드 오른쪽 점을 끌거나 위쪽 칩을 끌어 놓아 도우미를 붙이고, 도우미를 누르면 여기서 고쳐요. 이 세션에만 쓰고 프리셋은 그대로예요."
+        canvas.rootNote = "이 세션은 위에서 고른 에이전트나 프리셋의 설정으로 띄워요. 노드 오른쪽 점을 끌거나 위쪽 칩을 끌어다 놓아 도우미를 붙이고, 도우미를 누르면 여기서 설정을 고칠 수 있어요. 바꾼 구성은 이 세션에만 쓰고, 프리셋은 그대로예요."
         canvas.commit = { [weak self] _, root in
             self?.tree = root["helpers"] as? [[String: Any]] ?? []
             self?.sync()
@@ -2267,9 +2273,15 @@ struct StatusBar: View {
         canvas.sel = nil
         sync()
     }
-    /// 캔버스의 나무 = 이 세션(고른 프리셋의 설정) + 지금 도우미 트리
+    /// 고른 에이전트가 이 Mac 에 없으면 그 정보 (목록을 아직 못 읽었으면 nil)
+    func missing(_ tag: String) -> AgentInfo? {
+        guard let b = builtinAgent(tag) else { return nil }
+        return canvas.agents.first { $0.id == b.agent && $0.ok == false }
+    }
+    /// 캔버스의 나무 = 이 세션(고른 에이전트·프리셋의 설정) + 지금 도우미 트리
     func sync() {
-        var root = raw.first { $0["id"] as? String == treeFor } ?? ["agent": "claude"]
+        let b = builtinAgent(treeFor)
+        var root = raw.first { $0["id"] as? String == treeFor } ?? ["agent": b?.agent ?? "claude", "name": b?.name ?? ""]
         root["id"] = "s"
         root["name"] = "이 세션 · \(root["name"] as? String ?? "")"
         root["helpers"] = tree
@@ -2285,12 +2297,28 @@ struct NewSessionSheet: View {
     @AppStorage("hf.folder") private var folder = ""
     @StateObject private var m = SheetModel()
 
+    /// 도우미 칸을 펼쳐 넓은 창으로 보이나
+    var wide: Bool { presetId != "__shell__" && (builtinAgent(presetId) == nil || m.showHelpers) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("새 세션").font(.title2.bold())
-            Picker("프리셋", selection: $presetId) {
-                Text("터미널만 (zsh)").tag("__shell__")
-                ForEach(store.presets) { p in Text("\(p.name)\(p.helperCount == 0 ? "" : " · 도우미 \(p.helperCount)")").tag(p.id) }
+            Picker("세션 종류", selection: $presetId) {
+                // Antigravity 는 이 Mac 에 있을 때만 (없는 사람에게 늘 보이면 헷갈려서)
+                ForEach(builtinAgents.filter { $0.agent != "agy" || m.canvas.agents.contains { $0.id == "agy" && $0.ok == true } || presetId == $0.tag }, id: \.tag) { b in
+                    Text(m.missing(b.tag) == nil ? b.name : "\(b.name) (이 Mac 에 없음)").tag(b.tag)
+                }
+                Text("터미널 (zsh)").tag("__shell__")
+                if !store.presets.isEmpty {
+                    Divider()
+                    Section("저장한 프리셋") {
+                        ForEach(store.presets) { p in Text("\(p.name)\(p.helperCount == 0 ? "" : " · 도우미 \(p.helperCount)")").tag(p.id) }
+                    }
+                }
+            }
+            if let a = m.missing(presetId) {
+                Text("이 Mac 에 \(a.name) 가 없어요. " + (a.install.map { "터미널에서 \($0) 로 설치한 뒤 이 창을 다시 열어 주세요." } ?? "설치한 뒤 이 창을 다시 열어 주세요."))
+                    .font(.callout).foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 TextField("폴더", text: $folder, prompt: Text("~/dev/my-project"))
@@ -2307,20 +2335,29 @@ struct NewSessionSheet: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if presetId != "__shell__" {
-                helpersBox
+                if wide {
+                    helpersBox
+                } else {
+                    HStack(spacing: 8) {
+                        Text("도우미 없이 시작해요").font(.system(size: 12)).foregroundStyle(.secondary)
+                        Button("도우미 붙이기…") { m.showHelpers = true }.controlSize(.small)
+                            .help("다른 에이전트 세션을 붙여 두면 이 세션이 검토나 이미지 생성 같은 일을 맡길 수 있어요. 시작한 뒤에도 세션 위쪽 [도우미 연결] 로 붙일 수 있어요")
+                    }
+                }
                 TextField("첫 마디 (선택)", text: $m.text, axis: .vertical).lineLimit(2...4)
             }
             if let e = m.error { Text(e).foregroundStyle(.red).font(.callout) }
             HStack {
-                Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("저장해 둔 구성과 그 도우미 트리를 만들고 고쳐요")
+                Button("프리셋 관리…") { dismiss(); wb.openWeb("#presets") }.help("모델·권한·도우미를 미리 정해 둔 프리셋을 만들고 고쳐요")
                 Spacer()
                 Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("시작") { start() }.keyboardShortcut(.defaultAction).disabled(m.busy || folder.trimmingCharacters(in: .whitespaces).isEmpty || m.missing(presetId) != nil)
             }
         }
         .padding(22)
-        .frame(width: presetId == "__shell__" ? 560 : 900)
-        .onAppear { if presetId.isEmpty || (presetId != "__shell__" && !store.presets.contains { $0.id == presetId }) { presetId = store.presets.first?.id ?? "__shell__" } }
+        .frame(width: wide ? 900 : 560)
+        // 고른 값이 없거나 지워진 프리셋이면 Claude Code 로 (예전처럼 첫 프리셋·터미널로 두지 않는다)
+        .onAppear { if !(presetId == "__shell__" || builtinAgent(presetId) != nil || store.presets.contains { $0.id == presetId }) { presetId = "__claude__" } }
         .task { await m.load(); m.pick(presetId) }
         .onChange(of: presetId) { _, v in m.pick(v) }
     }
@@ -2333,7 +2370,7 @@ struct NewSessionSheet: View {
                 Text(m.tree.isEmpty ? "없이 시작해요 (시작한 뒤에도 세션 위쪽 [도우미 연결] 로 붙일 수 있어요)" : "\(presetCount(m.tree))개 — 이 세션이 필요할 때 띄워 일을 맡겨요")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 Spacer()
-                Button("구성으로 저장…") { saveTree() }.controlSize(.small).disabled(presetId == "__shell__").help("고른 프리셋의 설정과 지금 도우미 구성을 새 프리셋으로 남겨요")
+                Button("프리셋으로 저장…") { saveTree() }.controlSize(.small).disabled(presetId == "__shell__").help("고른 에이전트나 프리셋의 설정과 현재 도우미 구성을 새 프리셋으로 저장해요")
             }
             TreeCanvas(m: m.canvas, compact: true)
             if let n = m.note { Text(n).font(.system(size: 11.5)).foregroundStyle(.orange) }
@@ -2342,10 +2379,10 @@ struct NewSessionSheet: View {
 
     /// 고른 프리셋의 설정 + 지금 도우미 구성 → 새 프리셋
     func saveTree() {
-        guard var p = m.raw.first(where: { $0["id"] as? String == presetId }) else { return }
+        guard var p = m.raw.first(where: { $0["id"] as? String == presetId }) ?? builtinAgent(presetId).map({ ["agent": $0.agent, "name": $0.name] as [String: Any] }) else { return }
         let a = NSAlert()
-        a.messageText = "구성으로 저장"
-        a.informativeText = "고른 프리셋의 일하는 방식과 지금 도우미 구성을 새 프리셋으로 남겨요."
+        a.messageText = "프리셋으로 저장"
+        a.informativeText = "고른 에이전트나 프리셋의 설정과 현재 도우미 구성을 새 프리셋으로 저장해요."
         let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
         tf.stringValue = "\(p["name"] as? String ?? "") 팀"
         a.accessoryView = tf
@@ -2357,7 +2394,7 @@ struct NewSessionSheet: View {
                 let q = try await Server.shared.post("/api/preset/save", ["preset": p])
                 await store.loadPresets(); await m.load()
                 if let id = q["id"] as? String { m.treeFor = id; presetId = id; m.sync() }
-                m.note = "구성을 프리셋으로 남겼어요"
+                m.note = "프리셋으로 저장했어요"
             } catch { m.error = error.localizedDescription }
         }
     }
@@ -2366,7 +2403,13 @@ struct NewSessionSheet: View {
         m.busy = true; m.error = nil
         var body: [String: Any] = ["folder": folder]
         var title = "터미널"
-        if presetId == "__shell__" { body["agent"] = "shell" } else if let p = store.presets.first(where: { $0.id == presetId }) {
+        if presetId == "__shell__" { body["agent"] = "shell" } else if let b = builtinAgent(presetId) {
+            // 프리셋 없이: 그 에이전트의 기본 설정으로 (모델·권한은 그 CLI 의 기본값)
+            title = b.name
+            body["agent"] = b.agent
+            body["helpers"] = m.tree
+            if !m.text.trimmingCharacters(in: .whitespaces).isEmpty { body["text"] = m.text }
+        } else if let p = store.presets.first(where: { $0.id == presetId }) {
             title = p.name
             body["agent"] = p.agent ?? "claude"
             // 도우미는 창에서 짠 트리 (프리셋의 트리를 그대로 두었으면 그 사본, 다 뺐으면 빈 트리)
